@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use maki_agent::SnapshotLine;
+use maki_agent::float::FloatConfig;
 use maki_providers::ContentBlock;
 
 use crate::ask::Ask;
@@ -15,8 +16,9 @@ use crate::event::{
     Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SubagentEnd, SubagentOptions,
     ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, splice_lines,
 };
-use crate::ids::{AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId};
+use crate::ids::{AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId, WinId};
 use crate::session::{LiveState, SessionTotals};
+use crate::ui::UiEvent;
 
 /// Turns the stream into a frontend's output. `on_event` runs right after
 /// `SessionView::apply` took `event`, so `view` holds the state the event
@@ -74,6 +76,9 @@ pub struct SessionView {
     pub clients: Vec<AttachedClient>,
     pub models: Vec<ModelInfo>,
     pub tools: Vec<ToolInfo>,
+    /// The open windows of plugins, in the order they opened, those for other
+    /// clients too (`OpenWindow::to`). None is left once the session ended.
+    pub ui: Vec<OpenWindow>,
 }
 
 /// What one session of the tree said: the root's, or a subagent's. In a tree
@@ -143,23 +148,34 @@ pub struct CallBody {
 
 impl CallBody {
     fn patch(&mut self, patch: &ToolBodyPatch) {
-        match patch {
-            ToolBodyPatch::Append { lines } => self.lines.extend_from_slice(lines),
-            ToolBodyPatch::Replace { head, lines } => {
-                self.head = *head;
-                self.lines.clone_from(lines);
-            }
-            ToolBodyPatch::Splice {
-                head,
-                start,
-                end,
-                lines,
-            } => {
-                self.head = *head;
-                splice_lines(&mut self.lines, *start, *end, lines.iter().cloned());
-            }
+        patch_lines(&mut self.lines, patch);
+        if let ToolBodyPatch::Replace { head, .. } | ToolBodyPatch::Splice { head, .. } = patch {
+            self.head = *head;
         }
     }
+}
+
+fn patch_lines(body: &mut Vec<SnapshotLine>, patch: &ToolBodyPatch) {
+    match patch {
+        ToolBodyPatch::Append { lines } => body.extend_from_slice(lines),
+        ToolBodyPatch::Replace { lines, .. } => body.clone_from(lines),
+        ToolBodyPatch::Splice {
+            start, end, lines, ..
+        } => splice_lines(body, *start, *end, lines.iter().cloned()),
+    }
+}
+
+/// A `UiEvent::Open` with every `UiEvent::Change` since folded in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenWindow {
+    pub win: WinId,
+    /// The client that shows it, `None` for all.
+    pub to: Option<SubscriptionId>,
+    pub focus: bool,
+    pub keys: Vec<String>,
+    pub config: FloatConfig,
+    pub lines: Vec<SnapshotLine>,
+    pub cursor: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -391,7 +407,10 @@ impl SessionView {
                     window: *context_window,
                 });
             }
-            SessionEvent::SessionEnded { totals, .. } => self.root.totals.clone_from(totals),
+            SessionEvent::SessionEnded { totals, .. } => {
+                self.root.totals.clone_from(totals);
+                self.ui.clear();
+            }
             SessionEvent::Queue { items } => self.queue.clone_from(items),
             SessionEvent::ItemDropped { item, .. } => {
                 self.queue.retain(|queued| queued.id != *item)
@@ -464,6 +483,7 @@ impl SessionView {
             SessionEvent::Clients { clients } => self.clients.clone_from(clients),
             SessionEvent::Models { models } => self.models.clone_from(models),
             SessionEvent::Tools { tools } => self.tools.clone_from(tools),
+            SessionEvent::Ui(event) => self.apply_ui(event),
             _ => {}
         }
     }
@@ -507,6 +527,47 @@ impl SessionView {
             ShellUpdate::Output { delta } => shell.output.push_str(delta),
             ShellUpdate::Ended(end) => shell.ended = Some(end.clone()),
             ShellUpdate::Started { .. } => {}
+        }
+    }
+
+    fn apply_ui(&mut self, event: &UiEvent) {
+        match event {
+            UiEvent::Open {
+                win,
+                to,
+                focus,
+                keys,
+                config,
+                lines,
+                cursor,
+            } => self.ui.push(OpenWindow {
+                win: win.clone(),
+                to: to.clone(),
+                focus: *focus,
+                keys: keys.clone(),
+                config: config.clone(),
+                lines: lines.clone(),
+                cursor: *cursor,
+            }),
+            UiEvent::Change {
+                win,
+                config,
+                body,
+                cursor,
+            } => {
+                let Some(window) = self.ui.iter_mut().find(|window| window.win == *win) else {
+                    return;
+                };
+                if let Some(config) = config {
+                    window.config.clone_from(config);
+                }
+                if let Some(body) = body {
+                    patch_lines(&mut window.lines, body);
+                }
+                window.cursor = cursor.or(window.cursor);
+            }
+            UiEvent::Close { win } => self.ui.retain(|window| window.win != *win),
+            UiEvent::Flash { .. } => {}
         }
     }
 
@@ -783,6 +844,10 @@ mod tests {
     const ANSWERED: &str = "m-3";
     const SUMMARY: &str = "m-4";
     const SHELL: &str = "k-1";
+    const WINDOW: &str = "w-1";
+    const OTHER_WINDOW: &str = "w-2";
+    const CLAIMED: &str = "<Tab>";
+    const TITLED: &str = "notes";
 
     fn fold(events: &[Sequenced]) -> SessionView {
         let mut view = SessionView::default();
@@ -1672,6 +1737,177 @@ mod tests {
             )));
         }
         check(&log, &view);
+    }
+
+    fn body_line(text: &str) -> SnapshotLine {
+        SnapshotLine::plain(text.into())
+    }
+
+    fn titled() -> FloatConfig {
+        FloatConfig {
+            title: TITLED.into(),
+            ..FloatConfig::default()
+        }
+    }
+
+    fn window(win: &str) -> OpenWindow {
+        OpenWindow {
+            win: WinId(win.into()),
+            to: Some(SubscriptionId(CLIENT.into())),
+            focus: false,
+            keys: vec![CLAIMED.into()],
+            config: FloatConfig::default(),
+            lines: vec![body_line(COMMAND_LINE), body_line(OUTPUT_LINE)],
+            cursor: None,
+        }
+    }
+
+    fn window_opened(win: &str) -> UiEvent {
+        let window = window(win);
+        UiEvent::Open {
+            win: window.win,
+            to: window.to,
+            focus: window.focus,
+            keys: window.keys,
+            config: window.config,
+            lines: window.lines,
+            cursor: window.cursor,
+        }
+    }
+
+    fn window_changed(
+        config: Option<FloatConfig>,
+        body: Option<ToolBodyPatch>,
+        cursor: Option<u32>,
+    ) -> UiEvent {
+        UiEvent::Change {
+            win: WinId(WINDOW.into()),
+            config,
+            body,
+            cursor,
+        }
+    }
+
+    fn window_closed(win: &str) -> UiEvent {
+        UiEvent::Close {
+            win: WinId(win.into()),
+        }
+    }
+
+    /// What becomes of [`window`] in single steps, each a change of its own.
+    fn window_steps() -> [UiEvent; 4] {
+        let appended = ToolBodyPatch::Append {
+            lines: vec![body_line(LAST_LINE)],
+        };
+        let spliced = ToolBodyPatch::Splice {
+            head: 0,
+            start: 1,
+            end: 2,
+            lines: vec![body_line(NEW_LINE)],
+        };
+        [
+            window_changed(None, Some(appended), Some(0)),
+            window_changed(Some(titled()), None, None),
+            window_changed(None, Some(spliced), None),
+            window_changed(None, None, Some(2)),
+        ]
+    }
+
+    /// [`window`] behind all of [`window_steps`].
+    fn window_changed_last() -> OpenWindow {
+        OpenWindow {
+            config: titled(),
+            lines: [COMMAND_LINE, NEW_LINE, LAST_LINE].map(body_line).into(),
+            cursor: Some(2),
+            ..window(WINDOW)
+        }
+    }
+
+    fn told_ui(events: impl IntoIterator<Item = UiEvent>) -> Vec<Sequenced> {
+        let events = events.into_iter().zip(1..);
+        events
+            .map(|(event, seq)| Sequenced {
+                seq: Seq(seq),
+                ..at(None, SessionEvent::Ui(event))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_window_changes_alone_and_goes_as_it_closes() {
+        let flash = UiEvent::Flash {
+            to: None,
+            text: TITLED.into(),
+        };
+        let mut log = vec![window_opened(WINDOW), flash, window_opened(OTHER_WINDOW)];
+        log.extend(window_steps());
+        let view = fold(&told_ui(log.clone()));
+        assert_eq!(view.ui, [window_changed_last(), window(OTHER_WINDOW)]);
+
+        // A change that crossed the close brings nothing back.
+        log.push(window_closed(WINDOW));
+        log.extend(window_steps());
+        let view = fold(&told_ui(log.clone()));
+        assert_eq!(view.ui, [window(OTHER_WINDOW)]);
+
+        log.push(window_closed(OTHER_WINDOW));
+        assert_eq!(fold(&told_ui(log)), SessionView::default());
+    }
+
+    #[test]
+    fn a_change_in_pieces_equals_one_of_the_whole() {
+        let OpenWindow {
+            config,
+            lines,
+            cursor,
+            ..
+        } = window_changed_last();
+        let whole = ToolBodyPatch::Replace { head: 0, lines };
+        let whole = window_changed(Some(config), Some(whole), cursor);
+        let in_pieces = [window_opened(WINDOW)].into_iter().chain(window_steps());
+        assert_eq!(
+            fold(&told_ui(in_pieces)),
+            fold(&told_ui([window_opened(WINDOW), whole]))
+        );
+    }
+
+    #[test]
+    fn no_window_outlives_its_session() {
+        let mut log = told_ui([window_opened(WINDOW)]);
+        assert_eq!(fold(&log).ui.len(), 1);
+        log.push(at(
+            None,
+            SessionEvent::SessionEnded {
+                reason: EndReason::Closed,
+                failure: None,
+                totals: SessionTotals::default(),
+            },
+        ));
+        assert!(fold(&log).ui.is_empty());
+    }
+
+    #[test]
+    fn a_window_changes_no_state_of_the_session() {
+        let view = fold(&told_ui([window_opened(WINDOW)]));
+        assert_eq!(view.state(), LiveState::Idle);
+        let without = SessionView {
+            ui: Vec::new(),
+            ..view
+        };
+        assert_eq!(without, SessionView::default());
+    }
+
+    #[test]
+    fn resuming_among_windows_equals_staying_connected() {
+        let mut log = vec![window_opened(WINDOW), window_opened(OTHER_WINDOW)];
+        log.extend(window_steps());
+        log.push(window_closed(OTHER_WINDOW));
+        let log = told_ui(log);
+        for cut in 1..log.len() {
+            let (stayed, resumed) = stayed_and_resumed(&log, cut);
+            assert_eq!(stayed, fold(&log), "connected through {cut}");
+            assert_eq!(resumed, fold(&log), "resumed behind {cut}");
+        }
     }
 
     fn info() -> SessionInfo {

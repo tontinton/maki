@@ -28,7 +28,7 @@ use maki_protocol::{
     RejectCode, ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent,
     SessionId, SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind,
     StopReason, SubagentEnd, SubagentStatus, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId, TaskEnd, ToolCall, ToolCallId, ToolStatus, feature,
+    SubscriptionId, TaskEnd, ToolCall, ToolCallId, ToolStatus, UiInput, feature,
 };
 use maki_providers::{Message, Role};
 use maki_storage::id::MakiId;
@@ -218,6 +218,7 @@ pub enum Case {
     SwitchInMidRunCountsFromTheNextTurn,
     BtwRunsBesideTheSession,
     McpToggleNeedsServers,
+    UiNeedsPlugins,
     MovedCallFinishes,
     MovedCallIsCancelled,
     MovedCallIsLost,
@@ -296,6 +297,7 @@ macro_rules! every_case {
         #[test_case::test_case(Case::SwitchInMidRunCountsFromTheNextTurn ; "a_switch_in_mid_run_counts_from_the_next_turn")]
         #[test_case::test_case(Case::BtwRunsBesideTheSession ; "btw_runs_beside_the_session")]
         #[test_case::test_case(Case::McpToggleNeedsServers ; "mcp_toggle_needs_servers")]
+        #[test_case::test_case(Case::UiNeedsPlugins ; "ui_needs_plugins")]
         #[test_case::test_case(Case::MovedCallFinishes ; "moved_call_finishes")]
         #[test_case::test_case(Case::MovedCallIsCancelled ; "moved_call_is_cancelled")]
         #[test_case::test_case(Case::MovedCallIsLost ; "moved_call_is_lost")]
@@ -344,7 +346,8 @@ impl Case {
             | Self::StartConfigApplies
             | Self::ModelPolicyIsEnforced
             | Self::McpServersAreCheckedAtOpen
-            | Self::McpToggleNeedsServers => Vec::new(),
+            | Self::McpToggleNeedsServers
+            | Self::UiNeedsPlugins => Vec::new(),
             Self::BtwRunsBesideTheSession => vec![Turn::Stall(THINKING), Turn::Text(REPLY)],
             Self::IdsSurviveAReopen
             | Self::ForkCutsWhereAsked
@@ -543,6 +546,7 @@ impl Case {
             }
             Self::BtwRunsBesideTheSession => btw_runs_beside_the_session(api, cwd).await,
             Self::McpToggleNeedsServers => mcp_toggle_needs_servers(api, cwd).await,
+            Self::UiNeedsPlugins => ui_needs_plugins(api, cwd).await,
             Self::MovedCallFinishes => {
                 moved_call_ends_on_its_own(api, cwd, ToolStatus::Done, DETACHED_RAN).await;
             }
@@ -2188,6 +2192,17 @@ async fn mcp_toggle_needs_servers(api: &dyn SessionApi, cwd: &Path) {
     };
     let refused = api.send(&watch.id, key(FIRST), toggle).await;
     assert_eq!(refused, Err(unsupported(feature::MCP_TOGGLE)));
+
+    api.close(session).await.expect(CLOSE_FAILED);
+}
+
+/// A host without plugins that draw at its clients says so.
+async fn ui_needs_plugins(api: &dyn SessionApi, cwd: &Path) {
+    let session = open(api, cwd).await;
+    let watch = Watch::attach(api, &session, interactive()).await;
+    let screen = Command::Ui(UiInput::Screen { cols: 80, rows: 24 });
+    let refused = api.send(&watch.id, key(FIRST), screen).await;
+    assert_eq!(refused, Err(unsupported(feature::UI)));
 
     api.close(session).await.expect(CLOSE_FAILED);
 }

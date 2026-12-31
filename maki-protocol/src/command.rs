@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::ask::AskAnswer;
 use crate::event::PermissionRule;
 use crate::ids::{AskId, BtwId, MessageId, QueueItemId, RunId, SessionId, ShellId, ToolCallId};
+use crate::ui::UiInput;
 
 /// An intent. The host answers with events, never by mutating client state.
 /// The events a command causes carry its sender in `Sequenced::by`. A host
@@ -18,9 +19,8 @@ pub enum Command {
     /// and workflow from when it was queued. Text led by one of the
     /// session's `Commands`, like `/review src`, is expanded by the host when
     /// the item runs, and a `/compact` queues as a compaction. A plugin's
-    /// command (`CommandInfo::plugin`) runs its handler for the sender and
-    /// queues nothing (WP14 wires it; until then a host that cannot run it
-    /// sends the text to the model as typed). A command
+    /// command (`CommandInfo::plugin`) goes out as `UiInput::Run` instead, as
+    /// a prompt it is plain text for the model. A command
     /// that cannot run as typed is rejected with `RejectCode::CommandUsage`.
     /// Queued behind a run, it may join that run at a turn boundary
     /// (`Steered`). The item ends with its run's `RunEnded`, or
@@ -177,6 +177,9 @@ pub enum Command {
         server: String,
         enabled: bool,
     },
+    /// What the user does in the UI of a plugin. Refused as `feature::UI` by a
+    /// host whose plugins have none.
+    Ui(UiInput),
 }
 
 /// What the plugins that wrote part of a draft were allowed to do. Their names

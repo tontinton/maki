@@ -823,7 +823,7 @@ fn context_tokens(usage: &TokenUsage) -> u64 {
 mod tests {
     use maki_protocol::{
         CompactionStage, EndReason, FailureKind, RejectCode, RunId, Seq, SubagentEnd,
-        SubagentStatus,
+        SubagentStatus, UiEvent,
     };
     use maki_providers::{ImageMediaType, ImageSource};
     use test_case::test_case;
@@ -972,6 +972,15 @@ mod tests {
             stream.on_event(&view, &root(event));
         }
         stream.drain().collect()
+    }
+
+    #[test]
+    fn what_plugins_show_is_no_output() {
+        let flash = SessionEvent::Ui(UiEvent::Flash {
+            to: None,
+            text: STREAMED.into(),
+        });
+        assert!(encode([flash]).is_empty());
     }
 
     fn results(outputs: &[Output]) -> Vec<&RunResult> {

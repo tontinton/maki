@@ -786,6 +786,7 @@ impl App {
                 description: (*description).to_owned(),
                 // Says that it takes any, so the line never goes to the model.
                 hint: Some(String::new()),
+                plugin: false,
             });
         self.view.commands.iter().cloned().chain(missing).collect()
     }

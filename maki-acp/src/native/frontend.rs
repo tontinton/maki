@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 use futures::{FutureExt, StreamExt};
 use maki_protocol::{
     ApiError, Command, EventStream, Sequenced, SessionApi, SessionId, SubscribeRequest,
-    Subscription, SubscriptionId,
+    Subscription, SubscriptionId, UiInput,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -305,6 +305,7 @@ fn acks_late(command: &Command) -> bool {
         Command::Background { .. }
             | Command::ReadPermissionRules
             | Command::RemovePermissionRule { .. }
+            | Command::Ui(UiInput::Keys { .. } | UiInput::Run { .. })
     )
 }
 

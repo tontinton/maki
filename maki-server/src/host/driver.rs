@@ -1747,6 +1747,7 @@ impl Driver {
                 mcp.send(McpCommand::Toggle { server, enabled });
                 Ok(CommandAck::Accepted)
             }
+            Command::Ui(_) => Err(unsupported(feature::UI)),
         }
     }
 

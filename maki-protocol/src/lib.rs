@@ -2,10 +2,10 @@
 //! that can cross a wire, so no channel, closure or pointer. Both sides speak
 //! the same schema, so what one of them cannot read is an error (decision 2).
 //! An immutable `Arc` around our own data is allowed: it saves copies in the
-//! process and does not show on the wire (decision 18). Three types of others
-//! cross as they are: `Message` and `ToolOutput`, which are on disk already, and
-//! `SnapshotLine`. The schema test has a sample of each kind of the last two, and
-//! `Message` follows its own `LOG_FORMAT_VERSION` rule.
+//! process and does not show on the wire (decision 18). Four types of others
+//! cross as they are: `Message` and `ToolOutput`, which are on disk already,
+//! `SnapshotLine` and `FloatConfig`. The schema test has a sample of each kind of
+//! the last three, and `Message` follows its own `LOG_FORMAT_VERSION` rule.
 
 mod ask;
 mod command;
@@ -14,6 +14,7 @@ mod ids;
 mod session;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+mod ui;
 mod view;
 
 pub use ask::{
@@ -35,7 +36,7 @@ pub use event::{
 };
 pub use ids::{
     AskId, BtwId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId,
-    SubscriptionId, ToolCallId,
+    SubscriptionId, ToolCallId, WinId,
 };
 pub use session::{
     ApiError, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream, ExcludedTools,
@@ -44,9 +45,10 @@ pub use session::{
     SessionApi, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
     Subscriber, Subscription, TokenUsage, feature,
 };
+pub use ui::{UiEvent, UiInput, UiKey};
 pub use view::{
-    CallBody, CallState, Chunk, ContextFill, Encoder, PendingAsk, PlanFile, RunEnd, RunRecord,
-    SessionView, ShellRun, StreamingMessage, Subagent, ThreadView,
+    CallBody, CallState, Chunk, ContextFill, Encoder, OpenWindow, PendingAsk, PlanFile, RunEnd,
+    RunRecord, SessionView, ShellRun, StreamingMessage, Subagent, ThreadView,
 };
 
 #[cfg(test)]
@@ -57,6 +59,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use maki_agent::float::{Anchor, Border, Dimension, FloatConfig, Split, TitlePos};
     use maki_agent::types::{DefaultColor, InlineStyle, TodoItem, TodoPriority, TodoStatus};
     use maki_agent::{
         GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock, LineLayout, SnapshotLine,
@@ -84,6 +87,7 @@ mod tests {
     const ASK: &str = "a-1";
     const BTW: &str = "b-1";
     const SHELL: &str = "k-1";
+    const WINDOW: &str = "w-1";
     const RUN: &str = "r-1";
     const EPOCH: &str = "e-1";
     const FEATURE: &str = "steer";
@@ -109,7 +113,10 @@ mod tests {
     const SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
     const SOURCE_EXTENSION: &str = "rs";
     /// Where the agent declares the types that cross the wire as they are.
-    const AGENT_TYPES: &str = include_str!("../../maki-agent/src/types.rs");
+    const AGENT_SOURCES: [&str; 2] = [
+        include_str!("../../maki-agent/src/float.rs"),
+        include_str!("../../maki-agent/src/types.rs"),
+    ];
     const ATTRIBUTE: &str = "#[";
     const COMMENT: &str = "//";
     const VISIBILITY: &str = "pub";
@@ -192,6 +199,54 @@ mod tests {
 
     fn run() -> RunId {
         RunId(RUN.into())
+    }
+
+    fn window() -> WinId {
+        WinId(WINDOW.into())
+    }
+
+    fn float_config() -> FloatConfig {
+        FloatConfig {
+            row: Some(-1),
+            col: Some(2),
+            title: TEXT.into(),
+            footer: vec![(KEY.into(), TEXT.into())],
+            ..FloatConfig::default()
+        }
+    }
+
+    fn window_opened() -> UiEvent {
+        UiEvent::Open {
+            win: window(),
+            to: Some(subscription()),
+            focus: true,
+            keys: vec![KEY.into()],
+            config: float_config(),
+            lines: vec![styled_line()],
+            cursor: Some(2),
+        }
+    }
+
+    fn window_changed() -> UiEvent {
+        UiEvent::Change {
+            win: window(),
+            config: Some(float_config()),
+            body: Some(ToolBodyPatch::Append {
+                lines: vec![styled_line()],
+            }),
+            cursor: Some(2),
+        }
+    }
+
+    fn flash(to: Option<SubscriptionId>) -> UiEvent {
+        UiEvent::Flash {
+            to,
+            text: TEXT.into(),
+        }
+    }
+
+    fn window_closed() -> UiInput {
+        UiInput::Close { win: window() }
     }
 
     fn committed() -> CommittedMessage {
@@ -619,6 +674,7 @@ mod tests {
             name: COMMAND.into(),
             description: TEXT.into(),
             hint: Some(TEXT.into()),
+            plugin: true,
         }
     }
 
@@ -769,7 +825,7 @@ mod tests {
                 McpServerConfig::Unspoken { name: PLUGIN.into(), transport: TEXT.into() },
             ],
             ClientKind as "client_kind" => [ClientKind::Tui, ClientKind::Acp, ClientKind::Print, ClientKind::Sdk],
-            CommandAck as "command_ack" => [CommandAck::Accepted, CommandAck::Queued { item: item() }],
+            CommandAck as "command_ack" => [CommandAck::Accepted, CommandAck::Queued { item: item() }, CommandAck::Took { count: 1 }],
             ApiError as "api_error" => [
                 ApiError::NotFound { session: session() },
                 ApiError::AlreadyOpen { session: session() },
@@ -873,7 +929,16 @@ mod tests {
                 Command::ReadPermissionRules,
                 Command::RemovePermissionRule { rule: Box::new(permission_rule()) },
                 Command::McpToggle { server: PLUGIN.into(), enabled: false },
+                Command::Ui(window_closed()),
             ],
+            UiInput as "ui_input" => [
+                UiInput::Screen { cols: 120, rows: 40 },
+                UiInput::Keys { win: window(), keys: vec![UiKey::Key(KEY.into()), UiKey::Paste(TEXT.into())] },
+                UiInput::Resize { win: window(), width: 80, height: 24 },
+                window_closed(),
+                UiInput::Run { line: TEXT.into() },
+            ],
+            UiKey as "ui_key" => [UiKey::Key(KEY.into()), UiKey::Paste(TEXT.into())],
             DraftWriters as "draft_writers" => [DraftWriters::Agent, DraftWriters::Unvouched],
             ImageMediaType as "image_media_type" => [
                 ImageMediaType::Png,
@@ -951,7 +1016,7 @@ mod tests {
                 SessionEvent::PlanFile { path: None, shown: false },
                 SessionEvent::Config { config: session_config() },
                 SessionEvent::Commands {
-                    commands: vec![command_info(), CommandInfo { hint: None, ..command_info() }],
+                    commands: vec![command_info(), CommandInfo { hint: None, plugin: false, ..command_info() }],
                 },
                 SessionEvent::Title { title: TEXT.into() },
                 SessionEvent::Cwd { cwd: CWD.into() },
@@ -969,12 +1034,42 @@ mod tests {
                 subagent(),
                 SessionEvent::Compaction { stage: CompactionStage::Started { auto: true } },
                 SessionEvent::HistoryReset { keep_through: Some(message()), messages: vec![committed()] },
+                SessionEvent::Ui(UiEvent::Close { win: window() }),
                 SessionEvent::ReplayComplete,
                 SessionEvent::SessionEnded {
                     reason: EndReason::Failed,
                     failure: Some(failure()),
                     totals: totals(),
                 },
+            ],
+            UiEvent as "ui_event" => [
+                window_opened(),
+                UiEvent::Open {
+                    win: window(),
+                    to: None,
+                    focus: false,
+                    keys: Vec::new(),
+                    config: float_config(),
+                    lines: Vec::new(),
+                    cursor: None,
+                },
+                window_changed(),
+                UiEvent::Change { win: window(), config: None, body: None, cursor: Some(2) },
+                UiEvent::Close { win: window() },
+                flash(Some(subscription())),
+                flash(None),
+            ],
+            Dimension as "dimension" => [Dimension::Abs(40), Dimension::Percent(50)],
+            Anchor as "anchor" => [Anchor::NW, Anchor::NE, Anchor::SW, Anchor::SE, Anchor::InputCaret],
+            Border as "border" => [Border::None, Border::Single, Border::Double, Border::Rounded],
+            TitlePos as "title_pos" => [TitlePos::Left, TitlePos::Center, TitlePos::Right],
+            Split as "split" => [
+                Split::None,
+                Split::Above,
+                Split::Below,
+                Split::Left,
+                Split::Right,
+                Split::Panel,
             ],
             RunCause as "run_cause" => [
                 RunCause::Prompt { items: vec![item()] },
@@ -1170,7 +1265,7 @@ mod tests {
             ToolInfo => [ToolInfo { name: TOOL.into() }],
             CommandInfo => [
                 command_info(),
-                CommandInfo { hint: None, ..command_info() },
+                CommandInfo { hint: None, plugin: false, ..command_info() },
             ],
             McpServer => [mcp_server(), McpServer { transport: None, ..mcp_server() }],
             ShellEnd => [shell_end(), ShellEnd { message: None, ..shell_end() }],
@@ -1207,6 +1302,7 @@ mod tests {
             ClientInfo => [subscriber().client],
             Policy => [policy()],
             ExcludedTools => [policy().tools],
+            FloatConfig => [float_config(), FloatConfig::default()],
             SnapshotLine => [styled_line(), markdown_line()],
             SnapshotSpan => [styled_span()],
             InlineStyle => [inline_style(), InlineStyle::default()],
@@ -1223,6 +1319,7 @@ mod tests {
             AskId => [ask_id()],
             BtwId => [btw_id()],
             ShellId => [shell_id()],
+            WinId => [window()],
             CommandKey => [CommandKey(ITEM.into())],
             Seq => [Seq(7)],
             LogEpoch => [LogEpoch(EPOCH.into())],
@@ -1454,7 +1551,9 @@ mod tests {
             .map(|(name, examples)| (name.to_owned(), examples.len()))
             .collect();
         let mut declared = BTreeMap::new();
-        scan_wire_types(AGENT_TYPES, &mut declared);
+        for source in AGENT_SOURCES {
+            scan_wire_types(source, &mut declared);
+        }
         declared.retain(|name, _| listed.contains_key(name));
         declared.append(&mut declared_wire_types());
         let declared: BTreeMap<String, usize> = declared

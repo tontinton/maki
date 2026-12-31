@@ -47,6 +47,12 @@ id!(
     AskId(String)
 );
 id!(
+    /// A window of a plugin. Minted by the host at each open and never reused,
+    /// even across host restarts, so a late key for a closed window never
+    /// reaches a newer one.
+    WinId(String)
+);
+id!(
     /// Picked by the client, like a `CommandKey`, so it can show the answer
     /// before the host has acknowledged the question.
     BtwId(String)

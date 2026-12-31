@@ -1448,6 +1448,7 @@ mod tests {
             name: name.into(),
             description: PROMPT.into(),
             hint: hint.map(str::to_owned),
+            plugin: false,
         };
         let mut there = There::open(SessionView {
             commands: vec![

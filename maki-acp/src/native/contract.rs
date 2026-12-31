@@ -30,7 +30,7 @@ use maki_protocol::{
     CommandKey, HostInfo, ListFilter, LogEpoch, OpenSession, PermissionAnswer, PermissionRule,
     PromptInput, RejectCode, RuleEffect, RuleLayer, Seq, Sequenced, SessionApi, SessionEvent,
     SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId, ToolCallId,
+    SubscriptionId, ToolCallId, UiInput,
 };
 use maki_server::testing::{Case, Turn, Watch, guarded_call, scripted_host};
 use maki_server::{HostSettings, every_case};
@@ -649,6 +649,7 @@ fn remove_rule() -> Command {
 #[test_case(move_away() ; "of_a_move")]
 #[test_case(Command::ReadPermissionRules ; "of_reading_the_rules")]
 #[test_case(remove_rule() ; "of_removing_a_rule")]
+#[test_case(Command::Ui(UiInput::Run { line: GUARDED_CALL.into() }) ; "of_a_command_of_a_plugin")]
 #[tokio::test(start_paused = true)]
 async fn an_ack_that_is_late_holds_up_no_command(late: Command) {
     let cwd = TempDir::new().unwrap();

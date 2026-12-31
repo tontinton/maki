@@ -13,7 +13,7 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use maki_protocol::{
     ApiError, CancelTarget, Command, CommandAck, CommandKey, QueueItemId, Subscription,
-    SubscriptionId,
+    SubscriptionId, UiInput,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -87,6 +87,7 @@ fn must_not_wait(command: &Command) -> bool {
             | Command::Shell { .. }
             | Command::RemovePermissionRule { .. }
             | Command::EndInput
+            | Command::Ui(UiInput::Keys { .. } | UiInput::Run { .. })
             | Command::Cancel {
                 target: CancelTarget::All,
             }

@@ -520,7 +520,7 @@ mod tests {
 
     use maki_protocol::{
         AskResolver, CommittedMessage, DoneReason, EndReason, MessageId, ProjectAnswers, Seq,
-        SessionTotals, ToolCallId as HostToolCallId, ToolStatus,
+        SessionTotals, ToolCallId as HostToolCallId, ToolStatus, UiEvent,
     };
     use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message};
     use maki_server::LocalHost;
@@ -753,6 +753,22 @@ mod tests {
             assert_eq!(params.pointer(CALL_POINTER), Some(&json!(CALL)));
             assert_eq!(params.pointer(STATUS_POINTER), Some(&json!(status)));
         }
+    }
+
+    /// An editor draws no window, and its own notes are no place for a plugin's.
+    #[tokio::test]
+    async fn what_plugins_show_never_reaches_the_client() {
+        let (mut pump, mut wait) = prompted().await;
+        let flash = SessionEvent::Ui(UiEvent::Flash {
+            to: None,
+            text: COMPACT_SUMMARY.into(),
+        });
+        for event in [flash, moved_call(ToolStatus::Done, false)] {
+            assert!(pump.on_event(at(event)).is_continue());
+        }
+
+        let Notification { params, .. } = wait.heard.recv().await.unwrap();
+        assert_eq!(params.pointer(CALL_POINTER), Some(&json!(CALL)));
     }
 
     #[tokio::test]

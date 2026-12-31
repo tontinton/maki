@@ -179,11 +179,11 @@ mod stuck_moves {
     use maki_protocol::{
         ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, OpenSession, SessionApi,
         SessionId, SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscription,
-        SubscriptionId,
+        SubscriptionId, UiInput,
     };
 
-    /// The fake, whose plugins never answer a move and whose disk never says
-    /// anything of the permission rules.
+    /// The fake, whose plugins never answer a move and never end a command, and
+    /// whose disk never says anything of the permission rules.
     pub struct StuckMoves(pub Arc<FakeHost>);
 
     #[async_trait]
@@ -199,6 +199,7 @@ mod stuck_moves {
                 Command::Background { .. }
                     | Command::ReadPermissionRules
                     | Command::RemovePermissionRule { .. }
+                    | Command::Ui(UiInput::Keys { .. } | UiInput::Run { .. })
             );
             if waits {
                 pending::<()>().await;

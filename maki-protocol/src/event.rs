@@ -15,6 +15,7 @@ use crate::ids::{
     ToolCallId,
 };
 use crate::session::{SessionTotals, Subscriber};
+use crate::ui::UiEvent;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sequenced {
@@ -44,8 +45,7 @@ pub struct Origin {
 /// A fact about the session. Folding the events in `seq` order gives every
 /// piece of session state a client can observe. Running or idle follows from
 /// `RunStarted`/`RunEnded`, waiting on a person from `Ask`/`AskResolved`, and
-/// why a run stopped from its `RunOutcome`. `Ui` is the one exception: a
-/// delivery to one stream, not a fact, so it is never logged or folded.
+/// why a run stopped from its `RunOutcome`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEvent {
@@ -309,6 +309,10 @@ pub enum SessionEvent {
         keep_through: Option<MessageId>,
         messages: Vec<CommittedMessage>,
     },
+    /// What a plugin shows: its windows and its flashes. It is no work of the
+    /// session, so it leaves the age and the state of the session as they are,
+    /// and is in no session file.
+    Ui(UiEvent),
     /// Everything before this was replay or prefix, everything after is live.
     /// Its `seq` is the last one the catch-up covered, so it is a resume point.
     ReplayComplete,
@@ -647,8 +651,13 @@ pub struct ToolInfo {
 pub struct CommandInfo {
     pub name: String,
     pub description: String,
-    /// What its arguments look like, if it takes any.
+    /// What its arguments look like, if it takes any. A plugin does not say
+    /// what they are, so the hint of its command is empty then.
     pub hint: Option<String>,
+    /// A plugin of the host runs it, for the client that sends it as
+    /// `UiInput::Run`. A client that shows no windows leaves it out.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub plugin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

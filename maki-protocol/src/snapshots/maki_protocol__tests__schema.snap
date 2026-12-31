@@ -3,6 +3,13 @@ source: maki-protocol/src/lib.rs
 expression: catalog()
 ---
 {
+  "Anchor": [
+    "NW",
+    "NE",
+    "SW",
+    "SE",
+    "InputCaret"
+  ],
   "ApiError": [
     {
       "session": "3n1JkqdKt4wRBXkNUyC5Ev",
@@ -166,6 +173,12 @@ expression: catalog()
       "status": "running",
       "tool": "bash"
     }
+  ],
+  "Border": [
+    "None",
+    "Single",
+    "Double",
+    "Rounded"
   ],
   "BtwId": [
     "b-1"
@@ -390,6 +403,12 @@ expression: catalog()
       "enabled": false,
       "server": "notify",
       "type": "mcp_toggle"
+    },
+    {
+      "close": {
+        "win": "w-1"
+      },
+      "type": "ui"
     }
   ],
   "CommandAck": [
@@ -399,13 +418,18 @@ expression: catalog()
     {
       "item": "q-1",
       "type": "queued"
+    },
+    {
+      "count": 1,
+      "type": "took"
     }
   ],
   "CommandInfo": [
     {
       "description": "hello",
       "hint": "hello",
-      "name": "notify"
+      "name": "notify",
+      "plugin": true
     },
     {
       "description": "hello",
@@ -497,6 +521,14 @@ expression: catalog()
     "before",
     "after"
   ],
+  "Dimension": [
+    {
+      "Abs": 40
+    },
+    {
+      "Percent": 50
+    }
+  ],
   "DoneReason": [
     "end_turn",
     "max_tokens",
@@ -551,6 +583,61 @@ expression: catalog()
     {
       "cwd": "/work",
       "query": "hello"
+    }
+  ],
+  "FloatConfig": [
+    {
+      "anchor": "NW",
+      "border": "Rounded",
+      "col": 2,
+      "cursor_line": false,
+      "footer": [
+        [
+          "<C-n>",
+          "hello"
+        ]
+      ],
+      "height": {
+        "Percent": 70
+      },
+      "needs_input": false,
+      "order": 50,
+      "reserved_bottom": 0,
+      "reserved_top": 0,
+      "row": -1,
+      "split": "None",
+      "stack": false,
+      "title": "hello",
+      "title_pos": "Left",
+      "visible": true,
+      "width": {
+        "Percent": 60
+      },
+      "zindex": 50
+    },
+    {
+      "anchor": "NW",
+      "border": "Rounded",
+      "col": null,
+      "cursor_line": false,
+      "footer": [],
+      "height": {
+        "Percent": 70
+      },
+      "needs_input": false,
+      "order": 50,
+      "reserved_bottom": 0,
+      "reserved_top": 0,
+      "row": null,
+      "split": "None",
+      "stack": false,
+      "title": "",
+      "title_pos": "Left",
+      "visible": true,
+      "width": {
+        "Percent": 60
+      },
+      "zindex": 50
     }
   ],
   "FoundFiles": [
@@ -1632,7 +1719,8 @@ expression: catalog()
         {
           "description": "hello",
           "hint": "hello",
-          "name": "notify"
+          "name": "notify",
+          "plugin": true
         },
         {
           "description": "hello",
@@ -1833,6 +1921,12 @@ expression: catalog()
       "type": "history_reset"
     },
     {
+      "close": {
+        "win": "w-1"
+      },
+      "type": "ui"
+    },
+    {
       "type": "replay_complete"
     },
     {
@@ -2014,6 +2108,14 @@ expression: catalog()
       }
     }
   ],
+  "Split": [
+    "None",
+    "Above",
+    "Below",
+    "Left",
+    "Right",
+    "Panel"
+  ],
   "StartConfig": [
     {
       "fast": true,
@@ -2150,6 +2252,11 @@ expression: catalog()
     {
       "text": "hello"
     }
+  ],
+  "TitlePos": [
+    "Left",
+    "Center",
+    "Right"
   ],
   "TodoItem": [
     {
@@ -2460,5 +2567,217 @@ expression: catalog()
     "error",
     "cancelled",
     "lost"
+  ],
+  "UiEvent": [
+    {
+      "open": {
+        "config": {
+          "anchor": "NW",
+          "border": "Rounded",
+          "col": 2,
+          "cursor_line": false,
+          "footer": [
+            [
+              "<C-n>",
+              "hello"
+            ]
+          ],
+          "height": {
+            "Percent": 70
+          },
+          "needs_input": false,
+          "order": 50,
+          "reserved_bottom": 0,
+          "reserved_top": 0,
+          "row": -1,
+          "split": "None",
+          "stack": false,
+          "title": "hello",
+          "title_pos": "Left",
+          "visible": true,
+          "width": {
+            "Percent": 60
+          },
+          "zindex": 50
+        },
+        "cursor": 2,
+        "focus": true,
+        "keys": [
+          "<C-n>"
+        ],
+        "lines": [
+          {
+            "spans": [
+              {
+                "style": {
+                  "Named": "keyword"
+                },
+                "text": "hello"
+              }
+            ]
+          }
+        ],
+        "to": "s-1",
+        "win": "w-1"
+      }
+    },
+    {
+      "open": {
+        "config": {
+          "anchor": "NW",
+          "border": "Rounded",
+          "col": 2,
+          "cursor_line": false,
+          "footer": [
+            [
+              "<C-n>",
+              "hello"
+            ]
+          ],
+          "height": {
+            "Percent": 70
+          },
+          "needs_input": false,
+          "order": 50,
+          "reserved_bottom": 0,
+          "reserved_top": 0,
+          "row": -1,
+          "split": "None",
+          "stack": false,
+          "title": "hello",
+          "title_pos": "Left",
+          "visible": true,
+          "width": {
+            "Percent": 60
+          },
+          "zindex": 50
+        },
+        "focus": false,
+        "keys": [],
+        "lines": [],
+        "win": "w-1"
+      }
+    },
+    {
+      "change": {
+        "body": {
+          "lines": [
+            {
+              "spans": [
+                {
+                  "style": {
+                    "Named": "keyword"
+                  },
+                  "text": "hello"
+                }
+              ]
+            }
+          ],
+          "type": "append"
+        },
+        "config": {
+          "anchor": "NW",
+          "border": "Rounded",
+          "col": 2,
+          "cursor_line": false,
+          "footer": [
+            [
+              "<C-n>",
+              "hello"
+            ]
+          ],
+          "height": {
+            "Percent": 70
+          },
+          "needs_input": false,
+          "order": 50,
+          "reserved_bottom": 0,
+          "reserved_top": 0,
+          "row": -1,
+          "split": "None",
+          "stack": false,
+          "title": "hello",
+          "title_pos": "Left",
+          "visible": true,
+          "width": {
+            "Percent": 60
+          },
+          "zindex": 50
+        },
+        "cursor": 2,
+        "win": "w-1"
+      }
+    },
+    {
+      "change": {
+        "cursor": 2,
+        "win": "w-1"
+      }
+    },
+    {
+      "close": {
+        "win": "w-1"
+      }
+    },
+    {
+      "flash": {
+        "text": "hello",
+        "to": "s-1"
+      }
+    },
+    {
+      "flash": {
+        "text": "hello"
+      }
+    }
+  ],
+  "UiInput": [
+    {
+      "screen": {
+        "cols": 120,
+        "rows": 40
+      }
+    },
+    {
+      "keys": {
+        "keys": [
+          {
+            "key": "<C-n>"
+          },
+          {
+            "paste": "hello"
+          }
+        ],
+        "win": "w-1"
+      }
+    },
+    {
+      "resize": {
+        "height": 24,
+        "width": 80,
+        "win": "w-1"
+      }
+    },
+    {
+      "close": {
+        "win": "w-1"
+      }
+    },
+    {
+      "run": {
+        "line": "hello"
+      }
+    }
+  ],
+  "UiKey": [
+    {
+      "key": "<C-n>"
+    },
+    {
+      "paste": "hello"
+    }
+  ],
+  "WinId": [
+    "w-1"
   ]
 }

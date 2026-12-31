@@ -14,10 +14,10 @@ use std::time::Instant;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 use maki_protocol::{
-    ApiError, Ask, AskAnswer, AskId, AskKinds, CancelTarget, ClientKind, Command, ConfigChange,
-    Encoder, Image, Mode, PermissionAnswer, PermissionAsk, PromptInput, QueueItemId, RejectCode,
-    RunCause, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView, StartConfig,
-    TokenUsage,
+    ApiError, Ask, AskAnswer, AskId, AskKinds, CancelTarget, ClientKind, Command, CommandInfo,
+    ConfigChange, Encoder, Image, Mode, PermissionAnswer, PermissionAsk, PromptInput, QueueItemId,
+    RejectCode, RunCause, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView,
+    StartConfig, TokenUsage,
 };
 use maki_providers::{ImageSource, plugin};
 use maki_storage::{eprintln, stdin};
@@ -283,9 +283,7 @@ fn init(view: &SessionView, cwd: &Path, model: &str, mode: PermissionMode) -> Va
         .iter()
         .map(|tool| claude_tool_name(&tool.name))
         .collect();
-    let commands: Vec<&str> = view
-        .commands
-        .iter()
+    let commands: Vec<&str> = commands(view)
         .map(|command| command.name.as_str())
         .collect();
     system(
@@ -303,11 +301,15 @@ fn init(view: &SessionView, cwd: &Path, model: &str, mode: PermissionMode) -> Va
     )
 }
 
+/// Those of plugins open windows, which nobody draws here.
+fn commands(view: &SessionView) -> impl Iterator<Item = &CommandInfo> {
+    view.commands.iter().filter(|command| !command.plugin)
+}
+
 /// The same commands as the init message's `slash_commands`, in Claude Code's
 /// `initialize` shape.
 fn initialize_commands(view: &SessionView) -> Vec<Value> {
-    view.commands
-        .iter()
+    commands(view)
         .map(|command| {
             json!({
                 "name": command.name,
@@ -721,7 +723,7 @@ fn deny_with(guidance: String) -> PermissionAnswer {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use maki_protocol::{CommandInfo, ToolCallId, ToolStatus};
+    use maki_protocol::{ToolCallId, ToolStatus};
     use maki_server::HostSettings;
     use maki_server::testing::{Turn, guarded_call, scripted_host};
     use tempfile::TempDir;
@@ -736,6 +738,7 @@ mod tests {
     const COMMAND_NAME: &str = "compact";
     const COMMAND_DESCRIPTION: &str = "Summarize the conversation";
     const COMMAND_HINT: &str = "[focus]";
+    const PLUGIN_COMMAND: &str = "memory";
     const WAKING_ARGS: [&str; 6] = [
         "maki",
         "-p",
@@ -820,11 +823,19 @@ mod tests {
     #[test_case(None, "" ; "missing_hint_is_empty")]
     fn initialize_lists_the_session_commands(hint: Option<&str>, argument_hint: &str) {
         let view = SessionView {
-            commands: vec![CommandInfo {
-                name: COMMAND_NAME.into(),
-                description: COMMAND_DESCRIPTION.into(),
-                hint: hint.map(Into::into),
-            }],
+            commands: vec![
+                CommandInfo {
+                    name: COMMAND_NAME.into(),
+                    description: COMMAND_DESCRIPTION.into(),
+                    hint: hint.map(Into::into),
+                    plugin: false,
+                },
+                CommandInfo {
+                    name: PLUGIN_COMMAND.into(),
+                    plugin: true,
+                    ..CommandInfo::default()
+                },
+            ],
             ..SessionView::default()
         };
         assert_eq!(

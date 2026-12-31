@@ -21,7 +21,7 @@ use futures::Stream;
 use maki_protocol::{
     AttachedClient, CallBody, CommittedMessage, ContextFill, EndReason, LogEpoch, Origin, PlanFile,
     ResumePoint, Seq, Sequenced, SessionEvent, SessionTotals, SessionView, ShellRun, ShellUpdate,
-    Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch,
+    Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch, UiEvent,
 };
 use serde::Serialize;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
@@ -56,7 +56,7 @@ pub(super) struct EventLog {
     feed_capacity: usize,
     rebind_grace: Duration,
     gone: UnboundedSender<Gone>,
-    /// Epoch milliseconds of the last event, by the host's clock.
+    /// Epoch milliseconds of the last event that is no plugin UI, by the host's clock.
     updated_at: u64,
 }
 
@@ -165,7 +165,9 @@ impl EventLog {
         reserve: usize,
     ) {
         self.head = Seq(self.head.0 + 1);
-        self.updated_at = now_ms();
+        if !matches!(event, SessionEvent::Ui(_)) {
+            self.updated_at = now_ms();
+        }
         let sequenced = Arc::new(Sequenced {
             seq: self.head,
             origin,
@@ -473,7 +475,8 @@ fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
 
 /// Ordinary events, all at `seq`, that fold to `view` from an empty one
 /// (decision 11): the full-replace state, then each thread's history, runs,
-/// calls, spend and what is still streaming, then the asks. The background
+/// calls, spend and what is still streaming, then the asks and the open windows
+/// of plugins, each once and as it is by now. The background
 /// list follows the root's calls, as it does live, so it names only calls the
 /// client heard of. Forgotten tasks come ahead of the calls, so no client
 /// lists one for a moment. Shell commands follow the root's history, whose reset
@@ -596,6 +599,20 @@ fn prefix_in(piece_bytes: usize, view: &SessionView, seq: Seq) -> Vec<Sequenced>
                 id: pending.id.clone(),
                 ask: pending.ask.clone(),
             },
+        );
+    }
+    for window in &view.ui {
+        prefix.push(
+            None,
+            SessionEvent::Ui(UiEvent::Open {
+                win: window.win.clone(),
+                to: window.to.clone(),
+                focus: window.focus,
+                keys: window.keys.clone(),
+                config: window.config.clone(),
+                lines: window.lines.clone(),
+                cursor: window.cursor,
+            }),
         );
     }
     prefix.events
@@ -791,12 +808,13 @@ mod tests {
     use std::pin::pin;
 
     use futures::StreamExt;
+    use maki_agent::float::FloatConfig;
     use maki_agent::{SnapshotLine, ToolOutput};
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
         AskKinds, ClientInfo, ClientKind, CommittedMessage, DraftWriters, McpServer, McpStatus,
         MessageId, PermissionRules, ProviderQuota, QueueItemId, QuotaState, RunCause, RunId,
-        SessionId, ShellEnd, ShellId, SteerKind, ToolCall, ToolCallId, ToolPart, ToolStatus,
+        SessionId, ShellEnd, ShellId, SteerKind, ToolCall, ToolCallId, ToolPart, ToolStatus, WinId,
     };
     use maki_providers::{ContentBlock, Message, Role};
     use proptest::collection::vec;
@@ -1246,6 +1264,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn window_opened(win: &str) -> SessionEvent {
+        SessionEvent::Ui(UiEvent::Open {
+            win: WinId(win.into()),
+            to: Some(SubscriptionId(CLIENT.into())),
+            focus: true,
+            keys: Vec::new(),
+            config: FloatConfig::default(),
+            lines: vec![plain(TITLE), plain(TOOL)],
+            cursor: None,
+        })
+    }
+
+    /// Wherever a client joins, it has the windows of one that was there all along,
+    /// and hears of each once.
+    #[test]
+    fn a_late_client_has_the_windows_of_the_live_one() {
+        let changed = |body, cursor| {
+            SessionEvent::Ui(UiEvent::Change {
+                win: WinId(PART.into()),
+                config: Some(FloatConfig {
+                    title: TITLE.into(),
+                    ..FloatConfig::default()
+                }),
+                body,
+                cursor,
+            })
+        };
+        let spliced = ToolBodyPatch::Splice {
+            head: 0,
+            start: 1,
+            end: 2,
+            lines: vec![plain(TITLE), plain(TITLE)],
+        };
+        let events = [
+            window_opened(PART),
+            window_opened(OTHER_PART),
+            changed(Some(spliced), Some(2)),
+            SessionEvent::Ui(UiEvent::Close {
+                win: WinId(OTHER_PART.into()),
+            }),
+            changed(None, None),
+        ]
+        .map(at_root);
+        let live = fold(events.clone());
+        assert_eq!(live.ui.len(), 1);
+
+        for joined in 0..=events.len() {
+            let (before, after) = events.split_at(joined);
+            let had = fold(before.to_vec());
+            let caught_up = prefix(&had, Seq(0));
+            let is_window = |told: &&Sequenced| matches!(told.event, SessionEvent::Ui(_));
+            assert_eq!(caught_up.iter().filter(is_window).count(), had.ui.len());
+            let attached = fold(caught_up.into_iter().chain(after.to_vec()));
+            assert_eq!(attached, live, "joined after {joined} events");
+        }
+    }
+
+    /// A host that starts anew has a log of its own, and no plugin of it knows the
+    /// windows of the last one.
+    #[tokio::test]
+    async fn no_window_outlives_the_epoch_of_its_log() {
+        let mut before = log();
+        before.publish(None, None, window_opened(PART));
+        let resume = ResumePoint {
+            epoch: before.epoch.clone(),
+            seq: before.head,
+        };
+
+        let subscription = log().attach(subscriber(), Some(resume), None);
+
+        assert!(!subscription.resumed);
+        let told: Vec<_> = subscription.events.collect().await;
+        assert!(fold(told).ui.is_empty());
+    }
+
+    /// The list of sessions sorts by it, and a clock in a window ticks each second.
+    #[test]
+    fn a_window_makes_no_session_younger() {
+        let mut log = log();
+        log.updated_at = 0;
+        log.publish(None, None, window_opened(PART));
+        assert_eq!(log.updated_at(), 0);
+        titled(&mut log, 1);
+        assert_ne!(log.updated_at(), 0);
     }
 
     /// A client that attaches meanwhile hears the prompt's end by the run too.

@@ -248,6 +248,8 @@ pub mod feature {
     /// A session without MCP servers has none to switch.
     pub const MCP_TOGGLE: &str = "mcp_toggle";
     pub const READ_PERMISSION_RULES: &str = "read_permission_rules";
+    /// Only `maki host` draws the windows of its plugins at a client.
+    pub const UI: &str = "ui";
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -305,6 +307,10 @@ pub enum CommandAck {
     /// `item` is the command's key.
     Queued {
         item: QueueItemId,
+    },
+    /// How many of `UiInput::Keys` the window took, from the first on.
+    Took {
+        count: u32,
     },
 }
 
