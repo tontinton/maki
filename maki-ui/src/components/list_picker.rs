@@ -660,17 +660,19 @@ fn render_ready<T: PickerItem>(
     };
     let error_rows = error_text.is_some() as u16;
     let notice_rows = notice.is_some() as u16;
+    let footer = (!footer.is_empty()).then(|| hint_footer(footer));
+    let footer_width = footer.as_ref().map_or(0, |footer| footer.width() as u16);
     let modal = Modal {
         title,
         width_percent: MIN_WIDTH_PERCENT,
-        min_width: MIN_WIDTH_COLS + BORDER,
+        min_width: footer_width.max(MIN_WIDTH_COLS) + BORDER,
         max_height_percent: MAX_HEIGHT_PERCENT,
     };
     let (popup, inner) = modal.render_with_footer(
         frame,
         area,
         content_rows + SEARCH_ROW + error_rows + notice_rows,
-        (!footer.is_empty()).then(|| hint_footer(footer)),
+        footer,
     );
     let viewport_h = inner
         .height
@@ -1352,5 +1354,21 @@ mod tests {
         let sfx = "Anthropic".width();
         assert_eq!(end_col(&long, sfx), end_col("  hi", sfx));
         assert!(end_col(&long, sfx) <= width as usize);
+    }
+
+    /// Its first word is a count that changes, and nothing of it may be cut off.
+    #[test]
+    fn a_list_is_as_wide_as_its_bottom_line() {
+        const COUNT: &str = "12 finished";
+        let long = "k".repeat(usize::from(MIN_WIDTH_COLS));
+        let mut picker = ListPicker::new(ScrollOwner::ModelPicker);
+        picker.open(entries(&["one"]), "");
+        picker.set_footer(vec![(COUNT.into(), long)]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+
+        terminal.draw(|f| _ = picker.view(f, f.area())).unwrap();
+
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains(COUNT), "{screen}");
     }
 }
