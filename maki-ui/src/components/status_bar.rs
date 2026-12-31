@@ -308,10 +308,11 @@ impl StatusBar {
                     .sum::<usize>()
                     + CWD_MODEL_SEPARATOR.width();
                 let available = (area.width as usize).saturating_sub(reserved);
-                let model = truncate_tail(ctx.model_id, available / 2);
-                let place = place(self.host.as_deref(), ctx.folder, ctx.branch);
+                // The model says more than the place, which keeps the name of its folder.
+                let least = TRUNCATE_PREFIX.width() + name_of(ctx.folder).width();
+                let model = truncate_tail(ctx.model_id, available - least.min(available / 2));
                 let room = available.saturating_sub(model.width());
-                let place = truncate_tail(&place, room).into_owned();
+                let place = place(self.host.as_deref(), ctx.folder, ctx.branch, room);
 
                 right_spans.push(Span::styled(place, theme::current().status_dim));
                 right_spans.push(Span::raw(CWD_MODEL_SEPARATOR));
@@ -354,10 +355,20 @@ fn truncate_tail(s: &str, max_width: usize) -> Cow<'_, str> {
     Cow::Owned(format!("{TRUNCATE_PREFIX}{}", &s[start..]))
 }
 
-/// `host:folder:branch`, without what is not there.
-fn place(host: Option<&str>, folder: &str, branch: Option<&str>) -> String {
-    let parts = host.into_iter().chain([folder]).chain(branch);
-    parts.collect::<Vec<_>>().join(":")
+fn name_of(folder: &str) -> &str {
+    folder.rsplit(['/', '\\']).next().unwrap_or(folder)
+}
+
+/// `host:folder:branch` cut to `room`, without what is not there. The start of it goes first
+/// and then the branch, which says little without the name of its folder.
+fn place(host: Option<&str>, folder: &str, branch: Option<&str>, room: usize) -> String {
+    let cut = |branch: Option<&str>| {
+        let parts = host.into_iter().chain([folder]).chain(branch);
+        truncate_tail(&parts.collect::<Vec<_>>().join(":"), room).into_owned()
+    };
+    let fits =
+        |branch: &&str| cut(Some(branch)).ends_with(&format!("{}:{branch}", name_of(folder)));
+    cut(branch.filter(fits))
 }
 
 #[cfg(test)]
@@ -549,6 +560,29 @@ mod tests {
         let text = draw_bar(&bar, &ctx);
 
         assert!(text.contains(&format!(" {expected} ")), "{text}");
+    }
+
+    #[test_case(24, "box:~/work/app:main" ; "all_of_it")]
+    #[test_case(10, "..app:main" ; "without_its_start")]
+    #[test_case(9, "..ork/app" ; "without_the_branch")]
+    #[test_case(5, "..app" ; "the_name_of_the_folder")]
+    fn a_place_gives_up_its_start_and_then_the_branch(room: usize, expected: &str) {
+        let place = place(Some("box"), "~/work/app", Some("main"), room);
+        assert_eq!(place, expected);
+    }
+
+    /// The bar has room for either of them in full.
+    #[test]
+    fn a_long_model_goes_ahead_of_the_place() {
+        let model = "provider/a-model-with-a-name-of-more-than-half-of-the-room-there-is";
+        let mut ctx = context(&Status::Idle, None, false, false);
+        (ctx.folder, ctx.branch) = (LONG_FOLDER, Some(LONG_BRANCH));
+        ctx.model_id = model;
+
+        let text = draw(&ctx);
+
+        assert!(text.contains(model), "{text}");
+        assert!(text.contains("repository "), "{text}");
     }
 
     #[test_case("~/projects/maki:main", 30, "~/projects/maki:main" ; "fits_untouched")]

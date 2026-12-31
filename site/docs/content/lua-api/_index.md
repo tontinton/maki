@@ -155,7 +155,7 @@ The rules:
 | [`maki.treesitter.Node`](#maki-treesitter-Node) | A single node in a parsed syntax tree. |
 | [`maki.treesitter.LanguageTree`](#maki-treesitter-LanguageTree) | Manages parsing of a source string for a single language. |
 | [`maki.ui`](#maki-ui) | Functions for building interactive UI. |
-| [`maki.ui.Win`](#maki-ui-Win) | Handle to a floating or split window. |
+| [`maki.ui.Win`](#maki-ui-Win) | Handle to a floating or split window, or to a list. |
 | [`maki.ui.Buf`](#maki-ui-Buf) | A content buffer that holds styled lines of text. |
 | [`maki.uv`](#maki-uv) | System and environment utilities, modelled after `vim.uv`. |
 | [`maki.version`](#maki-version) | Version parsing and comparison with the same API as Neovim's `vim.version`. |
@@ -7950,7 +7950,7 @@ still work. The calls that need a screen behave like this:
   Plugin actions still run.
 - `open_editor` returns -1.
 - `flash` writes to the log.
-- `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape` and `input_rules` have no effect.
+- `open_win`, `pick`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape` and `input_rules` have no effect.
   `input_rules` still throws on a bad rule, so a plugin's tests catch it.
 
 ### Chat input
@@ -8616,6 +8616,66 @@ local win = maki.ui.open_win(buf, {
 
 ---
 
+### `maki.ui.pick()` {#maki-ui-pick}
+
+```lua
+maki.ui.pick({opts})
+```
+
+Opens a list to pick from and returns a Win handle to it. The UI filters the
+rows, moves the cursor and asks before a key acts, without a word to the
+plugin. So your loop only hears of a key that acts, as `{type="pick"}` events
+from `win:recv()`. Change the open list with `win:set_pick()`.
+
+Most plugins want `ListPicker.open` of `require("@maki/list_picker")`, which
+runs that loop and calls your handlers.
+
+A list belongs to one session, like a window of `open_win()`. While it is open
+it has the keyboard. Each user sees one list, so a new one closes the one
+before. `<Esc>` and `<C-c>` always close it. After a key that closes the list
+close the handle too.
+
+**Parameters:**
+
+- `{opts}` (`table`) All fields are optional:
+  - `title` (`string`) text in the top border.
+  - `footer` (`table`) `{{key, label}, ...}` shown in the bottom border.
+  - `notice` (`string`) a line for what is no row, like "Loading". "" for none.
+  - `query` (`string`) what the filter line starts with.
+  - `cursor` (`table`) `{key, nth}` of the row to start on. Default: the first one.
+  - `says_moves` (`boolean`) send a `{type="moved"}` event when the cursor rests on another row. Default false.
+  - `session` (`string`) id of the session that owns the list, as in `open_win()`.
+  - `keys` (`table`) keys that act, each `{ key = "<C-d>", after?, confirm?, prompt? }`. They win over what the key does in the list. `after` is what becomes of the list: "stay" (default), "close" with any row or none, or "pick", which closes only with a row that is not locked. `confirm` is a question, and the same key again is the yes. `prompt` stands before a field to edit the label of the row in, and `<CR>` sends the text. `<CR>` picks unless it is here.
+  - `rows` (`table`) all rows, in order. Fields of a row:
+    - `key` (`string`) names the row in events. Required.
+    - `nth` (`integer`) counts the rows with the same key from 0. Default 0.
+    - `label` (`string`) the text of the row, which the filter searches. Required.
+    - `icon` (`string|table`) in front of the label. A string, or a list of `{ text, style }` parts. A style "spinner:x" spins.
+    - `detail` (`string|table`) at the right end, like icon. One part may have `elastic = true`, and a narrow row cuts that one first.
+    - `section` (`string`) the header the row stands under. The filter searches it too.
+    - `section_detail` (`string|table`) at the end of the header, read from its first row.
+    - `depth` (`integer`) above 0 the row belongs to the last one above it with a smaller depth, and a match keeps that one.
+    - `locked` (`string`) why the row cannot be picked.
+    - `confirm` (`table`) `{{key, question}, ...}` that this row asks, ahead of the `confirm` of the key.
+
+**Returns:** ([`Win`](#maki-ui-Win)) Handle to the list.
+
+**Example:**
+
+```lua
+local win = maki.ui.pick({
+  title = "Fruit",
+  rows = { { key = "1", label = "apple" }, { key = "2", label = "pear" } },
+})
+local ev = win:recv()
+win:close()
+if ev and ev.type == "pick" then
+  maki.ui.flash("picked " .. ev.row.key)
+end
+```
+
+---
+
 ### `maki.ui.set_status_hint()` {#maki-ui-set_status_hint}
 
 ```lua
@@ -9092,8 +9152,8 @@ maki.ui.status_segment(nil) -- remove all of this plugin's
 
 ## maki.ui.Win {#maki-ui-Win}
 
-Handle to a floating or split window. You get one from
-`maki.ui.open_win()`. Use `recv()` in a loop to handle keyboard
+Handle to a floating or split window, or to a list. You get one from
+`maki.ui.open_win()` or `maki.ui.pick()`. Use `recv()` in a loop to handle keyboard
 input, and call `close()` when done.
 
 Fields: `width`, `height` (initial content dimensions in columns/rows),
@@ -9123,6 +9183,8 @@ Event tables by type:
 - `{type="resize", width, height}` -- terminal was resized.
 - `{type="paste", text}` -- bracketed paste.
 - `{type="close"}` -- window was closed externally.
+- `{type="pick", key, row?, query, text?}` -- a key of a `maki.ui.pick()` list acts. {row} is the `{key, nth}` of the row under the cursor, nil when the filter leaves none. {query} is what the user typed to filter, and {text} what they typed for a `prompt`.
+- `{type="moved", row}` -- the cursor of a list with `says_moves` rests on another row.
 - `{type="timeout"}` -- no event arrived within {timeout_ms}.
 
 **Parameters:**
@@ -9200,6 +9262,30 @@ it takes several rows on screen, all of them are highlighted.
 
 ```lua
 win:set_cursor(3) -- highlight the third line
+```
+
+---
+
+### `Win:set_pick()` {#Win-set_pick}
+
+```lua
+Win:set_pick({opts})
+```
+
+Changes a list that `maki.ui.pick()` opened. What you leave out stays as it
+is, and only what differs from the open list is sent, so pass all rows even
+if few of them changed. The user keeps the typed text and the cursor.
+
+**Parameters:**
+
+- `{opts}` (`table`) `title`, `footer`, `notice`, `rows` and `cursor`, as in
+  `maki.ui.pick()`. `cursor` counts only while the user has neither moved nor
+  typed.
+
+**Example:**
+
+```lua
+win:set_pick({ rows = { { key = "a", label = "alpha" } }, notice = "" })
 ```
 
 ---
@@ -10029,6 +10115,8 @@ function ListNav.handle_key(key: string, cursor: number, opts: Opts, move_to: (r
 ### `require("@maki/list_picker")`
 
 ```lua
+-- For a picker that draws its own window. `ListPicker.open` does not need it.
+--
 -- Draws the filter query and its blank spacer into {lines}, pins that height on
 -- {win} and returns it, which is also the first scrollable line. Drawing and
 -- pinning belong together: a query that wraps, or one pasted with a newline,
@@ -10036,29 +10124,52 @@ function ListNav.handle_key(key: string, cursor: number, opts: Opts, move_to: (r
 -- elsewhere then mis-scrolls the list.
 function ListPicker.render_header(win, lines, input, prefix, inner)
 
--- Open a fuzzy-filter picker in a floating window and block until the user
--- decides.
+-- Open a picker and block until the user decides. The filter, the cursor and
+-- the questions are up to the UI, so your handlers only run once a key acts.
+-- They run in the coroutine that called `open`, with all it may do.
 --
--- {items} is a list of strings or of
--- { label, detail?, section?, section_detail? } tables. A detail is a string, or
--- a list of { text, style } parts when the right of a row needs more than one
--- color. Mark one part `elastic = true` and that is the part a narrow row cuts,
--- leaving the parts after it whole.
+-- {items} is a list of strings or of tables:
+--   label
+--   detail: a string at the right end, or a list of { text, style } parts when
+--     it needs more than one color. Mark one part `elastic = true` and that is
+--     the part a narrow row cuts, leaving the parts after it whole
+--   section, section_detail: the header the row stands under, and the detail
+--     of that header. The filter searches the section too
+--   icon: like detail, in front of the label. A style "spinner:x" spins
+--   depth: above 0 the row belongs to the last one above it with a smaller
+--     depth, and a match keeps that one
+--   locked: why the row cannot be picked, which Enter flashes
 --
 -- {opts}:
 --   title, footer, cursor (initial index)
+--   query: what the filter starts with
+--   notice: a line for what is no row, like "Loading"
+--   session: id of the session the picker belongs to, as in `maki.ui.open_win`
 --   submit_keys: extra submit keys besides <CR>
 --   action_keys: keys that close the picker and report themselves, like { "R" }
 --     for a refresh binding. Use uppercase keys, lowercase ones keep feeding
 --     the filter
---   live_keys: { [key] = function(item|nil) -> items|nil }, keys that swap the
---     list in place, keeping the typed query. Called with the selected item, or
---     nil when nothing matches, and returning nil leaves the list alone.
---     Handlers run inside the render loop, so keep them cheap and hand anything
---     slow to an action_key
+--   live_keys: { [key] = function(item|nil, pick) -> items|nil }, keys that
+--     keep the picker open. Called with the selected item, or nil when nothing
+--     matches. Returned items replace the list. Instead of a function a key can
+--     have a table:
+--       run: function(item, pick, text) -> items|nil
+--       confirm: a question to answer with the same key first, or a
+--         function(item) -> string|nil that is asked as the rows are built
+--       prompt: label of a field in which the user edits the label of the row.
+--         {text} is what they made of it
 --   key: function(item) -> string|nil, a row's identity. Rows sharing the
---     selected row's key are tinted, and the cursor follows its key across a
---     live swap
+--     selected row's key are tinted, and the cursor follows its key when the
+--     items change. Without it new items are all new rows
+--   on_move: function(item, pick), the cursor rests on another row
+--   tick: function(pick), called after {tick_ms} (100) in which no key acted
+--
+-- {pick} is the open picker:
+--   pick:set({ items?, title?, footer?, notice?, cursor? }): what is absent
+--     stays, and nothing is sent if nothing changed. {cursor} is an index into
+--     the items, and counts only while the user has neither moved nor typed
+--   pick:close(): `open` returns { type = "close" }
+--   pick.query: the filter, as of the last key that acted
 --
 -- A key you bind overrides the built-in keys, except <Esc> and <C-c>, which
 -- always close. Keys you pass go through `maki.keymap.normalize`, so
@@ -10067,7 +10178,7 @@ function ListPicker.render_header(win, lines, input, prefix, inner)
 --
 -- Returns { type = "choice"|"delete", index, item },
 -- { type = "key", key, index?, item? } or { type = "close" }. Prefer {item},
--- since {index} points into an {items} a live swap may have replaced.
+-- since {index} points into {items} that may have been replaced.
 function ListPicker.open(items, opts)
 ListPicker.split_words = split_words
 ListPicker.matches = matches
@@ -10262,6 +10373,12 @@ function M.eq(actual: unknown, expected: unknown, msg: string?)
 function M.has(s: string, substr: string, msg: string?)
 function M.mktmpdir(prefix: string?): string
 function M.rmtree(dir: string)
+
+-- A stand-in for `maki.ui.pick` that adds each list it opens to {lists}, so a
+-- test plays the UI. A list has what the plugin told of it in `opts`, and
+-- `closed` once the plugin closed it. `win:recv()` yields until the test
+-- resumes the coroutine with an event, like the one `list:press()` makes.
+function M.fake_pick(lists: { any }): (opts: any) -> any
 function M.report()
 ```
 
@@ -10269,7 +10386,8 @@ function M.report()
 
 ```lua
 --!strict
--- TextInput: multi-line editable buffer with a byte-offset cursor.
+-- TextInput: multi-line editable buffer with a byte-offset cursor, for a plugin
+-- that draws its own window. `ListPicker.open` does not need it.
 --
 -- Invariants enforced everywhere:
 --   * `line` is 1-based and indexes a line that always exists.

@@ -497,7 +497,9 @@ fn a_plan_of_the_host_opens_the_form(is_far: bool) {
                 assert!(world.tab.app.update(Msg::Key(key(code))).is_empty());
             }
         }
-        for _ in 0..2 {
+        // The host hands the plan over, then the run asks the plugins for their part of the
+        // prompt, which the world answers as it catches up, and then the prompt is there.
+        for _ in 0..3 {
             there.catch_up().await;
             world.catch_up(A_MOMENT).await?;
         }

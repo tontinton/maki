@@ -1102,7 +1102,7 @@ maki.api.register_command({
         /// Asks the host as a plugin does.
         shown: UnboundedSender<UiAction>,
         cwd: TempDir,
-        state: TempDir,
+        _state: TempDir,
     }
 
     impl Rig {
@@ -1168,7 +1168,7 @@ maki.api.register_command({
                 session,
                 shown,
                 cwd,
-                state,
+                _state: state,
             }
         }
 

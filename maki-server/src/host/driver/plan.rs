@@ -197,6 +197,8 @@ impl Driver {
     /// count.
     fn plan_after_run(&mut self, plan: Option<PlanText>, went_well: bool) {
         if !self.root_running() && self.dispatched.is_none() {
+            // A result may have come in with the text, and its run goes first.
+            self.tell_wakes();
             let is_left = went_well || self.plan.due == plan;
             self.plan.due = plan.filter(|_| is_left);
         }
@@ -204,17 +206,16 @@ impl Driver {
         self.settle_offer(None);
     }
 
-    /// Offers the plan that is due once no run goes ahead of it. One the user was asked about
-    /// already is no news.
+    /// Offers the plan that is due once nothing goes ahead of it: no run, no prompt that waits
+    /// and no rewind. One the user was asked about already is no news.
     pub(super) fn offer_due_plan(&mut self) {
         let Some((path, _)) = &self.plan.due else {
             return;
         };
-        let is_ahead = self.log.view.wakes || self.root_running() || self.dispatched.is_some();
-        let is_over = self.runtime().is_none();
+        let is_ahead = self.log.view.wakes || !self.is_free();
         let is_read = self.plan.reads.iter().any(|it| it.goal.is_after_run());
         let is_kept = self.is_planning() && self.plan_path() == Some(path.as_path());
-        if is_ahead || is_over || is_read || !is_kept {
+        if is_ahead || is_read || !is_kept {
             return;
         }
         if let Some(due) = self.plan.due.take()
@@ -361,6 +362,7 @@ fn text_of(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::Sender;
     use std::time::Duration;
 
     use futures::FutureExt;
@@ -381,6 +383,7 @@ mod tests {
     use crate::asks::tests::{hang_the_disk, with_one_disk_thread};
     use crate::host::paths::lookups_under_way;
     use crate::host::{HostSettings, LocalHost, mint};
+    use crate::testing::sessions::{hosts_fall_behind, hosts_go_on};
     use crate::testing::{Turn, Watch, scripted_host};
 
     const CLIENT: &str = "plan-tests";
@@ -470,6 +473,25 @@ mod tests {
         async fn run(&mut self) {
             self.prompt().await;
             self.watch.run_ended().await;
+        }
+
+        /// The thread that is to read the plan of a run hangs from before the driver hears of
+        /// its end. The prompt and the run need the disk themselves, so they come first.
+        async fn run_and_hang(&mut self) -> Sender<()> {
+            sleep(A_WHILE).await;
+            hosts_fall_behind();
+            self.prompt().await;
+            sleep(A_WHILE).await;
+            let hung = hang_the_disk().await;
+            hosts_go_on();
+            self.watch.run_ended().await;
+            hung
+        }
+
+        /// A background result comes in.
+        fn notify(&self) {
+            let id = session_ref(&self.session).unwrap().id();
+            SessionMailbox::notify(id, RESULT.into(), None, true).unwrap();
         }
 
         /// What was told of the offer since the last look, once nothing more comes.
@@ -737,23 +759,50 @@ mod tests {
             let turns = vec![Turn::Text(REPLY), Turn::Refuse(REFUSED)];
             let mut rig = Rig::new(turns).await;
             rig.send(Command::HoldWakes { on: true }).await;
-            rig.prompt().await;
-            rig.watch.find(streams).await;
-            let hung = hang_the_disk().await;
-            rig.watch.run_ended().await;
-            let id = session_ref(&rig.session).unwrap().id();
-            SessionMailbox::notify(id, RESULT.into(), None, true).unwrap();
+            let hung = rig.run_and_hang().await;
+            rig.notify();
             yield_now().await;
             drop(hung);
-            rig.told().await;
+            assert_eq!(rig.told().await, [PlanOffer::Closed], "{TOO_EARLY}");
             assert!(rig.watch.view.wakes);
-            assert_eq!(rig.watch.view.plan_offer, PlanOffer::Closed, "{TOO_EARLY}");
 
             fs::write(&rig.plan, left).unwrap();
             rig.send(Command::HoldWakes { on: false }).await;
             rig.watch.run_ended().await;
             rig.told().await;
             assert_eq!(rig.watch.view.plan_offer, offer);
+        });
+    }
+
+    /// The driver finds both at once, and takes the text first.
+    #[test]
+    fn a_result_that_comes_along_with_the_text_goes_first() {
+        with_one_disk_thread(async {
+            let mut rig = Rig::replying(1).await;
+            let hung = rig.run_and_hang().await;
+            // The driver is through with the run by the first answer, and takes one step more.
+            rig.send(Command::HoldWakes { on: true }).await;
+            hosts_fall_behind();
+            rig.send(Command::HoldWakes { on: true }).await;
+            drop(hung);
+            sleep(A_WHILE).await;
+            rig.notify();
+            hosts_go_on();
+            assert_eq!(rig.told().await, [PlanOffer::Closed], "{TOO_EARLY}");
+            assert!(rig.watch.view.wakes);
+        });
+    }
+
+    /// Its run may write the plan once more, so what was read ahead of it does not count.
+    #[test]
+    fn a_prompt_that_comes_while_the_plan_is_read_goes_first() {
+        with_one_disk_thread(async {
+            let turns = vec![Turn::Text(REPLY), Turn::Stall(STALLED)];
+            let mut rig = Rig::new(turns).await;
+            let hung = rig.run_and_hang().await;
+            rig.prompt().await;
+            drop(hung);
+            assert_eq!(rig.told().await, [PlanOffer::Closed], "{TOO_EARLY}");
         });
     }
 

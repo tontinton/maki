@@ -1093,7 +1093,8 @@ mod tests {
         let screen = there.screen();
         assert!(screen.contains(spec), "{screen}");
         assert!(screen.contains("123.0k"), "{screen}");
-        assert!(screen.contains(CWD), "{screen}");
+        let place = format!("{HOST}:{SHOWN_FOLDER}");
+        assert!(screen.contains(&place), "{screen}");
     }
 
     /// This machine knows the model as well, and its host serves it in another way.

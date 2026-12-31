@@ -52,8 +52,9 @@ impl There {
     }
 }
 
+/// A server of this machine names no host, so its row ends at the border.
 #[test_case(There::open, "run 'maki mcp auth linear' on box" ; "of_another_host")]
-#[test_case(There::here, "run 'maki mcp auth linear' " ; "of_this_process")]
+#[test_case(There::here, "run 'maki mcp auth linear'\u{2502}" ; "of_this_process")]
 fn mcp_lists_and_switches_the_servers_of_the_host(on: fn(SessionView) -> There, login: &str) {
     let mut there = on(told());
     assert!(there.run(MCP, "").is_empty());
