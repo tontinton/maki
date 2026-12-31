@@ -11,8 +11,13 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use maki_agent::tools::ToolRegistry;
-use maki_agent::{AgentEvent, BufferSnapshot, EventSender, SpanStyle};
+use arc_swap::ArcSwap;
+use maki_agent::agent::publish_live_history;
+use maki_agent::session::{StoredSession, store_new};
+use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
+use maki_agent::{
+    AgentEvent, BufferSnapshot, EventSender, HistorySnapshot, SharedBuf, SharedMessages, SpanStyle,
+};
 use maki_config::ToolOutputLines;
 use maki_highlight::highlight_code;
 use maki_lua::test_support::{
@@ -22,7 +27,11 @@ use maki_lua::{
     Documents, InputMode, InputSnapshot, Key, PluginHost, RestoreReason, SessionRequest, Split,
     UiAction, WinCommand,
 };
+use maki_providers::test_support::isolated_home;
+use maki_providers::{ContentBlock, Message, Role};
+use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::sessions::SessionClaim;
 use serde_json::{Value, json};
 use test_case::test_case;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -60,7 +69,15 @@ const INDEX_VIEW_CAP: usize = 2;
 const READ_VIEW_CAP: usize = 5;
 const TODO_TOOL: &str = "todo_write";
 const TODO_ITEM: &str = "wire the panel";
+const OLD_TODO_ITEM: &str = "draw the panel";
+const TODO_SHOWN: &str = "[•] wire the panel";
+const OLD_TODO_SHOWN: &str = "[•] draw the panel";
+const OPEN: &str = "in_progress";
 const TODO_KEY: &str = "<C-t>";
+const FOCUSED: &str = "TaskFocusChanged";
+const REWOUND: &str = "SessionRewound";
+const NEXT_PROMPT: &str = "go on";
+const SUMMARY: &str = "what happened so far";
 const KEY_TIMEOUT: Duration = Duration::from_secs(10);
 const KEY_NEVER_DONE: &str = "the handler of the key never returned";
 /// What a user's `init.lua` does with the action while a panel is shown: call
@@ -1002,6 +1019,157 @@ fn todo_panel_opens_in_the_tab_of_each_writing_session() {
         })
         .collect();
     assert_eq!(owners, sessions.map(Some));
+}
+
+/// The plugin as it starts, which remembers nothing of the session.
+struct TodoPanel {
+    reg: Arc<ToolRegistry>,
+    host: PluginHost,
+    ui: UnboundedReceiver<UiAction>,
+    session: MakiId,
+    window: Option<(Arc<SharedBuf>, UnboundedReceiver<WinCommand>)>,
+    is_shown: bool,
+}
+
+impl TodoPanel {
+    fn of(session: MakiId) -> Self {
+        let reg = Arc::new(ToolRegistry::new());
+        let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+        load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
+        let ui = host.take_ui_action_rx().unwrap();
+        Self {
+            reg,
+            host,
+            ui,
+            session,
+            window: None,
+            is_shown: false,
+        }
+    }
+
+    fn write(&self, input: Value) {
+        let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+        ctx.session_id = Some(SessionRef::from_id(self.session));
+        let tool = &self.reg.get(TODO_TOOL).unwrap().tool;
+        runtime().block_on(tool.parse(&input).unwrap().execute(&ctx));
+    }
+
+    /// What the panel shows once the plugin has handled `event`.
+    fn after(&mut self, event: &str) -> Option<String> {
+        let handle = self.host.event_handle();
+        let data = json!({ "session_id": self.session.to_string(), "id": MAIN_TASK_ID });
+        fire_autocmd(&handle, event, data);
+        runtime().block_on(handle.dispatched());
+        while let Ok(action) = self.ui.try_recv() {
+            if let UiAction::OpenWin { buf, cmd_rx, .. } = action {
+                self.window = Some((buf, cmd_rx));
+            }
+        }
+        let (buf, commands) = self.window.as_mut()?;
+        self.is_shown = last_visible(commands).unwrap_or(self.is_shown);
+        self.is_shown.then(|| buf.take().text())
+    }
+}
+
+/// The session is live for as long as the transcript is held.
+fn live_transcript(session: MakiId, messages: Vec<Message>) -> SharedMessages {
+    let transcript: SharedMessages =
+        Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(messages)));
+    publish_live_history(session, &transcript);
+    transcript
+}
+
+fn called(tool: &str, input: Value) -> Message {
+    Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::tool_use("toolu_1", tool, input)],
+        ..Message::default()
+    }
+}
+
+fn todos(item: &str, status: &str) -> Value {
+    json!({ "todos": [{ "content": item, "status": status }] })
+}
+
+fn wrote(item: &str, status: &str) -> Message {
+    called(TODO_TOOL, todos(item, status))
+}
+
+fn prompted() -> Message {
+    Message::user(NEXT_PROMPT.into())
+}
+
+fn batched(call: Value) -> Message {
+    let bash = json!({ "tool": "bash", "parameters": { "command": COMMAND_WORD } });
+    called("batch", json!({ "tool_calls": [bash, call] }))
+}
+
+/// A restart empties the memory of the plugin, so the last list of the transcript counts.
+#[test_case(vec![wrote(TODO_ITEM, OPEN)], Some(TODO_SHOWN) ; "open")]
+#[test_case(vec![wrote(TODO_ITEM, OPEN), prompted()], Some(TODO_SHOWN) ; "of_a_turn_before")]
+#[test_case(vec![wrote(OLD_TODO_ITEM, OPEN), wrote(TODO_ITEM, OPEN)], Some(TODO_SHOWN) ; "newest")]
+#[test_case(vec![wrote(TODO_ITEM, OPEN), wrote(OLD_TODO_ITEM, "nonsense")], Some(TODO_SHOWN) ; "before_a_refused_call")]
+#[test_case(vec![wrote(OLD_TODO_ITEM, OPEN), wrote(TODO_ITEM, "done")], None ; "finished")]
+#[test_case(vec![wrote(TODO_ITEM, OPEN), called(TODO_TOOL, json!({ "todos": [] }))], None ; "cleared")]
+#[test_case(vec![batched(json!({ "tool": TODO_TOOL, "parameters": todos(TODO_ITEM, OPEN) }))], Some(TODO_SHOWN) ; "in_a_batch")]
+#[test_case(vec![batched(json!({ "tool": "functions.todo_write", "todos": todos(TODO_ITEM, OPEN)["todos"] }))], Some(TODO_SHOWN) ; "flat_in_a_batch")]
+#[test_case(vec![prompted()], None ; "never_written")]
+fn todos_come_back_with_their_session(messages: Vec<Message>, expected: Option<&str>) {
+    let session = MakiId::generate();
+    let _transcript = live_transcript(session, messages);
+
+    let shown = TodoPanel::of(session).after(FOCUSED);
+
+    assert_eq!(shown.as_deref(), expected);
+}
+
+/// The transcript is read when a tab first shows the session, which can be long after a
+/// call in the background.
+#[test]
+fn todos_of_a_live_call_beat_the_transcript() {
+    let session = MakiId::generate();
+    let _transcript = live_transcript(session, vec![wrote(OLD_TODO_ITEM, OPEN)]);
+    let mut panel = TodoPanel::of(session);
+
+    panel.write(todos(TODO_ITEM, OPEN));
+
+    assert_eq!(panel.after(FOCUSED).as_deref(), Some(TODO_SHOWN));
+}
+
+#[test]
+fn a_rewind_leaves_the_todos_of_what_is_left() {
+    let session = MakiId::generate();
+    let left = vec![wrote(OLD_TODO_ITEM, OPEN), prompted()];
+    let transcript = live_transcript(session, left);
+    let mut panel = TodoPanel::of(session);
+    panel.write(todos(TODO_ITEM, OPEN));
+    assert_eq!(panel.after(FOCUSED).as_deref(), Some(TODO_SHOWN));
+
+    assert_eq!(panel.after(REWOUND).as_deref(), Some(OLD_TODO_SHOWN));
+
+    transcript.store(Arc::new(HistorySnapshot::new(Vec::new())));
+    assert_eq!(panel.after(REWOUND), None);
+}
+
+/// The summary holds no calls, but the panel kept its list through the compaction, so a
+/// restart must not lose it either.
+#[test]
+fn todos_from_before_a_compaction_come_back() {
+    let _home = isolated_home();
+    let dir = StateDir::resolve().unwrap();
+    let mut stored = StoredSession::new("test/model", "/srv");
+    stored.replace_messages(vec![prompted(), wrote(TODO_ITEM, OPEN)]);
+    let session = store_new(stored, &dir).unwrap();
+    let compacted = vec![Message::user(SUMMARY.into())];
+    let mut stored = StoredSession::load(session, &dir).unwrap();
+    stored.replace_messages(compacted.clone());
+    let claim = SessionClaim::acquire(session, &dir).unwrap();
+    stored.save(&claim, &dir).unwrap();
+    let _transcript = live_transcript(session, compacted);
+
+    let shown = TodoPanel::of(session).after(FOCUSED);
+
+    assert_eq!(shown.as_deref(), Some(TODO_SHOWN));
 }
 
 const WHICH_TASK_SRC: &str = r#"

@@ -1,5 +1,6 @@
 local ToolView = require("@maki/tool_view")
 
+local TOOL = "todo_write"
 local MAIN_TASK = "main"
 -- The panel already shows the live list, so the chat keeps each call folded to
 -- its header until clicked.
@@ -10,6 +11,7 @@ local BODY_VIEW = { max_lines = 0, keep = "head" }
 --                   session id with the parent, only the task id tells them apart
 --   task            the task whose chat the session's tab shows
 --   hidden          Ctrl+T hid the panel, until toggled again
+--   is_loaded       the transcript was asked for a list from before a restart
 --   buf, win        the session's own panel, which lives in its tab
 local sessions = {}
 
@@ -19,6 +21,9 @@ local STATUS_MARKERS = {
   pending = { "[ ]", "todo_pending" },
   cancelled = { "[x]", "todo_cancelled" },
 }
+
+-- What the model may send in place of a status.
+local STATUS_ALIASES = { done = "completed" }
 
 -- The model only sees llm_output; the list itself stays in the chat body.
 local SUMMARY_STATUSES = {
@@ -67,6 +72,88 @@ local function is_finished(items)
     end
   end
   return true
+end
+
+-- `todos` as the handler gets them, nil when the schema refuses them. The
+-- transcript has each call as the model wrote it, refused ones too.
+local function accepted(todos)
+  if type(todos) ~= "table" then
+    return nil
+  end
+  local items = {}
+  for i, todo in ipairs(todos) do
+    local status = type(todo) == "table" and (STATUS_ALIASES[todo.status] or todo.status)
+    if not STATUS_MARKERS[status] or type(todo.content) ~= "string" then
+      return nil
+    end
+    items[i] = { content = todo.content, status = status }
+  end
+  return items
+end
+
+-- The list a call of `tool` wrote, or nil. In a batch the input of a call is
+-- in a table of its own or beside the name, and GPT models prefix the name.
+local function written_by(tool, input)
+  if type(input) ~= "table" then
+    return nil
+  end
+  if tool == TOOL then
+    return accepted(input.todos)
+  end
+  if tool ~= "batch" or type(input.tool_calls) ~= "table" then
+    return nil
+  end
+  for i = #input.tool_calls, 1, -1 do
+    local call = input.tool_calls[i]
+    if type(call) == "table" and tostring(call.tool):gsub("^functions%.", "") == TOOL then
+      local nested = type(call.parameters) == "table" and call.parameters.todos
+      local items = accepted(nested or call.todos)
+      if items then
+        return items
+      end
+    end
+  end
+  return nil
+end
+
+local function newest_list(messages)
+  for m = #messages, 1, -1 do
+    local content = messages[m].content
+    for b = #content, 1, -1 do
+      local block = content[b]
+      local items = block.type == "tool_use" and written_by(block.name, block.input)
+      if items then
+        return items
+      end
+    end
+  end
+  return nil
+end
+
+-- A compaction replaces the calls with a summary but not the list on screen,
+-- so the window it sealed counts too. Only the last one, or a session that
+-- never wrote todos would read all of its archives. What a rewind cut is gone.
+local function list_in_transcript(sid)
+  for _, window in ipairs(maki.session.windows({ session = sid }) or {}) do
+    if window.kind == "current" or window.kind == "compaction" then
+      local messages = maki.session.messages({ session = sid, window = window.id })
+      local items = newest_list(messages or {})
+      if items or window.kind == "compaction" then
+        return items
+      end
+    end
+  end
+  return nil
+end
+
+-- Reading takes a moment, and a list written meanwhile is the newer one. A
+-- finished list stays away, since the turn it belonged to is over.
+local function load_list(sid)
+  local items = list_in_transcript(sid)
+  local lists = state_of(sid).lists
+  if items and not is_finished(items) and not lists[MAIN_TASK] then
+    lists[MAIN_TASK] = items
+  end
 end
 
 local function build_lines(items)
@@ -165,7 +252,7 @@ maki.api.register_prompt_hint({
 })
 
 maki.api.register_tool({
-  name = "todo_write",
+  name = TOOL,
   description = DESCRIPTION,
   schema = {
     type = "object",
@@ -184,7 +271,7 @@ maki.api.register_tool({
               name = "status",
               type = "string",
               enum = { "pending", "in_progress", "completed", "cancelled" },
-              value_alias = { done = "completed" },
+              value_alias = STATUS_ALIASES,
             },
             { name = "priority", type = "string", enum = { "high", "medium", "low" } },
           },
@@ -199,10 +286,9 @@ maki.api.register_tool({
     return string.format("%d todos", #(input.todos or {}))
   end,
 
-  -- The panel is filled by live handler calls. Replaying
-  -- a transcript here would resurrect a finished list — and pop the panel —
-  -- every time a session is reopened, so this only draws the call's list into
-  -- the chat. A failed call renders the same, since the input is intact.
+  -- A session that opens restores every call it ever made, so this only draws
+  -- the call's list into the chat. Which of them goes into the panel is up to
+  -- `load_list`. A failed call renders the same, since the input is intact.
   restore = function(input)
     local items = input.todos or {}
     if #items == 0 then
@@ -283,7 +369,27 @@ maki.api.create_autocmd("SessionEnd", {
 maki.api.create_autocmd("TaskFocusChanged", {
   callback = function(ev)
     local sid = ev.data.session_id
-    state_of(sid).task = ev.data.id
+    local s = state_of(sid)
+    s.task = ev.data.id
     sync(sid)
+    if not s.is_loaded then
+      s.is_loaded = true
+      load_list(sid)
+      sync(sid)
+    end
+  end,
+})
+
+-- The rewind may have cut the call that wrote the list, and then the one
+-- before it counts again.
+maki.api.create_autocmd("SessionRewound", {
+  callback = function(ev)
+    local sid = ev.data.session_id
+    local s = sessions[sid]
+    if s then
+      s.lists[MAIN_TASK] = nil
+      load_list(sid)
+      sync(sid)
+    end
   end,
 })

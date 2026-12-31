@@ -26,7 +26,13 @@ use crate::components::Status;
 
 const TURN_START: &str = "TurnStart";
 /// How the autocmds start that come from the agent. The tab fires the others.
-const OF_THE_AGENT: [&str; 4] = ["Turn", "Tool", "AutoCompacting", "CompactionDone"];
+const OF_THE_AGENT: [&str; 5] = [
+    "Turn",
+    "Tool",
+    "AutoCompacting",
+    "CompactionDone",
+    "SessionRewound",
+];
 const TURN_ENDS: [&str; 2] = ["TurnEnd", "TurnError"];
 
 const HOST_TASK_ENDED: &str = "the tab's host task ended";

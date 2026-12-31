@@ -95,6 +95,7 @@ pub enum HostEvent<'a> {
         path: &'a str,
     },
     SessionReset {},
+    SessionRewound {},
     SessionEnd {
         reason: &'a str,
         deadline_ms: Option<u64>,
@@ -268,7 +269,7 @@ impl HostEventKind {
             ),
             Self::TurnError => (&[], &["message"]),
             Self::PlanReady => (&[], &["path"]),
-            Self::SessionReset => (&[], &[]),
+            Self::SessionReset | Self::SessionRewound => (&[], &[]),
             Self::SessionEnd => (&[], &["reason", "deadline_ms"]),
             Self::SessionFocusChanged => (&[], &["previous_session_id"]),
             Self::SessionStatusChanged => (&[], &["title", "status", "attention", "focused"]),
@@ -379,6 +380,7 @@ pub fn host_event_for<'a>(
             summary,
             plugin: plugin.as_deref(),
         }),
+        AgentEvent::HistoryCut { .. } => Some(HostEvent::SessionRewound {}),
         AgentEvent::Done {
             reason,
             usage,
@@ -551,6 +553,10 @@ mod tests {
                 duration_ms: 0,
                 plugin: None,
             },
+            AgentEvent::HistoryCut {
+                keep_through: None,
+                context_size: 0,
+            },
             done(DoneReason::EndTurn),
             error(),
         ]
@@ -688,6 +694,7 @@ mod tests {
             },
             HostEventKind::PlanReady => HostEvent::PlanReady { path: SAMPLE_TEXT },
             HostEventKind::SessionReset => HostEvent::SessionReset {},
+            HostEventKind::SessionRewound => HostEvent::SessionRewound {},
             HostEventKind::SessionEnd => HostEvent::SessionEnd {
                 reason: SAMPLE_TEXT,
                 deadline_ms: Some(0),

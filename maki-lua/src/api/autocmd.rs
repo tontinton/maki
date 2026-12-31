@@ -317,6 +317,8 @@ fn make_ev_table(
 /// - `"SessionCwdChanged"`: `data.cwd`, the session's new working
 ///   directory, when `/cd` changes it.
 /// - `"SessionReset"`: `/new` in the TUI, together with `"SessionEnd"`.
+/// - `"SessionRewound"`: a rewind cut the transcript. `maki.session.messages`
+///   returns what is left of it.
 /// - `"SessionEnd"`: `data.reason` and `data.deadline_ms`, see below.
 /// - `"TaskStatusChanged"`: `data.id`, `data.name`, and `data.status`
 ///   (`"working"`, `"idle"`, `"done"`, `"error"`, or `"cancelled"`), when a subagent starts
