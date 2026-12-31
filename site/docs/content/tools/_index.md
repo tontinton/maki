@@ -28,7 +28,7 @@ Commands run in the session's working directory (see Environment) by default.
 | `workdir` | string | no | cwd | Working directory |
 | `background` | boolean | no |  | Run the command in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the command and returns its output in this turn. Prefer for slow commands whose result your next step doesn't need. |
 
-### `list` {#list}
+### `list_dir` {#list_dir}
 
 List directory contents. Returns entry names sorted alphabetically, directories first with a trailing /.
 

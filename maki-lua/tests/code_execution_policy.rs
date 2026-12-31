@@ -15,7 +15,8 @@ use maki_agent::AgentMode;
 use maki_agent::mcp::test_support::stub_session;
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{
-    DescriptionContext, ToolAudience, ToolContext, ToolFilter, ToolRegistry, local_tool,
+    DescriptionContext, ToolAudience, ToolContext, ToolFilter, ToolRegistry,
+    all_builtin_tool_names, local_tool,
 };
 use maki_config::{PluginFileConfig, PluginsConfig};
 use maki_lua::PluginHost;
@@ -76,8 +77,8 @@ const REWRITING_READ_HOOK: &str = concat!(
 const WILDCARD_INPUT_HOOK: &str =
     r#"maki.api.set_slot("tool.*.input", function(prev, input) return input end)"#;
 const NO_POLICY: &str = "";
-const LIST_HOOK: &str =
-    r#"maki.api.set_slot("tool.list.input", function(prev, input) return input end)"#;
+const LIST_DIR_HOOK: &str =
+    r#"maki.api.set_slot("tool.list_dir.input", function(prev, input) return input end)"#;
 const RUNTIME_ERROR: &str = "RuntimeError";
 const MADE_DIR: &str = "made/deep";
 const OPEN_APPEND_REFUSED: &str = "write tool has no append option";
@@ -299,6 +300,44 @@ fn interpreter_calls_advertised_tool_end_to_end() {
     assert!(out.contains(&format!("{ECHO_PREFIX}hi")), "got: {out}");
 }
 
+/// A tool whose name is a Python builtin would lose to it at name resolution,
+/// leaving the advertised tool uncallable. Probe every builtin that opts into
+/// the interpreter so a future one cannot do that.
+#[test]
+fn every_interpreter_builtin_is_callable_from_the_sandbox() {
+    let reg = Arc::new(ToolRegistry::new());
+    let mut edit = PluginFileConfig::default();
+    for sub in maki_config::EDIT_SUB_TOOLS {
+        edit.opts
+            .insert((*sub).to_owned(), serde_json::Value::Bool(true));
+    }
+    let config = PluginsConfig::from_plugins(HashMap::from([("edit".to_owned(), edit)]));
+    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_builtins(&config).unwrap();
+    let ctx = shaped_ctx(&reg, |_| {});
+    let mut tested = Vec::new();
+
+    for name in all_builtin_tool_names() {
+        let entry = reg
+            .get(name)
+            .unwrap_or_else(|| panic!("builtin tool {name} must be registered"));
+        let audience = entry.tool.audience();
+        if !audience.contains(ToolAudience::MAIN | ToolAudience::INTERPRETER) {
+            continue;
+        }
+        let code = format!(
+            "try:\n    await {name}(__maki_builtin_probe=True)\nexcept RuntimeError:\n    pass\nprint('callable')"
+        );
+        let out = exec_code(&reg, &ctx, &code)
+            .unwrap_or_else(|err| panic!("{name} must be callable from the sandbox: {err}"));
+        assert!(out.contains("callable"), "{name} was not called: {out}");
+        tested.push(name);
+    }
+
+    assert!(tested.contains(&"list_dir"), "list_dir was not exercised");
+    assert!(tested.len() > 1, "only exercised {tested:?}");
+}
+
 /// The list form covers a model that forgets the `*`. It must run rather than
 /// cost a TypeError round-trip.
 #[test]
@@ -441,11 +480,11 @@ fn open_for_writing_is_refused_where_the_write_tool_is(shape: fn(&mut ToolContex
 }
 
 /// Loud on purpose, since `os.path.exists` would turn an `OSError` into False.
-/// mkdir looks before it creates, so it needs the list tool too.
-#[test_case::test_case("os.path.exists(path)", LIST_HOOK, &[] ; "list_tool_hooked")]
-#[test_case::test_case("os.path.exists(path)", NO_POLICY, &["list"] ; "list_tool_disabled")]
-#[test_case::test_case("os.makedirs(path + '.d', exist_ok=True)", NO_POLICY, &["list"] ; "mkdir_with_list_tool_disabled")]
-fn os_metadata_is_refused_where_the_list_tool_is(code: &str, policy: &str, disabled: &[&str]) {
+/// mkdir looks before it creates, so it needs the list_dir tool too.
+#[test_case::test_case("os.path.exists(path)", LIST_DIR_HOOK, &[] ; "list_dir_tool_hooked")]
+#[test_case::test_case("os.path.exists(path)", NO_POLICY, &["list_dir"] ; "list_dir_tool_disabled")]
+#[test_case::test_case("os.makedirs(path + '.d', exist_ok=True)", NO_POLICY, &["list_dir"] ; "mkdir_with_list_dir_tool_disabled")]
+fn os_metadata_is_refused_where_the_list_dir_tool_is(code: &str, policy: &str, disabled: &[&str]) {
     let (out, _) = run_on_file(code, policy, |_| {}, disabled);
     let err = out.expect_err("the query must be refused");
     assert!(err.contains(RUNTIME_ERROR), "got: {err}");
