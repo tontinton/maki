@@ -3,23 +3,18 @@
 -- while the picker is open so rows never jump around under the cursor
 -- while background agents keep working.
 
-local TextInput = require("@maki/text_input")
 local ListPicker = require("@maki/list_picker")
-local ListNav = require("@maki/list_nav")
 
-local FILTER_PREFIX = "❯ "
+local TITLE = " Sessions "
 local RENAME_PREFIX = "Rename: "
-local CONFIRM_HINT = "  Ctrl+D again to delete"
+local CONFIRM_HINT = "Ctrl+D again to delete"
 local RENAME_USAGE = "Usage: /rename <title>"
-local EMPTY_HINT = "  No sessions yet. Press Ctrl+N to start one."
-local NO_MATCHES_HINT = "  No matches"
-local LOADING_HINT = "  Loading sessions…"
+local EMPTY_HINT = "No sessions yet. Press Ctrl+N to start one."
+local LOADING_HINT = "Loading sessions…"
 local CURRENT_LABEL = "current"
 -- The argument maki passes for a bare `maki -r`.
 local ON_LATEST = "latest"
-local TICK_MS = 100
-local AGE_TICKS = 10
--- Placeholder only: the host swaps "spinner:*"-styled spans for the live
+-- Placeholder only: the UI swaps "spinner:*"-styled spans for the live
 -- animated frame, so working rows spin without this plugin redrawing.
 local WORKING_ICON = "· "
 local AGE_UNITS = {
@@ -30,28 +25,23 @@ local AGE_UNITS = {
   { 3600, "h" },
   { 60, "m" },
 }
-local FILTER_KEYS = {
+local FOOTER_KEYS = {
   { "Enter", "open" },
   { "Ctrl+N", "new" },
   { "Ctrl+R", "rename" },
   { "Ctrl+D", "delete" },
 }
-local RENAME_KEYS = {
-  { "Enter", "save" },
-  { "Esc", "cancel" },
-}
 
--- The newest open wins: it closes the picker before it and puts its own board
--- here. So whoever waited for the host checks that the board is still its own
--- before it goes on.
-local board = nil
+-- Counts what made an open list out of date. Autocmds cannot wait for the
+-- host, so a list compares this with what it last saw on its next tick.
+local changes = 0
 
 local function icon_of(s)
   if s.status == "needs_input" then
     return "◆ ", "warning"
   end
   if s.status == "working" then
-    return WORKING_ICON, "accent", true
+    return WORKING_ICON, "spinner:accent"
   end
   if s.focused then
     return "● ", "accent"
@@ -70,79 +60,6 @@ local function by_recency(a, b)
   return (a.updated_at or 0) > (b.updated_at or 0)
 end
 
--- Rows keep their rank for the picker's lifetime; new ones enter above
--- existing ones so nothing already on screen moves. Within one batch
--- (notably the first full refresh) recency decides.
-local function assign_ranks(fresh)
-  table.sort(fresh, by_recency)
-  local base = board.min_rank - #fresh
-  for i, s in ipairs(fresh) do
-    board.rank[s.id] = base + i
-  end
-  board.min_rank = base
-end
-
-local function update_footer()
-  if board.rename then
-    board.win:set_config({ footer = RENAME_KEYS })
-    return
-  end
-  local footer = {}
-  if board.counts.needs_input > 0 then
-    footer[#footer + 1] = { "◆ " .. board.counts.needs_input, "needs input" }
-  end
-  if board.counts.working > 0 then
-    footer[#footer + 1] = { "● " .. board.counts.working, "working" }
-  end
-  for _, f in ipairs(FILTER_KEYS) do
-    footer[#footer + 1] = f
-  end
-  board.win:set_config({ footer = footer })
-end
-
-local function filter_words()
-  return ListPicker.split_words(board.input:value())
-end
-
-local function sel_index()
-  for i, s in ipairs(board.items) do
-    if s.id == board.sel_id then
-      return i
-    end
-  end
-  return nil
-end
-
-local function find_stored(id)
-  for i, st in ipairs(board.stored or {}) do
-    if st.id == id then
-      return i
-    end
-  end
-  return nil
-end
-
-local function apply_filter()
-  local prev_pos = sel_index() or 1
-  local words = filter_words()
-  board.items = {}
-  for _, s in ipairs(board.all) do
-    if ListPicker.matches(s.title, words) then
-      board.items[#board.items + 1] = s
-    end
-  end
-  local idx = sel_index() or math.min(prev_pos, math.max(#board.items, 1))
-  board.sel_id = board.items[idx] and board.items[idx].id or nil
-end
-
--- Selection restarts from the top on every query change, so clearing the
--- filter never leaves the list scrolled to wherever a match happened to sit.
-local function filter_changed()
-  board.sel_id = nil
-  board.confirm = nil
-  apply_filter()
-end
-
 local function age(updated_at)
   local secs = math.max(os.time() - (updated_at or 0), 0)
   for _, u in ipairs(AGE_UNITS) do
@@ -153,192 +70,202 @@ local function age(updated_at)
   return "just now"
 end
 
-local function dispw(s)
-  return utf8.len(s) or #s
+local function footer_of(counts)
+  local footer = {}
+  if counts.needs_input > 0 then
+    footer[#footer + 1] = { "◆ " .. counts.needs_input, "needs input" }
+  end
+  if counts.working > 0 then
+    footer[#footer + 1] = { "● " .. counts.working, "working" }
+  end
+  return table.move(FOOTER_KEYS, 1, #FOOTER_KEYS, #footer + 1, footer)
 end
 
-local function render()
-  local lines = {}
-  local inner = board.width - 4
-  local input = board.rename and board.rename.input or board.input
-  local prefix = board.rename and RENAME_PREFIX or FILTER_PREFIX
-  board.reserved = ListPicker.render_header(board.win, lines, input, prefix, inner)
-  local cursor_line = board.reserved
-  local words = filter_words()
-  for _, s in ipairs(board.items) do
-    local selected = s.id == board.sel_id
-    local icon, icon_style, spinning = icon_of(s)
-    local base = selected and "selected" or "item"
-    local right = s.focused and CURRENT_LABEL or age(s.updated_at)
-    local right_style = selected and "selected" or (s.focused and "accent" or "dim")
-    if selected then
-      icon_style = "selected"
-    end
-    -- Prefix after selection so a working row keeps animating host-side
-    -- on the selection background.
-    if spinning then
-      icon_style = "spinner:" .. icon_style
-    end
-    local line = { { "  ", base }, { icon, icon_style } }
-    for _, sp in ipairs(ListPicker.highlight_spans(s.title, words, base, selected and "match_selected" or "match")) do
-      line[#line + 1] = sp
-    end
-    local used = 2 + dispw(icon) + dispw(s.title)
-    if board.confirm == s.id then
-      line[#line + 1] = { CONFIRM_HINT, selected and "match_selected" or "error" }
-      used = used + dispw(CONFIRM_HINT)
-    end
-    local pad = math.max(inner - used - dispw(right), 1)
-    line[#line + 1] = { string.rep(" ", pad), base }
-    line[#line + 1] = { right, right_style }
-    lines[#lines + 1] = line
-    if selected then
-      cursor_line = #lines
+-- For `maki -r`: Enter on its blank session resumes nothing, so the list
+-- starts on the latest one that has something to resume.
+local function latest(all)
+  local current = all[1]
+  if not current or not current.focused or current.resumable then
+    return nil
+  end
+  for i, s in ipairs(all) do
+    if not s.focused and (not s.live or s.resumable) then
+      return i
     end
   end
-  if board.loading then
-    lines[#lines + 1] = { { LOADING_HINT, "dim" } }
-  elseif #board.items == 0 then
-    lines[#lines + 1] = { { #board.all == 0 and EMPTY_HINT or NO_MATCHES_HINT, "dim" } }
-  end
-  board.buf:set_lines(lines)
-  board.win:set_cursor(cursor_line)
+  return nil
 end
 
--- Rebuilds the list from live runtimes and the stored snapshot, then
--- renders. Live runtimes win over their stored copies; stored-only sessions
--- are idle. Until the background scan lands (`board.stored`) only live
--- sessions are shown. `live()` suspends this coroutine, and the picker may
--- close or another refresh may finish meanwhile, so bail out unless this
--- board is still current.
-local function refresh()
-  local this_board = board
-  local live, live_err = maki.session.live()
-  if board ~= this_board then
-    return
+-- Returns the current session if the user deletes it, which only works once the
+-- list is closed.
+local function open_list(on_latest)
+  -- {stored} is nil until the scan lands. Until then only live sessions show.
+  local live, stored = {}, nil
+  local rank, top = {}, 0
+  local deleted, renamed = {}, {}
+  local seen, drawn_at, doomed
+
+  -- Live sessions are cheap, so they show up and take keys right away. The
+  -- scan can be slow, so the next tick merges it in once it lands.
+  maki.async.run(function()
+    local listed, err = maki.session.list()
+    if err then
+      maki.ui.flash(err)
+    end
+    stored = listed or {}
+    changes = changes + 1
+  end)
+
+  local function fetch()
+    seen = changes
+    local listed, err = maki.session.live()
+    if err then
+      maki.ui.flash(err)
+      return
+    end
+    for _, s in ipairs(listed) do
+      s.live = true
+    end
+    live = listed
   end
-  if live_err then
-    maki.ui.flash(live_err)
-    render()
-    return
-  end
-  local seen, all = {}, {}
-  for _, s in ipairs(live) do
-    seen[s.id] = true
-    s.live = true
-    all[#all + 1] = s
-  end
-  for _, s in ipairs(board.stored or {}) do
-    if not seen[s.id] then
-      s.status = "idle"
-      s.focused = false
+
+  -- Live runtimes win over their stored copies, and stored-only sessions are
+  -- idle. The scan can be older than a delete or a rename made here.
+  --
+  -- Rows keep their rank for the picker's lifetime. New ones enter above
+  -- existing ones, so nothing already on screen moves. Within one batch
+  -- (notably the scan) recency decides.
+  local function sorted()
+    local all, is_live = {}, {}
+    for _, s in ipairs(live) do
+      is_live[s.id] = true
       all[#all + 1] = s
     end
-  end
-  board.counts = { needs_input = 0, working = 0 }
-  for _, s in ipairs(all) do
-    if board.counts[s.status] then
-      board.counts[s.status] = board.counts[s.status] + 1
-    end
-  end
-  if board.loading then
-    table.sort(all, by_recency)
-  else
-    local fresh = {}
-    for _, s in ipairs(all) do
-      if not board.rank[s.id] then
-        fresh[#fresh + 1] = s
+    for _, s in ipairs(stored or {}) do
+      if not is_live[s.id] and not deleted[s.id] then
+        s.status, s.focused, s.title = "idle", false, renamed[s.id] or s.title
+        all[#all + 1] = s
       end
     end
-    if #fresh > 0 then
-      assign_ranks(fresh)
+    table.sort(all, by_recency)
+    if not stored then
+      return all
+    end
+    for i = #all, 1, -1 do
+      local id = all[i].id
+      if not rank[id] then
+        top = top - 1
+        rank[id] = top
+      end
     end
     table.sort(all, function(a, b)
       if a.focused ~= b.focused then
         return a.focused
       end
-      return board.rank[a.id] < board.rank[b.id]
+      return rank[a.id] < rank[b.id]
     end)
+    return all
   end
-  board.all = all
-  apply_filter()
-  update_footer()
-  render()
-end
 
--- Takes the board because the caller may have waited for the host, and `board`
--- can be a newer picker by then.
-local function close(closing)
-  closing.win:close()
-  if board == closing then
-    board = nil
+  local function view()
+    drawn_at = os.time()
+    local all = sorted()
+    local counts = { needs_input = 0, working = 0 }
+    for _, s in ipairs(all) do
+      if counts[s.status] then
+        counts[s.status] = counts[s.status] + 1
+      end
+      s.label = s.title
+      s.icon = { { icon_of(s) } }
+      s.detail = s.focused and { { CURRENT_LABEL, "accent" } } or age(s.updated_at)
+    end
+    local cursor = nil
+    if stored and on_latest then
+      cursor, on_latest = latest(all), false
+    end
+    return {
+      items = all,
+      footer = footer_of(counts),
+      notice = not stored and LOADING_HINT or (#all == 0 and EMPTY_HINT or ""),
+      cursor = cursor,
+    }
   end
-end
 
-local function selected()
-  local idx = sel_index()
-  return idx and board.items[idx] or nil
-end
-
-local function set_sel(i)
-  board.sel_id = board.items[i] and board.items[i].id or nil
-  board.confirm = nil
-  render()
-end
-
--- For `maki -r`: Enter on its blank session resumes nothing, so start on the
--- latest stored one, unless the user already moved.
-local function skip_blank()
-  local current = selected()
-  if not current or not current.focused or current.resumable then
-    return
+  local function refresh(pick)
+    fetch()
+    pick:set(view())
   end
-  for i, s in ipairs(board.items) do
-    if not s.focused and find_stored(s.id) then
-      set_sel(i)
+
+  local function rename(s, pick, text)
+    local title = text:match("^%s*(.-)%s*$")
+    if title == "" then
       return
     end
+    local _, err = maki.session.set_title({ id = s.id, title = title })
+    if err then
+      maki.ui.flash(err)
+    else
+      renamed[s.id] = title
+    end
+    refresh(pick)
   end
-end
 
-local function page_size()
-  return math.max(board.height - board.reserved - 1, 1)
-end
-
-local function open_selected()
-  local s = selected()
-  if not s then
-    return
-  end
-  local this_board = board
-  if not s.focused then
-    local _, err = maki.session.focus(s.id)
+  local function delete(s, pick)
+    if s.focused then
+      doomed = s
+      pick:close()
+      return
+    end
+    local _, err = maki.session.delete(s.id)
     if err then
       maki.ui.flash(err)
       return
     end
+    deleted[s.id] = true
+    refresh(pick)
   end
-  close(this_board)
-end
 
-local function open_blank()
-  local this_board = board
-  local _, err = maki.session.new({ focus = true })
+  fetch()
+  local first = view()
+  local picked = ListPicker.open(first.items, {
+    title = TITLE,
+    footer = first.footer,
+    notice = first.notice,
+    cursor = first.cursor,
+    key = function(s)
+      return s.id
+    end,
+    action_keys = { "<C-n>" },
+    live_keys = {
+      ["<C-r>"] = { prompt = RENAME_PREFIX, run = rename },
+      ["<C-d>"] = { confirm = CONFIRM_HINT, run = delete },
+    },
+    tick = function(pick)
+      if seen ~= changes then
+        refresh(pick)
+      elseif os.time() ~= drawn_at then
+        pick:set(view())
+      end
+    end,
+  })
+
+  local err = nil
+  if picked.type == "key" then
+    local _, new_err = maki.session.new({ focus = true })
+    err = new_err
+  elseif picked.type == "choice" and not picked.item.focused then
+    local _, focus_err = maki.session.focus(picked.item.id)
+    err = focus_err
+  end
   if err then
     maki.ui.flash(err)
-    return
   end
-  close(this_board)
+  return doomed
 end
 
--- The picker window belongs to the focused session's App, so deleting the
--- current session destroys the live picker no matter the call order. Close
--- it deliberately, drop into a fresh session to step around the host's
--- refusal to delete the focused one, delete the old one, and let open()
--- relaunch the picker with the same filter.
-local function delete_current(s)
-  board.reopen_filter = board.input:value()
-  close(board)
+-- The host refuses to delete the session on screen, so a fresh one takes its
+-- place first.
+local function replace(s)
   local _, err = maki.session.new({ focus = true })
   if err then
     maki.ui.flash(err)
@@ -350,249 +277,19 @@ local function delete_current(s)
   end
 end
 
-local function delete_selected()
-  local s = selected()
-  if not s then
-    return
-  end
-  if board.confirm ~= s.id then
-    board.confirm = s.id
-    render()
-    return
-  end
-  board.confirm = nil
-  if s.focused then
-    delete_current(s)
-    return
-  end
-  local this_board = board
-  local _, err = maki.session.delete(s.id)
-  if err then
-    maki.ui.flash(err)
-    return
-  end
-  if board ~= this_board then
-    return
-  end
-  board.deleted[s.id] = true
-  local si = find_stored(s.id)
-  if si then
-    table.remove(board.stored, si)
-  end
-  refresh()
-end
-
-local function start_rename()
-  local s = selected()
-  if not s then
-    return
-  end
-  local input = TextInput.new()
-  input:insert_text(s.title)
-  board.rename = { id = s.id, input = input }
-  board.confirm = nil
-  update_footer()
-  render()
-end
-
-local function stop_rename()
-  board.rename = nil
-  update_footer()
-  render()
-end
-
-local function commit_rename()
-  local title = board.rename.input:value():match("^%s*(.-)%s*$")
-  local id = board.rename.id
-  stop_rename()
-  if title == "" then
-    return
-  end
-  local this_board = board
-  local _, err = maki.session.set_title({ id = id, title = title })
-  if err then
-    maki.ui.flash(err)
-  end
-  if board ~= this_board then
-    return
-  end
-  if not err then
-    local si = find_stored(id)
-    if si then
-      board.stored[si].title = title
-    end
-  end
-  refresh()
-end
-
-local function handle_rename_key(key)
-  if key == "<Esc>" then
-    stop_rename()
-  elseif key == "<CR>" then
-    commit_rename()
-  elseif not ListNav.KEYS[key] then
-    if board.rename.input:handle_key(key) ~= TextInput.Result.IGNORED then
-      render()
-    end
-  end
-end
-
-local function handle_key(key)
-  if key == "<C-c>" then
-    close(board)
-  elseif board.rename then
-    handle_rename_key(key)
-  elseif key == "<Esc>" then
-    if board.confirm then
-      board.confirm = nil
-      render()
-    elseif not board.input:is_empty() then
-      board.input:clear()
-      filter_changed()
-      render()
-    else
-      close(board)
-    end
-  elseif key == "<CR>" then
-    open_selected()
-  elseif key == "<C-n>" then
-    open_blank()
-  elseif key == "<C-r>" then
-    start_rename()
-  elseif key == "<C-d>" then
-    delete_selected()
-  elseif not ListNav.handle_key(key, sel_index() or 1, { count = #board.items, page = page_size() }, set_sel) then
-    local r = board.input:handle_key(key)
-    if r ~= TextInput.Result.IGNORED then
-      if r == TextInput.Result.CHANGED then
-        filter_changed()
-      else
-        board.confirm = nil
-      end
-      render()
-    end
-  end
-end
-
--- Returns the filter to relaunch with after a delete of the current session.
-local function open_picker(filter, on_latest)
-  if board then
-    close(board)
-  end
-  local buf = maki.ui.buf()
-  local win = maki.ui.open_win(buf, {
-    title = " Sessions ",
-    width = "70%",
-    height = "70%",
-    border = "rounded",
-    focus = true,
-    footer = FILTER_KEYS,
-  })
-  board = {
-    win = win,
-    buf = buf,
-    width = win.width,
-    height = win.height,
-    reserved = 0,
-    input = TextInput.new(),
-    all = {},
-    items = {},
-    rank = {},
-    deleted = {},
-    min_rank = 0,
-    counts = { needs_input = 0, working = 0 },
-    sel_id = nil,
-    frame = 0,
-    loading = true,
-  }
-  local this_board = board
-  if filter then
-    board.input:insert_text(filter)
-  end
-  -- Two-phase load: live sessions are cheap, so they show up and take keys
-  -- right away; the stored scan can be slow, so a background task merges it
-  -- in once it lands.
-  refresh()
-  maki.async.run(function()
-    local stored, err = maki.session.list()
-    if board ~= this_board then
-      return
-    end
-    if err then
-      maki.ui.flash(err)
-      stored = {}
-    end
-    -- A delete may have landed while the scan was in flight; never let the
-    -- stale snapshot resurrect that session as a ghost row.
-    local kept = {}
-    for _, st in ipairs(stored) do
-      if not board.deleted[st.id] then
-        kept[#kept + 1] = st
-      end
-    end
-    board.stored = kept
-    board.loading = false
-    refresh()
-    if on_latest and board == this_board then
-      skip_blank()
-    end
-  end)
-  while board == this_board do
-    local ev = board.win:recv(TICK_MS)
-    -- A key can still be on its way to a picker that was just replaced.
-    if board ~= this_board then
-      break
-    end
-    if not ev or ev.type == "close" then
-      board = nil
-    elseif ev.type == "timeout" then
-      board.frame = board.frame + 1
-      if board.dirty then
-        board.dirty = false
-        refresh()
-      elseif board.frame % AGE_TICKS == 0 then
-        render()
-      end
-    elseif ev.type == "key" then
-      handle_key(ev.key)
-    elseif ev.type == "paste" then
-      local input = board.rename and board.rename.input or board.input
-      input:insert_text(ev.text)
-      if not board.rename then
-        filter_changed()
-      else
-        board.confirm = nil
-      end
-      render()
-    elseif ev.type == "resize" then
-      board.width = ev.width
-      board.height = ev.height
-      render()
-    end
-  end
-  return this_board.reopen_filter
-end
-
--- Deleting the current session destroys this window, so relaunch with the
--- staged filter instead of making the user reopen the picker by hand, unless a
--- newer picker is up by then.
 local function open(opts)
-  local filter = nil
-  -- Only on the first round. After a delete, the next Ctrl+D must not land on
-  -- a session the user never picked.
-  local on_latest = opts and opts.args == ON_LATEST
-  repeat
-    filter, on_latest = open_picker(filter, on_latest), false
-  until filter == nil or board
+  local doomed = open_list(opts ~= nil and opts.args == ON_LATEST)
+  if doomed then
+    replace(doomed)
+  end
 end
 
 -- A background agent flipping state deserves a heads-up even with the picker
--- closed, so the flash names the session and where to find it. Autocmds run
--- synchronously while refresh needs an async roundtrip, so the dirty flag
--- defers it to the next tick of the recv loop.
+-- closed, so the flash names the session and where to find it.
 local last_status = {}
 maki.api.create_autocmd("SessionStatusChanged", {
   callback = function(ev)
+    changes = changes + 1
     local d = ev.data or {}
     local prev = last_status[d.session_id]
     last_status[d.session_id] = d.status
@@ -602,9 +299,6 @@ maki.api.create_autocmd("SessionStatusChanged", {
       elseif d.status == "idle" and prev == "working" then
         maki.ui.flash("✓ " .. d.title .. " finished · /sessions")
       end
-    end
-    if board then
-      board.dirty = true
     end
   end,
 })

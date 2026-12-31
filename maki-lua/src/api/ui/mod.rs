@@ -11,8 +11,8 @@ use maki_lua_macro::{lua_fn, lua_table};
 use maki_markdown::render::{self as markdown_render, Line as MarkdownLine};
 use maki_storage::id::{MakiId, MakiIdParseError};
 use mlua::{Lua, Result as LuaResult, Table};
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::api::action::run_plugin_action;
 use crate::api::keymap::{
@@ -31,12 +31,14 @@ pub(crate) mod blit;
 pub(crate) mod buf;
 pub(crate) mod layout;
 pub(crate) mod marks;
+mod pick_list;
 pub(crate) mod syntax;
 pub(crate) mod win;
 pub(crate) mod wire;
 
 use crate::runtime::{Lineage, highlight_job, plugin_loaded, with_task_bufs};
 use marks::{InputRule, InputRuleStore, PatternRule, parse_mark, parse_pushed_mark};
+use pick_list::{PICK, parse_list};
 use syntax::parse_syntax;
 
 const CHAT_ITEM_ID_ERR: &str = "chat_item: id must be a non-blank string";
@@ -290,8 +292,11 @@ pub(crate) fn parse_footer(tbl: &Table) -> LuaResult<Vec<(String, String)>> {
         Ok(t) => t,
         Err(_) => return Ok(Vec::new()),
     };
-    footer_tbl
-        .sequence_values::<Table>()
+    text_pairs(footer_tbl)
+}
+
+fn text_pairs(list: Table) -> LuaResult<Vec<(String, String)>> {
+    list.sequence_values::<Table>()
         .map(|entry| {
             let entry = entry?;
             Ok((entry.get(1)?, entry.get(2)?))
@@ -1442,10 +1447,7 @@ fn open_win(
     opts: Table,
 ) -> LuaResult<WinHandle> {
     let buf_handle = buf.borrow::<buf::BufHandle>()?;
-    let named = session_opt(OPEN_WIN, &opts)?;
-    let lineage = Lineage::current(lua);
-    let client = lineage.client.filter(|_| named.is_none());
-    let session = named.or(lineage.session);
+    let (session, client) = window_owner(lua, OPEN_WIN, &opts)?;
     let focus = opts.opt_bool("focus").unwrap_or(true);
     let visible = opts.opt_bool("visible").unwrap_or(true);
 
@@ -1475,6 +1477,46 @@ fn open_win(
         .resolve(term_rows)
         .saturating_sub(border_chrome);
 
+    if let Some(waker) = lua.app_data_ref::<UiWaker>() {
+        buf_handle.buf.wake_on_change(&waker);
+    }
+    let buf = buf_handle.buf.clone();
+    let open = |event_tx, cmd_rx| UiAction::OpenWin {
+        session,
+        client,
+        buf,
+        config,
+        keys,
+        focus,
+        event_tx,
+        cmd_rx,
+    };
+    let (event_rx, cmd_tx) = send_window(lua, tx, plugin, session, open);
+    Ok(WinHandle::new(event_rx, cmd_tx, est_w, est_h, visible))
+}
+
+/// Whose window it is. The client of the running task is one of the task's own
+/// session, so a window for a session the plugin names is for all of its clients.
+fn window_owner(
+    lua: &Lua,
+    func: &str,
+    opts: &Table,
+) -> LuaResult<(Option<MakiId>, Option<Arc<str>>)> {
+    let named = session_opt(func, opts)?;
+    let lineage = Lineage::current(lua);
+    let client = lineage.client.filter(|_| named.is_none());
+    Ok((named.or(lineage.session), client))
+}
+
+/// Hands the UI its ends of a new window in the action {open} makes, and answers
+/// with those of the plugin.
+fn send_window(
+    lua: &Lua,
+    tx: Option<UnboundedSender<UiAction>>,
+    plugin: Arc<str>,
+    session: Option<MakiId>,
+    open: impl FnOnce(UnboundedSender<WinEvent>, UnboundedReceiver<WinCommand>) -> UiAction,
+) -> (UnboundedReceiver<WinEvent>, WinSender) {
     // Unbounded on both sides: a full channel would silently drop keys or,
     // worse, a Close command, leaving a zombie modal. Producers are human- or
     // plugin-rate and both ends are drained every tick, so growth is bounded
@@ -1482,24 +1524,8 @@ fn open_win(
     let (event_tx, event_rx) = unbounded_channel::<WinEvent>();
     let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
     let waker = lua.app_data_ref::<UiWaker>().map(|waker| waker.clone());
-    if let Some(waker) = &waker {
-        buf_handle.buf.wake_on_change(waker);
-    }
     let cmd_tx = WinSender::new(cmd_tx, waker);
-
-    let _ = ui_send(
-        tx.as_ref(),
-        UiAction::OpenWin {
-            session,
-            client,
-            buf: buf_handle.buf.clone(),
-            config,
-            keys,
-            focus,
-            event_tx,
-            cmd_rx,
-        },
-    );
+    let _ = ui_send(tx.as_ref(), open(event_tx, cmd_rx));
 
     // Stamped with the plugin that opened it so unloading that plugin closes
     // it, the way its keymaps and hints are cleared. Without the stamp the
@@ -1507,8 +1533,72 @@ fn open_win(
     if let Some(mut store) = lua.app_data_mut::<WinStore>() {
         store.track(plugin, session, cmd_tx.clone());
     }
+    (event_rx, cmd_tx)
+}
 
-    Ok(WinHandle::new(event_rx, cmd_tx, est_w, est_h, visible))
+/// Opens a list to pick from and returns a Win handle to it. The UI filters the
+/// rows, moves the cursor and asks before a key acts, without a word to the
+/// plugin. So your loop only hears of a key that acts, as `{type="pick"}` events
+/// from `win:recv()`. Change the open list with `win:set_pick()`.
+///
+/// Most plugins want `ListPicker.open` of `require("@maki/list_picker")`, which
+/// runs that loop and calls your handlers.
+///
+/// A list belongs to one session, like a window of `open_win()`. While it is open
+/// it has the keyboard. Each user sees one list, so a new one closes the one
+/// before. `<Esc>` and `<C-c>` always close it. After a key that closes the list
+/// close the handle too.
+///
+/// @param opts table All fields are optional:
+///   - title (string): text in the top border.
+///   - footer (table): `{{key, label}, ...}` shown in the bottom border.
+///   - notice (string): a line for what is no row, like "Loading". "" for none.
+///   - query (string): what the filter line starts with.
+///   - cursor (table): `{key, nth}` of the row to start on. Default: the first one.
+///   - says_moves (boolean): send a `{type="moved"}` event when the cursor rests on another row. Default false.
+///   - session (string): id of the session that owns the list, as in `open_win()`.
+///   - keys (table): keys that act, each `{ key = "<C-d>", after?, confirm?, prompt? }`. They win over what the key does in the list. `after` is what becomes of the list: "stay" (default), "close" with any row or none, or "pick", which closes only with a row that is not locked. `confirm` is a question, and the same key again is the yes. `prompt` stands before a field to edit the label of the row in, and `<CR>` sends the text. `<CR>` picks unless it is here.
+///   - rows (table): all rows, in order. Fields of a row:
+///     - key (string): names the row in events. Required.
+///     - nth (integer): counts the rows with the same key from 0. Default 0.
+///     - label (string): the text of the row, which the filter searches. Required.
+///     - icon (string|table): in front of the label. A string, or a list of `{ text, style }` parts. A style "spinner:x" spins.
+///     - detail (string|table): at the right end, like icon. One part may have `elastic = true`, and a narrow row cuts that one first.
+///     - section (string): the header the row stands under. The filter searches it too.
+///     - section_detail (string|table): at the end of the header, read from its first row.
+///     - depth (integer): above 0 the row belongs to the last one above it with a smaller depth, and a match keeps that one.
+///     - locked (string): why the row cannot be picked.
+///     - confirm (table): `{{key, question}, ...}` that this row asks, ahead of the `confirm` of the key.
+/// @return (Win) Handle to the list.
+/// @example
+/// local win = maki.ui.pick({
+///   title = "Fruit",
+///   rows = { { key = "1", label = "apple" }, { key = "2", label = "pear" } },
+/// })
+/// local ev = win:recv()
+/// win:close()
+/// if ev and ev.type == "pick" then
+///   maki.ui.flash("picked " .. ev.row.key)
+/// end
+#[lua_fn]
+fn pick(
+    lua: &Lua,
+    #[ctx] tx: Option<UnboundedSender<UiAction>>,
+    #[ctx] plugin: Arc<str>,
+    opts: Table,
+) -> LuaResult<WinHandle> {
+    let (session, client) = window_owner(lua, PICK, &opts)?;
+    let list = parse_list(&opts)?;
+    let shown = list.clone();
+    let open = |event_tx, cmd_rx| UiAction::OpenPick {
+        session,
+        client,
+        list: shown,
+        event_tx,
+        cmd_rx,
+    };
+    let (event_rx, cmd_tx) = send_window(lua, tx, plugin, session, open);
+    Ok(WinHandle::of_list(event_rx, cmd_tx, list))
 }
 
 /// Shows your plugin's key hints in the status bar, next to those of other
@@ -1595,7 +1685,7 @@ lua_table! {
     ///   Plugin actions still run.
     /// - `open_editor` returns -1.
     /// - `flash` writes to the log.
-    /// - `open_win`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape` and `input_rules` have no effect.
+    /// - `open_win`, `pick`, `set_status_hint`, `set_window_title`, `set_mode`, `set_cursor_shape` and `input_rules` have no effect.
     ///   `input_rules` still throws on a bad rule, so a plugin's tests catch it.
     ///
     /// ### Chat input
@@ -1748,7 +1838,7 @@ lua_table! {
     extend "maki.ui" => pub(crate) fn add_ui_fns(), DOCS [
         buf, theme_color, theme_style, highlight, markdown, humantime, terminal_size,
         display_width, truncate_text,
-        manual set_mode, manual set_cursor_shape, manual flash, manual action, manual open_editor, manual open_win, manual set_status_hint,
+        manual set_mode, manual set_cursor_shape, manual flash, manual action, manual open_editor, manual open_win, manual pick, manual set_status_hint,
         manual set_window_title, manual input, manual input_rules, manual input_decorate,
         manual input_edit, manual input_submit, manual chat_item, manual status_segment,
     ]
@@ -1789,7 +1879,8 @@ pub(crate) fn create_ui_table(
     input_decorate__register(&t, lua, ui_action_tx.clone(), Arc::clone(&plugin))?;
     input_rules__register(&t, lua, Arc::clone(&plugin))?;
     input_submit__register(&t, lua, ui_action_tx.clone(), reach)?;
-    open_win__register(&t, lua, ui_action_tx, Arc::clone(&plugin))?;
+    open_win__register(&t, lua, ui_action_tx.clone(), Arc::clone(&plugin))?;
+    pick__register(&t, lua, ui_action_tx, Arc::clone(&plugin))?;
 
     set_status_hint__register(&t, lua, plugin)?;
 
@@ -2139,16 +2230,44 @@ mod tests {
         assert_eq!(keys, claims);
     }
 
+    const OPEN_LIST: &str = "ui.pick({ title = 't', rows = { { key = 'a', label = 'a' } } })";
+
+    #[test]
+    fn a_list_goes_to_the_ui_and_closes_with_its_plugin() {
+        let (tx, mut rx) = unbounded_channel::<UiAction>();
+        let lua = lua_with_ui(Some(tx));
+        lua.set_app_data(WinStore::default());
+
+        lua.load(format!("list = {OPEN_LIST}")).exec().unwrap();
+
+        let Ok(UiAction::OpenPick {
+            list, mut cmd_rx, ..
+        }) = rx.try_recv()
+        else {
+            panic!("expected OpenPick action");
+        };
+        assert_eq!(list.title, "t");
+        assert_eq!(list.rows[0].label, "a");
+
+        let mut store = lua.app_data_mut::<WinStore>().unwrap();
+        store.close_plugin(INPUT_PLUGIN);
+        assert!(matches!(cmd_rx.try_recv(), Ok(WinCommand::Close)));
+    }
+
     /// On a session host nobody draws windows, so a plugin that opens one must
     /// go on at once rather than wait for a key.
+    #[test_case("ui.open_win(buf, {})" ; "window")]
+    #[test_case(OPEN_LIST ; "list")]
     #[tokio::test]
-    async fn a_window_nobody_can_show_reads_as_closed() {
+    async fn a_window_nobody_can_show_reads_as_closed(open: &str) {
         let lua = lua_with_ui(None);
         let buf = lua.create_userdata(buf::BufHandle::scratch()).unwrap();
         lua.globals().set("buf", buf).unwrap();
 
         let (open, event): (bool, mlua::Value) = lua
-            .load("local win = ui.open_win(buf, {}) return win:is_open(), win:recv()")
+            .load(format!(
+                "local win = {open} return win:is_open(), win:recv()"
+            ))
             .eval_async()
             .await
             .unwrap();

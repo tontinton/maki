@@ -284,7 +284,6 @@ lua_table! {
 mod tests {
     use super::*;
     use crate::api::util::command::{NO_UI_ERR, UiReply};
-    use crate::api::util::fake_picker::{DOWN, ESC, PAGE_DOWN, UP, load_picker};
     use mlua::Table;
     use serde_json::json;
     use std::thread::JoinHandle;
@@ -307,7 +306,6 @@ mod tests {
     const ERROR_STATUS: &str = "error";
     const NIL_STATUS: &str = "nil";
     const CHAT_SESSION: &str = "chat-session";
-    const JOB_ID: u32 = 7;
     const UNKNOWN_TASK_ERR: &str = "unknown task: toolu_01";
     const NO_REQUEST_ERR: &str = "expected a task request";
     const LIST_CALL: &str = "return task.list()";
@@ -323,14 +321,6 @@ mod tests {
         end
         return table.concat(ids, ','), table.concat(statuses, ','), tasks[1].name
     ";
-    const CTRL_S: &str = "<C-s>";
-    /// In `TASK_NAME` but not in the main chat's name.
-    const VIM_UP: &str = "k";
-    const TASK_NAME: &str = "work";
-    const OLDEST_ID: &str = "toolu_04";
-    const MIDDLE_ID: &str = "toolu_05";
-    const NEWEST_ID: &str = "toolu_06";
-    const SPAWN_ORDER: [&str; 3] = [OLDEST_ID, MIDDLE_ID, NEWEST_ID];
 
     fn lua_with_task(tx: Option<UnboundedSender<UiAction>>) -> Lua {
         let lua = Lua::new();
@@ -506,128 +496,5 @@ mod tests {
         assert!(val.is_nil());
         assert_eq!(err.as_deref(), Some(USER_ACTION_ERR));
         assert!(rx.is_empty());
-    }
-
-    /// A refusal means the rows on screen are stale, so the picker flashes it
-    /// and lists again either way.
-    #[test_case(None ; "stopped")]
-    #[test_case(Some(UNKNOWN_TASK_ERR) ; "refused")]
-    fn tasks_picker_stops_the_selected_row_and_refreshes(stop_error: Option<&str>) {
-        let lua = picker_lua(stop_error, &[DOWN, CTRL_S, ESC], &[TASK_ID], false);
-        lua.load("open_tasks()").exec().unwrap();
-
-        let globals = lua.globals();
-        assert_eq!(globals.get::<String>("stopped_id").unwrap(), TASK_ID);
-        assert_eq!(
-            globals.get::<String>("stopped_session").unwrap(),
-            CHAT_SESSION
-        );
-        assert_eq!(globals.get::<u32>("list_calls").unwrap(), 2);
-        assert_eq!(
-            globals.get::<Option<String>>("flashed").unwrap().as_deref(),
-            stop_error
-        );
-    }
-
-    /// Rows are main, then the running tasks newest first, and Ctrl+S stops
-    /// whatever the keys left selected. `k` would move up with vim keys, but
-    /// here the filter takes it. It hides main, so the newest task is left
-    /// selected.
-    #[test_case(&[DOWN], NEWEST_ID ; "down_from_main_selects_the_next_row")]
-    #[test_case(&[UP], OLDEST_ID ; "up_from_the_first_row_wraps_to_the_last")]
-    #[test_case(&[PAGE_DOWN], OLDEST_ID ; "page_down_clamps_to_the_last_row")]
-    #[test_case(&[VIM_UP], NEWEST_ID ; "a_letter_filters_instead_of_moving")]
-    fn tasks_picker_keys_move_the_selection(moves: &[&str], selected: &str) {
-        let keys: Vec<&str> = moves.iter().copied().chain([CTRL_S, ESC, ESC]).collect();
-        let lua = picker_lua(None, &keys, &SPAWN_ORDER, false);
-        lua.load("open_tasks()").exec().unwrap();
-
-        assert_eq!(lua.globals().get::<String>("stopped_id").unwrap(), selected);
-    }
-
-    /// A shared job is listed and stopped by the picker even though another
-    /// plugin started it, and stopping a job never touches the task path.
-    #[test]
-    fn tasks_picker_stops_a_listed_job() {
-        let lua = picker_lua(None, &[DOWN, DOWN, CTRL_S, ESC], &[TASK_ID], true);
-        lua.load("open_tasks()").exec().unwrap();
-
-        let globals = lua.globals();
-        assert_eq!(globals.get::<u32>("stopped_job").unwrap(), JOB_ID);
-        assert!(
-            globals
-                .get::<Option<String>>("stopped_id")
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(globals.get::<u32>("list_calls").unwrap(), 2);
-    }
-
-    /// Runs `plugins/task/picker.lua` against a fake `maki` that lists the main
-    /// chat, then {task_ids} in spawn order and, when {with_job}, one shared
-    /// job, and presses {keys}.
-    fn picker_lua(
-        stop_error: Option<&str>,
-        keys: &[&str],
-        task_ids: &[&str],
-        with_job: bool,
-    ) -> Lua {
-        let lua = Lua::new();
-        let globals = lua.globals();
-        globals
-            .set(
-                "task_ids",
-                lua.create_sequence_from(task_ids.iter().copied()).unwrap(),
-            )
-            .unwrap();
-        globals.set("task_name", TASK_NAME).unwrap();
-        globals.set("chat_session", CHAT_SESSION).unwrap();
-        globals.set("stop_error", stop_error).unwrap();
-        globals.set("with_job", with_job).unwrap();
-        load_picker(
-            &lua,
-            keys,
-            r#"
-            local tasks = {{id = 'main', session = chat_session, name = 'chat', focused = true}}
-            for _, id in ipairs(task_ids) do
-                tasks[#tasks + 1] = {id = id, session = chat_session, name = task_name, status = 'working'}
-            end
-            local jobs = with_job and {{id = 7, command = 'cargo test', status = 'running'}} or {{}}
-            list_calls = 0
-            maki = {
-                task = {
-                    list = function() list_calls = list_calls + 1; return tasks end,
-                    focus = function() return true end,
-                    stop = function(id, opts)
-                        stopped_id, stopped_session = id, opts.session
-                        if stop_error then return nil, stop_error end
-                        return true
-                    end,
-                },
-                session = {current = function() return chat_session end},
-                fn = {
-                    joblist = function(_) return jobs end,
-                    jobstop = function(id) stopped_job = id end,
-                },
-                ui = {
-                    buf = function() return {set_lines = function() end} end,
-                    open_win = function() return fake_win(picker_keys) end,
-                    display_width = function(s) return #s end,
-                    flash = function(s) flashed = s end,
-                },
-                api = {
-                    create_autocmd = function() end,
-                    register_command = function(opts) open_tasks = opts.handler end,
-                },
-                keymap = {set = function() end},
-            }
-        "#,
-            &[(
-                "picker_rows",
-                include_str!("../../../plugins/task/picker_rows.lua"),
-            )],
-            include_str!("../../../plugins/task/picker.lua"),
-        );
-        lua
     }
 }

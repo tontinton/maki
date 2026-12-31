@@ -4,9 +4,14 @@ local case = th.case
 local eq = th.eq
 
 local CURRENT = "current-session"
+local OPEN = "open-session"
 local STORED = "stored-session"
-local CLOSE = { type = "close" }
+local FRESH = "fresh-session"
 local TIMEOUT = { type = "timeout" }
+local ENTER = "<CR>"
+local NEW = "<C-n>"
+local RENAME = "<C-r>"
+local DELETE = "<C-d>"
 
 local callbacks = {}
 local open_sessions
@@ -29,87 +34,51 @@ do
   maki.api, maki.keymap = real_api, real_keymap
 end
 
-local function key(name)
-  return { type = "key", key = name }
-end
-
--- Every wait is a yield, so a test holds several pickers open at once and
--- answers each wait by hand: an event for `recv`, a reply for a held request.
-local function step(co, ...)
-  local ok, err = coroutine.resume(co, ...)
-  if not ok then
-    error(err, 0)
-  end
-end
-
-local function start(fn)
-  local co = coroutine.create(fn)
-  step(co)
-  return co
-end
-
-local function parked_win()
-  local win = { width = 80, height = 20, closed = false, set_config = function() end, set_cursor = function() end }
-  function win:recv()
-    if self.closed then
-      return nil
-    end
-    return coroutine.yield()
-  end
-  function win:close()
-    self.closed = true
-  end
-  return win
-end
-
--- Runs {body} against a fake host. A request named in `host.held` waits for the
--- test, every other one is answered at once. `host.calls` counts them all.
-local function with_host(body)
-  local host = { wins = {}, calls = {} }
-  local function request(name, answer)
-    return function()
-      host.calls[name] = (host.calls[name] or 0) + 1
-      if host.held == name then
-        host.held = nil
-        coroutine.yield()
+-- Opens the picker over a fake host and runs {body} with it. `host.lists` are
+-- the lists that opened, `host.calls` every request that acts, and
+-- `host.scan()` lands the stored sessions, which wait for that.
+local function with_sessions(args, body)
+  local host = { lists = {}, calls = {}, flashes = {} }
+  host.live = {
+    { id = OPEN, title = OPEN, status = "idle", updated_at = 1, focused = false, resumable = false },
+    { id = CURRENT, title = CURRENT, status = "idle", updated_at = 2, focused = true, resumable = false },
+  }
+  host.stored = {
+    { id = STORED, title = STORED, updated_at = 3 },
+    { id = CURRENT, title = "an older title", updated_at = 1 },
+  }
+  local function acts(name, answer)
+    return function(arg)
+      local target = type(arg) == "table" and (arg.id and arg.id .. "=" .. arg.title or "") or arg
+      table.insert(host.calls, name .. " " .. target)
+      if host.refusal then
+        return nil, host.refusal
       end
-      return answer()
+      return answer
     end
-  end
-  local function done()
-    return true
   end
   local stubs = {
     session = {
-      live = request("live", function()
-        return { { id = CURRENT, title = CURRENT, status = "idle", updated_at = 2, focused = true } }
-      end),
-      list = request("list", function()
-        return { { id = STORED, title = STORED, updated_at = 1 } }
-      end),
-      focus = request("focus", done),
-      new = request("new", done),
-      delete = request("delete", done),
-      set_title = request("set_title", done),
+      live = function()
+        return host.live
+      end,
+      list = function()
+        return host.stored
+      end,
+      focus = acts("focus", true),
+      new = acts("new", FRESH),
+      delete = acts("delete", true),
+      set_title = acts("set_title", true),
     },
     async = {
       run = function(fn)
-        fn()
+        host.scan = fn
       end,
     },
     ui = {
-      buf = function()
-        return { set_lines = function() end }
-      end,
-      open_win = function()
-        host.wins[#host.wins + 1] = parked_win()
-        return host.wins[#host.wins]
-      end,
-      display_width = function(s)
-        return utf8.len(s) or #s
-      end,
+      pick = th.fake_pick(host.lists),
       flash = function(msg)
-        error("unexpected flash: " .. msg)
+        table.insert(host.flashes, msg)
       end,
     },
   }
@@ -117,7 +86,20 @@ local function with_host(body)
   for name, stub in pairs(stubs) do
     real[name], maki[name] = maki[name], stub
   end
-  local ok, err = pcall(body, host)
+  local co = coroutine.create(open_sessions)
+  function host.send(event)
+    local ok, err = coroutine.resume(co, event)
+    if not ok then
+      error(err, 0)
+    end
+  end
+  function host.is_over()
+    return coroutine.status(co) == "dead"
+  end
+  local ok, err = pcall(function()
+    host.send(args and { args = args })
+    body(host, host.lists[1])
+  end)
   for name, module in pairs(real) do
     maki[name] = module
   end
@@ -126,97 +108,173 @@ local function with_host(body)
   end
 end
 
--- Esc closes the picker of {co}, which only works while it is the one that is up.
-local function dismiss(co, win)
-  eq(win.closed, false)
-  step(co, key("<Esc>"))
-  eq(win.closed, true)
-  eq(coroutine.status(co), "dead")
+local function labels(list)
+  local out = {}
+  for i, row in ipairs(list.opts.rows) do
+    out[i] = row.label
+  end
+  return table.concat(out, ",")
 end
 
-case("a_second_open_takes_the_picker_over", function()
-  with_host(function(host)
-    local older, newer = start(open_sessions), start(open_sessions)
-    eq(#host.wins, 2)
-    eq(host.wins[1].closed, true)
+-- The footer starts with a count for each status that some session has.
+local function counts(list)
+  local out = {}
+  for _, entry in ipairs(list.opts.footer) do
+    if entry[1] == "Enter" then
+      break
+    end
+    out[#out + 1] = entry[1] .. " " .. entry[2]
+  end
+  return table.concat(out, ",")
+end
 
-    step(older, CLOSE)
-    eq(coroutine.status(older), "dead")
+case("live_sessions_show_first_and_the_stored_ones_join_on_a_tick", function()
+  with_sessions(nil, function(host, list)
+    eq(labels(list), CURRENT .. "," .. OPEN)
+    th.has(list.opts.notice, "Loading")
 
-    local asked = host.calls.live
-    callbacks.SessionStatusChanged({ data = { session_id = STORED, title = STORED, status = "working" } })
-    step(newer, TIMEOUT)
-    eq(host.calls.live, asked + 1, "events still reach the newer one")
-    dismiss(newer, host.wins[2])
+    host.scan()
+    host.send(TIMEOUT)
+    eq(labels(list), table.concat({ CURRENT, STORED, OPEN }, ","), "one row for each, newest first")
+    eq(list.opts.notice, "")
+    eq(list.opts.cursor, nil, "the cursor stays with the user")
   end)
 end)
 
--- The older picker is one key away from acting, and that key comes in after it
--- was replaced.
-for request, keys in pairs({
-  delete = { "<Down>", "<C-d>", "<C-d>" },
-  set_title = { "<C-r>", "<CR>" },
+case("a_status_shows_on_the_next_tick_and_moves_no_row", function()
+  with_sessions(nil, function(host, list)
+    host.scan()
+    host.send(TIMEOUT)
+    local before = labels(list)
+
+    host.live[1].status, host.live[1].updated_at = "working", 9
+    callbacks.SessionStatusChanged({ data = { session_id = OPEN, title = OPEN, status = "working", focused = false } })
+    host.send(TIMEOUT)
+    eq(labels(list), before)
+    eq(list:row(OPEN).icon[1][2], "spinner:accent")
+    eq(counts(list), "● 1 working")
+
+    host.live[1].status = "needs_input"
+    callbacks.SessionStatusChanged({ data = { session_id = OPEN, title = OPEN, status = "needs_input" } })
+    host.send(TIMEOUT)
+    eq(list:row(OPEN).icon[1][2], "warning")
+    eq(counts(list), "◆ 1 needs input")
+    eq(#host.flashes, 1)
+    th.has(host.flashes[1], OPEN)
+  end)
+end)
+
+case("without_any_session_the_list_says_how_to_start_one", function()
+  with_sessions(nil, function(host, list)
+    host.live, host.stored = {}, {}
+    host.scan()
+    host.send(TIMEOUT)
+    eq(#list.opts.rows, 0)
+    th.has(list.opts.notice, "Ctrl+N")
+  end)
+end)
+
+for name, c in pairs({
+  enter_opens_the_row = { key = ENTER, row = OPEN, call = "focus " .. OPEN },
+  enter_on_the_current_session_just_closes = { key = ENTER, row = CURRENT },
+  ctrl_n_starts_a_session = { key = NEW, call = "new " },
 }) do
-  case("a_key_on_its_way_to_a_replaced_picker_asks_for_no_" .. request, function()
-    with_host(function(host)
-      local older = start(open_sessions)
-      for i = 1, #keys - 1 do
-        step(older, key(keys[i]))
-      end
-      local newer = start(open_sessions)
-      step(older, key(keys[#keys]))
-      eq(coroutine.status(older), "dead")
-      eq(host.calls[request], nil)
-      dismiss(newer, host.wins[2])
+  case(name, function()
+    with_sessions(nil, function(host, list)
+      host.send(list:press(c.key, c.row))
+      eq(host.calls[1], c.call)
+      eq(list.closed, true)
+      eq(host.is_over(), true)
     end)
   end)
 end
 
--- {held} is the request the older picker waits for when it is replaced, and
--- {keys} is how it gets there. No keys means it is still opening.
-for held, keys in pairs({
-  live = {},
-  focus = { "<Down>", "<CR>" },
-  new = { "<C-n>" },
-  delete = { "<Down>", "<C-d>", "<C-d>" },
-  set_title = { "<C-r>", "<CR>" },
-}) do
-  case("a_picker_replaced_while_it_waits_for_" .. held .. "_leaves_the_newer_one_alone", function()
-    with_host(function(host)
-      host.held = #keys == 0 and held or nil
-      local older = start(open_sessions)
-      for i, name in ipairs(keys) do
-        host.held = i == #keys and held or nil
-        step(older, key(name))
-      end
-      eq(host.calls[held] ~= nil, true, "the older one is waiting")
-
-      local newer = start(open_sessions)
-      eq(host.wins[1].closed, true)
-      step(older)
-      eq(coroutine.status(older), "dead")
-      dismiss(newer, host.wins[2])
-    end)
+case("a_session_that_does_not_open_says_why", function()
+  with_sessions(nil, function(host, list)
+    host.refusal = "gone"
+    host.send(list:press(ENTER, OPEN))
+    eq(host.flashes[1], "gone")
+    eq(host.is_over(), true)
   end)
-end
+end)
 
--- Deleting the current session closes the picker and opens it again. A picker
--- opened in between is newer, so that one stays.
-for name, replaced in pairs({ comes_back = false, stays_away_from_a_newer_picker = true }) do
-  case("after_deleting_the_current_session_the_picker_" .. name, function()
-    with_host(function(host)
-      local older = start(open_sessions)
-      step(older, key("<C-d>"))
-      host.held = "new"
-      step(older, key("<C-d>"))
-      eq(host.wins[1].closed, true)
+-- The scan ran before the rename, so it brings the old title.
+case("a_rename_survives_new_rows", function()
+  with_sessions(nil, function(host, list)
+    host.scan()
+    host.send(TIMEOUT)
+    host.send(list:press(RENAME, STORED, { text = "  new title " }))
+    eq(host.calls[1], "set_title " .. STORED .. "=new title")
+    eq(labels(list), table.concat({ CURRENT, "new title", OPEN }, ","))
 
-      local newer = replaced and start(open_sessions) or older
-      step(older)
-      eq(host.calls.delete, 1)
-      eq(#host.wins, 2)
-      eq(coroutine.status(older), replaced and "dead" or "suspended")
-      dismiss(newer, host.wins[2])
+    host.scan()
+    host.stored[1].title = STORED
+    host.send(TIMEOUT)
+    eq(labels(list), table.concat({ CURRENT, "new title", OPEN }, ","))
+
+    host.send(list:press(RENAME, OPEN, { text = "  " }))
+    eq(#host.calls, 1, "a blank title renames nothing")
+  end)
+end)
+
+-- The scan still has the session that was deleted while it ran.
+case("a_deleted_session_stays_away", function()
+  with_sessions(nil, function(host, list)
+    host.scan()
+    host.send(TIMEOUT)
+    host.send(list:press(DELETE, STORED))
+    eq(host.calls[1], "delete " .. STORED)
+    eq(labels(list), CURRENT .. "," .. OPEN)
+
+    host.scan()
+    host.send(TIMEOUT)
+    eq(labels(list), CURRENT .. "," .. OPEN)
+    eq(list.closed, false)
+  end)
+end)
+
+case("a_refused_delete_keeps_the_row", function()
+  with_sessions(nil, function(host, list)
+    host.refusal = "busy"
+    host.send(list:press(DELETE, OPEN))
+    eq(host.flashes[1], "busy")
+    assert(list:row(OPEN))
+  end)
+end)
+
+-- The list belongs to the session that goes, so it closes and comes back in the
+-- one that took its place.
+case("deleting_the_current_session_leaves_a_fresh_one", function()
+  with_sessions(nil, function(host, list)
+    host.send(list:press(DELETE, CURRENT))
+    eq(list.closed, true)
+    eq(table.concat(host.calls, ","), "new ,delete " .. CURRENT)
+    eq(host.is_over(), true)
+  end)
+end)
+
+case("the_current_session_stays_if_no_fresh_one_opens", function()
+  with_sessions(nil, function(host, list)
+    host.refusal = "full"
+    host.send(list:press(DELETE, CURRENT))
+    eq(host.flashes[1], "full")
+    eq(#host.calls, 1, "nothing is deleted")
+    eq(host.is_over(), true)
+  end)
+end)
+
+for name, c in pairs({
+  a_blank_session_gives_way_to_the_latest_stored_one = { args = "latest", cursor = STORED },
+  a_resumable_session_stays_selected = { args = "latest", resumable = true },
+  ctrl_p_stays_on_a_blank_session = {},
+}) do
+  case(name, function()
+    with_sessions(c.args, function(host, list)
+      host.live[2].resumable = c.resumable or false
+      eq(list.opts.cursor, nil)
+      host.scan()
+      host.send(TIMEOUT)
+      eq(list.opts.cursor and list.opts.cursor.label, c.cursor)
     end)
   end)
 end

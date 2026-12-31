@@ -11,7 +11,6 @@ local RESEARCH = { id = "toolu_01", name = "research", status = "working", focus
 local BUILD = { id = "toolu_02", name = "build", status = "done", focused = false }
 local BENCH = { id = "toolu_03", name = "benchmark", status = "error", focused = false }
 local DEPLOY = { id = "toolu_04", name = "deploy", status = "working", focused = false }
-local AUDIT = { id = "toolu_05", name = "audit", status = "working", focused = false }
 local MONITOR = { id = "session-01", name = "ci-monitor", status = "idle", plugin = "ci", focused = false }
 local RESEARCH_DONE = { id = RESEARCH.id, name = RESEARCH.name, status = "done", focused = false }
 
@@ -52,9 +51,10 @@ end
 -- "3:Finished" reads as: row 3 opens the Finished section. Rows left out of the
 -- string draw no header, so it also pins down where sections do not appear.
 local function sections(rows)
-  local out = {}
+  local out, last = {}, nil
   for i, row in ipairs(rows) do
-    if row.section then
+    if row.section ~= last then
+      last = row.section
       out[#out + 1] = i .. ":" .. row.section
     end
   end
@@ -62,69 +62,11 @@ local function sections(rows)
 end
 
 case("main_is_pinned_first_and_running_beats_finished", function()
-  local built = Rows.build({ MAIN, RESEARCH, BUILD, BENCH, DEPLOY }, {}, "")
+  local built = Rows.build({ MAIN, RESEARCH, BUILD, BENCH, DEPLOY }, {})
   eq(ids(built.rows), "main,toolu_04,toolu_01,toolu_03,toolu_02", "newest first within a section")
   eq(sections(built.rows), "2:Running,4:Finished", "main has no header and each section opens once")
-  eq(built.sections.running, 2)
-  eq(built.sections.finished, 2)
-end)
-
--- The worst case for a cursor kept as a position: the first running task
--- finishes, crosses into the section below, and everything in between shifts up
--- a row. The selection is an id, so it has to follow the task.
-case("a_task_that_finishes_moves_sections_and_stays_addressable", function()
-  local before = Rows.build({ MAIN, RESEARCH, DEPLOY, AUDIT, BUILD }, {}, "")
-  eq(ids(before.rows), table.concat({ MAIN.id, AUDIT.id, DEPLOY.id, RESEARCH.id, BUILD.id }, ","))
-  eq(sections(before.rows), "2:Running,5:Finished")
-  eq(Rows.index_of(before.rows, RESEARCH.id), 4)
-
-  local after = Rows.build({ MAIN, RESEARCH_DONE, DEPLOY, AUDIT, BUILD }, {}, "")
-  eq(sections(after.rows), "2:Running,4:Finished")
-  eq(Rows.index_of(after.rows, AUDIT.id), 2)
-  eq(Rows.index_of(after.rows, DEPLOY.id), 3)
-  eq(Rows.index_of(after.rows, BUILD.id), 4)
-  eq(Rows.index_of(after.rows, RESEARCH.id), 5)
-end)
-
--- `rebuild` resolves the cursor through `index_of(rows, board.sel_id)`, and
--- `sel_id` is nil when nothing is selected, so a nil id has to match no row
--- rather than the first one.
-case("index_of_matches_no_row_for_a_nil_or_departed_id", function()
-  local built = Rows.build({ MAIN, RESEARCH }, {}, "")
-  eq(Rows.index_of(built.rows, nil), nil)
-  eq(Rows.index_of(built.rows, BUILD.id), nil)
-end)
-
-case("the_filter_matches_any_name_including_the_main_chat", function()
-  local all = { MAIN, RESEARCH, BUILD, BENCH }
-  eq(ids(Rows.build(all, {}, "arch").rows), RESEARCH.id, "matches inside a name")
-  eq(ids(Rows.build(all, {}, RESEARCH.name).rows), RESEARCH.id, "the main chat is filtered out like any other row")
-  eq(ids(Rows.build(all, {}, "nope").rows), "")
-end)
-
--- The counts feed the footer, which describes the rows on screen, so a filter
--- that empties a section has to zero its tally and drop its header.
-case("a_filter_that_empties_a_section_zeroes_its_count_and_header", function()
-  local all = { MAIN, RESEARCH, BUILD, BENCH, DEPLOY }
-
-  local finished_only = Rows.build(all, {}, "b")
-  eq(ids(finished_only.rows), BENCH.id .. "," .. BUILD.id)
-  eq(sections(finished_only.rows), "1:Finished", "no running row means no Running header")
-  eq(finished_only.sections.running, 0)
-  eq(finished_only.sections.finished, 2)
-
-  local running_only = Rows.build(all, {}, DEPLOY.name)
-  eq(ids(running_only.rows), DEPLOY.id)
-  eq(sections(running_only.rows), "1:Running", "no finished row means no Finished header")
-  eq(running_only.sections.running, 1)
-  eq(running_only.sections.finished, 0)
-
-  -- With zero rows the picker draws its "No matches" hint, and the footer next
-  -- to it has to agree that nothing is left.
-  local nothing = Rows.build({}, {}, "")
-  eq(#nothing.rows, 0)
-  eq(nothing.sections.running, 0)
-  eq(nothing.sections.finished, 0)
+  eq(built.counts.running, 2)
+  eq(built.counts.finished, 2)
 end)
 
 case("only_finished_subagents_are_deletable", function()
@@ -141,15 +83,14 @@ local CHILD_DONE = { id = "session-02", name = "lint", status = "done", parent =
 local CHILD_RUNNING = { id = "session-03", name = "tests", status = "working", parent = BATCH.id, focused = false }
 
 -- A wrapper is listed through its children: it hides itself, and each child
--- sits in the section its own status puts it in. No filter brings it back.
+-- sits in the section its own status puts it in.
 case("a_wrapper_is_shown_by_its_children", function()
   local all = { MAIN, BATCH, CHILD_DONE, CHILD_RUNNING, BUILD }
-  local built = Rows.build(all, {}, "")
+  local built = Rows.build(all, {})
   eq(ids(built.rows), table.concat({ MAIN.id, CHILD_RUNNING.id, BUILD.id, CHILD_DONE.id }, ","))
   eq(sections(built.rows), "2:Running,3:Finished")
-  eq(built.sections.running, 1)
-  eq(built.sections.finished, 2)
-  eq(ids(Rows.build(all, {}, BATCH.name).rows), "")
+  eq(built.counts.running, 1)
+  eq(built.counts.finished, 2)
   eq(Rows.working(all), 1)
 end)
 
@@ -169,24 +110,18 @@ end
 -- A finished subagent stays under its running batch instead of dropping into
 -- the Finished section on its own.
 case("subagents_sit_under_the_task_that_started_them", function()
-  local built = Rows.build({ MAIN, PARENT, SUB_DONE, SUB_RUNNING, BUILD }, {}, "")
+  local built = Rows.build({ MAIN, PARENT, SUB_DONE, SUB_RUNNING, BUILD }, {})
   eq(ids(built.rows), table.concat({ MAIN.id, PARENT.id, SUB_DONE.id, SUB_RUNNING.id, BUILD.id }, ","))
   eq(depths(built.rows), "0,0,1,1,0")
   eq(sections(built.rows), "2:Running,5:Finished")
-  eq(built.sections.running, 1, "a subagent is part of its parent's task")
-  eq(built.sections.finished, 1)
+  eq(built.counts.running, 1, "a subagent is part of its parent's task")
+  eq(built.counts.finished, 1)
 end)
 
 case("a_subagent_whose_parent_is_not_listed_is_a_task_of_its_own", function()
-  local built = Rows.build({ MAIN, ORPHAN }, {}, "")
+  local built = Rows.build({ MAIN, ORPHAN }, {})
   eq(ids(built.rows), MAIN.id .. "," .. ORPHAN.id)
   eq(depths(built.rows), "0,0")
-end)
-
-case("a_matching_subagent_brings_its_parent_along", function()
-  local all = { MAIN, PARENT, SUB_DONE, SUB_RUNNING }
-  eq(ids(Rows.build(all, {}, SUB_RUNNING.name).rows), PARENT.id .. "," .. SUB_RUNNING.id)
-  eq(ids(Rows.build(all, {}, PARENT.name).rows), PARENT.id, "a matching parent leaves unmatched subagents out")
 end)
 
 case("the_working_count_leaves_out_subagents_of_a_listed_task", function()
@@ -206,61 +141,66 @@ end)
 case("a_cancelled_task_is_finished", function()
   local stopped = { id = "toolu_09", name = "serve", status = "cancelled", focused = false }
   eq(Rows.deletable(stopped), true)
-  eq(sections(Rows.build({ MAIN, stopped }, {}, "").rows), "2:Finished")
+  eq(sections(Rows.build({ MAIN, stopped }, {}).rows), "2:Finished")
 end)
 
 case("an_idle_plugin_task_sorts_with_the_running_ones", function()
-  local built = Rows.build({ MAIN, BUILD, MONITOR }, {}, "")
+  local built = Rows.build({ MAIN, BUILD, MONITOR }, {})
   eq(ids(built.rows), "main,session-01,toolu_02")
   eq(sections(built.rows), "2:Running,3:Finished")
 end)
 
 local NOW = 1000
-local WIDE = 80
 local function secs(n)
   return n .. "s"
 end
 
-local function trailer(task, room, tasks)
-  return Rows.trailer(task, NOW, room, secs, Rows.columns(tasks or { task }, NOW, secs))
+-- The text of a detail, with the part a narrow row cuts in brackets.
+local function detail(task, tasks)
+  local parts = Rows.detail(task, NOW, secs, Rows.columns(tasks or { task }, NOW, secs))
+  if not parts then
+    return nil
+  end
+  local out = {}
+  for i, part in ipairs(parts) do
+    out[i] = part.elastic and "[" .. part[1] .. "]" or part[1]
+  end
+  return table.concat(out)
 end
 
 case("a_running_task_shows_its_running_time_and_cost", function()
   local task = { id = "toolu_06", name = "lint", status = "working", started_at = NOW - 12, cost = 0.0421 }
-  eq(trailer(task, WIDE), "12s  $0.042 ")
+  eq(detail(task), "[12s  $0.042]")
 end)
 
 case("a_finished_task_shows_its_total_time_not_a_growing_one", function()
   local task = { id = "toolu_07", name = "lint", status = "done", started_at = NOW - 30, ended_at = NOW - 10 }
-  eq(trailer(task, WIDE), "20s ")
+  eq(detail(task), "[20s]")
   task.ended_at = nil
-  eq(trailer(task, WIDE), "", "no end time means no total to show")
+  eq(detail(task), nil, "no end time means no total to show")
 end)
 
-case("the_owner_closes_the_trailer_and_survives_a_narrow_row", function()
+case("a_narrow_row_cuts_the_numbers_and_keeps_the_owner", function()
   local task = { id = "session-02", name = "ci", status = "idle", plugin = "ci", started_at = NOW - 5 }
-  eq(trailer(task, WIDE), "5s  ci ")
-  eq(trailer(task, 4), "ci ", "no room for the stats")
-  eq(trailer(MAIN, WIDE), "", "the main chat has no clock")
+  eq(detail(task), "[5s]  ci")
+  eq(detail(MAIN), nil, "the main chat has no clock")
 end)
 
 case("the_owner_is_the_tool_behind_the_call_before_the_plugin", function()
-  eq(trailer({ id = "toolu_08", name = "x", status = "done", tool = "task" }, WIDE), "task ")
-  eq(trailer({ id = "toolu_09", name = "x", status = "done", tool = "bash", plugin = "bash" }, WIDE), "bash ")
-  eq(trailer(MONITOR, WIDE), "ci ")
+  eq(detail({ id = "toolu_08", name = "x", status = "done", tool = "task" }), "task")
+  eq(detail({ id = "toolu_09", name = "x", status = "done", tool = "bash", plugin = "bash" }), "bash")
+  eq(detail(MONITOR), "ci")
 end)
 
 -- A value a row lacks leaves its column blank, so the eye can run down each
 -- column whatever a row has to say.
-case("trailers_line_up_in_columns_over_every_task", function()
+case("details_line_up_in_columns_over_every_task", function()
   local moved =
     { id = "toolu_10", name = "pull", status = "done", started_at = NOW - 3601, ended_at = NOW, tool = "bash" }
   local loaded = { id = "toolu_11", name = "review", status = "done", cost = 12.5, tool = "task" }
   local tasks = { MAIN, moved, loaded }
-  eq(trailer(moved, WIDE, tasks), "3601s           bash ")
-  eq(trailer(loaded, WIDE, tasks), "       $12.500  task ")
-  eq(trailer(MAIN, WIDE, tasks), "                     ", "the main chat keeps the columns blank")
-  eq(trailer(loaded, 8, tasks), "task ", "a narrow row keeps only the owner")
+  eq(detail(moved, tasks), "[3601s         ]  bash")
+  eq(detail(loaded, tasks), "[       $12.500]  task")
 end)
 
 case("only_a_live_task_with_a_start_keeps_the_clock_ticking", function()
@@ -274,21 +214,21 @@ local SERVER = { id = 2, name = "serve site", command = "cargo run", status = "r
 local PLAIN = { id = 3, command = "sleep 30", status = "running" }
 
 case("running_jobs_sit_between_running_and_finished_tasks", function()
-  local built = Rows.build({ MAIN, RESEARCH, BUILD }, { TESTS, SERVER }, "")
+  local built = Rows.build({ MAIN, RESEARCH, BUILD }, { TESTS, SERVER })
   eq(ids(built.rows), "main,toolu_01,1,2,toolu_02")
   eq(sections(built.rows), "2:Running,3:Jobs,5:Finished")
-  eq(built.sections.jobs, 2)
+  eq(built.counts.jobs, 2)
 end)
 
 -- A nested subagent is part of its parent's row, so it does not push the Jobs
 -- section down or add to the task count.
 case("jobs_follow_the_parent_and_its_children", function()
-  local built = Rows.build({ MAIN, PARENT, SUB_RUNNING, BUILD }, { TESTS }, "")
+  local built = Rows.build({ MAIN, PARENT, SUB_RUNNING, BUILD }, { TESTS })
   eq(ids(built.rows), table.concat({ MAIN.id, PARENT.id, SUB_RUNNING.id, TESTS.id, BUILD.id }, ","))
   eq(depths(built.rows), "0,0,1,0,0")
   eq(sections(built.rows), "2:Running,4:Jobs,5:Finished")
-  eq(built.sections.running, 1)
-  eq(built.sections.jobs, 1)
+  eq(built.counts.running, 1)
+  eq(built.counts.jobs, 1)
 end)
 
 -- Jobs stay listed after they exit, running ones first, so their outcome is
@@ -296,46 +236,35 @@ end)
 local EXITED = { id = 4, command = "make deploy", status = "exited", exit_code = 0 }
 
 case("exited_jobs_stay_listed_after_the_running_ones", function()
-  local built = Rows.build({ MAIN }, { EXITED, TESTS }, "")
+  local built = Rows.build({ MAIN }, { EXITED, TESTS })
   eq(ids(built.rows), "main,1,4", "running first, then exited, list order kept")
   eq(sections(built.rows), "2:Jobs")
-  eq(built.sections.jobs, 2)
+  eq(built.counts.jobs, 2)
 end)
 
 case("running_only_lists_just_the_running_jobs", function()
-  local built = Rows.build({ MAIN }, { EXITED, TESTS }, "", { running_only = true })
+  local built = Rows.build({ MAIN }, { EXITED, TESTS }, true)
   eq(ids(built.rows), "main,1")
-  eq(built.sections.jobs, 1)
-  eq(ids(Rows.build({ MAIN }, { EXITED }, "make").rows), "4", "the query still matches exited jobs")
+  eq(built.counts.jobs, 1)
 end)
 
--- A job with neither name nor command is skipped, not matched against nil.
 case("a_job_with_no_name_and_no_command_is_skipped", function()
-  local built = Rows.build({ MAIN, RESEARCH }, { {} }, "")
+  local built = Rows.build({ MAIN, RESEARCH }, { {} })
   eq(ids(built.rows), "main,toolu_01")
-  eq(built.sections.jobs, 0)
+  eq(built.counts.jobs, 0)
 end)
 
-case("the_filter_matches_job_names_and_commands", function()
-  local by_name = Rows.build({ MAIN }, { TESTS, SERVER }, "serve")
-  eq(ids(by_name.rows), "2")
-  eq(by_name.sections.jobs, 1)
-  eq(ids(Rows.build({ MAIN }, { TESTS, SERVER }, "nope").rows), "")
-end)
-
--- An unnamed job used to crash the whole keybind callback: matches indexed
--- nil, the picker float stayed open and unclosable.
 case("an_unnamed_job_falls_back_to_its_command", function()
-  local built = Rows.build({ MAIN }, { PLAIN }, "sleep")
-  eq(ids(built.rows), "3", "the command stands in for the missing name")
-  eq(built.sections.jobs, 1)
-  eq(ids(Rows.build({ MAIN }, { PLAIN }, "just").rows), "")
+  local rows = Rows.build({}, { PLAIN, SERVER }).rows
+  eq(rows[1].label, PLAIN.command)
+  eq(rows[2].label, SERVER.name)
 end)
 
-case("a_job_row_is_addressable_by_its_id", function()
-  local built = Rows.build({ MAIN, RESEARCH }, { TESTS }, "")
-  eq(Rows.index_of(built.rows, TESTS.id), 3)
-  eq(Rows.index_of(built.rows, RESEARCH.id), 2)
+case("only_a_job_cannot_be_picked", function()
+  local rows = Rows.build({ MAIN, RESEARCH }, { TESTS }).rows
+  eq(rows[1].locked, nil)
+  eq(rows[2].locked, nil)
+  th.has(rows[3].locked, "transcript")
 end)
 
 -- The count comes from joblist on every publish, so a reload starts with the
@@ -405,6 +334,10 @@ local SESSION = "8C2kCzsB2fJy9MiZos1mS"
 local OTHER_SESSION = "9D3mDatC3gKz1NjApt2nT"
 local CLOSE = { type = "close" }
 local TIMEOUT = { type = "timeout" }
+local ENTER = "<CR>"
+local STOP = "<C-s>"
+local DELETE = "<C-d>"
+local TOGGLE_JOBS = "<C-r>"
 
 local callbacks = {}
 local open_tasks
@@ -434,74 +367,49 @@ local function fire(event)
   end
 end
 
-local function key(name)
-  return { type = "key", key = name }
-end
-
--- Every wait is a yield, so a test holds several pickers open at once and
--- answers each wait by hand: an event for `recv`, a reply for a held request.
-local function step(co, ...)
-  local ok, err = coroutine.resume(co, ...)
-  if not ok then
-    error(err, 0)
-  end
-end
-
-local function start(fn)
-  local co = coroutine.create(fn)
-  step(co)
-  return co
-end
-
-local function parked_win()
-  local win = { width = 80, height = 20, closed = false, set_config = function() end, set_cursor = function() end }
-  function win:recv()
-    if self.closed then
-      return nil
-    end
-    return coroutine.yield()
-  end
-  function win:close()
-    self.closed = true
-  end
-  return win
-end
-
--- Runs {body} against a fake host. A request named in `host.held` waits for the
--- test, every other one is answered at once. `host.calls` counts them all.
+-- Runs {body} against a fake host. `host.calls` has every request that acts,
+-- and `host.lists` the lists that opened.
 local function with_host(body)
-  local host = { wins = {}, calls = {}, hints = {}, tasks = { MAIN, RESEARCH, BUILD } }
-  local function request(name, answer)
-    return function()
-      host.calls[name] = (host.calls[name] or 0) + 1
-      if host.held == name then
-        host.held = nil
-        coroutine.yield()
+  local host = {
+    lists = {},
+    calls = {},
+    flashes = {},
+    hints = {},
+    listed = 0,
+    session = SESSION,
+    tasks = { MAIN, RESEARCH, BUILD },
+    jobs = { TESTS, EXITED },
+  }
+  local function acts(name)
+    return function(id, opts)
+      local session = type(opts) == "table" and opts.session or opts
+      table.insert(host.calls, name .. " " .. id .. (session and " in " .. session or ""))
+      if host.refusal then
+        return nil, host.refusal
       end
-      return answer(host)
+      return true
     end
-  end
-  local function done()
-    return true
   end
   local stubs = {
     task = {
-      list = request("list", function()
+      list = function()
+        host.listed = host.listed + 1
         return host.tasks
-      end),
-      focus = request("focus", done),
-      remove = request("remove", done),
-      stop = request("stop", done),
+      end,
+      focus = acts("focus"),
+      remove = acts("remove"),
+      stop = acts("stop"),
     },
     session = {
-      current = request("current", function()
-        return SESSION
-      end),
+      current = function()
+        return host.session
+      end,
     },
     fn = {
       joblist = function()
-        return {}
+        return host.jobs
       end,
+      jobstop = acts("jobstop"),
     },
     async = {
       run = function(fn)
@@ -509,18 +417,10 @@ local function with_host(body)
       end,
     },
     ui = {
-      buf = function()
-        return { set_lines = function() end }
-      end,
-      open_win = function()
-        host.wins[#host.wins + 1] = parked_win()
-        return host.wins[#host.wins]
-      end,
-      display_width = function(s)
-        return utf8.len(s) or #s
-      end,
+      pick = th.fake_pick(host.lists),
+      humantime = secs,
       flash = function(msg)
-        error("unexpected flash: " .. msg)
+        table.insert(host.flashes, msg)
       end,
       set_status_hint = function(spans, opts)
         host.hints[#host.hints + 1] = { spans = spans, session = opts and opts.session }
@@ -540,75 +440,201 @@ local function with_host(body)
   end
 end
 
--- Esc closes the picker of {co}, which only works while it is the one that is up.
-local function dismiss(co, win)
-  eq(win.closed, false)
-  step(co, key("<Esc>"))
-  eq(win.closed, true)
-  eq(coroutine.status(co), "dead")
+-- Opens the picker over that host and runs {body} with it.
+local function with_picker(body)
+  with_host(function(host)
+    local co = coroutine.create(open_tasks)
+    function host.send(event)
+      local ok, err = coroutine.resume(co, event)
+      if not ok then
+        error(err, 0)
+      end
+    end
+    function host.is_over()
+      return coroutine.status(co) == "dead"
+    end
+    host.send()
+    body(host, host.lists[1])
+  end)
 end
 
-case("a_second_open_takes_the_picker_over", function()
+local function labels(list)
+  local out = {}
+  for i, row in ipairs(list.opts.rows) do
+    out[i] = row.label
+  end
+  return table.concat(out, ",")
+end
+
+local function footer_text(list)
+  local out = {}
+  for i, entry in ipairs(list.opts.footer) do
+    out[i] = entry[1] .. " " .. entry[2]
+  end
+  return table.concat(out, ",")
+end
+
+local function calls_of(host)
+  return table.concat(host.calls, ",")
+end
+
+case("the_list_opens_on_the_task_on_screen", function()
   with_host(function(host)
-    local older, newer = start(open_tasks), start(open_tasks)
-    eq(#host.wins, 2)
-    eq(host.wins[1].closed, true)
-
-    step(older, CLOSE)
-    eq(coroutine.status(older), "dead")
-    eq(host.calls.focus, nil, "the older one leaves the transcript on screen alone")
-
-    local listed = host.calls.list
-    fire("JobStart")
-    step(newer, TIMEOUT)
-    eq(host.calls.list, listed + 1, "events still reach the newer one")
-    dismiss(newer, host.wins[2])
+    local shown = table.clone(BUILD)
+    shown.focused = true
+    host.tasks = { { id = MAIN.id, name = MAIN.name, focused = false }, RESEARCH, shown }
+    coroutine.resume(coroutine.create(open_tasks))
+    local list = host.lists[1]
+    eq(labels(list), table.concat({ MAIN.name, RESEARCH.name, TESTS.name, EXITED.command, BUILD.name }, ","))
+    eq(list.opts.cursor.label, BUILD.name)
+    eq(list:row(RESEARCH.name).icon[1][2], "spinner:spinner")
+    eq(list:row(BUILD.name).icon[1][2], "tool_success")
+    eq(#host.calls, 0)
   end)
 end)
 
--- The older picker already asked "are you sure", and the second press comes in
--- after it was replaced.
-case("a_key_on_its_way_to_a_replaced_picker_deletes_nothing", function()
-  with_host(function(host)
-    local older = start(open_tasks)
-    for _, name in ipairs({ "<Down>", "<Down>", "<C-d>" }) do
-      step(older, key(name))
-    end
-    local newer = start(open_tasks)
-    step(older, key("<C-d>"))
-    eq(coroutine.status(older), "dead")
-    eq(host.calls.remove, nil)
-    dismiss(newer, host.wins[2])
+case("the_transcript_follows_the_cursor_and_enter_keeps_it", function()
+  with_picker(function(host, list)
+    host.send({ type = "moved", row = list:row(RESEARCH.name) })
+    host.send({ type = "moved", row = list:row(TESTS.name) })
+    eq(calls_of(host), "focus " .. RESEARCH.id, "a job has no transcript to show")
+
+    host.send(list:press(ENTER, BUILD.name))
+    eq(calls_of(host), "focus " .. RESEARCH.id .. ",focus " .. BUILD.id)
+    eq(host.is_over(), true)
   end)
 end)
 
--- {held} is the request the older picker waits for when it is replaced, and
--- {keys} is how it gets there. No keys means it is still opening.
-for held, keys in pairs({
-  list = {},
-  current = {},
-  focus = { "<CR>" },
-  stop = { "<Down>", "<C-s>" },
-  remove = { "<Down>", "<Down>", "<C-d>", "<C-d>" },
-}) do
-  case("a_picker_replaced_while_it_waits_for_" .. held .. "_leaves_the_newer_one_alone", function()
-    with_host(function(host)
-      host.held = #keys == 0 and held or nil
-      local older = start(open_tasks)
-      for i, name in ipairs(keys) do
-        host.held = i == #keys and held or nil
-        step(older, key(name))
-      end
-      eq(host.calls[held] ~= nil, true, "the older one is waiting")
-
-      local newer = start(open_tasks)
-      eq(host.wins[1].closed, true)
-      step(older)
-      eq(coroutine.status(older), "dead")
-      dismiss(newer, host.wins[2])
+for name, event in pairs({ esc = CLOSE, ctrl_x = { type = "pick", key = "<C-x>", query = "" } }) do
+  case("cancel_puts_the_transcript_back_that_was_on_screen_by_" .. name, function()
+    with_picker(function(host, list)
+      host.send({ type = "moved", row = list:row(BUILD.name) })
+      host.send(event)
+      eq(calls_of(host), "focus " .. BUILD.id .. ",focus " .. MAIN.id)
+      eq(host.is_over(), true)
     end)
   end)
 end
+
+case("cancel_without_a_preview_asks_for_nothing", function()
+  with_picker(function(host)
+    host.send(CLOSE)
+    eq(#host.calls, 0)
+  end)
+end)
+
+-- A refusal means the rows on screen are stale, so the list refreshes either
+-- way.
+for _, refusal in ipairs({ "", "unknown task" }) do
+  case("a_task_stops_in_its_session_" .. (refusal == "" and "at_once" or "or_says_why"), function()
+    with_picker(function(host, list)
+      host.refusal = refusal ~= "" and refusal or nil
+      local task = list:row(RESEARCH.name).task
+      task.session = SESSION
+      host.send(list:press(STOP, RESEARCH.name))
+      task.session = nil
+      eq(calls_of(host), "stop " .. RESEARCH.id .. " in " .. SESSION)
+      eq(host.flashes[1], host.refusal)
+      eq(host.listed, 2)
+      eq(#list:row(RESEARCH.name).confirm, 0, "it stops alone, so nothing asks")
+    end)
+  end)
+end
+
+case("stopping_a_part_of_a_call_asks_with_the_name_of_the_call", function()
+  with_picker(function(host, list)
+    local part = { id = PARENT.id .. "/1", name = "serve", status = "working", parent = PARENT.id, part = true }
+    host.tasks = { MAIN, PARENT, part }
+    fire("TaskStatusChanged")
+    host.send(TIMEOUT)
+    local asks = list:row("serve").confirm
+    eq(#asks, 1)
+    eq(asks[1][1], STOP)
+    th.has(asks[1][2], PARENT.name)
+  end)
+end)
+
+case("a_listed_job_stops_by_its_own_handle", function()
+  with_picker(function(host, list)
+    host.send(list:press(STOP, TESTS.name))
+    eq(calls_of(host), "jobstop " .. TESTS.id .. " in " .. SESSION)
+    host.send(list:press(STOP, EXITED.command))
+    eq(#host.calls, 1)
+    th.has(host.flashes[1], "already exited")
+  end)
+end)
+
+case("ctrl_r_leaves_only_the_running_jobs_and_brings_them_back", function()
+  with_picker(function(host, list)
+    th.has(footer_text(list), "▶ 2 jobs,1 finished,")
+    th.has(footer_text(list), "Ctrl+R running only")
+    host.send(list:press(TOGGLE_JOBS))
+    eq(list:row(EXITED.command), nil)
+    th.has(footer_text(list), "Ctrl+R all jobs")
+    host.send(list:press(TOGGLE_JOBS))
+    assert(list:row(EXITED.command))
+  end)
+end)
+
+-- The host refuses the rest and says why, so no question comes first.
+case("only_a_task_that_can_go_asks_before_its_delete", function()
+  with_picker(function(host, list)
+    eq(list:row(BUILD.name).confirm[1][1], DELETE)
+    for _, name in ipairs({ MAIN.name, RESEARCH.name, TESTS.name }) do
+      eq(#list:row(name).confirm, 0, name)
+    end
+    host.refusal = "still running"
+    host.send(list:press(DELETE, RESEARCH.name))
+    eq(calls_of(host), "remove " .. RESEARCH.id)
+    eq(host.flashes[1], host.refusal)
+    host.send(list:press(DELETE, TESTS.name))
+    eq(#host.calls, 1, "a job is not ours to delete")
+  end)
+end)
+
+-- The one to go back to is gone, and the main chat takes its place.
+case("cancel_after_deleting_the_task_on_screen_goes_to_the_main_chat", function()
+  with_host(function(host)
+    local shown = table.clone(BUILD)
+    shown.focused = true
+    host.tasks = { { id = MAIN.id, name = MAIN.name, focused = false }, shown }
+    local co = coroutine.create(open_tasks)
+    coroutine.resume(co)
+    local list = host.lists[1]
+    local press = list:press(DELETE, BUILD.name)
+    host.tasks = { MAIN }
+    coroutine.resume(co, press)
+    eq(list:row(BUILD.name), nil)
+    coroutine.resume(co, CLOSE)
+    eq(calls_of(host), "remove " .. BUILD.id .. ",focus " .. MAIN.id)
+  end)
+end)
+
+case("a_tick_lists_again_only_when_something_changed_or_a_clock_runs", function()
+  with_picker(function(host, list)
+    host.send(TIMEOUT)
+    eq(host.listed, 1)
+
+    host.tasks = { MAIN, RESEARCH_DONE, BUILD }
+    fire("JobStart")
+    host.send(TIMEOUT)
+    eq(host.listed, 2)
+    eq(list:row(RESEARCH.name).icon[1][2], "tool_success")
+  end)
+end)
+
+-- Its ids mean nothing in the session that is there now, "main" least of all.
+case("a_change_of_session_closes_the_list_and_restores_nothing", function()
+  with_picker(function(host, list)
+    host.send({ type = "moved", row = list:row(BUILD.name) })
+    host.session = OTHER_SESSION
+    fire("SessionFocusChanged")
+    host.send(TIMEOUT)
+    eq(list.closed, true)
+    eq(host.is_over(), true)
+    eq(calls_of(host), "focus " .. BUILD.id)
+  end)
+end)
 
 -- The event is about a task in another tab, but the list is always the one of
 -- the tab on screen.

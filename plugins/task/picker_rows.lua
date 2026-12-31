@@ -1,13 +1,12 @@
--- Row building for the /tasks picker in picker.lua: filtering, ordering and
--- sections, with no host calls and no globals. Every refresh throws the old
+-- Row building for the /tasks picker in picker.lua: ordering, sections and
+-- columns, with no host calls and no globals. Every refresh throws the old
 -- rows away and builds them again, so nothing here can drift from the host
 -- list.
-
-local ListPicker = require("@maki/list_picker")
 
 local RUNNING_SECTION = "Running"
 local JOBS_SECTION = "Jobs"
 local FINISHED_SECTION = "Finished"
+local NO_TRANSCRIPT = "a job has no transcript to open"
 local COST_FMT = "$%.3f"
 local COL_GAP = "  "
 
@@ -29,18 +28,9 @@ end
 -- A subagent started by a moved `batch` sits under the batch. When the batch
 -- is not listed, because it never moved or was deleted, the subagent stands
 -- on its own. A wrapper hides itself, so its children stand alone too.
-local function parent_of(task, by_id)
-  return task.parent and by_id[task.parent]
-end
-
 local function listed_parent(task, by_id)
-  local parent = parent_of(task, by_id)
+  local parent = task.parent and by_id[task.parent]
   return parent and not parent.wrapper and parent or nil
-end
-
--- An unnamed job is identified by the command it runs.
-local function job_label(job)
-  return job.name or job.command
 end
 
 -- The main chat comes first and has no status. The other tasks follow, live
@@ -48,107 +38,75 @@ end
 -- that already returned. The session's jobs sit between the two, running ones
 -- first: they are work in progress the picker can stop, whether or not this
 -- plugin started them, and the exited ones keep their place, since their
--- outcome is worth seeing. `opts.running_only` lists just the running ones.
+-- outcome is worth seeing. `running_only` lists just the running ones.
 --
 -- Within a task section, newest first (`tasks` comes in chat order, which is
 -- spawn order), so the latest task is the one at hand. Children follow their
 -- parent one level in, in spawn order, whatever their status, so a finished
--- child of a running batch stays under it. A parent shows when it or one of
--- its children matches the filter. Jobs keep list order within their group.
+-- child of a running batch stays under it. Jobs keep list order within their
+-- group.
 --
--- Returns { rows, sections }. A row carries a section header only when it opens
--- one, and `depth` 1 when it sits under a parent. `sections` counts the
--- top-level rows that survived the filter.
-function M.build(tasks, jobs, query, opts)
-  local words = ListPicker.split_words(query)
-  local running_only = opts and opts.running_only
+-- Returns { rows, counts }. A row is an item of the list picker with its
+-- `task` or its `job`. `counts` has the top-level rows of each section.
+function M.build(tasks, jobs, running_only)
   local by_id = index_by_id(tasks)
-  local function matches(task)
-    return ListPicker.matches(task.name, words)
-  end
-
   local children = {}
-  for _, task in ipairs(tasks) do
-    local parent = not task.wrapper and listed_parent(task, by_id)
-    if parent and matches(task) then
-      children[parent.id] = children[parent.id] or {}
-      children[parent.id][#children[parent.id] + 1] = task
-    end
-  end
-
   local main, running, finished = nil, {}, {}
   for _, task in ipairs(tasks) do
-    if not task.wrapper and not listed_parent(task, by_id) and (matches(task) or children[task.id]) then
-      if not task.status then
-        main = task
-      elseif alive(task.status) then
-        running[#running + 1] = task
-      else
-        finished[#finished + 1] = task
-      end
+    local parent = listed_parent(task, by_id)
+    if task.wrapper then
+      continue
+    elseif parent then
+      children[parent.id] = children[parent.id] or {}
+      table.insert(children[parent.id], task)
+    elseif not task.status then
+      main = task
+    else
+      table.insert(alive(task.status) and running or finished, task)
     end
   end
 
-  local live_jobs = {}
-  local exited_jobs = {}
-  for _, job in ipairs(jobs or {}) do
-    local label = job_label(job)
-    -- A job with neither name nor command has nothing to show or match.
-    if label and ListPicker.matches(label, words) and (not running_only or job.status == "running") then
-      if job.status == "running" then
-        live_jobs[#live_jobs + 1] = job
-      else
-        exited_jobs[#exited_jobs + 1] = job
-      end
+  local live_jobs, exited_jobs = {}, {}
+  for _, job in ipairs(jobs) do
+    -- A job with neither name nor command has nothing to show.
+    if job.name or job.command then
+      table.insert(job.status == "running" and live_jobs or exited_jobs, job)
     end
   end
-  local section_jobs = {}
-  for _, group in ipairs({ live_jobs, exited_jobs }) do
-    for _, job in ipairs(group) do
-      section_jobs[#section_jobs + 1] = job
-    end
+  if running_only then
+    exited_jobs = {}
   end
 
   local rows = {}
   local function add(task, section)
-    rows[#rows + 1] = { task = task, section = section }
+    rows[#rows + 1] = { task = task, label = task.name, section = section }
     for _, child in ipairs(children[task.id] or {}) do
-      rows[#rows + 1] = { task = child, depth = 1 }
+      rows[#rows + 1] = { task = child, label = child.name, section = section, depth = 1 }
+    end
+  end
+  local function add_newest_first(section_tasks, section)
+    for i = #section_tasks, 1, -1 do
+      add(section_tasks[i], section)
     end
   end
   if main then
     add(main)
   end
-  -- Tasks read newest first, so their header goes on the last row drawn.
-  local function append(header, items, key, newest_first)
-    local from, to, step = 1, #items, 1
-    if newest_first then
-      from, to, step = #items, 1, -1
-    end
-    for i = from, to, step do
-      local section = i == from and header or nil
-      if key == "task" then
-        add(items[i], section)
-      else
-        rows[#rows + 1] = { [key] = items[i], section = section }
-      end
+  add_newest_first(running, RUNNING_SECTION)
+  for _, group in ipairs({ live_jobs, exited_jobs }) do
+    for _, job in ipairs(group) do
+      rows[#rows + 1] = { job = job, label = job.name or job.command, section = JOBS_SECTION, locked = NO_TRANSCRIPT }
     end
   end
-  append(RUNNING_SECTION, running, "task", true)
-  append(JOBS_SECTION, section_jobs, "job", false)
-  append(FINISHED_SECTION, finished, "task", true)
+  add_newest_first(finished, FINISHED_SECTION)
   return {
     rows = rows,
-    sections = { running = #running, jobs = #section_jobs, finished = #finished },
+    counts = { running = #running, jobs = #live_jobs + #exited_jobs, finished = #finished },
   }
 end
 
 function M.row_id(row)
   return row.task and row.task.id or row.job.id
-end
-
-function M.row_name(row)
-  return row.task and row.task.name or job_label(row.job)
 end
 
 -- Counts what runs the way the quit flash does. A child under a listed parent
@@ -180,10 +138,6 @@ function M.stopped_parent(task, tasks)
   return parent and alive(parent.status) and parent or nil
 end
 
--- The dim text at a row's right edge: how long the task has run (its total
--- once finished), what it cost, and the plugin that owns it. A row with less
--- than {room} columns to spare keeps only the owner. {humantime} formats
--- seconds, passed in so this file stays free of host calls.
 local function dispw(s)
   return utf8.len(s) or #s
 end
@@ -202,7 +156,7 @@ local function cells(task, now, humantime)
   }
 end
 
--- The widest cell of each kind over {tasks}, so every trailer lays out in the
+-- The widest cell of each kind over {tasks}, so every detail lays out in the
 -- same columns and the eye can run down each.
 function M.columns(tasks, now, humantime)
   local widths = { time = 0, cost = 0, owner = 0 }
@@ -223,26 +177,29 @@ local function pad_right(s, width)
   return s .. string.rep(" ", width - dispw(s))
 end
 
--- Numbers right-aligned, the owner left-aligned, so a row missing a value
--- leaves its column blank instead of shifting the rest.
-local COLUMNS = { { "time", pad_left }, { "cost", pad_left }, { "owner", pad_right } }
-
--- The dim text at a row's right edge, in {columns} from M.columns(). A row
--- with less than {room} columns to spare keeps only the owner.
-function M.trailer(task, now, room, humantime, columns)
+-- The dim text at a row's right edge, in {columns} from M.columns(). Numbers
+-- right-aligned, the owner left-aligned, so a row missing a value leaves its
+-- column blank instead of shifting the rest. A narrow row cuts the numbers and
+-- keeps the owner. nil for a task with nothing to say.
+function M.detail(task, now, humantime, columns)
   local cell = cells(task, now, humantime)
-  local parts = {}
-  for _, column in ipairs(COLUMNS) do
-    local kind, pad = column[1], column[2]
+  if cell.time .. cell.cost .. cell.owner == "" then
+    return nil
+  end
+  local numbers = {}
+  for _, kind in ipairs({ "time", "cost" }) do
     if columns[kind] > 0 then
-      parts[#parts + 1] = pad(cell[kind], columns[kind])
+      numbers[#numbers + 1] = pad_left(cell[kind], columns[kind])
     end
   end
-  local full = #parts > 0 and table.concat(parts, COL_GAP) .. " " or ""
-  if dispw(full) < room then
-    return full
+  local parts = {}
+  if #numbers > 0 then
+    parts[1] = { table.concat(numbers, COL_GAP), "dim", elastic = true }
   end
-  return columns.owner > 0 and pad_right(cell.owner, columns.owner) .. " " or ""
+  if columns.owner > 0 then
+    parts[#parts + 1] = { (#parts > 0 and COL_GAP or "") .. pad_right(cell.owner, columns.owner), "dim" }
+  end
+  return parts
 end
 
 -- Whether a row's running time still ticks.
@@ -253,18 +210,6 @@ function M.has_clock(tasks)
     end
   end
   return false
-end
-
--- Position of {id} among {rows}, or nil. The selection is kept as an id and
--- resolved here at render time, so a task moving between sections never drags
--- the cursor with it.
-function M.index_of(rows, id)
-  for i, row in ipairs(rows) do
-    if M.row_id(row) == id then
-      return i
-    end
-  end
-  return nil
 end
 
 return M

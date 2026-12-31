@@ -1,16 +1,18 @@
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use maki_agent::UiWaker;
 use maki_agent::float::{Anchor, Border, FloatConfigPatch, Split, TitlePos};
+use maki_agent::pick::{PickDid, PickList, RowId};
 use maki_lua_macro::{lua_class, lua_fn};
-use mlua::{AnyUserData, Lua, LuaSerdeExt, Result as LuaResult, Table};
+use mlua::{AnyUserData, Lua, Result as LuaResult, Table};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
 
+use super::pick_list::Change;
 use super::{parse_footer, try_parse_dimension};
 use crate::api::util::command::{WinCommand, WinEvent};
 use crate::api::util::convert::TableExt;
@@ -55,6 +57,8 @@ pub(crate) struct WinHandle {
     visible: AtomicBool,
     init_width: u16,
     init_height: u16,
+    /// What a list has by now, to send only what changes. Empty for a window.
+    list: Mutex<PickList>,
 }
 
 impl WinHandle {
@@ -72,7 +76,19 @@ impl WinHandle {
             visible: AtomicBool::new(visible),
             init_width,
             init_height,
+            list: Mutex::default(),
         }
+    }
+
+    /// The handle to a list, which has no size here and is always visible.
+    pub fn of_list(
+        event_rx: UnboundedReceiver<WinEvent>,
+        cmd_tx: WinSender,
+        list: PickList,
+    ) -> Self {
+        let mut handle = Self::new(event_rx, cmd_tx, 0, 0, true);
+        handle.list = Mutex::new(list);
+        handle
     }
 
     fn close(&self) {
@@ -101,6 +117,13 @@ fn tagged(lua: &Lua, ty: &str) -> LuaResult<Table> {
     Ok(tbl)
 }
 
+fn row_table(lua: &Lua, row: RowId) -> LuaResult<Table> {
+    let tbl = lua.create_table()?;
+    tbl.set("key", row.key)?;
+    tbl.set("nth", row.nth)?;
+    Ok(tbl)
+}
+
 fn event_table(lua: &Lua, event: WinEvent) -> LuaResult<Table> {
     match event {
         WinEvent::Key { key } => {
@@ -119,9 +142,22 @@ fn event_table(lua: &Lua, event: WinEvent) -> LuaResult<Table> {
             tbl.set("text", text)?;
             Ok(tbl)
         }
-        WinEvent::Pick(did) => {
+        WinEvent::Pick(PickDid::Key {
+            key,
+            row,
+            query,
+            text,
+        }) => {
             let tbl = tagged(lua, "pick")?;
-            tbl.set("did", lua.to_value(&did)?)?;
+            tbl.set("key", key)?;
+            tbl.set("row", row.map(|row| row_table(lua, row)).transpose()?)?;
+            tbl.set("query", query)?;
+            tbl.set("text", text)?;
+            Ok(tbl)
+        }
+        WinEvent::Pick(PickDid::Moved { row }) => {
+            let tbl = tagged(lua, "moved")?;
+            tbl.set("row", row_table(lua, row)?)?;
             Ok(tbl)
         }
         WinEvent::Close => tagged(lua, "close"),
@@ -159,6 +195,12 @@ const recv__doc: FnDoc = FnDoc {
         - `{type=\"resize\", width, height}` -- terminal was resized.\n\
         - `{type=\"paste\", text}` -- bracketed paste.\n\
         - `{type=\"close\"}` -- window was closed externally.\n\
+        - `{type=\"pick\", key, row?, query, text?}` -- a key of a \
+        `maki.ui.pick()` list acts. {row} is the `{key, nth}` of the row under \
+        the cursor, nil when the filter leaves none. {query} is what the user \
+        typed to filter, and {text} what they typed for a `prompt`.\n\
+        - `{type=\"moved\", row}` -- the cursor of a list with `says_moves` \
+        rests on another row.\n\
         - `{type=\"timeout\"}` -- no event arrived within {timeout_ms}.",
     params: &[ParamDoc {
         name: "{timeout_ms?}",
@@ -295,6 +337,29 @@ fn set_cursor(_lua: &Lua, this: &WinHandle, row: usize) -> LuaResult<()> {
     Ok(())
 }
 
+/// Changes a list that `maki.ui.pick()` opened. What you leave out stays as it
+/// is, and only what differs from the open list is sent, so pass all rows even
+/// if few of them changed. The user keeps the typed text and the cursor.
+///
+/// @param opts table `title`, `footer`, `notice`, `rows` and `cursor`, as in
+///   `maki.ui.pick()`. `cursor` counts only while the user has neither moved nor
+///   typed.
+/// @return
+/// @example
+/// win:set_pick({ rows = { { key = "a", label = "alpha" } }, notice = "" })
+#[lua_fn]
+fn set_pick(_lua: &Lua, this: &WinHandle, opts: Table) -> LuaResult<()> {
+    if this.closed.load(Relaxed) {
+        return Ok(());
+    }
+    let change = Change::parse(&opts)?;
+    let mut list = this.list.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(patch) = change.apply(&mut list) {
+        this.send(WinCommand::Pick(patch));
+    }
+    Ok(())
+}
+
 /// Closes the window and frees its resources. Safe to call more than
 /// once. The window also closes automatically when the handle is
 /// garbage collected.
@@ -378,8 +443,8 @@ fn win_fields<F: mlua::UserDataFields<WinHandle>>(fields: &mut F) {
 }
 
 lua_class! {
-    /// Handle to a floating or split window. You get one from
-    /// `maki.ui.open_win()`. Use `recv()` in a loop to handle keyboard
+    /// Handle to a floating or split window, or to a list. You get one from
+    /// `maki.ui.open_win()` or `maki.ui.pick()`. Use `recv()` in a loop to handle keyboard
     /// input, and call `close()` when done.
     ///
     /// Fields: `width`, `height` (initial content dimensions in columns/rows),
@@ -393,12 +458,14 @@ lua_class! {
     /// end
     /// win:close()
     /// ```
-    "maki.ui.Win" => WinHandle, DOCS [manual recv, set_config, set_cursor, close, is_open, show, hide, is_visible] fields win_fields, extra win_extra
+    "maki.ui.Win" => WinHandle, DOCS [manual recv, set_config, set_cursor, set_pick, close, is_open, show, hide, is_visible] fields win_fields, extra win_extra
 }
 
 #[cfg(test)]
 mod tests {
     use maki_agent::float::FloatConfig;
+    use maki_agent::pick::PickPatch;
+    use test_case::test_case;
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
@@ -561,6 +628,59 @@ mod tests {
             })
             .await;
         assert!(matches!(cmd_rx.try_recv(), Ok(WinCommand::SetCursor(2))));
+    }
+
+    const PICKED: &str = "return ev.key .. ev.row.key .. ev.row.nth .. ev.query .. ev.text";
+
+    fn picked_row() -> RowId {
+        RowId {
+            key: "b".into(),
+            nth: 1,
+        }
+    }
+
+    fn pressed(row: Option<RowId>, text: Option<&str>) -> PickDid {
+        PickDid::Key {
+            key: "<C-r>".into(),
+            row,
+            query: "q".into(),
+            text: text.map(Into::into),
+        }
+    }
+
+    #[test_case(pressed(Some(picked_row()), Some("new")), PICKED, "<C-r>b1qnew" ; "a_key_with_all_it_is_about")]
+    #[test_case(pressed(None, None), "return ev.type .. tostring(ev.row or ev.text)", "picknil" ; "a_key_without_a_row")]
+    #[test_case(PickDid::Moved { row: picked_row() }, "return ev.type .. ev.row.key .. ev.row.nth", "movedb1" ; "a_move")]
+    #[tokio::test]
+    async fn recv_tells_what_the_user_did_in_a_list(did: PickDid, read: &str, expected: &str) {
+        let lua = mlua::Lua::new();
+        let (event_tx, _cmd_rx, handle) = make_channels();
+        event_tx.send(WinEvent::Pick(did)).unwrap();
+        lua.globals().set("win", handle).unwrap();
+        let got: String = lua
+            .load(format!("local ev = win:recv() {read}"))
+            .eval_async()
+            .await
+            .unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn set_pick_says_nothing_twice() {
+        let lua = mlua::Lua::new();
+        let (_event_tx, mut cmd_rx, handle) = make_channels();
+        lua.globals().set("win", handle).unwrap();
+        for _ in 0..2 {
+            lua.load("win:set_pick({ title = \"t\", notice = \"\" })")
+                .exec()
+                .unwrap();
+        }
+        let expected = PickPatch {
+            title: Some("t".into()),
+            ..PickPatch::default()
+        };
+        assert!(matches!(cmd_rx.try_recv(), Ok(WinCommand::Pick(patch)) if patch == expected));
+        assert!(cmd_rx.is_empty());
     }
 
     #[test]

@@ -46,6 +46,50 @@ function M.rmtree(dir: string)
   maki.fs.rm(dir, { recursive = true })
 end
 
+-- A stand-in for `maki.ui.pick` that adds each list it opens to {lists}, so a
+-- test plays the UI. A list has what the plugin told of it in `opts`, and
+-- `closed` once the plugin closed it. `win:recv()` yields until the test
+-- resumes the coroutine with an event, like the one `list:press()` makes.
+function M.fake_pick(lists: { any }): (opts: any) -> any
+  return function(opts)
+    local list: any = { opts = opts, closed = false }
+    function list:set_pick(change)
+      for name, value in pairs(change) do
+        self.opts[name] = value
+      end
+    end
+    function list:recv()
+      if self.closed then
+        return nil
+      end
+      return coroutine.yield()
+    end
+    function list:close()
+      self.closed = true
+    end
+    -- The first row with {label}, or nil.
+    function list:row(label: string): any
+      for _, row: any in ipairs(self.opts.rows) do
+        if row.label == label then
+          return row
+        end
+      end
+      return nil
+    end
+    -- The event of {key} on the row with {label}, or on none without one.
+    function list:press(key: string, label: string?, more: { [string]: any }?): any
+      local row = if label then assert(self:row(label), label) else nil
+      local event: any = { type = "pick", key = key, row = row, query = "" }
+      for name, value in pairs(more or {}) do
+        event[name] = value
+      end
+      return event
+    end
+    table.insert(lists, list)
+    return list
+  end
+end
+
 function M.report()
   if #failures > 0 then
     error(#failures .. " case(s) failed:\n\n" .. table.concat(failures, "\n\n"))

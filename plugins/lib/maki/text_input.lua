@@ -1,5 +1,6 @@
 --!strict
--- TextInput: multi-line editable buffer with a byte-offset cursor.
+-- TextInput: multi-line editable buffer with a byte-offset cursor, for a plugin
+-- that draws its own window. `ListPicker.open` does not need it.
 --
 -- Invariants enforced everywhere:
 --   * `line` is 1-based and indexes a line that always exists.

@@ -1483,168 +1483,6 @@ case("set_highlight_toggle_keeps_lines_and_collapses_back", function()
   eq(buf.lines[4][1][1], "... (2 lines) (click to expand)")
 end)
 
-local render_lines = ListPicker._render_lines
-
-case("render_lines_string_items_basic", function()
-  local lines = render_lines({ "alpha", "beta" }, 1, 40)
-  eq(#lines, 2)
-  eq(lines[1][1][1], "  alpha")
-  eq(lines[1][1][2], "selected")
-  eq(lines[2][1][2], "item")
-end)
-
-case("render_lines_table_items_with_detail", function()
-  local items = {
-    { label = "foo", detail = "(3 bytes)" },
-    { label = "bar", detail = "(10 bytes)" },
-  }
-  local lines = render_lines(items, 2, 60)
-  eq(lines[1][1][2], "item", "unselected label style")
-  eq(lines[1][3][2], "dim", "unselected detail style")
-  eq(lines[2][1][2], "selected", "selected label style")
-  eq(lines[2][3][2], "selected", "selected detail uses selected")
-end)
-
-case("render_lines_detail_padding_never_zero", function()
-  local label = string.rep("x", 50)
-  local detail = string.rep("y", 50)
-  local items = { { label = label, detail = detail } }
-  local lines = render_lines(items, 1, 20)
-  local pad_span = lines[1][2][1]
-  assert(#pad_span >= 1, "padding must be at least 1 space even when overflowing")
-end)
-
-case("render_lines_no_detail_fills_trailing", function()
-  local lines = render_lines({ "ab" }, 1, 10)
-  eq(#lines[1], 2, "label + trailing pad")
-  local trail = lines[1][2][1]
-  eq(#trail, 10 - 2 - 2, "trail = width - indent(2) - label_len(2)")
-end)
-
-case("render_lines_selected_index_out_of_range", function()
-  local lines = render_lines({ "a", "b" }, 99, 40)
-  eq(lines[1][1][2], "item")
-  eq(lines[2][1][2], "item")
-end)
-
-case("render_lines_empty_items", function()
-  local lines = render_lines({}, 1, 40)
-  eq(#lines, 0)
-end)
-
-case("render_lines_default_width_used", function()
-  local items = { "test" }
-  local lines_default = render_lines(items, 1)
-  local lines_explicit = render_lines(items, 1, 80)
-  eq(#lines_default[1], #lines_explicit[1], "default width should be 80")
-  eq(lines_default[1][2][1], lines_explicit[1][2][1])
-end)
-
-case("render_lines_mixed_string_and_table", function()
-  local items = { "plain", { label = "rich", detail = "info" } }
-  local lines = render_lines(items, 1, 40)
-  eq(lines[1][1][1], "  plain")
-  eq(#lines[1], 2, "string item: label + trailing")
-  eq(lines[2][1][1], "  rich")
-  eq(#lines[2], 4, "table item with detail: label + pad + detail + right_pad")
-end)
-
-case("render_lines_label_longer_than_width_is_truncated", function()
-  local lines = render_lines({ string.rep("z", 10) }, 1, 12)
-  eq(lines[1][1][1], "  " .. string.rep("z", 7) .. "…", "label gives up cells for the ellipsis")
-  eq(lines[1][2][1], "  ", "the right pad still closes the row")
-end)
-
-case("render_lines_match_highlight_selected", function()
-  local lines = render_lines({ "alpha", "beta" }, 1, 40, "lph")
-  eq(lines[1][1][1], "  a")
-  eq(lines[1][1][2], "selected")
-  eq(lines[1][2][1], "lph")
-  eq(lines[1][2][2], "match_selected")
-  eq(lines[1][3][1], "a")
-  eq(lines[1][3][2], "selected")
-end)
-
-case("render_lines_match_highlight_not_selected", function()
-  local lines = render_lines({ "beta", "alpha" }, 2, 40, "et")
-  eq(lines[1][1][1], "  b")
-  eq(lines[1][1][2], "item")
-  eq(lines[1][2][1], "et")
-  eq(lines[1][2][2], "match")
-  eq(lines[1][3][1], "a")
-  eq(lines[1][3][2], "item")
-end)
-
-local filter_items = ListPicker._filter_items
-
-case("filter_items_empty_query_returns_all", function()
-  local items = { "alpha", "beta", "gamma" }
-  local filtered, indices = filter_items(items, "")
-  eq(#filtered, 3)
-  eq(indices[1], 1)
-  eq(indices[2], 2)
-  eq(indices[3], 3)
-end)
-
-case("filter_items_case_insensitive", function()
-  local items = { "Alpha", "BETA", "gamma" }
-  local filtered, indices = filter_items(items, "al")
-  eq(#filtered, 1)
-  eq(filtered[1], "Alpha")
-  eq(indices[1], 1)
-end)
-
-case("filter_items_no_matches", function()
-  local items = { "apple", "banana" }
-  local filtered, indices = filter_items(items, "xyz")
-  eq(#filtered, 0)
-  eq(#indices, 0)
-end)
-
-case("filter_items_table_items_uses_label", function()
-  local items = {
-    { label = "Foo", detail = "d1" },
-    { label = "Bar", detail = "d2" },
-    { label = "Foobar", detail = "d3" },
-  }
-  local filtered, indices = filter_items(items, "foo")
-  eq(#filtered, 2)
-  eq(filtered[1].label, "Foo")
-  eq(filtered[2].label, "Foobar")
-  eq(indices[1], 1)
-  eq(indices[2], 3)
-end)
-
-case("filter_items_every_word_must_match", function()
-  local items = { "review gh pr 441", "review gh pr 461", "new session" }
-  local filtered = filter_items(items, "441 review")
-  eq(#filtered, 1)
-  eq(filtered[1], "review gh pr 441")
-end)
-
-case("filter_items_matches_section", function()
-  local items = {
-    { label = "a.md", section = "auth (2)" },
-    { label = "b.md", section = "auth (2)" },
-    { label = "c.md", section = "storage (1)" },
-  }
-  local filtered, indices = filter_items(items, "auth")
-  eq(#filtered, 2, "typing a section name keeps its items")
-  eq(filtered[1].label, "a.md")
-  eq(filtered[2].label, "b.md")
-  eq(indices[2], 2)
-end)
-
-case("filter_items_words_split_across_label_and_section", function()
-  local items = {
-    { label = "gotchas.md", section = "auth (2)" },
-    { label = "notes.md", section = "auth (2)" },
-  }
-  local filtered = filter_items(items, "auth gotchas")
-  eq(#filtered, 1)
-  eq(filtered[1].label, "gotchas.md")
-end)
-
 case("highlight_spans_overlapping_words_merge", function()
   local spans = ListPicker.highlight_spans("alphabet", { "alpha", "phab" }, "item", "match")
   eq(#spans, 2)
@@ -1667,261 +1505,17 @@ case("highlight_spans_multi_word", function()
   eq(spans[4][2], "match")
 end)
 
-case("render_lines_match_at_start_keeps_indent", function()
-  local lines = render_lines({ "alpha" }, 1, 40, "al")
-  eq(lines[1][1][1], "  ")
-  eq(lines[1][1][2], "selected")
-  eq(lines[1][2][1], "al")
-  eq(lines[1][2][2], "match_selected")
+case("every_word_must_match_in_any_order_and_case", function()
+  local words = ListPicker.split_words("441 Review")
+  eq(ListPicker.matches("review gh PR 441", words), true)
+  eq(ListPicker.matches("review gh pr 461", words), false)
 end)
 
-case("render_lines_sections_headers_and_item_lines", function()
-  local items = {
-    { label = "a", section = "auth", section_detail = "(2)" },
-    { label = "b", section = "auth", section_detail = "(2)" },
-    { label = "c", section = "storage" },
-  }
-  local lines, item_lines = render_lines(items, 1, 40)
-  eq(#lines, 6, "two headers + blank gap + three items, header never repeats within a section")
-  eq(lines[1][1][1], "  auth")
-  eq(lines[1][1][2], "keybind_section")
-  eq(lines[1][3][1], "(2)", "section detail right-aligned like an item detail")
-  eq(lines[1][3][2], "dim")
-  eq(lines[2][1][1], "  a")
-  eq(lines[3][1][1], "  b")
-  eq(#lines[4], 0, "blank line between sections")
-  eq(lines[5][1][1], "  storage")
-  eq(#lines[5], 2, "label plus trailing pad without section_detail")
-  eq(lines[6][1][1], "  c")
-  eq(item_lines[1], 2, "cursor mapping skips the header")
-  eq(item_lines[2], 3)
-  eq(item_lines[3], 6)
-end)
-
-case("render_lines_item_lines_identity_without_sections", function()
-  local lines, item_lines = render_lines({ "a", "b", "c" }, 1, 40)
-  eq(#lines, 3)
-  for i = 1, 3 do
-    eq(item_lines[i], i, "plain list maps item " .. i .. " straight to its line")
-  end
-end)
-
-case("section_rows_counts_headers_and_gaps", function()
-  local section_rows = ListPicker._section_rows
-  eq(section_rows({ "a", "b" }), 0)
-  eq(section_rows({ { label = "a", section = "s" }, "b" }), 1, "header on line one needs no gap")
-  eq(section_rows({ "a", { label = "b", section = "s" } }), 2, "gap precedes a header that follows items")
-  eq(section_rows({ { label = "a", section = "s" }, { label = "b", section = "t" } }), 3)
-end)
-
-case("render_lines_nil_sections_mix_with_grouped", function()
-  local lines = render_lines({ "plain", { label = "x", section = "grp" } }, 1, 40)
-  eq(lines[1][1][1], "  plain", "no header for a nil-section first item")
-  eq(#lines[2], 0, "blank line before a header that follows items")
-  eq(lines[3][1][1], "  grp")
-  eq(lines[4][1][1], "  x")
-
-  local _, item_lines = render_lines({ { label = "a", section = "grp" }, "b" }, 1, 40)
-  eq(item_lines[1], 2, "grouped item sits under its header")
-  eq(item_lines[2], 3, "nil-section item follows without a new header")
-end)
-
-local ELLIPSIS = "…"
-local MIN_DETAIL_COLS = 6
-local PEER_STYLE = { fg = "#c0caf5", bg = "#283457" }
-
-local function row_width(spans)
-  local w = 0
-  for _, s in ipairs(spans) do
-    w = w + maki.ui.display_width(s[1])
-  end
-  return w
-end
-
-local function row_text(spans)
-  local parts = {}
-  for i, s in ipairs(spans) do
-    parts[i] = s[1]
-  end
-  return table.concat(parts)
-end
-
--- A row wider than its window breaks the float's frame, so check every shape a
--- row can take, wide characters included.
-case("render_lines_row_fills_exactly_the_window_width", function()
-  local labels = {
-    ascii_short = "ab",
-    ascii_long = string.rep("abcdefghij", 4),
-    cjk = string.rep("中文字符", 6),
-    emoji = string.rep("🎉", 12),
-  }
-  local details = { none = nil, short = "1.2K", long = string.rep("tag-name, ", 8) }
-  for _, width in ipairs({ 3, 5, 13, 60 }) do
-    for lname, label in pairs(labels) do
-      for dname, detail in pairs(details) do
-        local lines = render_lines({ { label = label, detail = detail } }, 1, width)
-        eq(row_width(lines[1]), width, lname .. "/" .. dname .. "@" .. width)
-      end
-    end
-  end
-end)
-
-local function one_part(text)
-  return { { text, "dim" } }
-end
-
-case("fit_row_shrinks_the_detail_before_the_label", function()
-  local fit_row = ListPicker._fit_row
-  local label, detail, pad = fit_row("abcdefghij", one_part("0123456789"), 22)
-  eq(label, "abcdefghij", "the label keeps every cell while the detail can still give some up")
-  eq(detail[1][1], "012345" .. ELLIPSIS)
-  eq(pad, 1, "the two sides never touch")
-
-  label, detail = fit_row("abcdefghij", one_part("0123456789"), 18)
-  eq(maki.ui.display_width(detail[1][1]), MIN_DETAIL_COLS, "the detail stops shrinking here")
-  eq(label, "abcdef" .. ELLIPSIS, "only then does the label truncate")
-end)
-
--- A row ending in a fixed column, a file size say, loses characters from the
--- text before it and never from the column.
-case("fit_row_shrinks_the_elastic_part_and_keeps_the_rest", function()
-  local fit_row = ListPicker._fit_row
-  local parts = { { "gotchas, architecture", "section", elastic = true }, { " ·  1.2K", "dim" } }
-
-  local label, detail = fit_row("a.md", parts, 30)
-  eq(label, "a.md")
-  eq(detail[1][1], "gotchas, arc" .. ELLIPSIS, "the elastic part gives up the cells")
-  eq(detail[2][1], " ·  1.2K", "the trailing column stays whole")
-
-  local _, wide = fit_row("a.md", parts, 60)
-  eq(wide[1][1], "gotchas, architecture", "nothing is cut when the row is wide enough")
-
-  -- Once even the fixed parts do not fit, the tail goes, since a row wider than
-  -- its window is worse.
-  local _, tiny = fit_row("a.md", parts, 14)
-  eq(#tiny, 1)
-  eq(tiny[1][1], "gotch" .. ELLIPSIS)
-end)
-
-case("render_lines_section_header_is_fitted_like_an_item", function()
-  local items = { { label = "a", section = string.rep("long-tag-", 6), section_detail = "(1)" } }
-  local lines = render_lines(items, 1, 30)
-  eq(row_width(lines[1]), 30, "a long section name is fitted, not overflowed")
-  assert(row_text(lines[1]):find(ELLIPSIS, 1, true), "the section name marks its cut")
-end)
-
-local function peer_stub()
-  return {
-    key = function(item)
-      return item.label
-    end,
-    style = PEER_STYLE,
-    detail_style = function(role)
-      return { fg = role .. "-color", bg = PEER_STYLE.bg }
-    end,
-  }
-end
-
-case("render_lines_tints_the_rows_sharing_the_selected_key", function()
-  local items = {
-    { label = "a.md", detail = { { "1.2K", "dim" } } },
-    { label = "b.md" },
-    { label = "a.md", detail = { { "1.2K", "dim" } } },
-  }
-  local lines = render_lines(items, 1, 40, nil, peer_stub())
-  eq(lines[1][1][2], "selected", "the selected row keeps the selection style")
-  eq(lines[1][3][2], "selected", "and so does its detail")
-  eq(lines[2][1][2], "item", "a different key is an ordinary row")
-  eq(lines[3][1][2], PEER_STYLE, "the same key is tinted")
-  eq(lines[3][3][2].fg, "dim-color", "a tinted detail keeps its own color")
-  eq(lines[3][3][2].bg, PEER_STYLE.bg, "over the same tint, so the row has no hole")
-
-  eq(render_lines(items, 1, 40, nil, nil)[3][1][2], "item", "without a peer nothing is tinted")
-end)
-
-case("render_lines_peer_match_is_the_peer_style_made_bold", function()
-  local lines = render_lines({ { label = "alpha" }, { label = "alpha" } }, 1, 40, "lph", peer_stub())
-  local match = lines[2][2]
-  eq(match[1], "lph")
-  eq(match[2].bold, true, "a match on a tinted row stays visible")
-  eq(match[2].fg, PEER_STYLE.fg)
-  eq(match[2].bg, PEER_STYLE.bg)
-  eq(PEER_STYLE.bold, nil, "the caller's style table is not mutated")
-end)
-
-local function palette(styles)
-  return function(name)
-    return styles[name]
-  end
-end
-
-case("peer_palette_tints_the_row_and_keeps_detail_colors_on_it", function()
-  local background, selection, item, dim = "#000000", "#ffffff", "#c0caf5", "#565f89"
-  local styles = {
-    background = { bg = background },
-    item_selected = { bg = selection },
-    item = { fg = item },
-    dim = { fg = dim },
-  }
-  local peer = ListPicker._peer(nil, palette(styles))
-  local tint = peer.style.bg
-  assert(tint ~= background and tint ~= selection, "the tint is a blend of both")
-  eq(peer.style.fg, item, "the themed item foreground stays on top")
-  eq(peer.detail_style("dim").fg, dim, "a detail keeps its own color")
-  eq(peer.detail_style("dim").bg, tint, "over the tint, so the row has no hole")
-  eq(peer.detail_style("match").fg, nil, "a style with no foreground has no color to mix")
-  eq(peer.detail_style("match").dim, true, "so the terminal dims it over the tint instead")
-
-  local paletted = ListPicker._peer(
-    nil,
-    palette({
-      background = { bg = "4" },
-      item_selected = { bg = "5" },
-    })
-  )
-  eq(paletted.style.fg, "5", "palette colors cannot blend, so selection tints the fg")
-  eq(paletted.detail_style("dim"), "dim", "without a tint the detail keeps the plain style name")
-
-  eq(ListPicker._peer(nil, palette({})).style, nil, "a theme with neither color loses the tint")
-end)
-
--- Callers align a trailing size by leaning on this: whatever the label
--- measures, the detail ends against the right pad.
-case("render_lines_details_end_against_the_right_pad", function()
-  local items = {
-    { label = "a.md", detail = "12B" },
-    { label = string.rep("long-name-", 3), detail = "gotchas, auth · 1.2K" },
-  }
-  for i, spans in ipairs(render_lines(items, 1, 44)) do
-    eq(spans[#spans][1], "  ", "row " .. i .. " ends with the right pad and nothing else")
-  end
-end)
-
-case("render_lines_detail_parts_keep_their_own_styles", function()
-  local items = { { label = "a.md", detail = { { "1.2K · ", "dim" }, { "gotchas, auth", "match" } } } }
-  local lines = render_lines(items, 2, 40)
-  eq(lines[1][3][1], "1.2K · ")
-  eq(lines[1][3][2], "dim")
-  eq(lines[1][4][1], "gotchas, auth")
-  eq(lines[1][4][2], "match")
-
-  -- The cut eats the last part first, and the ellipsis stays in it.
-  local narrow = render_lines(items, 2, 22)
-  eq(narrow[1][3][2], "dim")
-  eq(narrow[1][4][1], "gotch" .. ELLIPSIS)
-  eq(narrow[1][4][2], "match")
-end)
-
-case("select_after_swap_follows_the_key_then_clamps", function()
-  local swap = ListPicker._select_after_swap
-  local key = function(item)
-    return item
-  end
-  eq(swap({ "a", "b", "c" }, key, "c", 1), 3, "the cursor follows its row")
-  eq(swap({ "a", "b" }, key, "gone", 5), 2, "a vanished key clamps the previous position")
-  eq(swap({}, key, "a", 3), 1, "an empty list selects nothing")
-  eq(swap({ "a", "b", "a" }, key, "a", 3), 1, "duplicate keys resolve to the first row")
-  eq(swap({ "a", "b" }, nil, nil, 2), 2, "without a key function the position is kept")
+case("clamp_parts_cuts_the_part_the_limit_falls_in", function()
+  local parts = ListPicker.clamp_parts({ { "1.2K", "dim" }, { "gotchas", "match" }, { "!", "dim" } }, 8)
+  eq(#parts, 2)
+  eq(parts[2][1], "got…")
+  eq(parts[2][2], "match")
 end)
 
 local function mock_win()
@@ -1964,16 +1558,6 @@ case("render_header_pins_the_height_it_actually_drew", function()
   eq(ListPicker.render_header(win, lines, input, "> ", 40), 2, "clearing the query shrinks the header back")
   eq(win.reserved_top, 2)
   eq(#lines, 2)
-end)
-
--- Picker keys come from a caller the host never parses, so they are
--- normalized on the way in: a spelling maki accepts is a spelling that
--- matches.
-case("picker_keys_are_normalized_and_bad_ones_are_dropped", function()
-  local set = ListPicker._key_set({ "<Enter>", "R", "<nope>" })
-  eq(set["<CR>"], true, "<Enter> matches a <CR> press")
-  eq(set["R"], true, "a plain char is itself")
-  eq(set["<nope>"], nil, "a key maki cannot name is dropped, not stored to never match")
 end)
 
 local ListNav = require("@maki/list_nav")
@@ -2109,91 +1693,285 @@ end)
 local PICK_ITEMS = { "alpha", "beta", "gamma" }
 local ENTER = "<CR>"
 local CTRL_D = "<C-d>"
-local BACKSPACE = "<BS>"
-local NO_MATCH_QUERY = "q"
-local FAKE_WIN_WIDTH = 40
--- Taller than the list, so a page moves past its end and has to clamp.
-local FAKE_WIN_HEIGHT = 20
-local KEYS_RAN_OUT = "picker asked for a key past the scripted ones"
-local KEYS_LEFT_OVER = "picker returned before the scripted keys ran out"
+local CTRL_R = "<C-r>"
+local PICK_CLOSE = { type = "close" }
+local PICK_TIMEOUT = { type = "timeout" }
 
--- Opens ListPicker over PICK_ITEMS and presses {keys}. Running out of keys is
--- an error, because a nil event looks like the user closing the picker and
--- would hide a picker that forgot to return.
-local function drive_picker(keys, opts)
-  local queue = {}
-  for i, key in ipairs(keys) do
-    queue[i] = { type = "key", key = key }
+-- Opens a ListPicker over {items} and runs {body} with its fake list, a
+-- `send(event)` to the coroutine that waits in `open`, and what it returned and
+-- flashed by then.
+local function with_picker(items, opts, body)
+  local lists, seen = {}, { flashes = {} }
+  local original = { pick = maki.ui.pick, flash = maki.ui.flash }
+  maki.ui.pick = th.fake_pick(lists)
+  maki.ui.flash = function(msg)
+    table.insert(seen.flashes, msg)
   end
-  local win = { width = FAKE_WIN_WIDTH, height = FAKE_WIN_HEIGHT }
-  function win:recv()
-    return assert(table.remove(queue, 1), KEYS_RAN_OUT)
+  local co = coroutine.create(function()
+    seen.result = ListPicker.open(items, opts)
+  end)
+  local function send(event)
+    local ok, err = coroutine.resume(co, event)
+    if not ok then
+      error(err, 0)
+    end
   end
-  function win:set_cursor() end
-  function win:set_config() end
-  function win:close() end
-
-  local original = { buf = maki.ui.buf, open_win = maki.ui.open_win, flash = maki.ui.flash }
-  maki.ui.buf = mock_buf
-  maki.ui.open_win = function()
-    return win
-  end
-  maki.ui.flash = function() end
-  local ok, result = pcall(ListPicker.open, PICK_ITEMS, opts)
-  maki.ui.buf, maki.ui.open_win, maki.ui.flash = original.buf, original.open_win, original.flash
+  local ok, err = pcall(function()
+    send()
+    body(lists[1], send, seen)
+  end)
+  maki.ui.pick, maki.ui.flash = original.pick, original.flash
   if not ok then
-    error(result, 0)
+    error(err, 0)
   end
-  eq(#queue, 0, KEYS_LEFT_OVER)
-  return result
+end
+
+local function pick_key(list, key)
+  for _, bound in ipairs(list.opts.keys) do
+    if bound.key == key then
+      return bound
+    end
+  end
+  return nil
 end
 
 local PICKER_KEY_CASES = {
-  { name = "down_then_enter_picks_the_second_row", keys = { DOWN, ENTER }, want = { type = "choice", item = "beta" } },
+  { name = "enter_picks", key = ENTER, after = "pick", want = { type = "choice", item = "beta" } },
   {
-    name = "up_from_the_first_row_wraps_to_the_last",
-    keys = { UP, ENTER },
-    want = { type = "choice", item = "gamma" },
+    name = "a_submit_key_picks",
+    key = "<C-o>",
+    opts = { submit_keys = { "<C-o>" } },
+    after = "pick",
+    want = { type = "choice", item = "beta" },
   },
   {
-    name = "page_down_clamps_to_the_last_row",
-    keys = { PAGE_DOWN, ENTER },
-    want = { type = "choice", item = "gamma" },
+    name = "an_action_key_reports_itself",
+    key = "R",
+    opts = { action_keys = { "R" } },
+    after = "close",
+    want = { type = "key", key = "R", item = "beta" },
   },
   {
-    name = "action_key_on_a_nav_key_wins_over_movement",
-    keys = { DOWN },
-    opts = { action_keys = { DOWN } },
-    want = { type = "key", key = DOWN, item = "alpha" },
+    name = "ctrl_d_asks_and_deletes",
+    key = CTRL_D,
+    after = "close",
+    asks = true,
+    want = { type = "delete", item = "beta" },
   },
   {
     name = "action_key_on_ctrl_d_wins_over_delete",
-    keys = { CTRL_D },
+    key = CTRL_D,
     opts = { action_keys = { CTRL_D } },
-    want = { type = "key", key = CTRL_D, item = "alpha" },
-  },
-  {
-    name = "ctrl_d_twice_deletes_the_selected_row",
-    keys = { DOWN, CTRL_D, CTRL_D },
-    want = { type = "delete", item = "beta" },
-  },
-  -- With nothing matching, Down must not type into the query or index an
-  -- empty list. Backspace then brings every row back.
-  {
-    name = "nav_key_on_an_empty_filter_is_consumed",
-    keys = { NO_MATCH_QUERY, DOWN, BACKSPACE, ENTER },
-    want = { type = "choice", item = "alpha" },
+    after = "close",
+    want = { type = "key", key = CTRL_D, item = "beta" },
   },
 }
 
 for _, c in ipairs(PICKER_KEY_CASES) do
   case("list_picker_" .. c.name, function()
-    local result = drive_picker(c.keys, c.opts)
-    eq(result.type, c.want.type, "type")
-    eq(result.item, c.want.item, "item")
-    eq(result.key, c.want.key, "key")
+    with_picker(PICK_ITEMS, c.opts, function(list, send, seen)
+      local bound = pick_key(list, c.key)
+      eq(bound.after, c.after, "after")
+      eq(bound.confirm ~= nil, c.asks or false, "asks")
+      send(list:press(c.key, "beta"))
+      eq(seen.result.type, c.want.type, "type")
+      eq(seen.result.item, c.want.item, "item")
+      eq(seen.result.key, c.want.key, "key")
+      eq(seen.result.index, 2, "index")
+      eq(list.closed, true)
+    end)
   end)
 end
+
+case("list_picker_reports_an_action_key_without_a_row", function()
+  with_picker(PICK_ITEMS, { action_keys = { "R" } }, function(list, send, seen)
+    send(list:press("R"))
+    eq(seen.result.type, "key")
+    eq(seen.result.item, nil)
+  end)
+end)
+
+-- Picker keys come from a caller the host never parses, so they are
+-- normalized on the way in: a spelling maki accepts is a spelling that
+-- matches.
+case("list_picker_normalizes_keys_and_drops_bad_ones", function()
+  with_picker(PICK_ITEMS, { submit_keys = { "<Enter>", "<nope>" }, action_keys = { "R" } }, function(list)
+    local names = {}
+    for i, bound in ipairs(list.opts.keys) do
+      names[i] = bound.key
+    end
+    eq(table.concat(names, " "), "<CR> R <C-d>")
+  end)
+end)
+
+case("list_picker_hands_over_what_it_opens_with", function()
+  local items = { { label = "a.md", detail = "1K", section = "auth", depth = 1, locked = "no" } }
+  local opts = { title = "T", notice = "N", query = "q", cursor = 9, session = "s" }
+  with_picker(items, opts, function(list)
+    for _, name in ipairs({ "title", "notice", "query", "session" }) do
+      eq(list.opts[name], opts[name], name)
+    end
+    eq(list.opts.says_moves, false)
+    local row = list.opts.rows[1]
+    eq(list.opts.cursor, row, "a cursor past the end lands on the last row")
+    for name, value in pairs(items[1]) do
+      eq(row[name], value, name)
+    end
+  end)
+end)
+
+local function by_label(item)
+  return item.label
+end
+
+-- A list grouped by tag has the same file once for each tag.
+case("list_picker_tells_rows_with_one_key_apart", function()
+  local first, second = { label = "a.md", section = "auth" }, { label = "a.md", section = "storage" }
+  with_picker({ first, second }, { key = by_label }, function(list, send, seen)
+    local press = list:press(ENTER)
+    press.row = { key = "a.md", nth = 1 }
+    send(press)
+    eq(seen.result.item, second)
+    eq(seen.result.index, 2)
+  end)
+end)
+
+case("list_picker_live_key_swaps_the_items_and_stays", function()
+  local got
+  local opts = {
+    live_keys = {
+      ["<Tab>"] = function(item)
+        got = item
+        return { "delta" }
+      end,
+    },
+  }
+  with_picker(PICK_ITEMS, opts, function(list, send, seen)
+    eq(pick_key(list, "<Tab>").after, "stay")
+    send(list:press("<Tab>", "beta"))
+    eq(got, "beta")
+    eq(#list.opts.rows, 1)
+    send(list:press("<Tab>"))
+    eq(got, nil, "no row matches the filter")
+    send(list:press(ENTER, "delta"))
+    eq(seen.result.item, "delta")
+  end)
+end)
+
+-- The press was on its way as the rows changed. Without a `key` every new
+-- list has rows of its own, so it cannot hit whatever took the place.
+case("list_picker_runs_nothing_for_a_row_that_is_gone", function()
+  local ran = 0
+  local opts = {
+    live_keys = {
+      ["<Tab>"] = function(_, pick)
+        pick:set({ items = { "beta" } })
+      end,
+      [CTRL_R] = function()
+        ran = ran + 1
+      end,
+    },
+  }
+  with_picker(PICK_ITEMS, opts, function(list, send, seen)
+    local stale_run, stale_enter = list:press(CTRL_R, "beta"), list:press(ENTER, "beta")
+    send(list:press("<Tab>"))
+    send(stale_run)
+    eq(ran, 0)
+    eq(#seen.flashes, 1)
+    eq(seen.result, nil, "the list is still open")
+    send(stale_enter)
+    eq(#seen.flashes, 2)
+    eq(seen.result.type, "close")
+  end)
+end)
+
+case("list_picker_asks_and_prompts_for_live_keys", function()
+  local renamed
+  local opts = {
+    key = by_label,
+    live_keys = {
+      [CTRL_D] = {
+        confirm = function(item)
+          return item.risky and "sure?"
+        end,
+        run = function() end,
+      },
+      [CTRL_R] = {
+        prompt = "Rename: ",
+        run = function(item, pick, text)
+          renamed = item.label .. ">" .. text .. ">" .. pick.query
+        end,
+      },
+    },
+  }
+  with_picker({ { label = "a", risky = true }, { label = "b" } }, opts, function(list, send)
+    eq(pick_key(list, CTRL_D).confirm, nil, "the rows ask")
+    eq(#list:row("a").confirm, 1)
+    eq(list:row("a").confirm[1][1], CTRL_D)
+    eq(list:row("a").confirm[1][2], "sure?")
+    eq(#list:row("b").confirm, 0)
+    eq(pick_key(list, CTRL_R).prompt, "Rename: ")
+    send(list:press(CTRL_R, "b", { text = "c", query = "q" }))
+    eq(renamed, "b>c>q")
+  end)
+end)
+
+case("list_picker_tells_of_moves_and_ticks", function()
+  local moved, ticks = nil, 0
+  local opts = {
+    on_move = function(item)
+      moved = item
+    end,
+    tick = function(pick)
+      ticks = ticks + 1
+      pick:set({ notice = "tick", cursor = 3 })
+    end,
+  }
+  with_picker(PICK_ITEMS, opts, function(list, send, seen)
+    eq(list.opts.says_moves, true)
+    send({ type = "moved", row = list:row("beta") })
+    eq(moved, "beta")
+    send({ type = "moved", row = { key = "gone", nth = 0 } })
+    eq(moved, "beta")
+    send(PICK_TIMEOUT)
+    eq(ticks, 1)
+    eq(list.opts.notice, "tick")
+    eq(list.opts.cursor, list:row("gamma"))
+    eq(#list.opts.rows, 3, "what is absent stays")
+    send(PICK_CLOSE)
+    eq(seen.result.type, "close")
+  end)
+end)
+
+case("list_picker_closes_from_a_handler", function()
+  local opts = {
+    live_keys = {
+      [CTRL_D] = function(_, pick)
+        pick:close()
+      end,
+    },
+  }
+  with_picker(PICK_ITEMS, opts, function(list, send, seen)
+    send(list:press(CTRL_D, "alpha"))
+    eq(seen.result.type, "close")
+  end)
+end)
+
+case("list_picker_leaves_no_list_behind_when_a_handler_fails", function()
+  local opts = {
+    live_keys = {
+      [CTRL_D] = function()
+        error("boom")
+      end,
+    },
+  }
+  with_picker(PICK_ITEMS, opts, function(list, send)
+    local ok, err = pcall(send, list:press(CTRL_D, "alpha"))
+    eq(ok, false)
+    th.has(err, "boom")
+    eq(list.closed, true)
+  end)
+end)
 
 local parse = require("@maki/provider_parse")
 
