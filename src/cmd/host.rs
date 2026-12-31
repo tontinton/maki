@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use color_eyre::Result;
 use color_eyre::eyre::Context;
-use maki_acp::daemon::{IDLE_LIMIT, Listening, Place, say_started};
+use maki_acp::daemon::{IDLE_LIMIT, Listening, Place, say_started, use_lent_agent};
 use maki_server::LocalHost;
 use maki_server::services::models;
 
@@ -22,6 +22,7 @@ pub async fn run(cli: Cli, socket: PathBuf, folder: PathBuf) -> Result<()> {
     say_started().context("leave the output to the starter")?;
     env::set_current_dir(&folder).with_context(|| format!("enter {}", folder.display()))?;
     let place = Place::at(socket)?;
+    use_lent_agent(&place);
     let Some(listening) = Listening::at(&place, &folder).await? else {
         return Ok(());
     };

@@ -22,8 +22,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
+use super::agent::{self, AGENT_VAR};
 use super::socket::{self, Place, SocketError};
 use super::{as_pid, renew};
 
@@ -129,6 +131,8 @@ struct ShellTry {
 pub struct Launcher {
     executable: PathBuf,
     base_env: Vec<(OsString, OsString)>,
+    /// The socket of the client's own ssh agent.
+    agent: Option<PathBuf>,
 }
 
 impl Launcher {
@@ -136,13 +140,31 @@ impl Launcher {
     /// deleted file. `vars` is the env a client began with, before any config could add to
     /// it.
     pub fn new(executable: PathBuf, vars: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        let (agent, vars): (Vec<_>, Vec<_>) =
+            vars.into_iter().partition(|(name, _)| name == AGENT_VAR);
         let base = vars
             .into_iter()
             .filter(|(name, _)| name.to_str().is_some_and(allowed));
+        let mut agent = agent.into_iter().filter(|(_, path)| !path.is_empty());
         Self {
             executable,
             base_env: base.collect(),
+            agent: agent.next().map(|(_, path)| path.into()),
         }
+    }
+
+    /// Lets the host at `place` use the ssh agent of this client, until the handle is
+    /// dropped. Before [`Self::reach`], since the profile of a new host may ask it already.
+    /// `None` for a client without one.
+    pub fn lend_agent(&self, place: &Place) -> Option<AbortOnDropHandle<()>> {
+        agent::lend(place, self.agent_for(place)?)
+    }
+
+    /// A client that runs inside of a host has the name of a lent one, which would end up
+    /// asking itself.
+    fn agent_for(&self, place: &Place) -> Option<&Path> {
+        let agent = self.agent.as_deref()?;
+        (agent.parent() != place.socket().parent()).then_some(agent)
     }
 
     /// A connection to the host of `folder`, which is canonical, started if none answers.
@@ -232,7 +254,7 @@ impl Launcher {
                     .arg(&script)
                     .stdout(Stdio::piped())
                     .stderr(log.try_clone().map_err(spawn_failed)?);
-                match self.detached(&mut command).spawn() {
+                match self.detached(&mut command, place).spawn() {
                     Ok(shell) => {
                         if let Some(host) = as_host(shell, begun + limit).await {
                             if let Some(lacks) = lacks {
@@ -253,7 +275,9 @@ impl Launcher {
             .arg(folder)
             .stdout(Stdio::null())
             .stderr(log);
-        self.detached(&mut host).spawn().map_err(spawn_failed)
+        self.detached(&mut host, place)
+            .spawn()
+            .map_err(spawn_failed)
     }
 
     /// What a shell runs to become the host.
@@ -272,13 +296,16 @@ impl Launcher {
 
     /// In a session of its own, so it outlives the terminal and an ssh logout, and can be
     /// killed with all in it. No terminal belongs to that session, so nothing in it can ask on
-    /// one or be stopped by it.
-    fn detached<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+    /// one or be stopped by it. The agent has the name that lasts longer than the client. A
+    /// client without one leaves it out, so a profile that then starts one still does.
+    fn detached<'a>(&self, command: &'a mut Command, place: &Place) -> &'a mut Command {
         let env = self.base_env.iter().map(|(name, value)| (name, value));
+        let agent = self.agent_for(place).map(|_| (AGENT_VAR, place.agent()));
         command
             .current_dir(LAUNCH_DIR)
             .env_clear()
             .envs(env)
+            .envs(agent)
             .stdin(Stdio::null());
         // SAFETY: setsid is async-signal-safe, so it is sound in pre_exec.
         unsafe {

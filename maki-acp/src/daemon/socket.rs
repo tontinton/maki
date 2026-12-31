@@ -30,6 +30,7 @@ const SOCKET_EXTENSION: &str = "sock";
 const NEW_EXTENSION: &str = "new";
 const LOCK_EXTENSION: &str = "lock";
 const LOG_EXTENSION: &str = "log";
+const AGENT_EXTENSION: &str = "agent";
 /// A Mac takes another node name with each network, and a new one would hide a host that
 /// runs. Elsewhere it keeps the machines apart that share a home over NFS.
 const NODE_NAME_STAYS: bool = cfg!(not(target_os = "macos"));
@@ -177,11 +178,16 @@ impl Place {
         self.socket.with_extension(LOG_EXTENSION)
     }
 
+    /// Where the host finds the ssh agent of a client.
+    pub(super) fn agent(&self) -> PathBuf {
+        self.socket.with_extension(AGENT_EXTENSION)
+    }
+
     fn lock(&self) -> PathBuf {
         self.socket.with_extension(LOCK_EXTENSION)
     }
 
-    /// Makes the directory of the three files, private to the user.
+    /// Makes the directory of these files, private to the user.
     pub(crate) fn make_dir(&self) -> Result<(), SocketError> {
         let dir = parent(&self.socket)?;
         match DirBuilder::new()
@@ -239,7 +245,7 @@ pub fn own_uid() -> u32 {
     getuid().as_raw()
 }
 
-/// The host's socket while it serves. Dropping it removes the socket, unless another host
+/// A socket while somebody serves it. Dropping it removes the socket, unless another process
 /// has put its own there since.
 pub(crate) struct Bound {
     pub(crate) listener: UnixListener,
@@ -249,11 +255,16 @@ pub(crate) struct Bound {
     ino: u64,
 }
 
+impl Bound {
+    /// Whether whoever connects to the path gets here.
+    pub(super) fn is_own(&self) -> bool {
+        metadata(&self.path).is_ok_and(|meta| meta.dev() == self.dev && meta.ino() == self.ino)
+    }
+}
+
 impl Drop for Bound {
     fn drop(&mut self) {
-        let is_own =
-            metadata(&self.path).is_ok_and(|meta| meta.dev() == self.dev && meta.ino() == self.ino);
-        if !is_own {
+        if !self.is_own() {
             return;
         }
         if let Err(error) = fs::remove_file(&self.path) {
@@ -271,12 +282,24 @@ pub(crate) fn listen(place: &Place, _taken: &Taken) -> Result<Bound, SocketError
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_error(path, e)),
     }
-    // A client refuses a socket that is open to others, as a new one is for a moment.
-    let new = path.with_extension(NEW_EXTENSION);
-    let _ = fs::remove_file(&new);
-    let listener = UnixListener::bind(&new).map_err(|e| io_error(&new, e))?;
-    fs::set_permissions(&new, Permissions::from_mode(SOCKET_MODE))
-        .and_then(|()| fs::rename(&new, path))
+    bind(&path.with_extension(NEW_EXTENSION), path)
+}
+
+/// Binds the name the host finds an agent by, whoever had it. Several clients may do so at
+/// once, so each has a name of its own for the new socket.
+pub(super) fn listen_as_agent(place: &Place) -> Result<Bound, SocketError> {
+    place.make_dir()?;
+    let new = format!("{AGENT_EXTENSION}-{}", process::id());
+    bind(&place.socket.with_extension(new), &place.agent())
+}
+
+/// A client refuses a socket that is open to others, as a new one is for a moment. So it is
+/// bound as `new` and gets to its `path` once it is private.
+fn bind(new: &Path, path: &Path) -> Result<Bound, SocketError> {
+    let _ = fs::remove_file(new);
+    let listener = UnixListener::bind(new).map_err(|e| io_error(new, e))?;
+    fs::set_permissions(new, Permissions::from_mode(SOCKET_MODE))
+        .and_then(|()| fs::rename(new, path))
         .map_err(|e| io_error(path, e))?;
     let bound = metadata(path)?;
     Ok(Bound {

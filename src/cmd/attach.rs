@@ -50,11 +50,11 @@ const WITHOUT_TERMINAL: &str = "-T";
 /// For the trust question, which is asked there.
 const WITH_TERMINAL: &str = "-t";
 /// Keepalives, so a dead link is noticed and dialed again rather than waited on for
-/// good. No agent, X11 or port forwarding, which the host would inherit. Compressed, since
+/// good. No X11 or port forwarding, which the host would inherit. Whether the agent goes
+/// along is for `~/.ssh/config` to say, where it does not by default. Compressed, since
 /// a transcript is text and opening a long one waits for the link. Only a network past some
 /// 200 Mbit/s is faster than that, by a second or so for 40 MiB.
-const SSH_ARGS: [&str; 12] = [
-    "-a",
+const SSH_ARGS: [&str; 11] = [
     "-x",
     "-o",
     "ClearAllForwardings=yes",
@@ -335,6 +335,7 @@ pub async fn bridge(folder: &Path, asks: bool, redial: bool, no_jit: bool) -> Re
         }
     }
     let place = Place::of(&storage, &folder)?;
+    let _agent = launcher.lend_agent(&place);
     let host = launcher.reach(&place, &folder, !redial).await?;
     daemon::bridge(host, stdin(), stdout()).await;
     Ok(())

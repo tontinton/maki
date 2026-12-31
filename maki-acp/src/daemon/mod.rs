@@ -1,19 +1,23 @@
 //! One host process per folder, `maki host DIR`, that keeps its sessions running with no
 //! client attached. Clients of this user reach it on a socket ([`socket`]) and start it
-//! when none runs ([`start`]). What a host does with them is in [`host`].
+//! when none runs ([`start`]). What a host does with them is in [`host`], and how it gets to
+//! their ssh agent in [`agent`].
 
+mod agent;
 mod host;
 mod socket;
 mod start;
 #[cfg(test)]
 mod tests;
 
+pub use agent::use_lent_agent;
 pub use host::{IDLE_LIMIT, Listening};
 pub use socket::{Holder, Place, SocketError};
 pub use start::{HOST_COMMAND, Launcher, SOCKET_FLAG, StartError, canonical, quoted, say_started};
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -27,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy};
 use tokio::net::UnixStream;
 use tokio::time::{Instant, sleep, timeout};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 use crate::connection::{Connection, Handler};
@@ -79,6 +84,8 @@ pub struct HostDialer {
     /// Set by the first dial.
     has_dialed: AtomicBool,
     failed: AtomicU32,
+    /// Lent from the first dial on.
+    agent: OnceLock<Option<AbortOnDropHandle<()>>>,
 }
 
 impl HostDialer {
@@ -90,6 +97,7 @@ impl HostDialer {
             folder,
             has_dialed: AtomicBool::new(false),
             failed: AtomicU32::new(0),
+            agent: OnceLock::new(),
         }
     }
 }
@@ -100,6 +108,8 @@ impl Dialer for HostDialer {
         // Only the first dial ends a host of another wire. Else two clients of two makis would
         // end each other's in turn, for as long as both run.
         let renews = !self.has_dialed.swap(true, Ordering::Relaxed);
+        self.agent
+            .get_or_init(|| self.launcher.lend_agent(&self.place));
         let reached = self.launcher.reach(&self.place, &self.folder, renews);
         match reached.await {
             Ok(stream) => {

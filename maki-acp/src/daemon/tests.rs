@@ -28,13 +28,15 @@ use rustix::process::Signal;
 use serde_json::json;
 use tempfile::TempDir;
 use test_case::test_case;
-use tokio::io::{AsyncReadExt, duplex, split};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex, split};
+use tokio::net::UnixListener;
 use tokio::process::Command as Process;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, pause, resume, sleep_until, timeout};
+use tokio::time::{Instant, pause, resume, sleep, sleep_until, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
+use super::agent::{AGENT_VAR, RETAKE_POLL, use_lent_agent};
 use super::host::{IDLE_LIMIT, Listening};
 use super::socket::{Place, connect};
 use super::start::{HOST_BEGINS, INTERACTIVE_LIMIT, Launcher, StartError, canonical, greeted};
@@ -392,13 +394,20 @@ const ARGS_FILE: &str = "args";
 const STARTS_FILE: &str = "starts";
 const SCRIPT_MODE: u32 = 0o755;
 const ALIVE_FILE: &str = "alive";
+/// What the agents of two clients say to whoever asks.
+const AGENTS: [u8; 2] = [1, 2];
+const OWN_AGENT: &str = "/run/user/7/own-agent";
 /// What a shell does with the script of its `-c`, the last argument, after its profile.
 const RUNS: &str = "for script do :; done\neval \"$script\"";
+/// As a profile that starts an agent unless there is one.
+const KEEPS_ITS_AGENT: &str = "export SSH_AUTH_SOCK=\"${SSH_AUTH_SOCK:-/run/user/7/own-agent}\"";
 const LONG_NAP: &str = "sleep 1000";
 const BROKEN: &str = "init.lua: unexpected symbol";
 const NO_JOB_CONTROL: &str = "bash: no job control in this shell";
 const NOT_STARTED: &str = "the host was not started";
 const WRONG_ENV: &str = "the host runs on another env";
+const WRONG_AGENT: &str = "the host does not ask the agent it should";
+const NOT_LENT: &str = "the client does not lend its agent";
 const TOO_LATE: &str = "a shell that was gone held up the start";
 const OUTLIVED: &str = "a shell that was given up on left a process running";
 
@@ -416,6 +425,8 @@ fn interactive(does: &str) -> String {
 struct Launch {
     rig: Rig,
     dir: PathBuf,
+    /// The one of the client.
+    agent: Option<PathBuf>,
 }
 
 impl Launch {
@@ -426,7 +437,11 @@ impl Launch {
             &dir.join(HOST_FILE),
             &format!("cd '{}'\n{host}", dir.display()),
         );
-        Self { rig, dir }
+        Self {
+            rig,
+            dir,
+            agent: None,
+        }
     }
 
     /// Says that it started, then what it was started with.
@@ -443,6 +458,8 @@ impl Launch {
             (LANG_VAR.into(), CLIENT_LANG.into()),
             (PATH_VAR.into(), env::var_os(PATH_VAR).unwrap()),
         ];
+        let agent = self.agent.iter();
+        vars.extend(agent.map(|agent| (AGENT_VAR.into(), agent.into())));
         if let Some(profile) = profile {
             let shell = self.dir.join(SHELL_FILE);
             script(&shell, profile);
@@ -563,6 +580,108 @@ async fn an_rc_file_that_hangs_is_ended_with_its_jobs() {
     assert_eq!(found.as_deref(), Some(LOGIN_KEY), "{WRONG_ENV}");
     let all_gone = timeout(HANG_GUARD, all_gone).await;
     assert!(matches!(all_gone, Ok(Ok(true))), "{OUTLIVED}");
+}
+
+/// The socket of the client's own agent is gone after its logout. A profile that starts one
+/// where there is none does so, as after `ssh`.
+#[test_case(true, "", true ; "of_the_client")]
+#[test_case(true, "exit 1", true ; "without_a_shell")]
+#[test_case(false, "", false ; "none")]
+#[test_case(true, KEEPS_ITS_AGENT, true ; "of_the_client_before_that_of_the_profile")]
+#[test_case(false, KEEPS_ITS_AGENT, false ; "of_the_profile")]
+#[tokio::test]
+async fn a_host_starts_with_the_lasting_name_of_an_agent(has: bool, does: &str, is_lent: bool) {
+    let mut launch = Launch::telling();
+    launch.agent = has.then(|| OWN_AGENT.into());
+    let own = (!is_lent && !does.is_empty()).then(|| OWN_AGENT.to_owned());
+    let lent = is_lent.then(|| launch.rig.place().agent().display().to_string());
+
+    launch.start(Some(&format!("{does}\n{RUNS}"))).await;
+
+    assert_eq!(launch.var(AGENT_VAR), lent.or(own), "{WRONG_AGENT}");
+}
+
+/// The first client to start the host may have none, and a later one does.
+#[test_case(None, true ; "none_so_far")]
+#[test_case(Some(OWN_AGENT), false ; "of_the_profile")]
+fn a_host_finds_the_agent_of_a_later_client(own: Option<&str>, is_lent: bool) {
+    let place = Rig::new().place();
+    // SAFETY: Nextest runs each test in its own process, and nothing else reads the env.
+    match own {
+        Some(own) => unsafe { env::set_var(AGENT_VAR, own) },
+        None => unsafe { env::remove_var(AGENT_VAR) },
+    }
+
+    use_lent_agent(&place);
+
+    let is_named = env::var_os(AGENT_VAR).is_some_and(|agent| place.agent() == agent);
+    assert_eq!(is_named, is_lent, "{WRONG_AGENT}");
+}
+
+/// An agent that says `name` to whoever asks.
+fn agent(at: PathBuf, name: u8) -> AbortOnDropHandle<()> {
+    let listener = UnixListener::bind(at).unwrap();
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        loop {
+            let (mut asks, _) = listener.accept().await.unwrap();
+            let _ = asks.write_u8(name).await;
+        }
+    }))
+}
+
+/// Who answers where a host looks for an agent. Only a socket of the user alone counts.
+async fn asked(place: &Place) -> Option<u8> {
+    let mut agent = connect(&place.agent()).await.ok()?;
+    agent.read_u8().await.ok()
+}
+
+fn client_with(agent: &Path) -> Launcher {
+    Launcher::new(PathBuf::new(), [(AGENT_VAR.into(), agent.into())])
+}
+
+/// The clock runs ahead to the next look of the first client. One without an agent, or one
+/// that runs inside of a host, takes the name from nobody.
+#[tokio::test(start_paused = true)]
+async fn a_host_finds_the_agent_of_the_client_that_came_last() {
+    let rig = Rig::new();
+    let place = rig.place();
+    let at = AGENTS.map(|name| rig.state.path().join(name.to_string()));
+    let _agents = [0, 1].map(|nth| agent(at[nth].clone(), AGENTS[nth]));
+    let [first, last] = at.map(|agent| client_with(&agent).lend_agent(&place).expect(NOT_LENT));
+    assert_eq!(asked(&place).await, Some(AGENTS[1]), "{WRONG_AGENT}");
+
+    let without = Launcher::new(PathBuf::new(), []);
+    assert!(without.lend_agent(&place).is_none());
+    assert!(client_with(&place.agent()).lend_agent(&place).is_none());
+    assert_eq!(asked(&place).await, Some(AGENTS[1]), "{WRONG_AGENT}");
+
+    drop(last);
+    let taken_back = async {
+        while asked(&place).await != Some(AGENTS[0]) {
+            sleep(RETAKE_POLL).await;
+        }
+    };
+    timeout(HANG_GUARD, taken_back).await.expect(WRONG_AGENT);
+
+    drop(first);
+    while asked(&place).await.is_some() {}
+}
+
+/// From its first dial on, for as long as it is there.
+#[tokio::test]
+async fn a_client_lends_its_agent_while_it_is_attached() {
+    let launch = Launch::telling();
+    let _served = launch.rig.serve(Vec::new()).await;
+    let (place, folder) = (launch.rig.place(), launch.rig.folder());
+    let at = launch.dir.join(AGENTS[0].to_string());
+    let _agent = agent(at.clone(), AGENTS[0]);
+    let dialer = HostDialer::new(client_with(&at), place.clone(), folder);
+
+    let _link = reached(dialer.dial()).await.expect(NOT_REACHED);
+    assert_eq!(asked(&place).await, Some(AGENTS[0]), "{NOT_LENT}");
+
+    drop(dialer);
+    while asked(&place).await.is_some() {}
 }
 
 /// The paused clock runs the wait out as soon as the shell keeps the test waiting.

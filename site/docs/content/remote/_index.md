@@ -52,6 +52,19 @@ The host then loads its folder's config, `.env` files included. Put a key for on
 
 A host listens on a socket that only your user can reach, in `~/.local/state/maki/hosts/`. Its log lies beside it. When a host does not start, the client shows the end of that log.
 
+### Your ssh agent
+
+`git push` in a session can log in with the ssh agent of a client, as it does in your terminal. For a client on the same machine that is the agent of your desktop. Over ssh your `~/.ssh/config` decides, and ssh forwards no agent by default:
+
+```
+Host devbox
+    ForwardAgent yes
+```
+
+The host asks the agent of the client that connected last. When that client quits, one that is still connected takes over within 5 seconds. With no client left, a run that goes on has only the keys that lie on the host. An agent that your profile always sets itself is used instead.
+
+While you are connected, every command, plugin and session in that folder can log in with the keys of your agent, and so can root on that machine. The keys themselves never leave the agent. Forward it only to machines you trust, as with plain `ssh`.
+
 ## The TUI on a host (preview)
 
 ```bash
