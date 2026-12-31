@@ -775,7 +775,7 @@ fn register_prompt(
 /// when the call started. A subagent gets its own numbers. Outside a handler,
 /// as in `start` and restore, it returns `(nil, err)`.
 ///
-/// `ctx:model_spec()` returns the `provider/id` of the model the calling agent
+/// `ctx:model()` returns the `provider/id` of the model the calling agent
 /// runs with, so a subagent is credited with its own model rather than the
 /// focused session's. Outside a handler, as in `start` and restore, it returns
 /// `(nil, err)`.
