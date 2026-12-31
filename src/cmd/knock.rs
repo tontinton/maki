@@ -355,7 +355,7 @@ mod tests {
         let config = client_tls(sum(pinned.cert.der())).unwrap();
         let (near, far) = duplex(BUFFER);
         let (connected, _) = tokio::join!(connect(config, near), listener.accept(far));
-        let refused = connected.err().expect(NOT_REFUSED);
+        let refused = connected.expect_err(NOT_REFUSED);
         let refused = refused.get_ref().and_then(|error| error.downcast_ref());
         TlsError::clone(refused.expect(NOT_TLS))
     }

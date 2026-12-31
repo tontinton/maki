@@ -1019,7 +1019,8 @@ local[:<folder>]` open the TUI on it, and `maki acp --attach` serves an editor. 
 
 **Why.** ssh already authenticates, encrypts and reaches hosts behind NAT, so a host never opens a
 network port, and the socket's checks (decision 27) stay the only way in. The native wire already
-redials, so the transport only has to carry bytes.
+redials, so the transport only has to carry bytes. For a machine without ssh, decision 44 puts a
+listener in front of the same bridge.
 
 **Consequences.**
 - **Starting.** A client that finds no host starts one, by `$SHELL -l -c "exec maki host ..."` in `/`,
@@ -2174,3 +2175,43 @@ color.
 - **A plugin on a host** that puts a color of its own beside the name gets a palette color for
   the code, as before.
 - Nothing of it is in session files, which hold no styled lines.
+
+## 44. A port beside ssh
+
+**Decision.** Dec 31. `maki serve --listen ADDR` accepts clients on a port, and `--remote
+maki://<host>[:<port>][/<folder>]` is the client. ssh stays the default. Each connection that shows
+the secret gets a `maki attach --stdio` of its own, so hosts, their sockets and the native wire do
+not know of it. This extends decision 28: the socket is still the only way into a host, and the
+listener is a client of it, as ssh is.
+
+**Why.** Some machines have no ssh. TLS with a key that the secret pins needs no certificates to set
+up, and running the bridge again needs no second transport.
+
+**Consequences.**
+- **TLS 1.3 and the token**, always, on loopback too. No flag turns either off. There is no default
+  address, since who can knock is the choice of the user.
+- **The secret** is the token and the fingerprint of the certificate. It never stands in a command, a
+  link, a log or the last target, and a target with `#` or `@` is refused. Without a terminal the
+  listener names `maki serve secret` instead of printing it. Both ends keep it in a file of mode
+  0600, the client one for each host and port and only after it worked.
+- **First bytes.** ALPN `maki/1`. The client checks the certificate and the signature of the
+  handshake, then sends one JSON line with the token, the folder and whether it is a redial. The
+  listener answers with one line: `ok` with what the bridge warned of, `refused`, or `failed` with
+  its last words. After `ok` comes the native wire. Another form of any of it is another ALPN name.
+- **The token goes to no other key.** The client never tries another pin by itself. If a kept secret
+  is refused at a start, it says whether the key or the token is wrong and asks for a new one.
+- **Whoever has it is the user.** Permission prompts and trust guard against the model and a
+  project, not against him. A team gives each person an account.
+- **Revoking.** `maki serve secret --new` makes another key and token, and drops who is connected
+  within 2 seconds. A redial then ends for good with words that say so. Hosts and what was started
+  in them go on.
+- **A lost link** is dialed again with the same secret, so unlike ssh with a password it gets back
+  in by itself. Probes, limits and `--redial` are those of decision 28. Five failed starts of a host
+  in a row end it. On both ends keepalives notice a peer that is gone within a minute, and on Linux
+  so does `TCP_USER_TIMEOUT` while data is under way.
+- **The listener** runs in the foreground and starts nothing before the token was right. It runs the
+  maki on the disk and knows no wire, so it outlives updates.
+- **No trust question**, no ssh agent and no forwarded port. The chat names the files that stay out,
+  as in an editor (decision 10).
+- **The folder** starts from the home there, as over ssh. In the link a folder begins with a slash,
+  so `/~/src/app` is the one in the home.

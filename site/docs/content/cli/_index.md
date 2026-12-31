@@ -67,7 +67,7 @@ A prompt argument or piped stdin becomes the first message in the TUI. With `--p
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
 | `--include-partial-messages` | Stream partial deltas in SDK mode |
-| `--remote [TARGET]` | Open the TUI on a session that runs in the [background](/docs/remote/): `host[:folder]` over ssh, `docker://name[/folder]` or `podman://` in a [container](/docs/remote/#containers), or `local[:folder]` on this machine. Without a target it is the last one. See [The TUI on a host](/docs/remote/#the-tui-on-a-host-preview). A script [runs `maki -p` over ssh](/docs/headless/#on-another-machine) instead |
+| `--remote [TARGET]` | Open the TUI on a session that runs in the [background](/docs/remote/): `host[:folder]` over ssh, `docker://name[/folder]` or `podman://` in a [container](/docs/remote/#containers), `maki://host[:port][/folder]` on a [port](/docs/remote/#a-port-preview), or `local[:folder]` on this machine. Without a target it is the last one. See [The TUI on a host](/docs/remote/#the-tui-on-a-host-preview). A script [runs `maki -p` over ssh](/docs/headless/#on-another-machine) instead |
 
 ### Resume a session
 
@@ -261,9 +261,15 @@ Starts an [ACP](/docs/acp/) server on stdio for editors like Zed. Subcommand fla
 maki serve status      # the hosts that run, and whether they work
 maki serve stop        # stop all of them
 maki serve stop [DIR]  # stop the host of one folder
+
+maki serve --listen <ADDR[:PORT]>  # let other machines in on a port (preview)
+maki serve secret                  # show the secret they need
+maki serve secret --new            # make a new one, which revokes the old one
 ```
 
 A host keeps the sessions of one folder running with no client attached. `--remote` and `maki acp --attach` start it, and it ends 30 minutes after it was last needed. `stop` saves every session and cuts off runs. See [Remote Sessions](/docs/remote/#hosts).
+
+Whoever has the secret can run commands as you. See [A port](/docs/remote/#a-port-preview).
 
 ### `maki index`
 

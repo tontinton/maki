@@ -7,7 +7,7 @@ group = "Guides"
 
 # Remote Sessions
 
-A session can run in a background process, a host, so a run goes on after the client that started it is gone. `maki --remote` opens a [preview of the TUI](#the-tui-on-a-host-preview) on such a session, over ssh, in a [container](#containers) or on this machine. `maki acp --attach` connects an [editor](#editors) on the same machine.
+A session can run in a background process, a host, so a run goes on after the client that started it is gone. `maki --remote` opens a [preview of the TUI](#the-tui-on-a-host-preview) on such a session, over ssh, in a [container](#containers), on a [port](#a-port-preview) or on this machine. `maki acp --attach` connects an [editor](#editors) on the same machine.
 
 A script needs no host. It [runs `maki -p` over ssh](/docs/headless/#on-another-machine).
 
@@ -89,6 +89,9 @@ maki --remote -c                               # the newest session where you we
 | `docker://box` | The container `box`, in its `WORKDIR` |
 | `docker://box/srv/app` | `/srv/app` in the container `box` |
 | `podman://box/srv/app` | The same with podman |
+| `maki://box`, `maki://box:80`, `maki://[::1]` | The machine `box` by a [port](#a-port-preview), in the same folder as here, like `host` over ssh. The port is 7777 if you name none |
+| `maki://box/srv/app` | `/srv/app` there |
+| `maki://box/~/src/app` | `src/app` in your home there |
 | `local` | This machine, in this folder |
 | `local:../lib`, `local:/srv/lib` | This machine, in another folder. A relative one starts from here |
 
@@ -114,7 +117,7 @@ A second terminal can open the same session. A permission prompt or a question s
 
 Prompts that wait behind a run show in both too, in the order they run. The queue panel marks what another client sent, for example with `sent on Zed`. `Ctrl+Q` and `/queue` remove those like your own, and the terminal that sent one says that it was dropped.
 
-If the folder has a `.maki` config and no [trust decision](/docs/folder-trust/) on the host, Maki asks about that before the session starts, on the plain terminal. Over ssh it opens a second connection for the question and a third for the session. So with a password login you type the password up to three times, once per folder. A key in your ssh agent or a `ControlMaster` connection avoids that. After "Not now" or "Never" the session starts without the project config. Without a terminal to ask on, like behind a pipe, it does the same.
+If the folder has a `.maki` config and no [trust decision](/docs/folder-trust/) on the host, Maki asks about that before the session starts, on the plain terminal. Over ssh it opens a second connection for the question and a third for the session. So with a password login you type the password up to three times, once per folder. A key in your ssh agent or a `ControlMaster` connection avoids that. After "Not now" or "Never" the session starts without the project config. Without a terminal to ask on, like behind a pipe, it does the same. A [port](#a-port-preview) never asks.
 
 A session never asks about trust once it runs, and neither does a reconnect. When the host leaves project files out because nobody decided yet, the chat names the files. Run `maki trust add` in the folder on the host to load them.
 
@@ -146,7 +149,7 @@ Maki dials again for as long as the TUI runs. Only the first dial can ask you fo
 
 Maki gives up when ssh refuses the login, when the host takes the login and hangs up five times in a row, or when the host now speaks [another wire](#versions). Then quit, and open the session again.
 
-A container has no login, so Maki dials until it is back.
+A container has no login, so Maki dials until it is back. On a port Maki gives up when the secret is refused, or when the host fails to start five times in a row.
 
 ### What does not work yet
 
@@ -186,6 +189,71 @@ The host stays in the container when you quit, and ends with it. `docker stop` k
 `--init` clears away hosts that ended. Without it they stay in the process list, unless the first process of the container does that itself.
 
 For a script, run `docker exec -i -w /srv/app box maki -p`.
+
+## A port (preview)
+
+For a machine without ssh, `maki serve --listen` lets other machines reach the hosts on a port. Prefer ssh where you have it: sshd checks a login in a process without rights and knows a key per person. The port has one secret, and its TLS code runs as you.
+
+```bash
+maki serve --listen 100.64.0.5              # on the machine with the project
+maki --remote maki://100.64.0.5/srv/app     # on yours
+```
+
+The listener prints the second command and the secret. Maki asks for that once, without showing it, and keeps it for this host and port in `~/.local/state/maki/auth/`. It never goes into the command, since that ends up in the history of your shell. In a folder name write `%23` for `#` and `%40` for `@`.
+
+`--listen` takes one IP address of the machine, or `0.0.0.0` for every network, and maybe a port, as in `100.64.0.5:80`. It has no default, because who can knock is your choice.
+
+**Whoever has the secret can run commands as you**, with `!` for example. Permission prompts and folder trust guard against the model and the files of a project, and they do not limit a client. All connections use TLS 1.3, and the secret names the key of the listener, so Maki sends nothing to a machine that only poses as it. For a team, give each person an account or a container.
+
+```bash
+maki serve secret         # show the secret again
+maki serve secret --new   # make a new one, which revokes the old one
+```
+
+After `--new` everybody who is connected is out within 2 seconds. Their hosts go on, and `maki serve stop` ends those. An open TUI says that the key is another one, and its next start asks for the new secret.
+
+The port never asks about folder trust. A session starts without the project config, and the chat names the files that were left out. Run `maki trust add` in the folder on that machine to load them.
+
+The listener stays in the foreground, and `Ctrl+C` ends it and its connections. Hosts and their runs go on. An update of Maki needs no restart of the listener.
+
+### In a container
+
+```bash
+docker run -d --init --name box -p 127.0.0.1:7777:7777 -e ANTHROPIC_API_KEY \
+  -v "$PWD:/srv/app" -v maki-state:/root/.local/state/maki \
+  IMAGE maki serve --listen 0.0.0.0
+docker exec box maki serve secret
+maki --remote maki://127.0.0.1/srv/app
+```
+
+The volume keeps the secret and the sessions. `-p 7777:7777` without an address opens the port to every network, and docker does that past `ufw`.
+
+Without a terminal the listener does not print the secret. `docker run -t` gives it one, and then the secret stays in `docker logs`.
+
+### With systemd
+
+As `~/.config/systemd/user/maki.service`:
+
+```ini
+[Unit]
+Description=Maki on a port
+
+[Service]
+ExecStart=%h/.local/bin/maki serve --listen 100.64.0.5
+KillMode=process
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user enable --now maki
+loginctl enable-linger      # keep it up after you log out
+```
+
+Without `KillMode=process` a restart of the listener kills every host it started, with its runs.
 
 ## Editors
 
@@ -231,7 +299,7 @@ After `maki serve stop` or a crash the editor says that the thread is lost. Open
 - What ssh and the host print on stderr reaches your terminal as plain text, without escape sequences or other control characters. During a redial it goes to the log.
 - Hosts run on unix systems, like Linux and macOS.
 
-From another machine a host is reached over ssh. A host opens no network port. It refuses a connection from another user, and a client refuses a socket another user owns or can reach.
+A host opens no network port. From another machine it is reached over ssh, or by a [listener](#a-port-preview) that you start. It refuses a connection from another user, and a client refuses a socket another user owns or can reach.
 
 Credentials stay on the host. Sign in there, with `maki auth login` in a shell (`ssh -t devbox maki auth login`) or `/login` in a TUI that runs on that machine.
 
@@ -245,7 +313,7 @@ The client and the host must speak the same wire. It changes with some releases,
 
 After an update, a host that runs keeps the old version. If the two no longer understand each other, the next client you start replaces the host, as long as nothing runs in it. The sessions are saved first. A client that was connected to the old host ends, and its session opens again with the new Maki.
 
-Maki never cuts off a run for this. When a host of another wire is still at work, or only one of the two machines was updated, Maki refuses to connect. The error names both versions and has these commands with your host and folder filled in. For a container they start with `docker exec`, and the older side gets a new Maki by the command from [Containers](#containers).
+Maki never cuts off a run for this. When a host of another wire is still at work, or only one of the two machines was updated, Maki refuses to connect. The error names both versions and has these commands with your host and folder filled in. For a container they start with `docker exec`, and the older side gets a new Maki by the command from [Containers](#containers). For a port they are for a shell on that machine, without the `ssh`.
 
 | Situation | Run |
 |-----------|-----|
