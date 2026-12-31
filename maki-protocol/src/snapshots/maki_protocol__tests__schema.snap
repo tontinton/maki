@@ -346,6 +346,16 @@ expression: catalog()
     },
     {
       "call": "toolu_01",
+      "type": "draw_call"
+    },
+    {
+      "call": "toolu_01",
+      "child": "3n1JkqdKt4wRBXkNUyC5Ew",
+      "click": 1,
+      "type": "draw_call"
+    },
+    {
+      "call": "toolu_01",
       "part": "q-1",
       "type": "task_forget"
     },
@@ -866,6 +876,12 @@ expression: catalog()
   ],
   "ModelInfo": [
     {
+      "context_window": 200000,
+      "fast": true,
+      "images": false,
+      "levels": [
+        "hello"
+      ],
       "provider_name": "hello",
       "spec": "anthropic/claude-sonnet-4-5"
     },
@@ -1857,6 +1873,12 @@ expression: catalog()
     {
       "models": [
         {
+          "context_window": 200000,
+          "fast": true,
+          "images": false,
+          "levels": [
+            "hello"
+          ],
           "provider_name": "hello",
           "spec": "anthropic/claude-sonnet-4-5"
         }

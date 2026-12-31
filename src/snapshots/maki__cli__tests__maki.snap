@@ -111,8 +111,8 @@ Options:
       --include-partial-messages
           Include partial streaming messages in SDK output
 
-      --remote <TARGET>
-          Open the TUI on a session that runs in the background: `host[:folder]` over ssh, or `local[:folder]` on this machine. The session goes on there if the link drops or maki quits. This is a preview. A script runs `ssh host maki -p` instead
+      --remote [<TARGET>]
+          Open the TUI on a session that runs in the background: `host[:folder]` over ssh, or `local[:folder]` on this machine. Without a target it is the last one, and a prompt goes ahead of the flag. The session goes on there if the link drops or maki quits. This is a preview. A script runs `ssh host maki -p` instead
 
       --background-timeout <SECS>
           How long --print, SDK mode and --exit-on-done stay up for background tasks once their input ends. Each result that comes back in time wakes the model for another turn. Tasks still running after this are stopped. Unset: --print and SDK mode run with background tasks off, so every tool call blocks until it finishes and a result means the work is done, while --exit-on-done waits 600. 0 turns them off for ACP as well. At most a week

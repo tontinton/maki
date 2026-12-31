@@ -1937,7 +1937,6 @@ fn loaded_restores_wait_until_their_call_nears_the_viewport() {
 }
 
 const RAW_INPUT_SET_MSG: &str = "tool_raw_input must be set from event payload";
-const REBAKE_NOOP_MSG: &str = "rebake without channel must be a no-op (no requested gen)";
 
 #[test_case(false ; "fresh_start")]
 #[test_case(true  ; "upgrade_from_pending")]
