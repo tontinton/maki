@@ -407,7 +407,7 @@ impl Driver {
             usage_cwd,
             history,
             earlier,
-            rows,
+            mut rows,
             context_window,
             context_cap,
             carried,
@@ -450,6 +450,7 @@ impl Driver {
             };
             log.publish(None, None, reset);
         }
+        rows.ask_moved(&earlier);
         for Projected { origin, event } in earlier {
             log.publish(origin, None, event);
         }

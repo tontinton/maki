@@ -317,6 +317,15 @@ impl Chat {
         self.messages_panel.tool_call(row);
     }
 
+    /// The header of `call`, on its row and as the name of the tab it moved to.
+    pub fn head_call(&mut self, call: &ToolCall, facts: CallFacts<'_>) {
+        let row = CallRow::new(call, facts);
+        if self.mirrors_body {
+            self.name = row.title().to_owned();
+        }
+        self.messages_panel.head_tool(row);
+    }
+
     /// The moved call this tab opened with ended, so the row it opened with
     /// shows the final result. The tab of an adopted subagent shows its
     /// transcript, which has no such row.

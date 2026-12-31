@@ -526,10 +526,11 @@ mod tests {
     use maki_config::project::{self, TrustMode};
     use maki_config::{ModelDefaults, ToolKey, install_model_settings};
     use maki_lua::test_support::{RequestProbe, probed_event_handle};
+    use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         ApiError, AskAnswer, AskKinds, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
         ConfigChange, PlanFile, PromptInput, QueueItemId, RejectCode, RunCause, SessionApi,
-        SessionEvent, SessionView, SubscribeRequest,
+        SessionEvent, SessionView, SubscribeRequest, ToolCallId,
     };
     use maki_providers::provider::BoxFuture;
     use maki_providers::{AgentError, ContentBlock, Message, Role, ThinkingConfig};
@@ -581,6 +582,24 @@ mod tests {
     const CALL: &str = "toolu_question";
     /// More than the host names for a client on a wire.
     const STORED_CALLS: usize = 300;
+    const HEADED: &str = "headed";
+    const MOVED: &str = "toolu_moved";
+    const NEVER_NAMED: &str = "the plugin never named the call";
+    /// Only its own thread knows what a call of it is about.
+    const HEADED_SOURCE: &str = r#"
+maki.api.register_tool({
+  name = "headed",
+  description = "names its calls",
+  schema = { type = "object", properties = { of = { type = "string" } } },
+  audiences = { "main" },
+  header = function(input)
+    return "about " .. input.of
+  end,
+  handler = function()
+    return "unused"
+  end,
+})
+"#;
     const UNBILLED: &str = "the end must name what the runs spent";
 
     struct Rig {
@@ -769,6 +788,46 @@ mod tests {
         assert_eq!(view.root.calls.len(), STORED_CALLS);
         let mut calls = view.root.calls.values();
         assert!(calls.all(|state| state.call.output.is_some()));
+    }
+
+    /// `/tasks` lists them before anybody saw their rows. Any other call is named once its
+    /// row is seen.
+    #[tokio::test]
+    async fn a_tab_hears_what_the_calls_that_moved_are_about() {
+        let registry = Arc::clone(ToolRegistry::global_arc());
+        let plugins = PluginHost::start(registry, Interaction::None, true).unwrap();
+        plugins.load_source(HEADED, HEADED_SOURCE).unwrap();
+        let rig = rig(Vec::new());
+        let claim = SessionClaim::fresh(&rig.storage);
+        let mut stored = StoredSession::new(&ScriptedProvider::model().spec(), ELSEWHERE);
+        stored.id = claim.id();
+        let ids = [CALL, MOVED];
+        let made = ids.map(|id| ContentBlock::tool_use(id, HEADED, json!({ "of": id })));
+        stored.push_message(Message {
+            role: Role::Assistant,
+            content: made.to_vec(),
+            ..Message::default()
+        });
+        stored.push_message(Message {
+            content: ids
+                .map(|id| ContentBlock::tool_result(id, REPLY, false))
+                .to_vec(),
+            receipts: vec![MOVED.into()],
+            ..Message::default()
+        });
+        let (request, _teardown) = request(claim, Arc::new(stored), Vec::new(), &rig.permissions);
+        let mut events = rig.host.attach(request).events.events;
+
+        let mut view = SessionView::default();
+        let name_of = |view: &SessionView, id: &str| {
+            let state = view.root.calls.get(&ToolCallId(id.into()))?;
+            state.call.summary.clone()
+        };
+        let about = format!("about {MOVED}");
+        while name_of(&view, MOVED).as_ref() != Some(&about) {
+            view.apply(&events.next().await.expect(NEVER_NAMED));
+        }
+        assert_eq!(name_of(&view, CALL).as_deref(), Some(HEADED));
     }
 
     /// Both hosts wait on one mailbox until the old one is gone. The old one goes to

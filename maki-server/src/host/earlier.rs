@@ -40,7 +40,7 @@ use crate::projection::{MovedEnd, Projected, TOP_LEVEL_DEPTH, header_line, named
 const LAST_PART: usize = 8;
 /// The calls their plugins are asked to name, a few screens of rows. Any older one goes by
 /// its tool: all plugins share one thread, which thousands of names would keep busy.
-const NAMED_CALLS: usize = 200;
+pub(super) const NAMED_CALLS: usize = 200;
 /// How long that may take, so a plugin that hangs does not hold up the open.
 const HEADERS_WAIT: Duration = Duration::from_millis(500);
 
@@ -75,7 +75,9 @@ pub(super) async fn told(
 }
 
 /// [`told`] for a tab of this process, which gets all of it at once: it shares the outputs,
-/// and asks the plugins about a row once that is on screen.
+/// and asks the plugins about a row once that is on screen, or see [`Rows::ask_moved`].
+///
+/// [`Rows::ask_moved`]: super::rows::Rows::ask_moved
 pub(super) fn told_whole(
     stored: &StoredSession,
     history: &[Message],

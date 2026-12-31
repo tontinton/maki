@@ -3,11 +3,12 @@
 use std::mem;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use maki_agent::SnapshotLine;
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
     ApiError, Command, CommittedMessage, Origin, PromptInput, RejectCode, Seq, Sequenced,
-    SessionEvent, SessionId, SteerKind, SubagentEnd, SubagentStatus, ToolCallId, ToolPart,
-    ToolStatus,
+    SessionEvent, SessionId, SteerKind, SubagentEnd, SubagentStatus, ToolCall, ToolCallId,
+    ToolPart, ToolStatus,
 };
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
@@ -285,6 +286,73 @@ fn the_rows_of_a_subagent_are_asked_for_once_they_are_seen() {
     there.app.focus_task(FIRST).unwrap();
     there.screen();
     assert_eq!(there.posts(), [draws(None, Some(child))]);
+}
+
+/// A session that was opened again, whose call moved to the background and ended before.
+fn moved_before() -> There {
+    let mut view = finished_call();
+    for state in view.root.calls.values_mut() {
+        state.call.moved_at = Some(1);
+        state.call.ended_at = Some(2);
+    }
+    There::open(view)
+}
+
+/// The call as told again, with the header its plugin has for it.
+fn headed(there: &There, child: Option<&SessionId>) -> ToolCall {
+    let view = there.app.told();
+    let thread = child.map_or(&view.root, |child| &view.children[child]);
+    ToolCall {
+        summary: Some(LINE.into()),
+        header: Some(SnapshotLine::plain(LINE.into())),
+        ..thread.calls[&ToolCallId(CALL.into())].call.clone()
+    }
+}
+
+/// The plugin says so long after the call ended. The row still shows the receipt.
+#[test_case(|_| {}, 2 ; "nobody_looks_at_its_tab")]
+#[test_case(|app| app.focus_task(CALL).unwrap(), 2 ; "its_tab_is_in_front")]
+#[test_case(|app| app.remove_task(CALL).unwrap(), 1 ; "its_tab_was_deleted")]
+fn a_moved_call_goes_by_the_header_of_its_plugin(before: fn(&mut App), chats: usize) {
+    let mut there = moved_before();
+    before(&mut there.app);
+    there.screen();
+
+    let call = headed(&there, None);
+    there.tell(SessionEvent::ToolCall { call });
+
+    let screen = there.screen();
+    assert!(screen.contains(&format!("{BASH}> {LINE}")), "{screen}");
+    let names: Vec<&str> = there.app.chats[1..].iter().map(|it| &*it.name).collect();
+    assert_eq!(names, vec![LINE; chats - 1]);
+    for chat in &there.app.chats {
+        let row = chat.tool_message(CALL).unwrap();
+        assert_eq!(row.text, format!("{LINE}\n{PROMPT}"));
+    }
+}
+
+/// Its rows are drawn once somebody looks, however long it is off every turn.
+#[test]
+fn a_call_of_a_subagent_that_is_over_gets_its_header() {
+    let mut view = running_call();
+    let child = SessionId(FIRST.into());
+    view.children.insert(child.clone(), finished_call().root);
+    view.apply(&Sequenced {
+        seq: Seq(1),
+        origin: None,
+        by: None,
+        event: subagent(FIRST, 0, Some(SubagentStatus::Done)),
+    });
+    let mut there = There::open(view);
+    press(&mut there, key(KeyCode::Esc));
+    press(&mut there, key(KeyCode::Esc));
+    there.app.focus_task(FIRST).unwrap();
+
+    let call = headed(&there, Some(&child));
+    tell_child(&mut there, SessionEvent::ToolCall { call });
+
+    let screen = there.screen();
+    assert!(screen.contains(&format!("{BASH}> {LINE}")), "{screen}");
 }
 
 /// The tab heard of no read, so the transcript has to tell.

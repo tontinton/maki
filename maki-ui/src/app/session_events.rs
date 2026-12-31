@@ -429,6 +429,10 @@ impl App {
             return;
         }
         if !self.follows_chat(idx) {
+            // Its rows are drawn once they are seen, and their headers come like this.
+            if let SessionEvent::ToolCall { call } = &event {
+                self.head_call(idx, Some(&origin.child), call);
+            }
             return;
         }
         match &event {
@@ -530,6 +534,10 @@ impl App {
             self.open_background_call(idx, child, call);
         }
         self.draw_call(idx, child, call);
+        let tab = self.tab_of_call(child, &call.id.0);
+        if let Some(tab) = tab.filter(|&tab| self.chats[tab].mirrors_body) {
+            self.head_call(tab, child, call);
+        }
         if call.ended_at.is_some() {
             self.finish_background_call(idx, child, call, left);
         } else if call.moved_at.is_some() {
@@ -548,6 +556,14 @@ impl App {
             stored: self.state.session.tool_outputs().get(&id.0),
         };
         self.chats[idx].tool_call(call, facts);
+    }
+
+    fn head_call(&mut self, idx: usize, child: Option<&SessionId>, call: &ToolCall) {
+        let facts = CallFacts {
+            subagent: subagent_of(&self.view, child, &call.id),
+            stored: None,
+        };
+        self.chats[idx].head_call(call, facts);
     }
 
     /// A moved call's row and its task tab show the same body. The tab of a

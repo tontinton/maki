@@ -283,7 +283,7 @@ impl BackgroundMoves {
     }
 }
 
-fn first_line(text: &str) -> Option<&str> {
+pub(crate) fn first_line(text: &str) -> Option<&str> {
     text.lines().next().filter(|line| !line.is_empty())
 }
 

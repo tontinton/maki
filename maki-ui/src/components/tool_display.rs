@@ -921,6 +921,11 @@ pub fn truncate_to_header(text: &mut String) {
     text.truncate(header_end(text));
 }
 
+pub fn replace_header(text: &mut String, header: &str) {
+    let end = header_end(text);
+    text.replace_range(..end, &header[..header_end(header)]);
+}
+
 fn header_end(text: &str) -> usize {
     text.find('\n').unwrap_or(text.len())
 }

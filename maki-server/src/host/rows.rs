@@ -16,6 +16,7 @@ use maki_protocol::{
 use maki_storage::id::SessionRef;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use super::earlier::NAMED_CALLS;
 use crate::lua::LuaHost;
 use crate::persist::Recorder;
 use crate::projection::{Projected, header_line, is_open, saturate};
@@ -100,6 +101,24 @@ impl Rows {
             (None, Some(item)) => lua.restore(item, events),
             (None, None) if is_over => self.ask_header(&state.call, events),
             (None, None) => {}
+        }
+    }
+
+    /// Has the plugins say what the calls of `earlier` that moved are about. Their tabs are
+    /// listed by it before anybody sees a row of them. Any other call is asked about with
+    /// its row, see [`Self::ask`].
+    pub(super) fn ask_moved(&mut self, earlier: &[Projected]) {
+        let unnamed = earlier.iter().filter_map(|told| match &told.event {
+            SessionEvent::ToolCall { call }
+                if call.moved_at.is_some() && call.summary.as_ref() == Some(&call.tool) =>
+            {
+                Some((call, told.origin.as_ref()))
+            }
+            _ => None,
+        });
+        for (call, origin) in unnamed.take(NAMED_CALLS) {
+            let events = self.events_of(origin);
+            self.ask_header(call, events);
         }
     }
 

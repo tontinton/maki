@@ -16,8 +16,8 @@ use self::segment::{Segment, SegmentCache, body_width};
 use super::tool_display::{
     MOVABLE_HINT, RenderCtx, RoleStyle, ToolLines, append_right_info, assistant_style,
     build_instructions_lines, build_tool_lines, done_style, error_style, format_timestamp_now,
-    hint_columns, instructions_search_text, notice_style, outcome_glyph, search_text_for,
-    thinking_style, truncate_to_header, user_style,
+    hint_columns, instructions_search_text, notice_style, outcome_glyph, replace_header,
+    search_text_for, thinking_style, truncate_to_header, user_style,
 };
 use super::{
     BackgroundBadge, BackgroundOutcome, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER,
@@ -344,6 +344,12 @@ impl MessagesPanel {
         let max_output_lines = self.tool_output_lines.get(&call.tool);
         call.show_on(&mut self.messages[index], max_output_lines);
         self.rebuild_tool_segment(&id);
+    }
+
+    /// Only what the row of `call` is headed with, whatever it shows below.
+    pub fn head_tool(&mut self, call: CallRow) {
+        let id = call.id.clone();
+        self.update_tool(&id, |msg| call.head(msg));
     }
 
     /// A change to the body of `tool_id`, a call's or a part's. It extends the
@@ -1629,12 +1635,21 @@ impl CallRow {
         msg
     }
 
+    /// Its plugin can say what the call is about long after it ended.
+    fn head(self, msg: &mut DisplayMessage) {
+        replace_header(&mut msg.text, &self.summary);
+        if self.header.is_some() {
+            msg.render_header = self.header;
+        }
+    }
+
     fn show_on(self, msg: &mut DisplayMessage, max_output_lines: usize) {
         let ended = self.badge.as_ref().and_then(|badge| badge.outcome);
         // The row a call moved out of keeps its receipt. The final result is
         // the task tab's to show, and a stop that was drawn already stands.
         if let (Some(shown), Some(outcome)) = (&mut msg.background, ended) {
             shown.outcome.get_or_insert(outcome);
+            self.head(msg);
             return;
         }
         if let DisplayRole::Tool(row) = &mut msg.role {

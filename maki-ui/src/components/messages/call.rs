@@ -12,6 +12,7 @@ use maki_server::clock::now_ms;
 use serde_json::Value;
 
 use crate::app::shell::{SHELL_TOOL, shell_code};
+use crate::app::tasks::first_line;
 use crate::components::{BackgroundBadge, BackgroundOutcome, ToolStatus};
 
 /// What a call's row shows that the call itself does not say.
@@ -98,6 +99,11 @@ impl CallRow {
             badge: None,
             ..self
         }
+    }
+
+    /// What a tab of the call goes by.
+    pub fn title(&self) -> &str {
+        first_line(&self.summary).unwrap_or(&self.tool)
     }
 
     pub fn is_running(&self) -> bool {
