@@ -1,24 +1,421 @@
 //! `maki serve --listen`: lets other machines reach the hosts of this one on a port. What a client
 //! has to know for that is in one file, which `maki serve secret` shows.
+//!
+//! Anybody can connect. So until a connection has shown the token ([`Door::let_in`]) it gets
+//! little time and little memory, no process, and no word of it into a log. After that it is the
+//! user, and gets a `maki attach --stdio` of its own. The listener only carries bytes for it, so
+//! it knows no wire and outlives updates.
+
+use std::env;
+use std::io::{self, IsTerminal as _};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use color_eyre::Result;
-use color_eyre::eyre::{Context, eyre};
+use color_eyre::eyre::{Context, bail, eyre};
+use maki_acp::daemon::quoted;
+use maki_acp::router::plain_text;
 use maki_storage::auth::{ListenAuth, load_listen_auth, save_listen_auth};
-use maki_storage::{StateDir, println};
+use maki_storage::{StateDir, eprintln, paths, println};
 use rcgen::CertifiedKey;
+use socket2::{SockRef, TcpKeepalive};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy, split};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, interval, sleep, timeout};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
+use tracing::{debug, info, warn};
 
-use super::knock::{Secret, Token, encode, sum};
+use super::knock::{
+    ALPN, Answer, HELLO_MAX, Hello, REACHED, Refusal, Secret, Sha256Sum, Token, encode,
+    listener_tls, read_line, sum, write_line,
+};
+use super::serve;
+use crate::cli::LISTEN_PORT;
+use crate::interrupt::Interrupt;
+use crate::setup;
 
+pub const NO_ADDRESS: &str = "\
+    --listen needs an address. One of this machine, so only its network can knock:\n  \
+    maki serve --listen 100.64.0.5\n\
+    Or every network of this machine:\n  \
+    maki serve --listen 0.0.0.0";
+/// For all a connection does before it is let in, so nobody holds a place for long.
+const KNOCK_LIMIT: Duration = Duration::from_secs(10);
+/// How many may be at that at once. One more is closed unheard.
+const KNOCKS_MAX: usize = 16;
+/// How soon a new secret counts, and who came in with the old one is out.
+const LOOK_INTERVAL: Duration = Duration::from_secs(2);
+/// Without file descriptors `accept` fails again at once.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// A client whose machine sleeps says no goodbye, and would hold its host up for good.
+const KEEPALIVE_TIME: Duration = Duration::from_secs(30);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const KEEPALIVE_RETRIES: u32 = 3;
+/// For the last word of the host once the client is done.
+const PARTING_LIMIT: Duration = Duration::from_secs(10);
+/// For the last lines of a bridge that ended, in case something it left behind holds its stderr
+/// open.
+const WORDS_LIMIT: Duration = Duration::from_secs(1);
+/// Of those, what goes to the client. It fits an [`Answer`] however it is escaped.
+const WORDS_MAX: usize = 16 * 1024;
+const READ_SIZE: usize = 1024;
+const BRIDGE_ARGS: [&str; 2] = ["attach", "--stdio"];
+const REDIAL: &str = "--redial";
+/// No folder reads as an option.
+const END_OF_OPTIONS: &str = "--";
+/// The port lends no host the ssh agent of the listener.
+const AGENT_VAR: &str = "SSH_AUTH_SOCK";
+/// Stands for the address when it is every one.
+const ANY_ADDRESS: &str = "ADDRESS";
 /// Nobody reads it. A client knows the certificate by its fingerprint.
 const CERTIFICATE_NAME: &str = "maki";
+
+const NO_HANDSHAKE: &str = "no handshake";
+const NO_ALPN: &str = "speaks another protocol";
+const NO_HELLO: &str = "no first line";
+const WRONG_TOKEN: &str = "wrong secret";
+const LATE: &str = "took too long";
+
 const NO_AUTH: &str =
     "read the secret of this machine. To make a new one: `maki serve secret --new`";
 const BROKEN_AUTH: &str = "the file with the secret is broken";
 const NOT_SAVED: &str = "save the new secret";
 const NO_KEY: &str = "make a key";
 const NO_RANDOM: &str = "the system gives no random bytes";
+const OLD_IS_VOID: &str = "The old secret lets nobody in any more, and who came in with it is out.";
+const NO_STATE_DIR: &str = "resolve state directory";
+const NO_EXECUTABLE: &str = "find the maki executable";
+const NO_HOME: &str = "this user has no home directory";
+const CWD_GONE: &str = "read the current directory";
+const NOT_BOUND: &str = "listen on";
+const NO_BRIDGE: &str = "maki did not start there";
+const NO_WORDS: &str = "maki ended there and did not say why";
+
+/// `maki serve --listen`, until a signal ends it. The hosts go on.
+pub async fn run(address: SocketAddr, no_jit: bool) -> Result<()> {
+    let here = env::current_dir().context(CWD_GONE)?;
+    let state = StateDir::resolve().context(NO_STATE_DIR)?;
+    let Some(home) = paths::home() else {
+        bail!(NO_HOME);
+    };
+    // Now, as an update takes the name away from the file that runs.
+    let executable = env::current_exe().context(NO_EXECUTABLE)?;
+    let settings = serve::client_settings(no_jit).await?;
+    let mut port = Port::new(state, Bridge { executable, home })?;
+    let listener = TcpListener::bind(address)
+        .await
+        .with_context(|| format!("{NOT_BOUND} {address}"))?;
+    let address = listener.local_addr()?;
+    setup::init_logging(&settings.storage, &here);
+    setup::install_panic_log_hook();
+    let interrupt = Interrupt::install();
+    let stop = interrupt.stop();
+    info!(%address, "listening");
+    port.invite(address, &here)?;
+    let mut look = interval(LOOK_INTERVAL);
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => break,
+            _ = look.tick() => {
+                if port.look()? {
+                    info!("another secret, everybody is out");
+                    println!("{OLD_IS_VOID}");
+                    port.invite(address, &here)?;
+                }
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, peer)) => match keep_alive(&stream) {
+                    Ok(()) => port.knock(stream, peer),
+                    Err(error) => debug!(%peer, %error, "gone at once"),
+                },
+                Err(error) => {
+                    warn!(%error, "cannot accept a connection");
+                    sleep(ACCEPT_PAUSE).await;
+                }
+            },
+        }
+    }
+    drop(port);
+    interrupt.exit_if_caught().await;
+    Ok(())
+}
+
+fn keep_alive(stream: &TcpStream) -> io::Result<()> {
+    // Most of what goes over the wire is short, and somebody waits for it.
+    stream.set_nodelay(true)?;
+    let probes = TcpKeepalive::new()
+        .with_time(KEEPALIVE_TIME)
+        .with_interval(KEEPALIVE_INTERVAL)
+        .with_retries(KEEPALIVE_RETRIES);
+    SockRef::from(stream).set_tcp_keepalive(&probes)
+}
+
+/// Who may come in, and who is in. Dropping it ends every connection.
+struct Port {
+    state: StateDir,
+    auth: ListenAuth,
+    door: Arc<Door>,
+    places: Arc<Semaphore>,
+    connections: JoinSet<()>,
+}
+
+impl Port {
+    fn new(state: StateDir, bridge: Bridge) -> Result<Self> {
+        let auth = current_auth(&state)?;
+        Ok(Self {
+            state,
+            door: Arc::new(Door::new(&auth, bridge)?),
+            auth,
+            places: Arc::new(Semaphore::new(KNOCKS_MAX)),
+            connections: JoinSet::new(),
+        })
+    }
+
+    fn knock<S>(&mut self, stream: S, peer: SocketAddr)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        while self.connections.try_join_next().is_some() {}
+        let Ok(place) = Arc::clone(&self.places).try_acquire_owned() else {
+            debug!(%peer, "too many knock at once");
+            return;
+        };
+        let door = Arc::clone(&self.door);
+        self.connections.spawn(attend(door, stream, peer, place));
+    }
+
+    /// Whether the file has another secret by now, which ends every connection. If the file is
+    /// gone there is a new one. If it is no good any more, so is the listener.
+    fn look(&mut self) -> Result<bool> {
+        let auth = current_auth(&self.state)?;
+        if auth == self.auth {
+            return Ok(false);
+        }
+        self.door = Arc::new(Door::new(&auth, self.door.bridge.clone())?);
+        self.auth = auth;
+        self.connections = JoinSet::new();
+        Ok(true)
+    }
+
+    fn invite(&self, address: SocketAddr, folder: &Path) -> Result<()> {
+        // Else it would stay in the log of a container or of systemd.
+        let secret = match io::stdout().is_terminal() {
+            true => Some(secret_of(&self.auth)?.encode()),
+            false => None,
+        };
+        println!("{}", invitation(address, folder, secret.as_deref()));
+        Ok(())
+    }
+}
+
+/// What to do on the other machine.
+fn invitation(address: SocketAddr, folder: &Path, secret: Option<&str>) -> String {
+    let (who, host) = match address.ip() {
+        ip if ip.is_unspecified() => (", on every network of this machine", ANY_ADDRESS.into()),
+        IpAddr::V4(ip) => ("", ip.to_string()),
+        IpAddr::V6(ip) => ("", format!("[{ip}]")),
+    };
+    let port = match address.port() {
+        LISTEN_PORT => String::new(),
+        port => format!(":{port}"),
+    };
+    let target = quoted(&format!("maki://{host}{port}{}", folder.display()));
+    let asks = match secret {
+        Some(secret) => format!("It asks once for this secret:\n  {secret}"),
+        None => "It asks once for the secret, which this shows here:\n  maki serve secret".into(),
+    };
+    format!(
+        "Listening on {address}{who}. On the other machine run\n  maki --remote {target}\n{asks}"
+    )
+}
+
+type Peer<S> = BufReader<TlsStream<S>>;
+
+/// What it takes to come in.
+struct Door {
+    tls: TlsAcceptor,
+    /// Of the token as a client writes it. Two sums are compared, so the time that takes says
+    /// nothing of the token.
+    token: Sha256Sum,
+    bridge: Bridge,
+}
+
+impl Door {
+    fn new(auth: &ListenAuth, bridge: Bridge) -> Result<Self> {
+        let (certificate, key) = (decoded(&auth.certificate)?, decoded(&auth.key)?);
+        // Not the text in the file as it is, which may be empty.
+        let token = encode(secret_of(auth)?.token);
+        Ok(Self {
+            tls: listener_tls(certificate, key).context(BROKEN_AUTH)?,
+            token: sum(token.as_bytes()),
+            bridge,
+        })
+    }
+
+    /// The error is for the log, so it is one of ours and never quotes the peer.
+    async fn let_in<S>(&self, stream: S) -> Result<(Peer<S>, Hello), &'static str>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let accepted = self.tls.accept(stream).await;
+        let stream = accepted.map_err(|_| NO_HANDSHAKE)?;
+        // TLS lets a client pass that offers no protocol at all.
+        if stream.get_ref().1.alpn_protocol() != Some(ALPN) {
+            return Err(NO_ALPN);
+        }
+        let mut stream = BufReader::new(stream);
+        let read = read_line::<Hello>(&mut stream, HELLO_MAX).await;
+        let hello = read.map_err(|_| NO_HELLO)?;
+        if sum(hello.token.as_bytes()) != self.token {
+            say_last(&mut stream, &Answer::Refused(Refusal::Secret)).await;
+            return Err(WRONG_TOKEN);
+        }
+        Ok((stream, hello))
+    }
+}
+
+async fn say_last(stream: &mut (impl AsyncWrite + Unpin), answer: &Answer) {
+    let _ = write_line(stream, answer).await;
+    let _ = stream.shutdown().await;
+}
+
+/// One connection, from its first byte to its last. It gives up its `place` once it is in.
+async fn attend<S>(door: Arc<Door>, stream: S, peer: SocketAddr, place: OwnedSemaphorePermit)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let knocked = timeout(KNOCK_LIMIT, door.let_in(stream)).await;
+    let (mut stream, hello) = match knocked.unwrap_or(Err(LATE)) {
+        Ok(let_in) => let_in,
+        Err(why) => {
+            info!(%peer, why, "kept out");
+            return;
+        }
+    };
+    drop(place);
+    let begun = Instant::now();
+    info!(%peer, folder = %hello.folder, redial = hello.redial, "let in");
+    match door.bridge.open(&hello).await {
+        Ok(open) => {
+            if write_line(&mut stream, &Answer::Ok(true)).await.is_ok() {
+                carry(stream, open).await;
+            }
+        }
+        Err(why) => {
+            info!(%peer, why, "the host was not reached");
+            say_last(&mut stream, &Answer::Failed(why)).await;
+        }
+    }
+    info!(%peer, seconds = begun.elapsed().as_secs(), "gone");
+}
+
+/// How who is in reaches the host of a folder.
+#[derive(Clone)]
+struct Bridge {
+    /// The maki on the disk, so its wire is that of the hosts it starts, whatever runs here.
+    executable: PathBuf,
+    /// Where a folder that is not absolute starts, as with ssh.
+    home: PathBuf,
+}
+
+/// Dropping it kills the bridge. The host goes on.
+struct OpenBridge {
+    child: Child,
+    input: ChildStdin,
+    output: ChildStdout,
+}
+
+impl Bridge {
+    fn command(&self, hello: &Hello) -> Command {
+        let mut command = Command::new(&self.executable);
+        command
+            .args(BRIDGE_ARGS)
+            .args(hello.redial.then_some(REDIAL))
+            .args([END_OF_OPTIONS, &hello.folder])
+            .current_dir(&self.home)
+            .env_remove(AGENT_VAR)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// Returns once the bridge reached the host, or with what it said as it ended. The bridge
+    /// has a time limit of its own.
+    async fn open(&self, hello: &Hello) -> Result<OpenBridge, String> {
+        let spawned = self.command(hello).spawn();
+        let mut child = spawned.map_err(|error| format!("{NO_BRIDGE}: {error}"))?;
+        let (Some(input), Some(mut output), Some(errors)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            return Err(NO_BRIDGE.to_owned());
+        };
+        // Read to the end, or a bridge that says much would stand still.
+        let words = tokio::spawn(last_words(errors));
+        if matches!(output.read_u8().await, Ok(REACHED)) {
+            return Ok(OpenBridge {
+                child,
+                input,
+                output,
+            });
+        }
+        let words = timeout(WORDS_LIMIT, words).await.ok();
+        let words = words.and_then(Result::ok).unwrap_or_default();
+        Err(match words.trim() {
+            "" => NO_WORDS.to_owned(),
+            words => words.to_owned(),
+        })
+    }
+}
+
+async fn last_words(mut errors: impl AsyncRead + Unpin) -> String {
+    let mut words = Vec::new();
+    let mut chunk = [0; READ_SIZE];
+    while let Ok(read @ 1..) = errors.read(&mut chunk).await {
+        words.extend_from_slice(&chunk[..read]);
+        words.drain(..words.len().saturating_sub(WORDS_MAX));
+    }
+    plain_text(&String::from_utf8_lossy(&words))
+}
+
+/// Until either side ends. The bridge ends by itself once its input did.
+async fn carry(stream: impl AsyncRead + AsyncWrite, open: OpenBridge) {
+    let OpenBridge {
+        child: _child,
+        mut input,
+        mut output,
+    } = open;
+    let (mut from_peer, mut to_peer) = split(stream);
+    let up = async move {
+        let sent = copy(&mut from_peer, &mut input).await;
+        // Closes the pipe, which a shutdown does not.
+        drop(input);
+        sent
+    };
+    let down = async {
+        let _ = copy(&mut output, &mut to_peer).await;
+        let _ = to_peer.shutdown().await;
+    };
+    tokio::pin!(up, down);
+    tokio::select! {
+        () = &mut down => {}
+        sent = &mut up => {
+            if sent.is_ok() {
+                let _ = timeout(PARTING_LIMIT, down).await;
+            }
+        }
+    }
+}
 
 /// `maki serve secret`
 pub fn secret(state: &StateDir, new: bool) -> Result<()> {
@@ -28,6 +425,9 @@ pub fn secret(state: &StateDir, new: bool) -> Result<()> {
         current_auth(state)?
     };
     println!("{}", secret_of(&auth)?.encode());
+    if new {
+        eprintln!("{OLD_IS_VOID}");
+    }
     Ok(())
 }
 
@@ -68,11 +468,53 @@ fn decoded(text: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use tempfile::TempDir;
+    use std::ffi::OsStr;
+    use std::fs::{self, Permissions};
+    use std::iter;
+    use std::net::Ipv4Addr;
+    use std::os::unix::fs::PermissionsExt;
 
+    use clap::Parser;
+    use tempfile::TempDir;
+    use test_case::test_case;
+    use tokio::io::{AsyncBufReadExt, DuplexStream, duplex};
+    use tokio_rustls::client::TlsStream as ClientStream;
+
+    use super::super::knock::{ANSWER_MAX, client_tls, connect};
     use super::*;
+    use crate::cli::{Cli, Command as MakiCommand};
 
     const SAME: &str = "a new secret kept something of the old one";
+    const STARTED: &str = "a bridge was started for a stranger";
+    const TOLD: &str = "a stranger was told something";
+    const NOT_IN_TIME: &str = "the connection was not closed on time";
+    const NOT_SEEN: &str = "the new secret was not seen";
+    const STILL_UP: &str = "a connection outlived its client";
+    const KILLED: &str = "the bridge was killed before it could end by itself";
+    const NOT_ATTACH: &str = "maki takes the bridge for another command";
+    const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+    const BUFFER: usize = 64 * 1024;
+    const MAKI: &str = "maki";
+    const EXECUTABLE_MODE: u32 = 0o700;
+    const SHARED_MODE: u32 = 0o644;
+    const STATE: &str = "state";
+    const AUTH_FILE: &str = "auth/maki-listen.json";
+    const CALLS: &str = "calls";
+    const ACT: &str = "act";
+    /// Notes its arguments where it was started, then does what [`ACT`] says.
+    const FAKE_MAKI: &str = "#!/bin/sh\nprintf '%s\\n' \"$@\" >>calls\n. ./act\n";
+    /// Reached a host that says everything back.
+    const ECHO: &str = "echo; exec cat";
+    const FOLDER: &str = "src/app";
+    const ODD_FOLDER: &str = r#"-rf; echo "it's" $(id)"#;
+    const PING: &str = "ping\n";
+    const REFUSED: &str = "{\"refused\":\"secret\"}\n";
+    const GET: &str = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    const TLS_ALERT_LEN: usize = 7;
+    /// The start of a handshake record of 512 bytes.
+    const HALF_A_HANDSHAKE: [u8; 6] = [0x16, 3, 1, 2, 0, 1];
+    const DRIP: Duration = Duration::from_secs(1);
+    const SECRET: &str = "s3cret";
 
     fn state() -> (TempDir, StateDir) {
         let dir = TempDir::new().unwrap();
@@ -104,5 +546,383 @@ mod tests {
 
         let kept = secret_of(&current_auth(&state).unwrap()).unwrap();
         assert_eq!(kept.encode(), made.encode());
+    }
+
+    type Client = BufReader<ClientStream<DuplexStream>>;
+
+    /// A port whose bridge is a script. No network is in it.
+    struct Listener {
+        dir: TempDir,
+        state: StateDir,
+        port: Port,
+    }
+
+    impl Listener {
+        fn new(act: &str) -> Self {
+            let dir = TempDir::new().unwrap();
+            let executable = dir.path().join(MAKI);
+            fs::write(&executable, FAKE_MAKI).unwrap();
+            fs::set_permissions(&executable, Permissions::from_mode(EXECUTABLE_MODE)).unwrap();
+            fs::write(dir.path().join(ACT), act).unwrap();
+            let state = StateDir::from_path(dir.path().join(STATE));
+            let home = dir.path().to_owned();
+            let port = Port::new(state.clone(), Bridge { executable, home }).unwrap();
+            Self { dir, state, port }
+        }
+
+        /// What a client with the secret says.
+        fn hello(&self) -> Hello {
+            Hello {
+                token: self.port.auth.token.clone(),
+                folder: FOLDER.to_owned(),
+                redial: false,
+            }
+        }
+
+        fn knocks(&mut self) -> DuplexStream {
+            let (near, far) = duplex(BUFFER);
+            self.port.knock(far, PEER);
+            near
+        }
+
+        async fn shakes_hands(&mut self) -> Client {
+            let secret = secret_of(&self.port.auth).unwrap();
+            let config = client_tls(secret.fingerprint).unwrap();
+            BufReader::new(connect(config, self.knocks()).await.unwrap())
+        }
+
+        async fn greets(&mut self, hello: &Hello) -> (Client, Answer) {
+            let mut client = self.shakes_hands().await;
+            write_line(&mut client, hello).await.unwrap();
+            let answer = read_line(&mut client, ANSWER_MAX).await.unwrap();
+            (client, answer)
+        }
+
+        async fn comes_in(&mut self) -> Client {
+            let hello = self.hello();
+            let (client, answer) = self.greets(&hello).await;
+            assert_eq!(answer, Answer::Ok(true));
+            client
+        }
+
+        /// The arguments of every bridge that started.
+        fn calls(&self) -> Vec<String> {
+            let calls = fs::read_to_string(self.dir.path().join(CALLS)).unwrap_or_default();
+            calls.lines().map(str::to_owned).collect()
+        }
+    }
+
+    /// All that comes until the listener hangs up, in whatever way.
+    async fn rest_of(mut stream: impl AsyncRead + Unpin) -> String {
+        let mut said = Vec::new();
+        let _ = stream.read_to_end(&mut said).await;
+        String::from_utf8_lossy(&said).into_owned()
+    }
+
+    #[test_case(FOLDER, false, &["attach", "--stdio", "--", FOLDER] ; "a_first_dial")]
+    #[test_case(ODD_FOLDER, true, &["attach", "--stdio", "--redial", "--", ODD_FOLDER] ; "a_redial_to_an_odd_folder")]
+    #[tokio::test]
+    async fn who_has_the_secret_talks_to_a_bridge(folder: &str, redial: bool, args: &[&str]) {
+        let mut listener = Listener::new(ECHO);
+        let hello = Hello {
+            folder: folder.to_owned(),
+            redial,
+            ..listener.hello()
+        };
+
+        let (mut client, answer) = listener.greets(&hello).await;
+        assert_eq!(answer, Answer::Ok(true));
+        client.write_all(PING.as_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+        let mut said = String::new();
+        client.read_line(&mut said).await.unwrap();
+
+        assert_eq!(said, PING);
+        assert_eq!(listener.calls(), args);
+    }
+
+    /// The fake maki takes any arguments, and the real one has to take these.
+    #[test]
+    fn maki_knows_the_arguments_of_the_bridge() {
+        let listener = Listener::new(ECHO);
+        let hello = Hello {
+            folder: ODD_FOLDER.to_owned(),
+            redial: true,
+            ..listener.hello()
+        };
+        let command = listener.port.door.bridge.command(&hello);
+
+        let args = iter::once(OsStr::new(MAKI)).chain(command.as_std().get_args());
+        let cli = Cli::try_parse_from(args).unwrap();
+
+        let Some(MakiCommand::Attach { redial, folder, .. }) = cli.command else {
+            panic!("{NOT_ATTACH}");
+        };
+        assert!(redial);
+        assert_eq!(folder, Path::new(ODD_FOLDER));
+    }
+
+    fn line_of(hello: &Hello) -> String {
+        serde_json::to_string(hello).unwrap() + "\n"
+    }
+
+    fn another_token(hello: Hello) -> String {
+        let token = encode(Token::default());
+        line_of(&Hello { token, ..hello })
+    }
+
+    fn half_a_token(hello: Hello) -> String {
+        let token = hello.token[1..].to_owned();
+        line_of(&Hello { token, ..hello })
+    }
+
+    fn an_empty_token(hello: Hello) -> String {
+        let token = String::new();
+        line_of(&Hello { token, ..hello })
+    }
+
+    fn no_token(_hello: Hello) -> String {
+        "{\"folder\":\"src/app\",\"redial\":false}\n".to_owned()
+    }
+
+    fn no_json(hello: Hello) -> String {
+        hello.token + "\n"
+    }
+
+    fn too_long(hello: Hello) -> String {
+        let folder = "a".repeat(HELLO_MAX as usize);
+        line_of(&Hello { folder, ..hello })
+    }
+
+    #[test_case(another_token, REFUSED ; "another_token")]
+    #[test_case(half_a_token, REFUSED ; "half_a_token")]
+    #[test_case(an_empty_token, REFUSED ; "an_empty_token")]
+    #[test_case(no_token, "" ; "no_token")]
+    #[test_case(no_json, "" ; "no_json")]
+    #[test_case(too_long, "" ; "the_right_token_in_a_line_too_long")]
+    #[tokio::test]
+    async fn nothing_starts_without_the_token(line: fn(Hello) -> String, answer: &str) {
+        let mut listener = Listener::new(ECHO);
+        let line = line(listener.hello());
+        let mut client = listener.shakes_hands().await;
+
+        let _ = client.write_all(line.as_bytes()).await;
+        let _ = client.flush().await;
+
+        assert_eq!(rest_of(client).await, answer, "{TOLD}");
+        assert!(listener.calls().is_empty(), "{STARTED}");
+    }
+
+    /// As when a web page asks for something on localhost.
+    #[tokio::test]
+    async fn http_gets_no_answer() {
+        let mut listener = Listener::new(ECHO);
+        let mut browser = listener.knocks();
+
+        browser.write_all(GET.as_bytes()).await.unwrap();
+
+        assert!(rest_of(browser).await.len() <= TLS_ALERT_LEN, "{TOLD}");
+        assert!(listener.calls().is_empty(), "{STARTED}");
+    }
+
+    /// Even with the right token.
+    #[test_case(Some("http/1.1") ; "of_a_browser")]
+    #[test_case(None ; "without_a_name")]
+    #[tokio::test]
+    async fn another_protocol_is_out(protocol: Option<&str>) {
+        let mut listener = Listener::new(ECHO);
+        let hello = listener.hello();
+        let secret = secret_of(&listener.port.auth).unwrap();
+        let mut config = client_tls(secret.fingerprint).unwrap();
+        config.alpn_protocols = protocol.into_iter().map(Into::into).collect();
+
+        if let Ok(stream) = connect(config, listener.knocks()).await {
+            let mut client = BufReader::new(stream);
+            let _ = write_line(&mut client, &hello).await;
+            assert_eq!(rest_of(client).await, "", "{TOLD}");
+        }
+
+        assert!(listener.calls().is_empty(), "{STARTED}");
+    }
+
+    enum Stall {
+        Silence,
+        HalfAHandshake,
+        NoHello,
+        HalfAHello,
+        /// A byte now and then buys no more time.
+        Drip,
+    }
+
+    #[test_case(Stall::Silence ; "says_nothing")]
+    #[test_case(Stall::HalfAHandshake ; "half_a_handshake")]
+    #[test_case(Stall::NoHello ; "nothing_after_the_handshake")]
+    #[test_case(Stall::HalfAHello ; "a_line_without_an_end")]
+    #[test_case(Stall::Drip ; "a_byte_now_and_then")]
+    #[tokio::test(start_paused = true)]
+    async fn who_takes_too_long_is_out(stall: Stall) {
+        let mut listener = Listener::new(ECHO);
+        let hello = line_of(&listener.hello());
+        let begun = Instant::now();
+
+        let said = match stall {
+            Stall::Silence => rest_of(listener.knocks()).await,
+            Stall::HalfAHandshake => {
+                let mut stream = listener.knocks();
+                stream.write_all(&HALF_A_HANDSHAKE).await.unwrap();
+                rest_of(stream).await
+            }
+            Stall::NoHello => rest_of(listener.shakes_hands().await).await,
+            Stall::HalfAHello => {
+                let mut client = listener.shakes_hands().await;
+                client.write_all(hello.trim_end().as_bytes()).await.unwrap();
+                client.flush().await.unwrap();
+                rest_of(client).await
+            }
+            Stall::Drip => {
+                let mut client = listener.shakes_hands().await;
+                while client.write_all(b" ").await.is_ok() && client.flush().await.is_ok() {
+                    sleep(DRIP).await;
+                }
+                rest_of(client).await
+            }
+        };
+
+        let took = begun.elapsed();
+        let on_time = KNOCK_LIMIT..KNOCK_LIMIT * 2;
+        assert!(on_time.contains(&took), "{NOT_IN_TIME}: {took:?}");
+        assert_eq!(said, "", "{TOLD}");
+        assert!(listener.calls().is_empty(), "{STARTED}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_too_many_is_closed_unheard() {
+        let mut listener = Listener::new(ECHO);
+        let waiting: Vec<_> = (0..KNOCKS_MAX).map(|_| listener.knocks()).collect();
+        let begun = Instant::now();
+
+        rest_of(listener.knocks()).await;
+        assert_eq!(begun.elapsed(), Duration::ZERO, "{NOT_IN_TIME}");
+
+        // Their places are free once their time is over.
+        for stream in waiting {
+            rest_of(stream).await;
+        }
+        rest_of(listener.knocks()).await;
+        assert!(begun.elapsed() >= KNOCK_LIMIT * 2, "{NOT_IN_TIME}");
+    }
+
+    #[tokio::test]
+    async fn who_is_in_takes_no_place() {
+        let mut listener = Listener::new(ECHO);
+        let mut clients = Vec::new();
+        for _ in 0..=KNOCKS_MAX {
+            clients.push(listener.comes_in().await);
+        }
+    }
+
+    fn renewed(state: &StateDir) {
+        secret(state, true).unwrap();
+    }
+
+    fn deleted(state: &StateDir) {
+        fs::remove_file(state.path().join(AUTH_FILE)).unwrap();
+    }
+
+    #[test_case(renewed ; "by_command")]
+    #[test_case(deleted ; "by_deleting_the_file")]
+    #[tokio::test]
+    async fn a_new_secret_drops_who_is_connected(revoke: fn(&StateDir)) {
+        let mut listener = Listener::new(ECHO);
+        let old = listener.hello();
+        let client = listener.comes_in().await;
+        let knocking = listener.shakes_hands().await;
+        assert!(!listener.port.look().unwrap());
+
+        revoke(&listener.state);
+
+        assert!(listener.port.look().unwrap(), "{NOT_SEEN}");
+        assert_eq!(rest_of(client).await, "");
+        assert_eq!(rest_of(knocking).await, "");
+        let (_, answer) = listener.greets(&old).await;
+        assert_eq!(answer, Answer::Refused(Refusal::Secret));
+        listener.comes_in().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_others_can_read_ends_the_listener() {
+        let mut listener = Listener::new(ECHO);
+        let file = listener.state.path().join(AUTH_FILE);
+
+        fs::set_permissions(file, Permissions::from_mode(SHARED_MODE)).unwrap();
+
+        assert!(listener.port.look().is_err());
+        let bridge = listener.port.door.bridge.clone();
+        assert!(Port::new(listener.state, bridge).is_err());
+    }
+
+    #[test_case("printf 'no \\033[31mfolder\\n' >&2; exit 1", "no folder" ; "in_plain_words")]
+    #[test_case("exit 1", NO_WORDS ; "without_a_word")]
+    #[test_case("echo surprise", NO_WORDS ; "with_another_first_line")]
+    #[tokio::test]
+    async fn a_bridge_that_fails_tells_who_has_the_secret(act: &str, words: &str) {
+        let mut listener = Listener::new(act);
+        let hello = listener.hello();
+
+        let (client, answer) = listener.greets(&hello).await;
+
+        assert_eq!(answer, Answer::Failed(words.to_owned()));
+        assert_eq!(rest_of(client).await, "");
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_host_ends_the_connection() {
+        let mut listener = Listener::new("echo; echo ping");
+
+        let client = listener.comes_in().await;
+
+        assert_eq!(rest_of(client).await, PING);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_client_reaches_the_bridge() {
+        let mut listener = Listener::new("echo; cat >/dev/null; echo ping");
+        let mut client = listener.comes_in().await;
+
+        client.shutdown().await.unwrap();
+
+        assert_eq!(rest_of(client).await, PING, "{KILLED}");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_is_gone_ends_the_connection() {
+        let mut listener = Listener::new(ECHO);
+        let client = listener.comes_in().await;
+
+        drop(client);
+
+        let ended = listener.port.connections.join_next().await;
+        assert!(ended.is_some_and(|ended| ended.is_ok()), "{STILL_UP}");
+    }
+
+    #[test_case("100.64.0.5:7777", "maki://100.64.0.5/srv/app" ; "an_address")]
+    #[test_case("100.64.0.5:80", "maki://100.64.0.5:80/srv/app" ; "with_a_port")]
+    #[test_case("0.0.0.0:7777", "maki://ADDRESS/srv/app" ; "every_network")]
+    #[test_case("[::1]:7777", "'maki://[::1]/srv/app'" ; "ipv6")]
+    fn the_secret_is_shown_on_a_terminal_alone(address: &str, target: &str) {
+        let address = address.parse().unwrap();
+        let folder = Path::new("/srv/app");
+
+        let seen = invitation(address, folder, Some(SECRET));
+        let logged = invitation(address, folder, None);
+
+        for said in [&seen, &logged] {
+            assert!(
+                said.contains(&format!("maki --remote {target}\n")),
+                "{said}"
+            );
+        }
+        assert!(seen.ends_with(SECRET), "{seen}");
+        assert!(logged.ends_with("maki serve secret"), "{logged}");
     }
 }

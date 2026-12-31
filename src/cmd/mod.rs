@@ -19,12 +19,11 @@ mod usage;
 pub use attach::stop_login;
 
 use std::env;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use color_eyre::Result;
-use color_eyre::eyre::Context;
-#[cfg(not(unix))]
-use color_eyre::eyre::bail;
+use color_eyre::eyre::{Context, bail};
 
 #[cfg(unix)]
 use maki_storage::eprintln;
@@ -168,7 +167,9 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
         }
         #[cfg(unix)]
         Some(Command::Host { socket, folder }) => host::run(cli, socket, folder).await?,
-        Some(Command::Serve { action }) => serve(action).await?,
+        Some(Command::Serve { listen, action }) => {
+            serve(action, listen.flatten(), cli.no_jit).await?
+        }
         Some(Command::Migrate { action }) => match action {
             MigrateAction::Xdg => migrate::xdg()?,
             MigrateAction::Providers => {
@@ -220,12 +221,24 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn serve(action: ServeAction) -> Result<()> {
-    serve::run(action).await
+async fn serve(
+    action: Option<ServeAction>,
+    listen: Option<SocketAddr>,
+    no_jit: bool,
+) -> Result<()> {
+    match (action, listen) {
+        (Some(action), _) => serve::run(action).await,
+        (None, Some(address)) => listen::run(address, no_jit).await,
+        (None, None) => bail!(listen::NO_ADDRESS),
+    }
 }
 
 #[cfg(not(unix))]
-async fn serve(_action: ServeAction) -> Result<()> {
+async fn serve(
+    _action: Option<ServeAction>,
+    _listen: Option<SocketAddr>,
+    _no_jit: bool,
+) -> Result<()> {
     bail!(HOSTS_UNIX_ONLY)
 }
 

@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -25,6 +26,10 @@ const HOST_PROMPT_PATHS: &[RunPath] = &[
     RunPath::Acp,
     RunPath::SystemPromptPreview,
 ];
+/// Of `maki serve --listen` and of a client that names none.
+pub const LISTEN_PORT: u16 = 7777;
+const NOT_AN_ADDRESS: &str =
+    "write an IP address of this machine, like 100.64.0.5 or 100.64.0.5:7777";
 /// Stands for the host of a target nobody named.
 const ANY_HOST: &str = "HOST";
 
@@ -576,9 +581,15 @@ pub enum Command {
     },
     /// See and stop the background hosts that keep sessions running, one per folder.
     /// `--remote` and `maki acp --attach` start them
+    #[command(arg_required_else_help = true, args_conflicts_with_subcommands = true)]
     Serve {
+        /// Let other machines reach the hosts here on a port, with `maki --remote maki://ADDR`.
+        /// It takes one address of this machine, or 0.0.0.0 for every network. Who has the
+        /// secret can run commands as you. This is a preview
+        #[arg(long, value_name = "ADDR[:PORT]", value_parser = listen_address)]
+        listen: Option<Option<SocketAddr>>,
         #[command(subcommand)]
-        action: ServeAction,
+        action: Option<ServeAction>,
     },
     /// Show the rendered system prompt or tool definitions
     Prompt(PromptArgs),
@@ -723,6 +734,15 @@ pub enum AuthAction {
     },
     /// Show authentication status for all providers
     Status,
+}
+
+/// No names, since one can stand for another address than its owner thinks. Debian has its own
+/// name at 127.0.1.1.
+fn listen_address(text: &str) -> Result<SocketAddr, String> {
+    let ip = text
+        .parse()
+        .map(|ip: IpAddr| SocketAddr::new(ip, LISTEN_PORT));
+    text.parse().or(ip).map_err(|_| NOT_AN_ADDRESS.to_owned())
 }
 
 fn normalize_tool_name(name: &str) -> Result<String> {
@@ -982,10 +1002,43 @@ mod tests {
     #[test_case(&["attach", "--", "/srv/app"] ; "attach_without_stdio")]
     #[test_case(&["attach", "--stdio"] ; "attach_without_a_folder")]
     #[test_case(&["serve"] ; "a_serve_by_hand")]
+    #[test_case(&["serve", "--listen", "::1", "status"] ; "listen_and_status")]
     fn an_attach_flag_that_would_go_nowhere_is_refused(args: &[&str]) {
         let argv = iter::once("maki").chain(args.iter().copied());
 
         assert!(Cli::try_parse_from(argv).is_err());
+    }
+
+    #[test_case("100.64.0.5", Some("100.64.0.5:7777") ; "an_address")]
+    #[test_case("0.0.0.0:80", Some("0.0.0.0:80") ; "every_network_and_a_port")]
+    #[test_case("::1", Some("[::1]:7777") ; "ipv6")]
+    #[test_case("[::1]:80", Some("[::1]:80") ; "ipv6_and_a_port")]
+    #[test_case("box", None ; "a_name")]
+    #[test_case("localhost:80", None ; "a_name_and_a_port")]
+    #[test_case(":80", None ; "a_port_alone")]
+    #[test_case("", None ; "nothing")]
+    fn listen_takes_an_address(address: &str, expected: Option<&str>) {
+        let parsed = Cli::try_parse_from(["maki", "serve", "--listen", address]).ok();
+        let listens = parsed.and_then(|cli| match cli.command {
+            Some(Command::Serve { listen, .. }) => listen.flatten(),
+            _ => None,
+        });
+
+        assert_eq!(listens.map(|it| it.to_string()).as_deref(), expected);
+    }
+
+    /// It is up to the user who can knock, so `maki serve` says what to choose from.
+    #[test]
+    fn listen_has_no_default_address() {
+        let cli = parse(&["serve", "--listen"]);
+
+        assert!(matches!(
+            cli.command,
+            Some(Command::Serve {
+                listen: Some(None),
+                action: None
+            })
+        ));
     }
 
     #[test]

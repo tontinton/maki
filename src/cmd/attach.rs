@@ -38,6 +38,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::info;
 
+use super::knock;
 use super::serve::{self, ClientSettings};
 use super::tui::read_initial_prompt;
 use crate::cli::Cli;
@@ -539,7 +540,11 @@ pub async fn bridge(folder: &Path, asks: bool, redial: bool, no_jit: bool) -> Re
     let place = Place::of(&storage, &folder)?;
     let _agent = launcher.lend_agent(&place);
     let host = launcher.reach(&place, &folder, !redial).await?;
-    daemon::bridge(host, stdin(), stdout()).await;
+    let mut output = stdout();
+    // For a listener, which has no other way to know. A client that is gone ends the bridge.
+    let _ = output.write_all(&[knock::REACHED]).await;
+    let _ = output.flush().await;
+    daemon::bridge(host, stdin(), output).await;
     Ok(())
 }
 

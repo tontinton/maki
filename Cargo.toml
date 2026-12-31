@@ -50,6 +50,8 @@ libc = { workspace = true }
 rcgen = { workspace = true }
 rustix = { workspace = true }
 sha2 = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }
+tokio-rustls = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
