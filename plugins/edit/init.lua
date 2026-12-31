@@ -49,6 +49,12 @@ Prefer this over edit when making multiple changes to the same file.
 - Ensure earlier edits don't affect text that later edits need to find.
 ]]
 
+maki.api.register_prompt_hint({
+  prompt = { "system", "general" },
+  slot = "tool_usage",
+  content = "- Use **edit** or **multiedit** instead of sed or Python for targeted replacements.",
+})
+
 local function edit_header(input)
   local buf = maki.ui.buf()
   buf:line({ { shorten_path(input.path or ""), "path" } })

@@ -9,6 +9,12 @@ local DESCRIPTION = [[Write content to a file, replacing existing content, or ap
 - NEVER create files unless absolutely necessary - prefer editing existing files.
 - NEVER proactively create documentation files (*.md) or README files. Only create documentation files if explicitly requested by the User.]]
 
+maki.api.register_prompt_hint({
+  prompt = { "system", "general" },
+  slot = "tool_usage",
+  content = "- Use **write** to create a file or append to it with `append=true`; read an existing file before overwriting it.",
+})
+
 -- `read` never shows the trailing newline, so the model often drops it from
 -- `content`. Only for the model's own overwrites: code has the file's real
 -- bytes and means what it writes.

@@ -731,7 +731,7 @@ end
 local description = [[Execute a bash command.
 Commands run in the session's working directory (see Environment) by default.
 
-- Read, list, search, edit, append, and create files with dedicated tools, not cat/ls/find/grep/sed/python/printf/echo or heredocs. Use write with append=true to append. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).
+- Read, list, search, edit, append, and create files with dedicated tools, not shell commands or scripts. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).
 - Use `workdir` param instead of `cd <dir> && <cmd>` patterns.
 - Do NOT use to communicate text to the user.
 - Chain dependent commands with `&&`. Use batch for independent ones.
@@ -741,9 +741,7 @@ Commands run in the session's working directory (see Environment) by default.
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = [[- Read, list, search, edit, append, and create files with dedicated tools, even outside cwd. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).
-- Use write with append=true to append, edit or multiedit to modify, and write to create. Never use bash, Python, printf/echo redirection, or heredocs for these operations.
-- Examples: append `server.port=8080` with write(path="app.properties", content="server.port=8080\n", append=true); replace `debug=false` with read then edit(path="app.properties", old_string="debug=false", new_string="debug=true"); create notes.txt with write(path="notes.txt", content="hello\n").]],
+  content = "- Read, list, search, edit, append, and create files with dedicated tools, even outside cwd. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).",
 })
 
 local opts = maki.api.register_options(output_limits.extend({
