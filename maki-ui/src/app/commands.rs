@@ -1,7 +1,8 @@
 use std::env;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use maki_lua::{BuiltinAction, PackCommand, PackPreparation, PluginReach};
+use maki_lua::{BuiltinAction, CommandCaller, PackCommand, PackPreparation, PluginReach};
 use maki_protocol::ConfigChange;
 use maki_storage::input_history::InputHistory;
 use maki_storage::paths;
@@ -11,6 +12,7 @@ use super::{
     FAST_PENDING_MSG, MAX_COMMAND_DEPTH, QueuedMessage, WORKFLOW_OFF_MSG, WORKFLOW_ON_MSG,
     YOLO_OFF_MSG, YOLO_ON_MSG,
 };
+use crate::agent::shared_queue::mint_key;
 use crate::components::command::ParsedCommand;
 use crate::components::permissions_picker::PermissionsPickerAction;
 use crate::components::{Action, ExitRequest, Status};
@@ -35,14 +37,21 @@ impl App {
         let resolved = self
             .command_palette
             .resolve_for_plugin(&format!("/{}", name.trim_start_matches('/')), caller)?;
-        Ok(self.execute_command(ParsedCommand {
+        let cmd = ParsedCommand {
             name: resolved,
             args: args.trim().to_string(),
             bang: false,
-        }))
+        };
+        Ok(self.execute_at(cmd, depth))
     }
 
+    /// The user typed or picked it.
     pub(crate) fn execute_command(&mut self, cmd: ParsedCommand) -> Vec<Action> {
+        self.execute_at(cmd, 0)
+    }
+
+    /// {depth} is the `maki.api.run_command` hop count, 0 for what the user did.
+    fn execute_at(&mut self, cmd: ParsedCommand, depth: u8) -> Vec<Action> {
         if let Some(actions) = self.execute_elsewhere(&cmd) {
             return actions;
         }
@@ -147,10 +156,34 @@ impl App {
             }
             name if self.command_palette.is_expanded(name) => self.submit_command(&cmd),
             name if self.command_palette.find_lua_command(name).is_some() => {
-                self.run_on_host(cmd.line())
+                if depth == 0 {
+                    return self.run_on_host(cmd.line());
+                }
+                self.run_lua_command(cmd, depth);
+                vec![]
             }
             _ => vec![],
         }
+    }
+
+    /// For a plugin of this process. It goes past the host, which takes a command of a tab
+    /// for one the user typed: an alias cycle would never end, and a hook pass for the user.
+    fn run_lua_command(&self, cmd: ParsedCommand, depth: u8) {
+        let Some(command) = self.command_palette.find_lua_command(&cmd.name) else {
+            return;
+        };
+        let (plugin, name) = (Arc::clone(&command.plugin), Arc::clone(&command.name));
+        let lua = &self.lua_event_handle;
+        let Some(client) = self.queue.subscription() else {
+            return lua.run_command(plugin, name, cmd.args, depth);
+        };
+        // Its windows open in this tab.
+        let caller = CommandCaller {
+            session: self.state.session.id,
+            client: client.0.into(),
+            run: mint_key().0.into(),
+        };
+        lua.run_command_for(caller, plugin, name, cmd.args, depth);
     }
 
     pub(crate) fn handle_pack_preparation(&mut self, preparation: PackPreparation) -> Vec<Action> {

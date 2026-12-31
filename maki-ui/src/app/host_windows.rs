@@ -591,12 +591,20 @@ impl App {
     /// Sends what the user did in the windows and the list of plugins since the last look.
     /// `true` if he hears that it goes nowhere.
     pub(crate) fn tell_plugins(&mut self) -> bool {
-        let offline = self.out_of_reach();
-        let is_reachable = offline.is_none();
+        let is_reachable = self.out_of_reach().is_none();
         self.tell_pick(is_reachable);
+        let is_refused = self.take_typed_in_windows();
         let windows = &mut self.host_windows;
-        let is_refused = windows.hear(&mut self.float_mgr, &self.queue, is_reachable);
         windows.send(&self.view, &mut self.float_mgr, &self.queue, is_reachable);
+        is_refused
+    }
+
+    /// Takes in what was typed in the windows and sends none of it yet, so keys that come
+    /// together go out together. A window the user closed is gone for the next key.
+    pub(super) fn take_typed_in_windows(&mut self) -> bool {
+        let offline = self.out_of_reach();
+        let windows = &mut self.host_windows;
+        let is_refused = windows.hear(&mut self.float_mgr, &self.queue, offline.is_none());
         let refusal = offline.filter(|_| is_refused);
         if let Some(why) = refusal {
             self.flash(why.to_owned());
@@ -663,6 +671,7 @@ impl App {
 
     /// The plugin reads what is on its way to its window.
     pub(super) fn reads_window(&mut self, win: &WinId) -> Vec<UiKey> {
+        let _ = self.tell_plugins();
         let mut windows = self.host_windows.windows.iter();
         let window = windows.find(|window| window.win == *win);
         let Some(batch) = window.and_then(|window| window.typing.on_its_way.as_ref()) else {

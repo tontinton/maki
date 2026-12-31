@@ -651,6 +651,11 @@ impl TabQueue {
         by.is_some_and(|by| self.shared.entries().own.contains(by))
     }
 
+    /// Who the tab is to its host, `None` before it subscribed.
+    pub(crate) fn subscription(&self) -> Option<SubscriptionId> {
+        self.shared.entries().own.last().cloned()
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.shared.entries().waiting().count()
     }

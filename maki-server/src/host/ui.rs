@@ -811,7 +811,7 @@ mod tests {
     const ALPHA: &str = "alpha.md";
     const BETA: &str = "beta.md";
     const CTRL_D: &str = "<C-d>";
-    const ESC: &str = "<Esc>";
+    const FILTER: &str = "bet";
     const ENTER: &str = "<CR>";
     const ASK: &str = "/ask";
     const PARKS: &str = "/parks";
@@ -851,6 +851,7 @@ mod tests {
     const HUNG: &str = "the test hung: what it waited for never came";
     const CLOSED_ONCE: &str = "each window closes once";
     const NO_WINDOW: &str = "the plugin has a window open";
+    const NO_LIST: &str = "the plugin has one list open";
     const HELD_UP: &str = "a command waited for the handler of another";
     const ACK_FIRST: &str = "the ack came ahead of what the handler did";
 
@@ -1277,33 +1278,44 @@ maki.api.register_command({
             .await
             .expect(HUNG);
 
-        let list = rig.open(&mut watch, RUN_MEMORY).await;
-        assert_eq!(focused(&watch).unwrap().to.as_ref(), Some(&me));
-        let shows = |watch: &Watch, note: &str| {
-            focused(watch).is_some_and(|window| text(window).contains(note))
+        let accepted = Ok(CommandAck::Accepted);
+        assert_eq!(rig.ui(&me, run(RUN_MEMORY)).await, accepted);
+        watch.ready();
+        let shown = |watch: &Watch| {
+            let [open] = &watch.view.picks[..] else {
+                panic!("{NO_LIST}: {:#?}", watch.view.picks);
+            };
+            let rows = open.list.rows.iter().map(|row| row.label.clone());
+            (open.win.clone(), rows.collect::<Vec<_>>())
         };
-        until(&mut watch, |watch| {
-            shows(watch, ALPHA) && shows(watch, BETA)
-        })
-        .await;
+        let (list, rows) = shown(&watch);
+        assert_eq!(rows, [ALPHA, BETA]);
+        let open = &watch.view.picks[0];
+        assert_eq!(open.to.as_ref(), Some(&me));
+        // The client filters by itself and asks for a yes, and the plugin wants to hear of
+        // neither. So the first word of both is the key that deletes.
+        assert!(!open.list.says_moves);
+        let mut bound = open.list.keys.iter();
+        let deletes = bound.find(|bound| bound.key == CTRL_D).unwrap();
+        assert!(deletes.confirm.is_some() && deletes.then == Then::Close);
 
-        let filtered = rig.ui(&me, keys(&list, &["b", "e", "t"])).await;
-        assert_eq!(filtered, took(3));
-        until(&mut watch, |watch| {
-            shows(watch, BETA) && !shows(watch, ALPHA)
-        })
-        .await;
-
-        assert_eq!(rig.ui(&me, keys(&list, &[CTRL_D; 2])).await, took(2));
-        until(&mut watch, |watch| {
-            shows(watch, ALPHA) && !shows(watch, BETA)
-        })
-        .await;
-        let left = focused(&watch).unwrap().win.clone();
+        let did = PickDid::Key {
+            key: CTRL_D.into(),
+            row: Some(row_id(BETA)),
+            query: FILTER.into(),
+            text: None,
+        };
+        let win = list.clone();
+        let deleted = rig.ui(&me, UiInput::Pick { win, did }).await;
+        assert_eq!(deleted, accepted);
+        watch.ready();
+        let (left, rows) = shown(&watch);
+        assert_eq!(rows, [ALPHA]);
         assert_ne!(left, list);
 
-        assert_eq!(rig.ui(&me, keys(&left, &[ESC])).await, took(1));
-        until(&mut watch, |watch| focused(watch).is_none()).await;
+        let win = left.clone();
+        assert_eq!(rig.ui(&me, UiInput::Close { win }).await, accepted);
+        until(&mut watch, |watch| watch.view.picks.is_empty()).await;
         for win in [list, left] {
             let closed = UiEvent::Close { win };
             let closes = told(&watch).filter(|event| **event == closed).count();

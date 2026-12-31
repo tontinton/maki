@@ -1141,7 +1141,7 @@ mod tests {
     }
 
     /// The tab shows it already, but another client can have changed it a moment ago.
-    #[test_case(|it| drop(it.run("/thinking", HIGH)), ConfigChange::Thinking { thinking: Some(HIGH.into()) } ; "thinking")]
+    #[test_case(|it| { it.app.pick_thinking(HIGH).unwrap(); }, ConfigChange::Thinking { thinking: Some(HIGH.into()) } ; "thinking")]
     #[test_case(There::pick_the_hosts_model, ConfigChange::Model { model: HOSTS_MODEL.into() } ; "model")]
     #[test_case(|it| drop(it.run("/context", "default")), ConfigChange::ContextWindow { tokens: None } ; "context")]
     #[test_case(|it| it.app.set_fast(false).unwrap(), ConfigChange::Fast { on: false } ; "fast")]

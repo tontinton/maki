@@ -508,6 +508,11 @@ impl MessageQueue {
         Some(self.shared.as_ref()?.tell_ui(input))
     }
 
+    /// See [`TabQueue::subscription`].
+    pub(super) fn subscription(&self) -> Option<SubscriptionId> {
+        self.shared.as_ref()?.subscription()
+    }
+
     /// Whether the tab shows what a plugin of the host shows `to` one client, or to all.
     pub(super) fn is_for_tab(&self, to: Option<&SubscriptionId>) -> bool {
         let shared = self.shared.as_ref();

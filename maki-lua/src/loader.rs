@@ -1226,19 +1226,21 @@ impl EventHandle {
     }
 
     /// [`Self::run_command`] for a client of a session host. The end comes as
-    /// [`UiAction::CommandDone`], also when no plugin has the command any more.
+    /// [`UiAction::CommandDone`], also when no plugin has the command any more. A {depth}
+    /// of 0 says that the user typed it, and any other that a plugin ran it.
     pub fn run_command_for(
         &self,
         caller: CommandCaller,
         plugin: Arc<str>,
         command: Arc<str>,
         args: String,
+        depth: u8,
     ) {
         let _ = self.prio_tx.send(Request::RunCommand {
             plugin,
             command,
             args,
-            depth: 0,
+            depth,
             caller: Some(caller),
         });
     }

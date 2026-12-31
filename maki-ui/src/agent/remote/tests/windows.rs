@@ -1,12 +1,17 @@
 //! The windows of plugins that run on the host, and who gets what is typed around them.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use maki_agent::SnapshotLine;
 use maki_agent::float::{Border, Dimension, FloatConfig, Split};
 use maki_agent::pick::{PickDid, PickKey, PickList, PickPatch, PickRow, RowId, RowSplice, Then};
-use maki_agent::tools::MAIN_TASK_ID;
+use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
+use maki_agent::{McpSnapshotReader, SnapshotLine};
+use maki_lua::test_support::wait_next;
+use maki_lua::{
+    LuaCommandInfo, LuaCommandReader, PluginHost, PluginPermissions, PluginReach, UiAction,
+};
 use maki_protocol::{
     AskId, Command, CommandInfo, OpenPick, OpenWindow, PendingCall, PermissionAsk, ProjectAnswers,
     SessionEvent, SessionId, SessionView, SubscriptionId, ToolBodyPatch, ToolCallId, UiAnswer,
@@ -24,9 +29,31 @@ use crate::agent::host::{HostUpdate, TabHost};
 use crate::agent::shared_queue::Asked;
 use crate::agent::{NotTaken, Resync};
 use crate::app::plugin_calls::{EditedCopy, UNSURE};
-use crate::app::{App, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED, Msg};
+use crate::app::{
+    App, COMMAND_DEPTH_MSG, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED, MAX_COMMAND_DEPTH, Msg,
+};
+use crate::components::command::CommandPalette;
 use crate::components::{Action, key};
 
+const LUA_COMMAND_RAN: &str = "lua command with args must reach the plugin";
+const LUA_COMMAND_NOT_SENT: &str = "lua command with args must not reach the model";
+const HANDLER_TIMEOUT: Duration = Duration::from_secs(30);
+const HANDLER_SILENT: &str = "the handler neither runs a command nor says why it cannot";
+const ALIASES: &str = "aliases";
+const PING: &str = "/ping";
+const RUN_EACH_OTHER: &str = r#"
+for name, target in pairs({ ["/ping"] = "/pong", ["/pong"] = "/ping" }) do
+  maki.api.register_command({
+    name = name,
+    handler = function()
+      local ok, err = maki.api.run_command(target)
+      if not ok then
+        maki.ui.flash(err)
+      end
+    end,
+  })
+end
+"#;
 const MEMORY: &str = "memory";
 const RUN: &str = "/memory";
 const TITLE: &str = "Memory files";
@@ -95,6 +122,10 @@ fn batch(keys: Vec<UiKey>) -> UiInput {
 
 fn letters(text: &str) -> Vec<UiKey> {
     text.chars().map(|it| UiKey::Key(it.into())).collect()
+}
+
+fn palette(commands: LuaCommandReader) -> CommandPalette {
+    CommandPalette::new(Arc::from([]), McpSnapshotReader::empty(), commands)
 }
 
 fn command(hint: Option<&str>) -> CommandInfo {
@@ -217,6 +248,71 @@ fn a_command_of_a_plugin_goes_out_as_one(hint: Option<&str>, args: &str, line: &
     assert!(there.run(RUN, args).is_empty());
     assert_eq!(there.sent(), [UiInput::Run { line: line.into() }]);
     assert_eq!(there.boxed(), "");
+}
+
+/// The palette hides a lua command once the typed words pass its `max_args`, and a hidden
+/// command falls through to `handle_submit`, so a multi word `nargs` command must still be
+/// routed to its plugin.
+#[test]
+fn typed_lua_command_with_args_executes() {
+    let mut there = There::on_plugins_here(told(Vec::new()));
+    let commands = LuaCommandReader::from_commands(vec![LuaCommandInfo {
+        name: "/rename".into(),
+        description: "Rename the current session".into(),
+        plugin: "sessions".into(),
+        reach: PluginReach::new(PluginPermissions::trusted()),
+        max_args: usize::MAX,
+    }]);
+    there.app.command_palette = palette(commands);
+
+    let line = "/rename my title";
+    type_text(&mut there.app, line);
+    let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(actions.is_empty(), "{LUA_COMMAND_NOT_SENT}");
+    let ran = [UiInput::Run { line: line.into() }];
+    assert_eq!(there.sent(), ran, "{LUA_COMMAND_RAN}");
+}
+
+/// Each runs the other for ever, were it not for the depth. The host would take each hop for
+/// one the user typed, so none goes that way, and the last still knows whom it runs for.
+#[test]
+fn commands_that_run_each_other_stop_at_the_cap() {
+    let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(ALIASES, RUN_EACH_OTHER).unwrap();
+    let mut asked = host.take_ui_action_rx().unwrap();
+    let mut there = There::on_plugins_here(told(Vec::new()));
+    there.app.command_palette = palette(host.command_reader());
+    there.app.lua_event_handle = host.event_handle();
+    let trusted = PluginReach::new(PluginPermissions::trusted());
+    there.app.run_cmdline(PING, 1, &trusted).unwrap();
+
+    let mut hops = 1;
+    let (session, client, why) = loop {
+        match wait_next(&mut asked, HANDLER_TIMEOUT).expect(HANDLER_SILENT) {
+            UiAction::RunCommand {
+                cmdline,
+                depth,
+                caller,
+                reply_tx,
+            } => {
+                hops += 1;
+                assert_eq!(depth, hops);
+                let ran = there.app.run_cmdline(&cmdline, depth, &caller);
+                let _ = reply_tx.send(ran.map(|actions| assert!(actions.is_empty())));
+            }
+            UiAction::FlashFor {
+                session,
+                client,
+                text,
+            } => break (session, client, text),
+            _ => {}
+        }
+    };
+    assert_eq!((hops, &*why), (MAX_COMMAND_DEPTH + 1, COMMAND_DEPTH_MSG));
+    assert_eq!(session, Some(there.app.state.session.id));
+    assert_eq!(client.as_deref(), Some(OWN));
+    assert_eq!(there.sent(), []);
 }
 
 #[test]
@@ -544,6 +640,9 @@ fn a_window_that_does_not_answer_says_so_and_can_be_closed() {
     // The plugin works, and the link is as good as ever.
     assert!(!screen.contains(&waits), "{screen}");
     there.type_key(KeyCode::Esc);
+    // The window is gone for the key behind it, though the host heard of neither yet.
+    type_text(&mut there.app, "b");
+    assert_eq!(there.boxed(), "b");
     assert_eq!(there.sent(), [close()]);
     assert!(!there.screen().contains(LINE));
 }

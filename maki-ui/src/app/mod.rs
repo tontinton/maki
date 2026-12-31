@@ -603,7 +603,7 @@ pub struct App {
     /// would bring it back, so we drop them.
     pub(super) deleted_tasks: HashSet<String>,
     pub(crate) input_box: InputBox,
-    pub(super) command_palette: CommandPalette,
+    pub(crate) command_palette: CommandPalette,
     pub(super) theme_picker: ThemePicker,
     pub(super) model_picker: ModelPicker,
     pub(super) login_picker: LoginPicker,
@@ -2109,7 +2109,7 @@ impl App {
             Pressed::Key(key, _) => self.float_mgr.handle_focused_key(*key),
             Pressed::Paste(text) => self.float_mgr.handle_paste(text),
         };
-        let _ = self.tell_plugins();
+        let _ = self.take_typed_in_windows();
     }
 
     /// Step 3. Only keys reach a window's `keys` claims: a paste goes to a

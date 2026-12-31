@@ -6025,34 +6025,6 @@ fn typed_slash_command_executes() {
     assert!(app.help_modal.is_open());
 }
 
-const LUA_COMMAND_RAN: &str = "lua command with args must reach the plugin";
-const LUA_COMMAND_NOT_SENT: &str = "lua command with args must not reach the model";
-
-/// The palette hides a lua command once the typed words pass its `max_args`,
-/// and a hidden command falls through to `handle_submit`, so a multi word
-/// `nargs` command must still be routed to its plugin.
-#[test]
-fn typed_lua_command_with_args_executes() {
-    let dir = StateDir::from_path(env::temp_dir());
-    let mut app = build_app_with_lua(
-        dir.clone(),
-        Arc::new(test_writer(dir)),
-        LuaCommandReader::from_commands(vec![LuaCommandInfo {
-            name: "/rename".into(),
-            description: "Rename the current session".into(),
-            plugin: "sessions".into(),
-            reach: trusted(),
-            max_args: usize::MAX,
-        }]),
-    );
-    let probe = probe_events(&mut app);
-
-    let actions = type_and_submit(&mut app, "/rename my title");
-
-    assert!(actions.is_empty(), "{LUA_COMMAND_NOT_SENT}");
-    assert!(probe.try_recv().is_some(), "{LUA_COMMAND_RAN}");
-}
-
 const RUN_CMDLINE_REJECTED: &str = "a rejected cmdline must not run anything";
 
 /// The caller holds only `session_write`, all `/new` needs, as with

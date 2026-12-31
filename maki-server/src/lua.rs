@@ -29,6 +29,8 @@ use maki_storage::id::{MakiId, SessionRef};
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 
+/// Hops of `maki.api.run_command` behind what the user typed.
+const TYPED: u8 = 0;
 const ASK_PERMISSION: &str = "permission";
 const ASK_QUESTION: &str = "question";
 const ASK_AUTH: &str = "auth";
@@ -117,11 +119,12 @@ impl LuaHost {
         self.handle.fire(Some(session), stopped);
     }
 
-    /// For the client `caller` names. The end comes the way of what the handler shows.
+    /// What the user typed at the client `caller` names. The end comes the way of what the
+    /// handler shows.
     pub(crate) fn run_command(&self, caller: CommandCaller, command: &LuaCommandInfo, args: &str) {
         let (plugin, name) = (Arc::clone(&command.plugin), Arc::clone(&command.name));
         self.handle
-            .run_command_for(caller, plugin, name, args.to_owned());
+            .run_command_for(caller, plugin, name, args.to_owned(), TYPED);
     }
 
     /// `false` when the plugins are gone, and nobody runs the handler.
