@@ -122,6 +122,10 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/compaction"),
     },
     BundledPlugin {
+        name: "attribution",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/attribution"),
+    },
+    BundledPlugin {
         name: "index",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/index"),
     },
@@ -3192,6 +3196,7 @@ mod bundled_manifests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use include_dir::{Dir, DirEntry, File};
+    use maki_agent::tools::hook::Authority;
     use maki_agent::tools::{ToolReach, ToolRegistry};
     use maki_config::{DEFAULT_BUILTINS, PluginsConfig};
     use strum::VariantArray;
@@ -3199,9 +3204,10 @@ mod bundled_manifests {
 
     use super::{Arc, BUNDLED_PLUGINS, HashMap, PluginHost, bundled_permissions, lib_dir};
     use crate::agent_autocmd::HostEventKind;
+    use crate::api::slot::host_slot_target;
     use crate::api::util::command::BuiltinAction;
     use crate::docs::{DocKind, api_docs};
-    use crate::hook::AGENT_SLOT_COST;
+    use crate::hook::{AGENT_SLOT_COST, TOOL_LAYER_CONTENT};
     use crate::plugin_permissions::{Permission, PluginPermissions, SENDS_PROMPT};
 
     const TEST_DIR: &str = "tests";
@@ -3273,11 +3279,13 @@ mod bundled_manifests {
             .collect()
     }
 
-    fn tool_permissions() -> BTreeMap<String, BTreeSet<Permission>> {
+    fn tool_permissions(
+        reaches: &[(String, String, Option<ToolReach>)],
+    ) -> BTreeMap<String, BTreeSet<Permission>> {
         let mut out: BTreeMap<String, BTreeSet<Permission>> = BTreeMap::new();
-        for (plugin, _, reach) in bundled_reaches() {
-            if let Some(permission) = reach.and_then(ToolReach::permission) {
-                out.entry(plugin).or_default().insert(permission);
+        for (plugin, _, reach) in reaches {
+            if let Some(permission) = (*reach).and_then(ToolReach::permission) {
+                out.entry(plugin.clone()).or_default().insert(permission);
             }
         }
         out
@@ -3474,7 +3482,8 @@ mod bundled_manifests {
 
     #[test]
     fn bundled_manifests_match_the_permissions_their_plugin_uses() {
-        let tools = tool_permissions();
+        let reaches = bundled_reaches();
+        let tools = tool_permissions(&reaches);
         let guarded = guarded_calls();
         let mut drift = Vec::new();
         // `lib` is the one bundled directory that never loads on its own, so it
@@ -3524,6 +3533,42 @@ mod bundled_manifests {
                         needed
                             .entry(*permission)
                             .or_insert_with(|| format!("a layer on {slot}"));
+                    }
+                }
+                // A host tool slot costs what every layer pays, plus what the
+                // tool it names declares: the runtime prices the chain off the
+                // tool's reach, not off anything the layer plugin writes. A
+                // wildcard, or a name this build holds no tool under, fires on
+                // tools that declare no reach, so it carries the widest price.
+                for slot in layered_slots(source) {
+                    let Some((tool, _)) = host_slot_target(slot) else {
+                        continue;
+                    };
+                    for &content in TOOL_LAYER_CONTENT {
+                        needed
+                            .entry(content)
+                            .or_insert_with(|| format!("a layer on {slot}"));
+                    }
+                    let declared = reaches
+                        .iter()
+                        .find(|(_, name, _)| name == tool)
+                        .and_then(|(_, _, reach)| *reach);
+                    match declared {
+                        Some(ToolReach::Capability { permission, .. }) => {
+                            needed
+                                .entry(permission)
+                                .or_insert_with(|| format!("a layer on {slot}"));
+                        }
+                        Some(ToolReach::Inert) => {}
+                        None => {
+                            for &permission in Permission::ALL {
+                                if Authority::Unbounded.requires(permission) {
+                                    needed
+                                        .entry(permission)
+                                        .or_insert_with(|| format!("a layer on {slot}"));
+                                }
+                            }
+                        }
                     }
                 }
                 // An agent slot is priced when its chain fires, so the API

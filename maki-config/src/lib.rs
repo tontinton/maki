@@ -157,6 +157,7 @@ pub const MIN_RETRY_BASE_MS: u64 = 1;
 pub const MIN_RETRY_MAX_MS: u64 = 1;
 
 pub const DEFAULT_BUILTINS: &[&str] = &[
+    "attribution",
     "bash",
     "batch",
     "code_execution",
@@ -204,6 +205,7 @@ pub const PROVIDER_BUILTINS: &[&str] = &[
 /// The [`DEFAULT_BUILTINS`] that only add UI, commands or slot layers and
 /// register no tool, so their names stay free for MCP servers and are not valid tool names.
 pub const NON_TOOL_BUILTINS: &[&str] = &[
+    "attribution",
     "compaction",
     "completion",
     "languages",

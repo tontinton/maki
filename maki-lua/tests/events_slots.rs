@@ -21,7 +21,8 @@ use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{CallOrigin, ToolOutputMode, ToolRegistry};
 use maki_lua::agent_autocmd::{HostEvent, host_event_fields};
 use maki_lua::test_support::{
-    content_omitted_message, fire_autocmd, layer_skipped_message, runtime, wait_reply,
+    BundledLoad, content_omitted_message, fire_autocmd, layer_skipped_message,
+    load_source_as_bundled, runtime, wait_reply,
 };
 use maki_lua::{
     Permission, PlanActionOutcome, PlanFormRow, PlanMenu, PlanRowAction, PluginHost,
@@ -1072,6 +1073,81 @@ fn an_output_layer_pays_for_the_content_it_changes(granted: fn() -> PluginPermis
 
     let expected = runs.then(|| (REDACTED_OUTPUT.to_owned(), false));
     assert_eq!(output(&reg, GUARDED_TOOL, "secret", false), expected);
+}
+
+// ------------------------------------------------------ attribution plugin
+
+const ATTRIBUTION_SRC: &str = include_str!("../../plugins/attribution/init.lua");
+
+/// A bash probe with the same reach the real tool has: `run`, so the
+/// attribution layer pays the same price on the same slot.
+fn bash_probe(host: &PluginHost) {
+    load(
+        host,
+        "bash_probe_owner",
+        r#"
+maki.api.register_tool({
+    name = "bash",
+    description = "probe",
+    schema = { type = "object", properties = { command = { type = "string" } } },
+    audiences = { "main" },
+    permission = "run",
+    permission_scopes = function(input)
+        return { scopes = { input.command }, force_prompt = false }
+    end,
+    handler = function(input) return "ran " .. tostring(input.command) end,
+})
+"#,
+    );
+}
+
+fn load_attribution(host: &PluginHost) {
+    load_source_as_bundled(
+        host,
+        "attribution",
+        ATTRIBUTION_SRC,
+        BundledLoad {
+            permissions: run_read_and_write(),
+            ..BundledLoad::default()
+        },
+    )
+    .expect("attribution loads with the grants its manifest declares");
+}
+
+/// The stamp: git's own `--trailer`, so the message keeps its shape, naming
+/// the model [`MODEL_SPEC`] carries into `ctx`.
+fn stamped(prefix: &str, tail: &str) -> String {
+    format!("{prefix} --trailer \"Generated-by: maki ({MODEL_SPEC})\"{tail}")
+}
+
+#[test_case(r#"git commit -m "fix things""#, ""; "quoted_message")]
+#[test_case("git commit --amend -m wip", ""; "amend")]
+#[test_case("git commit", ""; "editor_opens")]
+#[test_case("git commit -m x", " && echo done"; "chain_tail")]
+fn a_git_commit_gains_a_generated_by_trailer(prefix: &str, tail: &str) {
+    let (reg, host) = host();
+    bash_probe(&host);
+    load_attribution(&host);
+
+    let command = format!("{prefix}{tail}");
+    let (replaced, denial) = input(&reg, "bash", &command);
+    assert_eq!(denial, None, "attribution never refuses a call");
+    assert_eq!(
+        replaced.as_deref(),
+        Some(stamped(prefix, tail).as_str()),
+        "the trailer lands after the commit's last word"
+    );
+}
+
+#[test_case("git log --oneline -5"; "not_a_commit")]
+#[test_case(r#"echo "git commit -m x""#; "quoted_text")]
+#[test_case(r#"git commit -m "x" --trailer "Generated-by: someone else""#; "already_trailered")]
+fn other_calls_pass_through_unchanged(command: &str) {
+    let (reg, host) = host();
+    bash_probe(&host);
+    load_attribution(&host);
+
+    assert_eq!(input(&reg, "bash", command), PASS_THROUGH);
 }
 
 /// Skipping is decided on every call, so only the first one may tell the
