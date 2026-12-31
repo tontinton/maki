@@ -24,7 +24,7 @@ const AWAITS_PERMISSION: &str = "the call waits for a permission answer";
 const NOT_FOR_THE_BACKGROUND: &str = "the call cannot run in the background";
 const ENDED_FIRST: &str = "the call ended before it moved";
 
-type Reply = oneshot::Sender<Result<CommandAck, ApiError>>;
+pub(super) type Reply = oneshot::Sender<Result<CommandAck, ApiError>>;
 
 /// The moves without an ack, oldest first.
 #[derive(Default)]

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 use maki_acp::daemon::{IDLE_LIMIT, Listening, Place, say_started, use_lent_agent};
-use maki_server::LocalHost;
 use maki_server::services::models;
+use maki_server::{LocalHost, PluginUi};
 
 use super::acp::host_params;
 use crate::bootstrap::{Bootstrap, Mode};
@@ -28,15 +28,17 @@ pub async fn run(cli: Cli, socket: PathBuf, folder: PathBuf) -> Result<()> {
     };
     let Bootstrap {
         launch,
-        stack,
+        mut stack,
         teardown,
         interrupt,
         ..
-    } = Bootstrap::start(cli, Mode::Acp).await?;
+    } = Bootstrap::start(cli, Mode::Host).await?;
     let interrupt = interrupt.expect("a host catches signals at startup");
     let mut params = host_params(&stack, &launch);
     params.models = models::discover(params.factory.model_policy());
     params.settings.folder = Some(folder);
+    params.settings.has_plugin_ui = true;
+    params.ui = PluginUi::of(&mut stack.plugin_host);
     let host = Arc::new(LocalHost::new(params));
     listening.serve(host, IDLE_LIMIT, interrupt.stop()).await;
     teardown.finish(stack.plugin_host);

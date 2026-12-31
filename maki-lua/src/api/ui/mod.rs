@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -35,7 +35,7 @@ pub(crate) mod syntax;
 pub(crate) mod win;
 pub(crate) mod wire;
 
-use crate::runtime::{Lineage, highlight_job, plugin_loaded, with_task_bufs};
+use crate::runtime::{Lineage, highlight_job, host_ui, plugin_loaded, with_task_bufs};
 use marks::{InputRule, InputRuleStore, PatternRule, parse_mark, parse_pushed_mark};
 use syntax::parse_syntax;
 
@@ -495,10 +495,20 @@ fn humantime(_lua: &Lua, secs: u64) -> LuaResult<String> {
     Ok(compact_duration(secs))
 }
 
-/// The terminal of the process the plugins run in. Without one `terminal::size`
-/// spawns `tput`, and a plugin may ask on every repaint. Windows never spawns
-/// it, and has no `window_size`.
-fn terminal_cells() -> (u16, u16) {
+/// The terminals of a session host's clients, by [`Lineage::client`].
+#[derive(Default)]
+pub(crate) struct ClientScreens(pub HashMap<Arc<str>, (u16, u16)>);
+
+/// The terminal of the client the running task serves, or else of the process the
+/// plugins run in. Without one `terminal::size` spawns `tput`, and a plugin may ask
+/// on every repaint. Windows never spawns it, and has no `window_size`.
+fn terminal_cells(lua: &Lua) -> (u16, u16) {
+    if let Some(client) = Lineage::current(lua).client
+        && let Some(screens) = lua.app_data_ref::<ClientScreens>()
+        && let Some(size) = screens.0.get(&client)
+    {
+        return *size;
+    }
     let size = if cfg!(windows) {
         terminal::size()
     } else {
@@ -516,7 +526,7 @@ fn terminal_cells() -> (u16, u16) {
 /// local half_width = math.floor(size.cols / 2)
 #[lua_fn]
 fn terminal_size(lua: &Lua) -> LuaResult<Table> {
-    let (cols, rows) = terminal_cells();
+    let (cols, rows) = terminal_cells(lua);
     let tbl = lua.create_table()?;
     tbl.set("cols", cols)?;
     tbl.set("rows", rows)?;
@@ -572,15 +582,36 @@ fn truncate_text(lua: &Lua, text: String, max_width: usize) -> LuaResult<Table> 
 /// maki.ui.flash("Copied to clipboard!")
 #[lua_fn]
 fn flash(
-    _lua: &Lua,
+    lua: &Lua,
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     #[ctx] plugin: Arc<str>,
     msg: String,
 ) -> LuaResult<()> {
-    if ui_send(tx.as_ref(), UiAction::Flash(msg.clone())).is_err() {
+    if send_flash(lua, tx.as_ref(), msg.clone()).is_err() {
         tracing::info!(plugin = %plugin, "{msg}");
     }
     Ok(())
+}
+
+/// Plugins of a session host have no {tx}, since only their windows and flashes
+/// find somebody there.
+pub(crate) fn send_flash(
+    lua: &Lua,
+    tx: Option<&UnboundedSender<UiAction>>,
+    text: String,
+) -> Result<(), &'static str> {
+    if tx.is_some() {
+        return ui_send(tx, UiAction::Flash(text));
+    }
+    let Lineage {
+        session, client, ..
+    } = Lineage::current(lua);
+    let flash = UiAction::FlashFor {
+        session,
+        client,
+        text,
+    };
+    ui_send(host_ui(lua).as_ref(), flash)
 }
 
 /// Sets the terminal emulator's window title. Pass an empty string to
@@ -1410,7 +1441,10 @@ fn open_win(
     opts: Table,
 ) -> LuaResult<WinHandle> {
     let buf_handle = buf.borrow::<buf::BufHandle>()?;
-    let session = session_opt(OPEN_WIN, &opts)?.or_else(|| Lineage::current(lua).session);
+    let named = session_opt(OPEN_WIN, &opts)?;
+    let lineage = Lineage::current(lua);
+    let client = lineage.client.filter(|_| named.is_none());
+    let session = named.or(lineage.session);
     let focus = opts.opt_bool("focus").unwrap_or(true);
     let visible = opts.opt_bool("visible").unwrap_or(true);
 
@@ -1426,7 +1460,7 @@ fn open_win(
     let keys = parse_claimed_keys(&opts, focus)?;
     config.apply_patch(parse_config_patch(&opts));
 
-    let (term_cols, term_rows) = terminal_cells();
+    let (term_cols, term_rows) = terminal_cells(lua);
     let border_chrome = match config.border {
         Border::None => 0,
         _ => 2,
@@ -1453,9 +1487,10 @@ fn open_win(
     let cmd_tx = WinSender::new(cmd_tx, waker);
 
     let _ = ui_send(
-        tx.as_ref(),
+        tx.or_else(|| host_ui(lua)).as_ref(),
         UiAction::OpenWin {
             session,
+            client,
             buf: buf_handle.buf.clone(),
             config,
             keys,

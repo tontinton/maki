@@ -49,6 +49,8 @@ pub enum Mode {
     /// Starts as `Print` does, but serves the folders an editor opens, which
     /// are usually not the folder ACP was started in.
     Acp,
+    /// `Acp` for clients that draw what plugins show.
+    Host,
 }
 
 impl Mode {
@@ -58,6 +60,7 @@ impl Mode {
     fn interaction(self) -> Interaction {
         match self {
             Self::Tui => Interaction::Tty,
+            Self::Host => Interaction::Clients,
             Self::Print | Self::Acp => Interaction::None,
         }
     }
@@ -65,7 +68,7 @@ impl Mode {
     /// Whether a warning about the launch folder's trust is about the folder
     /// the run works in.
     fn works_in_launch_folder(self) -> bool {
-        self != Self::Acp
+        !matches!(self, Self::Acp | Self::Host)
     }
 
     /// Whether startup catches SIGINT and SIGTERM for the run. The UI reads

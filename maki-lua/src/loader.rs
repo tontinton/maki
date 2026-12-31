@@ -29,7 +29,7 @@ use crate::api::session::SessionSnapshotFn;
 use crate::api::slot::{LayeredTools, PLAN_FORM_ACTIONS_SLOT, PLAN_FORM_SLOT};
 use crate::api::ui::marks::InputRulesReader;
 use crate::api::util::command::{
-    HintReader, LuaCommandReader, PlanActionOutcome, PlanFormRow, PlanMenu, UiAction,
+    CommandCaller, HintReader, LuaCommandReader, PlanActionOutcome, PlanFormRow, PlanMenu, UiAction,
 };
 use crate::background::BackgroundTasks;
 use crate::error::PluginError;
@@ -1223,7 +1223,32 @@ impl EventHandle {
             command,
             args,
             depth,
+            caller: None,
         });
+    }
+
+    /// [`Self::run_command`] for a client of a session host. The end comes as
+    /// [`UiAction::CommandDone`], also when no plugin has the command any more.
+    pub fn run_command_for(
+        &self,
+        caller: CommandCaller,
+        plugin: Arc<str>,
+        command: Arc<str>,
+        args: String,
+    ) {
+        let _ = self.prio_tx.send(Request::RunCommand {
+            plugin,
+            command,
+            args,
+            depth: 0,
+            caller: Some(caller),
+        });
+    }
+
+    /// The columns and rows of the terminal of a session host's client, `None`
+    /// once it is gone. The commands it runs after this read them.
+    pub fn set_client_screen(&self, client: Arc<str>, size: Option<(u16, u16)>) {
+        let _ = self.prio_tx.send(Request::ClientScreen { client, size });
     }
 
     pub async fn package_context(&self) -> Result<crate::pack::PackContext, String> {
@@ -1641,6 +1666,7 @@ mod tests {
                 command,
                 args,
                 depth,
+                caller: None,
             } => {
                 assert_eq!(plugin.as_ref(), "myplugin");
                 assert_eq!(command.as_ref(), "/greet");

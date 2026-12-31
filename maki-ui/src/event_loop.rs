@@ -1835,7 +1835,7 @@ impl<'t> EventLoop<'t> {
 
     fn handle_ui_action(&mut self, action: UiAction) {
         match action {
-            UiAction::Flash(msg) => {
+            UiAction::Flash(msg) | UiAction::FlashFor { text: msg, .. } => {
                 self.focused_app().flash(msg);
             }
             UiAction::SetWindowTitle(title) => {
@@ -1855,6 +1855,7 @@ impl<'t> EventLoop<'t> {
                 focus,
                 event_tx,
                 cmd_rx,
+                client: _,
             } => {
                 let Some(idx) = self.tab_of(session) else {
                     debug!(session = ?session, "open_win for a session open in no tab, closed");
@@ -1956,6 +1957,8 @@ impl<'t> EventLoop<'t> {
             }
             // The end of the call comes on the session's stream.
             UiAction::PluginTaskEvent { .. } => {}
+            // Only a session host hears of one.
+            UiAction::CommandDone { .. } => {}
         }
     }
 

@@ -27,6 +27,7 @@ mod rules;
 mod shell;
 mod shutdown;
 mod stored;
+mod ui;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
@@ -48,7 +49,7 @@ use maki_agent::{
     SessionEndReason, cut_size, owe_cut_answers,
 };
 use maki_config::{ModelPolicy, ToolOutputLines, UnattendedAsks};
-use maki_lua::sanitize_message;
+use maki_lua::{LuaCommandReader, UiAction, sanitize_message};
 use maki_protocol::{
     ApiError, BackgroundMode, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
     EndReason, FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig, Mode,
@@ -79,6 +80,8 @@ use self::lists::Lists;
 use self::paths::{Found, Plans, named_plan};
 use self::rows::Rows;
 use self::shell::Shells;
+pub use self::ui::PluginUi;
+use self::ui::{Windows, route};
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
 use crate::persist::{
@@ -160,6 +163,8 @@ pub struct HostParams {
     pub storage: StateDir,
     /// `None` runs sessions no plugin hears of.
     pub lua: Option<LuaHost>,
+    /// What those plugins show, for [`HostSettings::has_plugin_ui`].
+    pub ui: Option<PluginUi>,
     pub settings: HostSettings,
     /// Whose sessions these are, which says what they store.
     pub keep: Keep,
@@ -176,6 +181,7 @@ impl HostParams {
             factory,
             storage,
             lua: None,
+            ui: None,
             settings: HostSettings::default(),
             keep: Keep::Headless,
             models: watch::channel(ModelCatalog::default()).1,
@@ -408,6 +414,9 @@ pub struct HostSettings {
     /// Otherwise it goes on with a notice, and a switch connects it. One to the model it is
     /// on does too, after a login.
     pub ends_without_model: bool,
+    /// Whether the clients draw the windows of plugins and run their commands. Any other
+    /// host refuses `Command::Ui`.
+    pub has_plugin_ui: bool,
 }
 
 impl Default for HostSettings {
@@ -417,6 +426,7 @@ impl Default for HostSettings {
             custom_commands: true,
             tells_open_trust: false,
             ends_without_model: false,
+            has_plugin_ui: false,
             unattended_asks: UnattendedAsks::default(),
             rebind_grace: DEFAULT_REBIND_GRACE,
             feed_capacity: DEFAULT_FEED_CAPACITY,
@@ -439,6 +449,8 @@ pub struct LocalHost {
     /// driver's `save_last`), and the next one to open spawns another.
     writer: Mutex<Weak<StorageWriter>>,
     warn_tx: UnboundedSender<String>,
+    /// `None` for a host without [`HostSettings::has_plugin_ui`].
+    plugin_commands: Option<LuaCommandReader>,
 }
 
 /// Which sessions and subscriptions a host serves. Each driver removes its
@@ -465,6 +477,13 @@ impl Registry {
         let sessions = self.sessions();
         let ids = sessions.keys().filter_map(|session| session.0.parse().ok());
         ids.collect()
+    }
+
+    fn requests_of(&self, id: MakiId) -> Option<UnboundedSender<Request>> {
+        let sessions = self.sessions();
+        let is_it = |session: &SessionId| session_ref(session).is_ok_and(|it| it.id() == id);
+        let (_, hosted) = sessions.iter().find(|(session, _)| is_it(session))?;
+        Some(hosted.requests.clone())
     }
 }
 
@@ -573,6 +592,8 @@ enum Request {
     },
     /// Commands the session takes in one step, see [`LocalSession::post_all`].
     Together(Vec<Request>),
+    /// What a plugin shows in the session, see [`route`].
+    Shown(Box<UiAction>),
     Detach {
         subscription: SubscriptionId,
         reply: oneshot::Sender<Result<(), ApiError>>,
@@ -676,7 +697,14 @@ fn carried(stored: &StoredSession, unpriced: Unpriced) -> Carried {
 
 impl LocalHost {
     /// Spawns the reporter of failed writes, so it needs a runtime.
-    pub fn new(params: HostParams) -> Self {
+    pub fn new(mut params: HostParams) -> Self {
+        let registry: Arc<Registry> = Arc::default();
+        let has_ui = params.settings.has_plugin_ui;
+        let ui = params.ui.take().filter(|_| has_ui);
+        let plugin_commands = ui.map(|PluginUi { shown, commands }| {
+            tokio::spawn(route(shown, Arc::downgrade(&registry)));
+            commands
+        });
         let (warn_tx, mut warnings) = unbounded_channel();
         tokio::spawn(async move {
             while let Some(warning) = warnings.recv().await {
@@ -686,10 +714,17 @@ impl LocalHost {
         Self {
             commands: Semaphore::new(COMMANDS_MAX as usize),
             params,
-            registry: Arc::default(),
+            registry,
             writer: Mutex::default(),
             warn_tx,
+            plugin_commands,
         }
+    }
+
+    /// The windows of the session `chat`, whose plugins `lua` runs.
+    fn windows(&self, lua: LuaHost, chat: MakiId) -> Option<Windows> {
+        let commands = self.plugin_commands.clone()?;
+        Some(Windows::new(lua, commands, chat))
     }
 
     fn writer_slot(&self) -> MutexGuard<'_, Weak<StorageWriter>> {
@@ -1009,6 +1044,11 @@ impl LocalHost {
             project_answers,
             settings,
             lua: self.params.lua.clone(),
+            ui: self
+                .params
+                .lua
+                .clone()
+                .and_then(|lua| self.windows(lua, reference.id())),
             wakes,
             recorder,
             writer: Some(writer),

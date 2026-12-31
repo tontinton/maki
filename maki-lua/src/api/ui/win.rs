@@ -120,6 +120,22 @@ fn event_table(lua: &Lua, event: WinEvent) -> LuaResult<Table> {
             Ok(tbl)
         }
         WinEvent::Close => tagged(lua, "close"),
+        WinEvent::Typed { event, .. } => event_table(lua, *event),
+    }
+}
+
+/// `None` once nobody sends any more.
+async fn next_event(events: &AsyncMutex<UnboundedReceiver<WinEvent>>) -> Option<WinEvent> {
+    let mut events = events.lock().await;
+    loop {
+        match events.recv().await? {
+            WinEvent::Typed { event, taken } => {
+                if taken.send(()).is_ok() {
+                    return Some(*event);
+                }
+            }
+            event => return Some(event),
+        }
     }
 }
 
@@ -170,7 +186,7 @@ fn win_extra<M: mlua::UserDataMethods<WinHandle>>(methods: &mut M) {
                 }
                 Arc::clone(&this.event_rx)
             };
-            let next = async { rx.lock().await.recv().await };
+            let next = next_event(&rx);
             let event = match timeout_ms {
                 Some(ms) => match timeout(Duration::from_millis(ms), next).await {
                     Ok(res) => res,
@@ -381,6 +397,8 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
+    use tokio::sync::oneshot;
+    use tokio::sync::oneshot::error::TryRecvError;
     use tokio::task::{LocalSet, spawn_local, yield_now};
 
     use super::*;
@@ -489,6 +507,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, "key:<CR>");
+    }
+
+    /// A client was told that the first key went elsewhere.
+    #[tokio::test]
+    async fn recv_reports_what_it_reads_and_leaves_out_what_nobody_waits_for() {
+        let lua = mlua::Lua::new();
+        let (event_tx, _cmd_rx, handle) = make_channels();
+        let type_key = |lhs: &str| {
+            let (taken, receipt) = oneshot::channel();
+            let key = Key::parse(lhs).unwrap();
+            let event = Box::new(WinEvent::Key { key });
+            event_tx.send(WinEvent::Typed { event, taken }).unwrap();
+            receipt
+        };
+        drop(type_key("a"));
+        let mut receipt = type_key("b");
+        lua.globals().set("win", handle).unwrap();
+        assert_eq!(receipt.try_recv(), Err(TryRecvError::Empty));
+        let read: String = lua
+            .load("return win:recv().key")
+            .eval_async()
+            .await
+            .unwrap();
+        assert_eq!(read, "b");
+        assert_eq!(receipt.try_recv(), Ok(()));
     }
 
     #[tokio::test]

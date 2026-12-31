@@ -231,6 +231,7 @@ impl AttachingHost {
             (QUESTION_TOOL_NAME.to_owned(), tool)
         });
         let local_tools: LocalTools = Arc::new(question.into_iter().collect());
+        let ui = host.windows(LuaHost::shared(plugins.clone()), id);
         let lua = LuaSession::of_a_frontend(plugins, session_ref.clone());
         let prompt_slots = lua.prompt_slots();
         let plugins = PluginFeed::to(Some(lua));
@@ -310,6 +311,7 @@ impl AttachingHost {
             project_answers,
             settings: host.params.settings.clone(),
             lua: None,
+            ui,
             wakes: true,
             recorder: saved.clone(),
             writer: None,

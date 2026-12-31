@@ -12,7 +12,8 @@ use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Table, Value};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::util::command::{UiAction, ui_send};
+use crate::api::ui::send_flash;
+use crate::api::util::command::UiAction;
 use crate::api::util::convert::TableExt;
 use crate::docs::FnDoc;
 use crate::plugin_permissions::Ceiling;
@@ -152,7 +153,7 @@ fn notify(
         Some(title) => format!("{title}: {msg}"),
         None => msg,
     };
-    if ui_send(tx.as_ref(), UiAction::Flash(text.clone())).is_err() {
+    if send_flash(lua, tx.as_ref(), text.clone()).is_err() {
         tracing::info!(plugin = %plugin, level = level.as_deref(), "{text}");
     }
     Ok(())

@@ -314,7 +314,7 @@ fn parse(
 }
 
 /// The name and trimmed arguments of a line that leads with a `/`.
-fn split(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn split(text: &str) -> Option<(&str, &str)> {
     let line = text.trim().strip_prefix(COMMAND_PREFIX)?;
     Some(
         line.split_once(char::is_whitespace)

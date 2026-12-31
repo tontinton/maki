@@ -20,8 +20,8 @@ use maki_agent::{AgentEvent, SessionEvents};
 use maki_agent::{AgentMode, Envelope, EventSender, RunOrigin, SessionEndReason};
 use maki_lua::agent_autocmd::{self, HostEvent};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
-use maki_lua::{EventHandle, MoveOutcome, RestoreItem};
-use maki_protocol::{Ask, AskId, SessionId, ToolCallId};
+use maki_lua::{CommandCaller, EventHandle, LuaCommandInfo, MoveOutcome, RestoreItem};
+use maki_protocol::{Ask, AskId, SessionId, SubscriptionId, ToolCallId};
 use maki_providers::provider::BoxFuture;
 use maki_storage::id::{MakiId, SessionRef};
 use tokio::sync::mpsc::unbounded_channel;
@@ -113,6 +113,19 @@ impl LuaHost {
             plugin,
         };
         self.handle.fire(Some(session), stopped);
+    }
+
+    /// For the client `caller` names. The end comes the way of what the handler shows.
+    pub(crate) fn run_command(&self, caller: CommandCaller, command: &LuaCommandInfo, args: &str) {
+        let (plugin, name) = (Arc::clone(&command.plugin), Arc::clone(&command.name));
+        self.handle
+            .run_command_for(caller, plugin, name, args.to_owned());
+    }
+
+    /// What plugins read as the size of the terminal, `None` once `client` is gone.
+    pub(crate) fn set_screen(&self, client: &SubscriptionId, size: Option<(u16, u16)>) {
+        let client = Arc::from(client.0.as_str());
+        self.handle.set_client_screen(client, size);
     }
 
     /// Has the plugin of a call that the host ran itself draw its row, as it does for a

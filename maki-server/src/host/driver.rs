@@ -27,11 +27,11 @@ use maki_agent::{
 use maki_config::model_thinking_default;
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, BackgroundTask, BtwId, BtwUpdate, CancelTarget,
-    ClientKind, Command, CommandAck, CommandKey, ConfigChange, Cursor, DraftWriters, DropReason,
-    EndReason, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers, PromptInput, QueueItem,
-    QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord, SessionConfig,
-    SessionEvent, SessionId, SessionTotals, SessionView, ShellId, SteerKind, Subscriber,
-    Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo, ToolStatus, feature,
+    ClientKind, Command, CommandAck, CommandInfo, CommandKey, ConfigChange, Cursor, DraftWriters,
+    DropReason, EndReason, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers, PromptInput,
+    QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord,
+    SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, ShellId, SteerKind,
+    Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo, ToolStatus, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, Role};
@@ -54,6 +54,7 @@ use super::paths::Found;
 use super::rows::{self, Rows};
 use super::rules::{Rules, Work};
 use super::shell::Shells;
+use super::ui::Windows;
 use super::{
     HostSettings, LiveSummary, LocalInput, LocalWork, Registration, Request, Transcript,
     agent_mode, chat_options, cut_at, ended, internal, looked_up, mint, not_subscribed,
@@ -140,6 +141,8 @@ pub(super) struct Opening {
     pub(super) settings: HostSettings,
     /// Hears of asks nobody attends.
     pub(super) lua: Option<LuaHost>,
+    /// `None` when no client draws what plugins show.
+    pub(super) ui: Option<Windows>,
     /// See [`BackgroundMode::Wake`].
     ///
     /// [`BackgroundMode::Wake`]: maki_protocol::BackgroundMode::Wake
@@ -261,6 +264,8 @@ pub(super) struct Driver {
     /// Streams their readers dropped, which start a rebind grace.
     gone: UnboundedReceiver<Gone>,
     lua: Option<LuaHost>,
+    /// See [`Opening::ui`].
+    ui: Option<Windows>,
     projection: Projection<fn() -> String>,
     rows: Rows,
     lifecycle: Lifecycle,
@@ -409,6 +414,7 @@ impl Driver {
             project_answers,
             settings,
             lua,
+            ui,
             wakes,
             recorder,
             writer,
@@ -432,7 +438,7 @@ impl Driver {
             context_window: context_cap,
         };
         log.publish(None, None, SessionEvent::Config { config });
-        let offered = commands.list().0;
+        let offered = offered(&commands, ui.as_ref());
         log.publish(None, None, SessionEvent::Commands { commands: offered });
         lists.tell(&mut log);
         let messages = committed(history);
@@ -484,6 +490,7 @@ impl Driver {
             log,
             gone,
             lua,
+            ui,
             projection: Projection::new(mint as fn() -> String, settled.clone()),
             rows,
             router: AskRouter::new(runtime.answer_tx().clone(), settings.unattended_asks),
@@ -627,6 +634,12 @@ impl Driver {
                     let projected = self.projection.sample();
                     self.publish_projected(projected, None);
                 }
+                () = plugins_heard(self.ui.as_mut()), if self.ui.is_some() => {
+                    if let Some(ui) = &mut self.ui {
+                        ui.hear(&mut self.log);
+                    }
+                    continue;
+                }
                 // The file has none of it, so there is nothing to checkpoint.
                 Some(drawing) = self.rows.drawn(),
                     if matches!(self.lifecycle, Lifecycle::Running(_)) =>
@@ -696,6 +709,9 @@ impl Driver {
     fn finalize(mut self) {
         self.steering.release();
         self.drop_queue(DropReason::SessionEnded, None);
+        if let Some(ui) = &mut self.ui {
+            ui.end(&mut self.log);
+        }
         let mut totals = self.settled;
         projection::add(&mut totals, &projection::spent(self.spend.totals()));
         // Nobody ended it, so it was stopped from outside.
@@ -1090,7 +1106,7 @@ impl Driver {
 
     /// Each change replaces the whole list, so an unchanged one says nothing.
     fn publish_commands(&mut self) {
-        let commands = self.commands.list().0;
+        let commands = offered(&self.commands, self.ui.as_ref());
         if commands != self.log.view.commands {
             self.log
                 .publish(None, None, SessionEvent::Commands { commands });
@@ -1478,7 +1494,13 @@ impl Driver {
                         let _ = reply.send(acked);
                     }
                     None => {
-                        if let Some(reply) = self.rules.wait(&sent_as, reply) {
+                        let reply = match &mut self.ui {
+                            Some(ui) => ui.wait(&sent_as, reply),
+                            None => Some(reply),
+                        };
+                        if let Some(reply) = reply
+                            && let Some(reply) = self.rules.wait(&sent_as, reply)
+                        {
                             self.moves.wait(&sent_as, reply);
                         }
                     }
@@ -1487,6 +1509,11 @@ impl Driver {
             Request::Together(requests) => {
                 for request in requests {
                     self.on_request(request);
+                }
+            }
+            Request::Shown(action) => {
+                if let Some(ui) = &mut self.ui {
+                    ui.show(*action, &mut self.log);
                 }
             }
             Request::Detach {
@@ -1562,9 +1589,16 @@ impl Driver {
         if !self.log.detach(subscription) {
             return Err(not_subscribed(subscription));
         }
-        self.registration.unsubscribed(subscription);
+        self.unsubscribed(subscription);
         self.reattend();
         Ok(())
+    }
+
+    fn unsubscribed(&mut self, subscription: &SubscriptionId) {
+        self.registration.unsubscribed(subscription);
+        if let Some(ui) = &mut self.ui {
+            ui.left(subscription, &mut self.log);
+        }
     }
 
     fn next_deadline(&self) -> Option<time::Instant> {
@@ -1581,7 +1615,7 @@ impl Driver {
     fn on_deadline(&mut self) {
         let expired = self.log.expire();
         for subscription in &expired {
-            self.registration.unsubscribed(subscription);
+            self.unsubscribed(subscription);
         }
         if !expired.is_empty() {
             self.reattend();
@@ -1617,7 +1651,7 @@ impl Driver {
     }
 
     /// A resend gets its first ack, whatever the disk says of its path by now.
-    /// `None` leaves the ack to [`Moves`] or [`Rules`], see [`Moves::wait`].
+    /// `None` leaves the ack to [`Moves`], [`Rules`] or [`Windows`], see [`Moves::wait`].
     fn command(
         &mut self,
         by: SubscriptionId,
@@ -1631,6 +1665,10 @@ impl Driver {
         if matches!(command, Command::HoldWakes { .. }) {
             return self.act(&by, &key, command, found, local).map(Some);
         }
+        let command = match (command, &mut self.ui) {
+            (Command::Ui(input), Some(ui)) => return ui.command(by, key, input, &mut self.log),
+            (command, _) => command,
+        };
         let is_frequent = matches!(command, Command::SetDraft { .. } | Command::DrawCall { .. });
         for acks in [&self.acks, &self.draft_acks] {
             if let Some(resent) = acks.resend(&key) {
@@ -2503,6 +2541,22 @@ impl Driver {
 fn attended(log: &EventLog, waiter: &Waiter) -> bool {
     let mut clients = log.clients().iter();
     clients.any(|client| waiter.is_shown_by(&client.subscriber.asks))
+}
+
+/// What a client can type.
+fn offered(commands: &SessionCommands, ui: Option<&Windows>) -> Vec<CommandInfo> {
+    let hosted = commands.list().0;
+    match ui {
+        Some(ui) => ui.beside(hosted),
+        None => hosted,
+    }
+}
+
+async fn plugins_heard(ui: Option<&mut Windows>) {
+    match ui {
+        Some(ui) => ui.heard().await,
+        None => pending().await,
+    }
 }
 
 /// Resolves once the servers' first connect pass published, never without

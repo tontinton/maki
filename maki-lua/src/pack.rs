@@ -192,7 +192,8 @@ pub fn granted(
 
 /// Whether someone is there to answer. `Tty` is the TUI: it can confirm an
 /// install on the terminal before it starts, and its loop answers `maki.ui`
-/// calls once it runs. `None` is `maki -p`, the sdk and ACP.
+/// calls once it runs. `Clients` is `maki host`, whose clients draw windows and
+/// flashes and answer nothing else. `None` is `maki -p`, the sdk and ACP.
 ///
 /// An install runs downloaded code, so it is a trust decision. With nobody to
 /// ask we refuse it rather than assume consent. Lua also gets no UI sender
@@ -200,6 +201,7 @@ pub fn granted(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Interaction {
     Tty,
+    Clients,
     None,
 }
 

@@ -229,10 +229,24 @@ pub(crate) fn publish_command_snapshot(map: &CommandHandlerMap, writer: &LuaComm
 }
 
 pub enum WinEvent {
-    Key { key: Key },
-    Resize { width: u16, height: u16 },
-    Paste { text: String },
+    Key {
+        key: Key,
+    },
+    Resize {
+        width: u16,
+        height: u16,
+    },
+    Paste {
+        text: String,
+    },
     Close,
+    /// A key or paste from a client of a session host, which has to know what
+    /// the plugin read. `taken` hears of it as `recv` hands out `event`. Once
+    /// nobody waits for that any more `recv` leaves the event out.
+    Typed {
+        event: Box<WinEvent>,
+        taken: oneshot::Sender<()>,
+    },
 }
 
 pub enum WinCommand {
@@ -527,10 +541,22 @@ impl BuiltinAction {
     }
 }
 
+/// Who ran a command of a plugin on a session host.
+pub struct CommandCaller {
+    pub session: MakiId,
+    /// The client, by an id only the host reads.
+    pub client: Arc<str>,
+    /// Names the run in its [`UiAction::CommandDone`].
+    pub run: Arc<str>,
+}
+
 pub enum UiAction {
     OpenWin {
-        /// `None` opens it in the focused tab.
+        /// `None` opens it in the focused tab, and nowhere on a session host.
         session: Option<MakiId>,
+        /// The one client of a session host it is for, `None` for all clients
+        /// of `session`. Never set in a TUI.
+        client: Option<Arc<str>>,
         buf: Arc<SharedBuf>,
         config: FloatConfig,
         /// The keys the window takes while it is on screen without being
@@ -544,6 +570,19 @@ pub enum UiAction {
         cmd_rx: UnboundedReceiver<WinCommand>,
     },
     Flash(String),
+    /// [`Self::Flash`] on a session host, for whom an [`Self::OpenWin`] would be.
+    FlashFor {
+        session: Option<MakiId>,
+        client: Option<Arc<str>>,
+        text: String,
+    },
+    /// The handler of the command a client of a session host ran is over. Like
+    /// [`Self::KeybindDone`] it comes after everything the handler asked of the
+    /// UI.
+    CommandDone {
+        session: MakiId,
+        run: Arc<str>,
+    },
     SetWindowTitle(String),
     OpenEditor {
         path: PathBuf,

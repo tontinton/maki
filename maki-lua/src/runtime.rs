@@ -80,9 +80,12 @@ use crate::api::tool::{
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::ui::marks::{InputRuleStore, InputRulesReader};
 use crate::api::ui::{
-    HintStore, WinStore, clear_session_hints, close_session_windows, publish_hint_snapshot,
+    ClientScreens, HintStore, WinStore, clear_session_hints, close_session_windows,
+    publish_hint_snapshot,
 };
-use crate::api::util::command::{CommandHandlerMap, HintWriter, publish_command_snapshot};
+use crate::api::util::command::{
+    CommandCaller, CommandHandlerMap, HintWriter, publish_command_snapshot,
+};
 use crate::api::util::command::{
     LuaCommandReader, LuaCommandWriter, PlanActionOutcome, PlanFormRow, PlanMenu, UiAction,
     as_plugin_load, ui_send,
@@ -591,6 +594,13 @@ pub enum Request {
         /// How many `maki.api.run_command` hops led here. It seeds the
         /// handler's [`Lineage::command_depth`], so an alias cycle runs out.
         depth: u8,
+        /// Set on a session host, which is told when the handler is over.
+        caller: Option<CommandCaller>,
+    },
+    /// See [`EventHandle::set_client_screen`].
+    ClientScreen {
+        client: Arc<str>,
+        size: Option<(u16, u16)>,
     },
     /// Session whose prompt is being built, if any; see `run_hint_callback`.
     CollectPromptSlots {
@@ -896,6 +906,9 @@ pub(crate) struct Lineage {
     /// windows go to that session's tab, which is not always the one on
     /// screen, and an id-less `maki.session.read` answers for it.
     pub(crate) session: Option<MakiId>,
+    /// The client of a session host whose command this task serves. Its
+    /// windows and flashes go to that client alone.
+    pub(crate) client: Option<Arc<str>>,
 }
 
 impl Lineage {
@@ -2766,13 +2779,27 @@ async fn run_abandonable<F: Future>(
 /// the hop count that `maki.api.run_command` checks before extending the chain.
 /// Depth 0 means the user acted directly, see [`TaskCell::user_action`].
 pub(crate) async fn run_command_scoped<F: Future>(lua: &Lua, depth: u8, fut: F) -> F::Output {
+    let lineage = Lineage {
+        command_depth: depth,
+        ..Lineage::default()
+    };
+    run_command_under(lua, lineage, fut).await
+}
+
+async fn run_command_under<F: Future>(lua: &Lua, lineage: Lineage, fut: F) -> F::Output {
     let scope = TaskScope::detached(lua);
     {
         let mut cell = lock_cell(scope.handle());
-        cell.lineage.command_depth = depth;
-        cell.user_action = depth == 0;
+        cell.user_action = lineage.command_depth == 0;
+        cell.lineage = lineage;
     }
     run_scoped(lua, scope, fut).await
+}
+
+fn report_command_done(lua: &Lua, caller: Option<CommandCaller>) {
+    if let Some(CommandCaller { session, run, .. }) = caller {
+        host_ui_send(lua, UiAction::CommandDone { session, run });
+    }
 }
 
 async fn run_scoped<F: Future>(lua: &Lua, scope: TaskScope, fut: F) -> F::Output {
@@ -3140,9 +3167,9 @@ pub(crate) fn enqueue_async_task(
 /// A spawn belongs to {plugin}, not to its caller, so it takes nothing of
 /// the caller's lifetime. Only the command depth carries over, or a command
 /// cycle could hop through a spawn and start counting from zero again. The
-/// session stays behind. A loop started from one tool call would open every
-/// later window in that call's tab otherwise, and lose them all when the
-/// session leaves.
+/// session and the client stay behind. A loop started from one tool call would
+/// open every later window in that call's tab otherwise, and lose them all when
+/// the session leaves.
 ///
 /// It never goes to `inline_spawn`. A restore runs those tasks to the end
 /// before it snapshots, and a spawned loop has no end.
@@ -3174,6 +3201,7 @@ pub(crate) fn enqueue_spawned_task(
             owner: None,
             lineage: Lineage {
                 session: None,
+                client: None,
                 ..Lineage::current(lua)
             },
             ceiling,
@@ -6213,6 +6241,11 @@ pub fn spawn(
     let (ui_action_tx, ui_action_rx) = unbounded_channel::<UiAction>();
     let ui_claimed = Arc::new(AtomicBool::new(interaction != Interaction::Tty));
     let ui_claimed_thread = Arc::clone(&ui_claimed);
+    // On a session host nobody answers, so only what [`host_ui`] gives out for
+    // windows and flashes leads anywhere, and all else fails as without a UI.
+    let shown_tx = (interaction != Interaction::None).then_some(ui_action_tx);
+    let is_tty = interaction == Interaction::Tty;
+    let ui_action_tx = shown_tx.clone().filter(|_| is_tty);
     let ui_waker = UiWaker::default();
     let ui_waker_thread = ui_waker.clone();
     let (command_writer, command_reader) = LuaCommandWriter::new();
@@ -6239,7 +6272,7 @@ pub fn spawn(
                 registry,
                 tx_clone,
                 shutdown_thread,
-                (interaction == Interaction::Tty).then_some(ui_action_tx),
+                ui_action_tx,
                 command_writer,
                 keymap_writer,
                 hint_writer,
@@ -6248,6 +6281,8 @@ pub fn spawn(
                 layered_thread,
             ) {
                 Ok(r) => {
+                    r.lua.set_app_data(HostUi(shown_tx));
+                    r.lua.set_app_data(ClientScreens::default());
                     r.lua.set_app_data(key_lint_thread);
                     r.lua.set_app_data(background_thread);
                     r.lua.set_app_data(input_rule_store);
@@ -6544,6 +6579,7 @@ pub fn spawn(
                             command,
                             args,
                             depth,
+                            caller,
                         } => {
                             let handler_fn =
                                 rt.lua.app_data_ref::<CommandHandlerMap>().and_then(|m| {
@@ -6562,10 +6598,28 @@ pub fn spawn(
                                         opts.set("args", args)?;
                                         func.call_async::<()>(opts).await
                                     };
-                                    if let Err(e) = run_command_scoped(&lua, depth, run).await {
+                                    let lineage = Lineage {
+                                        command_depth: depth,
+                                        session: caller.as_ref().map(|caller| caller.session),
+                                        client: caller
+                                            .as_ref()
+                                            .map(|caller| Arc::clone(&caller.client)),
+                                    };
+                                    if let Err(e) = run_command_under(&lua, lineage, run).await {
                                         tracing::warn!(plugin = %plugin, command = %command, error = %e, "command handler failed");
                                     }
+                                    report_command_done(&lua, caller);
                                 });
+                            } else {
+                                report_command_done(&rt.lua, caller);
+                            }
+                        }
+                        Request::ClientScreen { client, size } => {
+                            if let Some(mut screens) = rt.lua.app_data_mut::<ClientScreens>() {
+                                match size {
+                                    Some(size) => screens.0.insert(client, size),
+                                    None => screens.0.remove(&client),
+                                };
                             }
                         }
                         Request::ComputeHeader {
@@ -6839,7 +6893,7 @@ mod tests {
     use crate::api::tool::ToolCallReply;
     use crate::api::ui::buf::{click_fn, default_click};
     use crate::api::ui::win::{WinHandle, WinSender};
-    use crate::api::util::command::WinCommand;
+    use crate::api::util::command::{WinCommand, WinEvent};
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
     use crate::background::tests::{entry, live};
     use crate::jobs::JobSpec;
@@ -6964,6 +7018,7 @@ mod tests {
     /// Can't exit while a test runs, so only the code under test ends it.
     const SLEEPING_JOB: &str = "sleep 600";
     const TEST_PLUGIN: &str = "test-plugin";
+    const TEST_CLIENT: &str = "test-client";
     const DEPTH_SEAM: &str = "seam";
 
     /// Every type Lua can own whose `Drop` gives something back.
@@ -6977,6 +7032,7 @@ mod tests {
         Painter,
         CompactState,
         WinHandle,
+        UnreadKey,
         PromptSettle,
     }
 
@@ -7006,6 +7062,7 @@ mod tests {
     #[test_case(LuaOwned::Painter ; "painter")]
     #[test_case(LuaOwned::CompactState ; "compact_state")]
     #[test_case(LuaOwned::WinHandle ; "win_handle")]
+    #[test_case(LuaOwned::UnreadKey ; "unread_key")]
     #[test_case(LuaOwned::PromptSettle ; "prompt_settle")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
         let _runtime = HOST_RUNTIME.enter();
@@ -7163,6 +7220,22 @@ mod tests {
                 assert!(
                     matches!(commands.try_recv(), Ok(WinCommand::Close)),
                     "the window must hear the close"
+                );
+            }
+            LuaOwned::UnreadKey => {
+                let (events, event_rx) = unbounded_channel();
+                let (cmd_tx, _commands) = unbounded_channel();
+                let (taken, mut receipt) = oneshot::channel();
+                let event = Box::new(WinEvent::Close);
+                events.send(WinEvent::Typed { event, taken }).unwrap();
+                let sender = WinSender::new(cmd_tx, None);
+
+                drop_in_collector(&lua, WinHandle::new(event_rx, sender, 0, 0, true));
+
+                assert_eq!(
+                    receipt.try_recv(),
+                    Err(TryRecvError::Closed),
+                    "the host must hear that nobody reads the key"
                 );
             }
             LuaOwned::PromptSettle => {
@@ -7757,6 +7830,7 @@ mod tests {
         let lineage = Lineage {
             command_depth: 3,
             session: Some(MakiId::generate()),
+            client: Some(Arc::from(TEST_CLIENT)),
         };
         let mut cell = TaskCell::new(CancelToken::none(), None, None);
         cell.lineage = lineage.clone();
@@ -7958,6 +8032,7 @@ mod tests {
         cell.lineage = Lineage {
             command_depth: SPAWN_COMMAND_DEPTH,
             session: Some(MakiId::generate()),
+            client: Some(Arc::from(TEST_CLIENT)),
         };
         cell.inline_spawn = Some(Vec::new());
         let scope = TaskScope::new(&lua, cell);
@@ -7977,6 +8052,7 @@ mod tests {
             Lineage {
                 command_depth: SPAWN_COMMAND_DEPTH,
                 session: None,
+                client: None,
             }
         );
         assert!(matches!(&task.lifetime, TaskLifetime::Spawned(s) if &*s.plugin == SPAWN_PLUGIN));
