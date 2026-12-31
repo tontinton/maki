@@ -1,11 +1,11 @@
 local shorten_path = require("@maki/shorten_path")
 local ToolView = require("@maki/tool_view")
 
-local DESCRIPTION = [[Write content to a file, replacing existing content.
+local DESCRIPTION = [[Write content to a file, replacing existing content, or append with `append: true`.
 
 - Creates parent directories if needed.
 - Overwriting a file that ends with a newline keeps one when `content` omits it.
-- Always read the file first before writing.
+- Read an existing file first before overwriting it.
 - NEVER create files unless absolutely necessary - prefer editing existing files.
 - NEVER proactively create documentation files (*.md) or README files. Only create documentation files if explicitly requested by the User.]]
 

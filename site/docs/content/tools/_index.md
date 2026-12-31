@@ -52,7 +52,7 @@ Read a file. Returns contents with line numbers (1-indexed).
 
 ### `write` {#write}
 
-Write content to a file, replacing existing content.
+Write content to a file, replacing existing content, or append with `append: true`.
 
 **Permission:** `fs_write`
 
