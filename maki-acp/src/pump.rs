@@ -785,7 +785,8 @@ mod tests {
                     },
                 ],
                 ..Message::default()
-            },
+            }
+            .into(),
         };
         for event in [
             moved_call(ToolStatus::Done, false),

@@ -830,7 +830,7 @@ impl World {
         if root && changes {
             let transcript = self.view.root.transcript.iter();
             let transcript: Vec<Message> = transcript
-                .map(|committed| committed.message.clone())
+                .map(|committed| Message::clone(&committed.message))
                 .collect();
             self.past.transcripts.push(transcript);
         }
@@ -848,7 +848,7 @@ impl World {
         });
         if let SessionEvent::MessageCommitted(told) = &told.event
             && root
-            && !prompts_in(slice::from_ref(&told.message)).is_empty()
+            && !prompts_in(slice::from_ref(&*told.message)).is_empty()
         {
             self.past.mark_prompt();
         }
@@ -924,7 +924,7 @@ impl World {
             return;
         };
         let calls = |told: &[CommittedMessage]| -> Vec<String> {
-            let messages = told.iter().map(|committed| &committed.message);
+            let messages = told.iter().map(|committed| &*committed.message);
             messages.flat_map(tool_use_ids).collect()
         };
         let transcript = &self.view.root.transcript;

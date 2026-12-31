@@ -279,7 +279,7 @@ fn name_messages(session: &mut Arc<AppSession>) -> bool {
 fn committed(message: &Message) -> CommittedMessage {
     CommittedMessage {
         id: MessageId(message.message_id.clone().unwrap_or_default()),
-        message: message.clone(),
+        message: message.clone().into(),
     }
 }
 

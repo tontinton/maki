@@ -2015,7 +2015,7 @@ mod tests {
                 .iter()
                 .map(|message| CommittedMessage {
                     id: MessageId(message.message_id.clone().unwrap_or_default()),
-                    message: message.clone(),
+                    message: message.clone().into(),
                 })
                 .collect(),
         });

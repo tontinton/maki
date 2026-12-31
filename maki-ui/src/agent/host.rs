@@ -1432,7 +1432,7 @@ mod tests {
             keep_through: None,
             messages: vec![CommittedMessage {
                 id: MessageId(KEPT.into()),
-                message: Message::default(),
+                message: Message::default().into(),
             }],
         }
     }
@@ -1748,7 +1748,7 @@ mod tests {
             keep_through: None,
             messages: vec![CommittedMessage {
                 id: MessageId(first.0.clone()),
-                message: Message::user(PROMPT.into()),
+                message: Message::user(PROMPT.into()).into(),
             }],
         };
         told.rebuild(vec![transcript, started(RUN, &first), ended(RUN)]);

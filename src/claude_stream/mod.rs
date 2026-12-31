@@ -924,7 +924,7 @@ mod tests {
     fn commit(message: Message) -> SessionEvent {
         SessionEvent::MessageCommitted(CommittedMessage {
             id: MessageId(TURN.into()),
-            message,
+            message: message.into(),
         })
     }
 

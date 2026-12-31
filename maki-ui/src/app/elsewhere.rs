@@ -298,7 +298,7 @@ fn model_list(view: &SessionView) -> ModelList {
 fn message_of(told: &CommittedMessage) -> Message {
     Message {
         message_id: Some(told.id.0.clone()),
-        ..told.message.clone()
+        ..Message::clone(&told.message)
     }
 }
 

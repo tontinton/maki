@@ -1120,7 +1120,7 @@ mod tests {
     fn committed(id: &str, message: Message) -> CommittedMessage {
         CommittedMessage {
             id: MessageId(id.into()),
-            message,
+            message: message.into(),
         }
     }
 

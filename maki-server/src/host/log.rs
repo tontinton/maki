@@ -978,6 +978,35 @@ mod tests {
         }
     }
 
+    /// A message can hold a whole file, and each fold keeps every one of them.
+    #[test_case(SessionEvent::MessageCommitted ; "committed")]
+    #[test_case(|told| SessionEvent::HistoryReset { keep_through: None, messages: vec![told] } ; "in_a_reset")]
+    #[tokio::test]
+    async fn the_folds_of_a_process_share_a_message(telling: fn(CommittedMessage) -> SessionEvent) {
+        let mut log = log();
+        let mut live = log.attach(subscriber(), None, None);
+        let message = Arc::new(Message::user(TITLE.into()));
+        let told = CommittedMessage {
+            id: MessageId(PART.into()),
+            message: Arc::clone(&message),
+        };
+        log.publish(None, None, telling(told));
+        let mut attached = log.attach(subscriber(), None, None);
+
+        let mut folds = vec![log.view.clone()];
+        for reader in [&mut live, &mut attached] {
+            let mut view = SessionView::default();
+            while view.root.transcript.is_empty() {
+                view.apply(&reader.events.next().await.unwrap());
+            }
+            folds.push(view);
+        }
+
+        for fold in folds {
+            assert!(Arc::ptr_eq(&fold.root.transcript[0].message, &message));
+        }
+    }
+
     #[test_case(Some(false), 1 ; "another_epoch")]
     #[test_case(None, 1 ; "no_resume_point")]
     #[test_case(Some(true), TITLES + 1 ; "past_the_head")]
@@ -1116,7 +1145,8 @@ mod tests {
                         role: Role::Assistant,
                         content,
                         ..Message::default()
-                    },
+                    }
+                    .into(),
                 };
                 events.push(at(origin.as_ref(), SessionEvent::MessageCommitted(told)));
                 if calls {
@@ -1206,7 +1236,7 @@ mod tests {
     fn said(id: &str) -> Sequenced {
         at_root(SessionEvent::MessageCommitted(CommittedMessage {
             id: MessageId(id.into()),
-            message: Message::user(TITLE.into()),
+            message: Message::user(TITLE.into()).into(),
         }))
     }
 

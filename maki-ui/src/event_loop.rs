@@ -3527,7 +3527,7 @@ mod tests {
         for message in [reply(OBSERVATION), last] {
             state.follow(&SessionEvent::MessageCommitted(CommittedMessage {
                 id: MessageId(MESSAGE.into()),
-                message,
+                message: message.into(),
             }));
         }
         state.follow(&run_ended());

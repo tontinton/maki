@@ -252,7 +252,7 @@ mod tests {
     fn committed() -> CommittedMessage {
         CommittedMessage {
             id: message(),
-            message: Message::user(TEXT.into()),
+            message: Message::user(TEXT.into()).into(),
         }
     }
 
@@ -269,7 +269,8 @@ mod tests {
                     },
                 ],
                 ..Message::default()
-            },
+            }
+            .into(),
         }
     }
 

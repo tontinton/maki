@@ -29,6 +29,7 @@ use maki_protocol::{
     SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
     TokenUsage,
 };
+use maki_providers::Message;
 use maki_server::services::models;
 use maki_server::{HostParams, LocalHost};
 use maki_storage::{paths, stdin};
@@ -487,7 +488,7 @@ impl Server {
             .root
             .transcript
             .iter()
-            .map(|committed| committed.message.clone())
+            .map(|committed| Message::clone(&committed.message))
             .collect();
         let history_cwd = info.history_cwd.as_deref().unwrap_or(&info.cwd);
         let home = self.home.as_deref();

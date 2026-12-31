@@ -444,7 +444,7 @@ impl Driver {
             .into_iter()
             .map(|mut message| CommittedMessage {
                 id: projection::named(&mut message, || MessageId(mint())),
-                message,
+                message: message.into(),
             })
             .collect();
         let last_message = messages.last().map(|committed| committed.id.clone());
@@ -1173,7 +1173,7 @@ impl Driver {
     fn rewind(&mut self, to: &Cursor, by: &SubscriptionId) -> Result<CommandAck, ApiError> {
         let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
         let transcript = &self.log.view.root.transcript;
-        let keep = cut_at(transcript, Some(to), |committed| &committed.message)?;
+        let keep = cut_at(transcript, Some(to), |committed| &*committed.message)?;
         let through = keep
             .checked_sub(1)
             .map(|last| transcript[last].id.0.clone());
@@ -2365,7 +2365,7 @@ impl Driver {
             .root
             .transcript
             .iter()
-            .map(|committed| committed.message.clone())
+            .map(|committed| Message::clone(&committed.message))
             .collect();
         let model = self
             .log

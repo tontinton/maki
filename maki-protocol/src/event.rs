@@ -419,7 +419,8 @@ pub struct CommittedMessage {
     /// history stores it there (decision 17), but `Message` serde is not
     /// ours to change, so read this.
     pub id: MessageId,
-    pub message: Message,
+    /// Shared, since every fold of a process keeps it.
+    pub message: Arc<Message>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -958,7 +958,7 @@ mod tests {
     fn committed(message: Message) -> CommittedMessage {
         CommittedMessage {
             id: maki_protocol::MessageId(message.message_id.clone().unwrap()),
-            message,
+            message: message.into(),
         }
     }
 

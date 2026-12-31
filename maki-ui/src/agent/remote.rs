@@ -814,7 +814,7 @@ mod tests {
         messages
             .map(|(at, text)| CommittedMessage {
                 id: MessageId(format!("m-{at}")),
-                message: Message::user((*text).into()),
+                message: Message::user((*text).into()).into(),
             })
             .collect()
     }
@@ -1425,7 +1425,7 @@ mod tests {
         let told = told_as(MAKE, NEXT_PROMPT, true);
         there.tell(SessionEvent::MessageCommitted(CommittedMessage {
             id: MessageId(failed.0),
-            message: Message::user_display(told, SHOWN_LINE.into()),
+            message: Message::user_display(told, SHOWN_LINE.into()).into(),
         }));
 
         let live = there.rows();

@@ -450,7 +450,8 @@ fn written_as(second: &str, status: &str) -> CommittedMessage {
                 input_error: None,
             }],
             ..Message::default()
-        },
+        }
+        .into(),
     }
 }
 
@@ -540,7 +541,7 @@ fn the_todos_of_a_batch_show(call: fn(Value) -> Value) {
     let todos = json!([{ "content": HOST, "status": IN_PROGRESS }]);
     let committed = CommittedMessage {
         id: MessageId(TODO_WRITE.into()),
-        message: batched(call(todos)),
+        message: batched(call(todos)).into(),
     };
     let mut there = There::open(at_work(Vec::new()));
     there

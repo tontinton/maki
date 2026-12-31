@@ -439,7 +439,7 @@ impl Teller<'_> {
             .cloned()
             .map(|mut message| CommittedMessage {
                 id: named(&mut message, || MessageId(mint())),
-                message,
+                message: message.into(),
             })
             .collect();
         let cost = task.cost.zip(messages.last()).map(|(cost, last)| {

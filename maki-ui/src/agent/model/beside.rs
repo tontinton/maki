@@ -336,7 +336,8 @@ impl Seat {
                 .collect()
         };
         let transcript = told.root.transcript.iter();
-        let transcript: Vec<Message> = transcript.map(|told| told.message.clone()).collect();
+        let transcript = transcript.map(|told| Message::clone(&told.message));
+        let transcript: Vec<Message> = transcript.collect();
         assert_eq!(texts(self.app.state.session.messages()), texts(&transcript));
         assert!(!self.notifications.waiting_for_drain());
         assert_eq!(self.laptop.check().await, Ok(()));

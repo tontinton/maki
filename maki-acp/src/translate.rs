@@ -1116,7 +1116,7 @@ mod tests {
     fn committed(message: Message) -> SessionEvent {
         SessionEvent::MessageCommitted(CommittedMessage {
             id: MessageId(MESSAGE.into()),
-            message,
+            message: message.into(),
         })
     }
 

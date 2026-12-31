@@ -826,7 +826,7 @@ impl<M: FnMut() -> String> Projection<M> {
                     .into_iter()
                     .map(|mut message| CommittedMessage {
                         id: named(&mut message, || MessageId(mint())),
-                        message,
+                        message: message.into(),
                     })
                     .collect();
                 out.push(SessionEvent::HistoryReset {
@@ -1157,7 +1157,7 @@ impl<M: FnMut() -> String> Projection<M> {
         });
         out.push(SessionEvent::MessageCommitted(CommittedMessage {
             id,
-            message,
+            message: message.into(),
         }));
     }
 
@@ -3249,7 +3249,7 @@ mod tests {
             message_id: Some(committed.id.0.clone()),
             ..cut_reply()
         };
-        assert_eq!(committed.message, stamped);
+        assert_eq!(*committed.message, stamped);
         assert!(
             chunk_ids(&projected).iter().all(|id| **id == committed.id),
             "the cut reply replaces what streamed"
@@ -3287,7 +3287,7 @@ mod tests {
         assert_eq!(chunk_ids(&projected), [&named]);
         let committed = last_assistant_commit(&projected);
         assert_eq!(committed.id, named);
-        assert_eq!(committed.message, reply);
+        assert_eq!(*committed.message, reply);
     }
 
     #[test_case(retry() ; "retry")]

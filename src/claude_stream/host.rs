@@ -336,7 +336,8 @@ mod tests {
             message: Message {
                 role: Role::Assistant,
                 ..Message::default()
-            },
+            }
+            .into(),
         });
         let events = [
             notice(OPENING),

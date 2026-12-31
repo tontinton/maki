@@ -2,6 +2,7 @@
 //! tells every client what they print.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use maki_agent::ToolInput;
 use maki_agent::user_shell::told_as;
@@ -87,7 +88,7 @@ pub(super) fn with_shells(transcript: Vec<CommittedMessage>, shells: &[ShellRun]
     let mut messages = rows(&|after| after.is_none());
     for CommittedMessage { id, message } in transcript {
         if !shells.iter().any(|shell| shell.id.0 == id.0) {
-            messages.push(message);
+            messages.push(Arc::unwrap_or_clone(message));
         }
         messages.extend(rows(&|after| after == Some(&id)));
     }
@@ -208,7 +209,8 @@ mod tests {
             message: Message {
                 message_id: Some(id.into()),
                 ..Message::user(id.into())
-            },
+            }
+            .into(),
         }
     }
 

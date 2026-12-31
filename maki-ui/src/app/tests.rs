@@ -5082,7 +5082,7 @@ fn a_stored_task_row_names_the_model(draw: fn(&mut App)) {
     let told = messages.iter().enumerate();
     let told = told.map(|(at, message)| CommittedMessage {
         id: MessageId(at.to_string()),
-        message: message.clone(),
+        message: message.clone().into(),
     });
     app.view.root.transcript = told.collect();
     let task = StoredSubagent {
@@ -5568,12 +5568,14 @@ fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
         message: Message {
             message_id: Some(id.into()),
             ..message
-        },
+        }
+        .into(),
     };
     let prompt = |id: &str| named(id, Message::user(id.into()));
     let kept = [FIRST_PROMPT_ID, SECOND_PROMPT_ID].map(prompt);
     let session = app.state.session_mut();
-    session.replace_messages(kept.iter().map(|told| told.message.clone()).collect());
+    let stored = kept.iter().map(|told| Message::clone(&told.message));
+    session.replace_messages(stored.collect());
     let tell = |app: &mut App, event| app.follow(told_alone(event), |_| {});
     let reset =
         |messages: &[CommittedMessage], keep_through: Option<&str>| SessionEvent::HistoryReset {
@@ -13057,7 +13059,7 @@ fn a_subagents_chat_drawn_anew_is_restored_once_it_is_seen() {
     let told = messages.into_iter().enumerate();
     let told = told.map(|(at, message)| CommittedMessage {
         id: MessageId(at.to_string()),
-        message,
+        message: message.into(),
     });
     view.children.values_mut().next().unwrap().transcript = told.collect();
 

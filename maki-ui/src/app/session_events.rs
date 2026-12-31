@@ -112,7 +112,7 @@ fn whole(body: &CallBody) -> ToolBodyPatch {
 /// way is why, or takes them too.
 fn note_cut(asked: &mut Option<PendingRewind>, transcript: &[CommittedMessage], keep: usize) {
     if let Some(asked) = asked {
-        let messages = transcript.iter().map(|committed| &committed.message);
+        let messages = transcript.iter().map(|committed| &*committed.message);
         asked.cut.extend(cut_calls(messages, keep));
     }
 }
@@ -2446,7 +2446,8 @@ mod tests {
                 content: vec![ContentBlock::tool_use(CALL, SLOW_TOOL, json!({}))],
                 created_at: Some(CALLED_AT_MS),
                 ..Message::default()
-            },
+            }
+            .into(),
         }];
 
         app.resync(Resync {
@@ -2472,7 +2473,7 @@ mod tests {
         let kept = app.state.session.messages()[..2].iter();
         let messages = kept.enumerate().map(|(index, message)| CommittedMessage {
             id: MessageId(index.to_string()),
-            message: message.clone(),
+            message: message.clone().into(),
         });
         view.root.transcript = messages.collect();
 
