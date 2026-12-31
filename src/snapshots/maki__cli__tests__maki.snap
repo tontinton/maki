@@ -77,7 +77,7 @@ Options:
           Exit after the agent completes (for automation workflows)
 
       --allowed-tools <ALLOWED_TOOLS>
-          Pre-approve tools (comma-separated). Accepts PascalCase (Claude Code) or snake_case
+          Only offer these tools to the model (comma-separated). Permission rules still apply. Accepts PascalCase (Claude Code) or snake_case
           
           [alias: --allowedTools]
 
