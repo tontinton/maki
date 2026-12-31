@@ -12,7 +12,7 @@ local CUT_NOTE_MAX_LINES = 5
 local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed).
 
 - Supports absolute, relative, and ~/ paths.
-- **offset** and **limit** are required. Use offset=1 to start at the top of the file.
+- **limit** is required. **offset** is optional and defaults to 1 (the first line).
 - Use limit=0 to read until the end of file (capped at 2000 lines).
 - A negative offset counts from the end: offset=-20 with limit=0 reads the last 20 lines.
 - Use the **index** tool or **grep** tool first to find the offset and limit.
@@ -251,9 +251,7 @@ maki.api.register_tool({
       {
         name = "offset",
         type = "integer",
-        description = "Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end.",
-        required = true,
-        hint = "Pass offset. Use offset=1 for the top of the file.",
+        description = "Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end (default 1).",
       },
       {
         name = "limit",

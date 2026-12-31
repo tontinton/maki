@@ -44,11 +44,11 @@ Read a file. Returns contents with line numbers (1-indexed).
 
 **Permission:** `fs_read`
 
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `path` | string | yes | Absolute path to the file |
-| `offset` | integer | yes | Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end. |
-| `limit` | integer | yes | Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines). |
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `path` | string | yes |  | Absolute path to the file |
+| `offset` | integer | no | 1 | Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end. |
+| `limit` | integer | yes |  | Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines). |
 
 ### `write` {#write}
 
