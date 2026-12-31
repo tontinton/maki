@@ -917,6 +917,11 @@ impl TabQueue {
         self.post(Command::TaskForget { call, part });
     }
 
+    /// See [`Command::DrawCall`].
+    pub(crate) fn draw_call(&self, call: ToolCallId, child: Option<SessionId>, click: Option<u32>) {
+        self.post(Command::DrawCall { call, child, click });
+    }
+
     /// The host's settings under the tab's changes it has not shown yet.
     pub(crate) fn shown_config(&self) -> Option<SessionConfig> {
         self.shared.settings().map(|settings| settings.shown())

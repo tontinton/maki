@@ -10,7 +10,7 @@ use crate::app::shell::{SHELL_TOOL, command_of, shell_code};
 use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent, TaskStatus};
 use crate::components::input::Draft;
 use crate::components::messages::{
-    CallFacts, CallRow, ClickOutcome, MessagesPanel, PromptProgress, ScrollPos,
+    CallFacts, CallRow, ClickOutcome, MessagesPanel, PromptProgress, RowAsk, ScrollPos,
 };
 use crate::components::tool_display::format_timestamp;
 use crate::components::{
@@ -24,9 +24,7 @@ use jiff::Timestamp;
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
 use maki_agent::types::append_annotation;
 use maki_agent::user_shell::read_told;
-use maki_agent::{
-    BufferSnapshot, DisplayItem, SessionControl, ToolOutput, display_order, observation_detail,
-};
+use maki_agent::{DisplayItem, SessionControl, ToolOutput, display_order, observation_detail};
 use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
 use maki_lua::{ChatItem, LuaCommandInfo, WinView};
 use maki_protocol::{
@@ -140,9 +138,8 @@ impl Chat {
         task_id: Option<&str>,
         name: String,
         ui_config: UiConfig,
-        lua_event_handle: maki_lua::EventHandle,
     ) -> Self {
-        let mut messages_panel = MessagesPanel::new(ui_config, lua_event_handle);
+        let mut messages_panel = MessagesPanel::new(ui_config);
         messages_panel.set_chat(session_id, task_id.map(Arc::from));
         Self {
             name,
@@ -180,6 +177,11 @@ impl Chat {
 
     pub(crate) fn defer_restores(&mut self) {
         self.messages_panel.defer_restores();
+    }
+
+    /// See [`MessagesPanel::take_row_asks`].
+    pub(crate) fn take_row_asks(&mut self) -> Vec<RowAsk> {
+        self.messages_panel.take_row_asks()
     }
 
     pub(crate) fn task_id_or_main(&self) -> Arc<str> {
@@ -233,15 +235,6 @@ impl Chat {
 
     pub fn set_pending_turn_usage(&mut self, usage: String) {
         self.pending_turn_usage = Some(usage);
-    }
-
-    pub(crate) fn set_restore_channel(&mut self, event_tx: Option<maki_agent::EventSender>) {
-        self.messages_panel.set_restore_channel(event_tx);
-    }
-
-    /// See [`MessagesPanel::restore_run`].
-    pub(crate) fn restore_run(&self) -> u64 {
-        self.messages_panel.restore_run()
     }
 
     /// Draws `event` of the thread this chat shows. The App draws what takes
@@ -613,32 +606,8 @@ impl Chat {
         self.messages_panel.toggle_click(row, area)
     }
 
-    pub(crate) fn is_plugin_drawn(&self, row: u16, area: Rect) -> bool {
-        self.messages_panel.is_plugin_drawn(row, area)
-    }
-
     pub fn has_tool(&self, tool_id: &str) -> bool {
         self.messages_panel.has_tool(tool_id)
-    }
-
-    pub fn tool_snapshot(
-        &mut self,
-        tool_id: &str,
-        snapshot: BufferSnapshot,
-        theme_gen: Option<u64>,
-    ) {
-        self.messages_panel
-            .tool_snapshot(tool_id, snapshot, theme_gen);
-    }
-
-    pub fn tool_header_snapshot(
-        &mut self,
-        tool_id: &str,
-        snapshot: BufferSnapshot,
-        theme_gen: Option<u64>,
-    ) {
-        self.messages_panel
-            .tool_header_snapshot(tool_id, snapshot, theme_gen);
     }
 
     pub fn flush(&mut self) {
@@ -1102,42 +1071,6 @@ fn task_notice(
     }
 }
 
-/// `ToolResult` is gone after session load, so we rebuild from
-/// whatever the `DisplayMessage` kept. A rerender: the transcript was
-/// already replayed once, this asks for one call's buf again.
-pub(crate) fn restore_item_for(
-    msg: &DisplayMessage,
-    tool_output_lines: maki_config::ToolOutputLines,
-    theme_gen: u64,
-) -> Option<maki_lua::RestoreItem> {
-    let DisplayRole::Tool(role) = &msg.role else {
-        return None;
-    };
-    let input = msg.tool_raw_input.as_deref()?;
-    let stored = msg.tool_output.as_deref()?;
-    // Rust draws structured outputs like a diff in full, and a Lua snapshot
-    // would swap that for a poorer text view.
-    if stored.structured_display_text().is_some() {
-        return None;
-    }
-    let output = stored.as_text();
-    let state = stored.state().cloned();
-    Some(maki_lua::RestoreItem {
-        tool: role.name.clone(),
-        tool_use_id: role.id.clone(),
-        output,
-        input: input.clone(),
-        is_error: role.status == ToolStatus::Error,
-        tool_output_lines,
-        theme_gen: Some(theme_gen),
-        clicks: Vec::new(),
-        state,
-        session_id: None,
-        task_id: None,
-        reason: maki_lua::RestoreReason::Rerender,
-    })
-}
-
 /// The text, the lines left out of it, the output and the note of a row that shows `result`.
 fn build_loaded_tool(
     tool: &str,
@@ -1148,8 +1081,6 @@ fn build_loaded_tool(
     if result.is_empty() {
         return (summary.to_owned(), 0, None, None);
     }
-    // Kept like `tool_done` keeps it, so a restore can be built from
-    // this message when it scrolls into view.
     let output = Arc::new(ToolOutput::Plain(result.into()));
     let annotation = output.annotation();
     let shown = truncate_output(result, tool_output_lines.get(tool));
@@ -1212,9 +1143,9 @@ mod tests {
     use maki_agent::types::{ALLOWED_BY, TodoItem, TodoPriority, TodoStatus, tool_results};
     use maki_agent::user_shell::told_as;
     use maki_agent::{
-        AgentEvent, DoneReason, GrepFileEntry, GrepMatchGroup, InstructionBlock, NO_FILES_FOUND,
-        RunTotals, SharedBuf, SnapshotLine, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent,
-        ToolOutput, ToolStartEvent, TurnCompleteEvent,
+        AgentEvent, BufferSnapshot, DoneReason, GrepFileEntry, GrepMatchGroup, InstructionBlock,
+        NO_FILES_FOUND, RunTotals, SharedBuf, SnapshotLine, SteerKind, SubagentInfo, TextOutput,
+        ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     };
     use maki_config::UiConfig;
     use maki_lua::ChatItemStatus;
@@ -1359,15 +1290,6 @@ mod tests {
         }))
     }
 
-    fn edit_output(path: &str) -> ToolOutput {
-        ToolOutput::Diff {
-            path: path.into(),
-            before: String::new(),
-            after: String::new(),
-            summary: String::new(),
-        }
-    }
-
     /// Of a host that says nothing of any call.
     fn no_row(_: &str) -> Option<CallRow> {
         None
@@ -1379,7 +1301,6 @@ mod tests {
         move |id: &str| {
             let call = ToolCall {
                 id: ToolCallId(id.into()),
-                raw_input: Some(Arc::default()),
                 output: Some(Arc::clone(&output)),
                 ..wire_call(WireStatus::Done)
             };
@@ -1428,7 +1349,6 @@ mod tests {
                     task_id,
                     name.into(),
                     UiConfig::default(),
-                    maki_lua::EventHandle::disconnected_for_test(),
                 ),
                 stamp,
                 projection: Projection::new(mint, SessionTotals::default()),
@@ -1953,84 +1873,6 @@ mod tests {
         assert_eq!(display[0].role, role);
         assert_eq!(display[0].text, "reasoning");
         assert_eq!(display[1].role, DisplayRole::Assistant);
-    }
-
-    const RESTORE_OUTPUT: &str = "rendered output";
-
-    fn tool_msg_with_input(tool: &str) -> DisplayMessage {
-        let mut msg = DisplayMessage::new(DisplayRole::User, String::new());
-        msg.role = DisplayRole::Tool(Box::new(ToolRole {
-            id: "t1".into(),
-            status: ToolStatus::Success,
-            name: tool.into(),
-        }));
-        msg.tool_raw_input = Some(Arc::new(serde_json::json!({ "q": tool })));
-        msg.tool_output = Some(Arc::new(ToolOutput::Plain(RESTORE_OUTPUT.into())));
-        msg
-    }
-
-    const RESTORE_THEME_GEN: u64 = 7;
-
-    #[test]
-    fn restore_item_for_round_trips_fields() {
-        let msg = tool_msg_with_input("bash");
-        let item = restore_item_for(&msg, ToolOutputLines::default(), RESTORE_THEME_GEN)
-            .expect("tool message with input and output must produce a RestoreItem");
-        assert_eq!(&*item.tool, "bash");
-        assert_eq!(item.tool_use_id, "t1");
-        assert!(!item.is_error);
-        assert_eq!(item.output, RESTORE_OUTPUT);
-        assert_eq!(item.theme_gen, Some(RESTORE_THEME_GEN));
-        assert_eq!(item.input, serde_json::json!({ "q": "bash" }));
-    }
-
-    #[test]
-    fn restore_item_for_skips_structured_outputs_rust_renders() {
-        let mut msg = tool_msg_with_input("edit");
-        msg.tool_output = Some(Arc::new(edit_output("/src/main.rs")));
-        assert!(restore_item_for(&msg, ToolOutputLines::default(), RESTORE_THEME_GEN).is_none());
-    }
-
-    #[test]
-    fn history_structured_output_produces_no_restore_item() {
-        let msgs = tool_use_pair(
-            "edit",
-            serde_json::json!({"path": "a", "old_string": "x", "new_string": "y"}),
-            "edited a",
-            false,
-        );
-        let tol = ToolOutputLines::default();
-        let restorable = |display: Vec<DisplayMessage>| {
-            let items = display.iter();
-            items
-                .filter_map(|msg| restore_item_for(msg, tol, RESTORE_THEME_GEN))
-                .count()
-        };
-        let edited = ended_with(edit_output("a"));
-        let edited = history_to_display(&msgs, edited, &tol, ClockFormat::Hour24);
-        let told_nothing = history_to_display(&msgs, no_row, &tol, ClockFormat::Hour24);
-        assert_eq!(restorable(edited), 0, "Rust owns Diff rendering on restore");
-        assert_eq!(
-            restorable(told_nothing),
-            1,
-            "text-only history still restores via Lua"
-        );
-    }
-
-    #[test]
-    fn restore_item_for_returns_none_when_data_missing() {
-        let tol = ToolOutputLines::default();
-
-        let plain = DisplayMessage::new(DisplayRole::Assistant, "hi".into());
-        assert!(restore_item_for(&plain, tol, RESTORE_THEME_GEN).is_none());
-
-        let mut no_input = tool_msg_with_input("bash");
-        no_input.tool_raw_input = None;
-        assert!(restore_item_for(&no_input, tol, RESTORE_THEME_GEN).is_none());
-
-        let mut no_output = tool_msg_with_input("bash");
-        no_output.tool_output = None;
-        assert!(restore_item_for(&no_output, tol, RESTORE_THEME_GEN).is_none());
     }
 
     fn message_rows(chat: &Chat) -> Vec<(&DisplayRole, &str)> {

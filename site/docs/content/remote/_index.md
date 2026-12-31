@@ -151,7 +151,6 @@ Maki says so when you try something that does not work on a remote session yet:
 | `Ctrl+Q` on a message to a subagent | The message shows above the input until the subagent reads it. Only what you sent from this terminal shows |
 | The plan panel | The file is on the host |
 | The "Plan complete" form | Press `Tab` for build mode and ask for the plan to be carried out |
-| A click that unfolds the output of a call | Ask the model for the part you need |
 | Tiers in `/model`, `/context model` | Run Maki on the host |
 | The spend by model in `/usage` | `/usage` has the tokens and the cost of the whole session |
 

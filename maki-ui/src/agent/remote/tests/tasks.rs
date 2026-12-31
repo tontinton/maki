@@ -1,5 +1,7 @@
 //! The list of `/tasks` in a tab on another host, and what the tab sent a subagent there.
 
+use std::mem;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
@@ -10,7 +12,10 @@ use maki_protocol::{
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
 
-use super::{BASH, CALL, LINE, PROMPT, Phony, REASON, There, running_call, said, type_text};
+use super::{
+    BASH, CALL, LINE, PROMPT, Phony, REASON, There, draws, finished_call, running_call, said,
+    type_text,
+};
 use crate::agent::host::{HostUpdate, TabHost};
 use crate::agent::{Resync, Told};
 use crate::app::{App, Msg, NOT_HERE_MSG};
@@ -258,6 +263,28 @@ async fn a_message_the_host_refused_waits_no_more() {
     app.message_refused(&child, &text, &reason);
     assert!(!unread(&app));
     assert!(app.flash_text().unwrap().contains(REASON));
+}
+
+/// A chat nobody looks at costs the host nothing.
+#[test]
+fn the_rows_of_a_subagent_are_asked_for_once_they_are_seen() {
+    let mut view = finished_call();
+    let child = SessionId(FIRST.into());
+    let thread = mem::take(&mut view.root);
+    view.children.insert(child.clone(), thread);
+    view.apply(&Sequenced {
+        seq: Seq(1),
+        origin: None,
+        by: None,
+        event: subagent(FIRST, 0, None),
+    });
+    let mut there = There::open(view);
+    there.screen();
+    assert!(there.posts().is_empty(), "nobody sees them yet");
+
+    there.app.focus_task(FIRST).unwrap();
+    there.screen();
+    assert_eq!(there.posts(), [draws(None, Some(child))]);
 }
 
 /// The tab heard of no read, so the transcript has to tell.

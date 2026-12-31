@@ -21,10 +21,7 @@ use maki_agent::agent::publish_live_history;
 use maki_agent::channel::try_recv;
 use maki_agent::headless::Connector;
 use maki_agent::permissions::PermissionManager;
-use maki_agent::{
-    CancelToken, CancelTrigger, Envelope, EventSender, HistorySnapshot, SessionMailbox,
-    SharedMessages,
-};
+use maki_agent::{CancelToken, CancelTrigger, HistorySnapshot, SessionMailbox, SharedMessages};
 #[cfg(test)]
 use maki_agent::{McpConfigErrors, McpSnapshotReader};
 use maki_lua::EventHandle;
@@ -33,11 +30,11 @@ use maki_providers::Model;
 use maki_server::persist::Recorder;
 use maki_server::{AttachRequest, Attached, AttachingHost, PluginFeed};
 use maki_storage::id::MakiId;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 
-use crate::app::{App, RESTORE_RUNS_FROM};
+use crate::app::App;
 use crate::{AppSession, Claimed};
 
 use self::host::TabHost;
@@ -108,34 +105,13 @@ struct Leaving {
     let_go: CancelToken,
 }
 
-/// The rows Lua draws anew or answers a click on, each for the chat that asked, see
-/// [`App::restored`]. The channel is the tab's and outlives each session of it, so
-/// anyone still holding a sender can always deliver.
-pub(crate) struct Restored {
-    tx: UnboundedSender<Envelope>,
-    pub(crate) rx: UnboundedReceiver<Envelope>,
-    /// As long-lived, for the tests.
-    #[cfg(test)]
-    pub(crate) spoken: Spoken,
-}
-
-impl Default for Restored {
-    fn default() -> Self {
-        let (tx, rx) = unbounded_channel();
-        Self {
-            tx,
-            rx,
-            #[cfg(test)]
-            spoken: Spoken::default(),
-        }
-    }
-}
-
 /// The tab's session on the host. What the tab asks of it (`queue`) goes
 /// out per session, so an old one can never take new input, and what it says
 /// comes on `host_rx`, so the tab hears no other.
 pub(crate) struct TabSession {
-    pub(crate) restored: Restored,
+    /// The tab's, so it outlives each session of it.
+    #[cfg(test)]
+    pub(crate) spoken: Spoken,
     /// All the host tells the tab, in order: every event of the session, and
     /// right behind it what the tab has to do about it.
     pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
@@ -159,7 +135,13 @@ pub(crate) struct TabSession {
 impl TabSession {
     /// Only the tab's host task lives here, see [`AgentDeps`].
     pub(crate) fn open(start: TabStart, lua_handle: EventHandle, deps: AgentDeps) -> Self {
-        attach_session(Restored::default(), start, lua_handle, deps)
+        attach_session(
+            start,
+            lua_handle,
+            deps,
+            #[cfg(test)]
+            Spoken::default(),
+        )
     }
 
     #[cfg(test)]
@@ -173,11 +155,6 @@ impl TabSession {
         app.show_saved(self.saved.clone());
         app.plugins = self.plugins.clone();
         app.queue.set_shared(self.queue.clone());
-        let restore_tx = EventSender::new(self.restored.tx.clone(), RESTORE_RUNS_FROM);
-        app.restore_event_tx = Some(restore_tx.clone());
-        for chat in &mut app.chats {
-            chat.set_restore_channel(Some(restore_tx.clone()));
-        }
     }
 
     /// Draws the session as its host opened it, right behind [`Self::apply_to_app`].
@@ -217,10 +194,11 @@ impl TabSession {
         // covers nothing here. It lives here so no caller can swap without it.
         app.run_id = app.queue_run().max(self.queue.close()) + 1;
         let new = attach_session(
-            mem::take(&mut self.restored),
             TabStart::of(app, claimed),
             app.lua_event_handle.clone(),
             self.deps.clone(),
+            #[cfg(test)]
+            mem::take(&mut self.spoken),
         );
         let old = mem::replace(self, new);
         // Repoint the app at the new queue before the restored items go in,
@@ -324,17 +302,13 @@ pub(crate) async fn join_all(tasks: Vec<AbortOnDropHandle<()>>, timeout: Duratio
 /// tab from it. The mirror and the mailbox are in place before this
 /// returns, so nobody reads a session that is not there yet.
 fn attach_session(
-    restored: Restored,
     start: TabStart,
     lua_handle: EventHandle,
     deps: AgentDeps,
+    #[cfg(test)] mut spoken: Spoken,
 ) -> TabSession {
     #[cfg(test)]
-    let restored = {
-        let mut restored = restored;
-        restored.spoken.listen(&deps.host);
-        restored
-    };
+    spoken.listen(&deps.host);
     let TabStart {
         session: opened,
         claimed: Claimed { claim, is_on_disk },
@@ -378,7 +352,7 @@ fn attach_session(
     let (updates, host_rx) = unbounded_channel();
     let host = TabHost::new(saved.clone(), (queue_feed, posted), updates);
     #[cfg(test)]
-    let host = host.telling_drains(restored.spoken.speaker());
+    let host = host.telling_drains(spoken.speaker());
     let (ended, let_go) = CancelToken::new();
     let mut serving = Box::pin(maybe_done(async move {
         let _ended = ended;
@@ -390,7 +364,8 @@ fn attach_session(
     let task = AbortOnDropHandle::new(tokio::spawn(serving));
 
     TabSession {
-        restored,
+        #[cfg(test)]
+        spoken,
         host_rx,
         history: mirror,
         deps,
@@ -444,14 +419,13 @@ pub(crate) mod tests {
 
     use crossterm::event::KeyCode;
     use futures::StreamExt;
-    use maki_agent::channel::try_recv;
     use maki_agent::headless::Connector;
     use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
     use maki_agent::permissions::{LOGIN_RETRY, PermissionAnswer, PermissionCheck, TaggedAnswer};
     use maki_agent::{
         AgentConfig, AgentEvent, AgentInput, AgentMode, AgentSeed, BufferSnapshot, CompactTrigger,
-        HostPrompt, InputSource, ModelSlot, SessionControl, SubagentInfo, ToolOutputLines,
-        TurnCompleteEvent,
+        Envelope, EventSender, HostPrompt, InputSource, ModelSlot, SessionControl, SubagentInfo,
+        ToolOutputLines, TurnCompleteEvent,
     };
     use maki_config::project::{self, TrustMode};
     use maki_config::{
@@ -646,7 +620,6 @@ maki.api.register_tool({
     const GATE_CLOSED: &str = "the in-flight call is no longer waiting to be released";
     const SEED_NOT_LIVE: &str = "the attached session publishes a seed for the app's session";
     const RUN_ID_NOT_BUMPED_ONCE: &str = "each attach must bump run_id exactly once";
-    const FIRST_SENDER_CLOSED: &str = "a sender from before two attaches must still deliver";
     const NEVER_REACHED_IT: &str = "what the user typed never reached the subagent";
     const RESTORED_NOT_ONCE: &str = "the restored item must run in the new session exactly once";
     const MIRROR_NOT_WIRED: &str = "attach wires the live mirror into the app";
@@ -1035,7 +1008,7 @@ maki.api.register_tool({
 
     /// What the agents of the tab say next, whichever session it is of.
     fn next_said(handles: &mut TabSession) -> Envelope {
-        let said = wait_next(&mut handles.restored.spoken.rx, LONG_TIMEOUT);
+        let said = wait_next(&mut handles.spoken.rx, LONG_TIMEOUT);
         said.expect(NOTHING_SAID).1
     }
 
@@ -1160,19 +1133,17 @@ maki.api.register_tool({
         assert_eq!(next, MODEL_B, "{SWITCH_IN_FLIGHT}");
     }
 
-    /// Senders captured before any attach (Lua restore replies, clicks)
-    /// still reach the live receiver, and a restored item lands in the new
-    /// session's queue, not the one that just ended. The host hands it to
+    /// A restored item lands in the new session's queue, not the one that just
+    /// ended. The host hands it to
     /// the session as soon as it is queued, connected or not, so the panel
     /// may have let it go already. Only the drain after its run proves it
     /// ran exactly once.
     #[test]
-    fn attaching_twice_keeps_channel_and_delivers_restored_queue() {
+    fn attaching_twice_delivers_the_restored_queue_once() {
         let _runtime = enter_runtime();
         let (provider, _reported) = recorder();
         let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
         let mut handles = spawn_on(&cell, Vec::new());
-        let first_sender = EventSender::new(handles.restored.tx.clone(), RESTORE_RUNS_FROM);
 
         let mut app = test_app();
         let run_id_before = app.run_id;
@@ -1182,14 +1153,6 @@ maki.api.register_tool({
         app.state.session_mut().meta.queued_messages = vec![RESTORED_TEXT.into()];
         attach_own(&mut handles, &mut app);
         assert_eq!(app.run_id, run_id_before + 2, "{RUN_ID_NOT_BUMPED_ONCE}");
-
-        first_sender
-            .send(AgentEvent::TextDelta {
-                text: PROBE_TEXT.into(),
-            })
-            .expect(FIRST_SENDER_CLOSED);
-        let probe = try_recv(&mut handles.restored.rx).expect(FIRST_SENDER_CLOSED);
-        assert!(matches!(probe.event, AgentEvent::TextDelta { text } if text == PROBE_TEXT));
 
         let mut drained = false;
         let mut consumed = 0;
@@ -1616,7 +1579,7 @@ maki.api.register_tool({
         };
         let said = told_until(&mut world.handles, is_over);
 
-        while let Ok((_, envelope)) = try_recv(&mut world.handles.restored.spoken.rx) {
+        while let Ok((_, envelope)) = try_recv(&mut world.handles.spoken.rx) {
             shimmed.hear(envelope, |_| {});
         }
         let _ = shimmed.tick();

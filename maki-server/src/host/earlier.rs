@@ -6,29 +6,24 @@
 //! this process: no recorder, no projection, no plugin and no wake.
 
 use std::collections::{HashMap, HashSet};
-use std::future::ready;
 use std::iter::once;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::join_all;
-use futures::stream::{self, BoxStream, StreamExt};
 use maki_agent::diff::{DiffLine, compute_hunks};
 use maki_agent::session::StoredSession;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     TaskEnd, TextOutput, ToolDoneEvent, ToolOutput, ToolStartEvent, observation_detail,
 };
-use maki_config::ToolOutputLines;
-use maki_lua::{RestoreItem, RestoreReason};
 use maki_protocol::{
     CommittedMessage, MessageId, Origin, SessionEvent, SessionId, SessionTotals, SubagentEnd,
-    SubagentOptions, SubagentStatus, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
+    SubagentOptions, SubagentStatus, ToolCall, ToolCallId,
 };
 #[cfg(any(test, feature = "testing"))]
 use maki_protocol::{Seq, Sequenced, SessionView};
 use maki_providers::{ContentBlock, Message};
-use maki_storage::id::SessionRef;
 use maki_storage::sessions::StoredSubagent;
 use serde::Serialize;
 use serde_json::Value;
@@ -38,10 +33,7 @@ use super::log::wire_bytes;
 #[cfg(any(test, feature = "testing"))]
 use super::opened_history;
 use super::{MS_PER_SECOND, mint};
-use crate::lua::LuaHost;
-use crate::projection::{
-    MovedEnd, Projected, TOP_LEVEL_DEPTH, header_line, named, saturate, settled_call,
-};
+use crate::projection::{MovedEnd, Projected, TOP_LEVEL_DEPTH, header_line, named, settled_call};
 
 /// What is left of a [`Budget`] once it counts as used up, one part in so many. A larger
 /// output that does not fit is left out, and the smaller ones behind it still go.
@@ -51,9 +43,6 @@ const LAST_PART: usize = 8;
 const NAMED_CALLS: usize = 200;
 /// How long that may take, so a plugin that hangs does not hold up the open.
 const HEADERS_WAIT: Duration = Duration::from_millis(500);
-/// The calls whose plugins draw their rows again. Any older one shows its plain output. A
-/// row is a few kilobytes on the wire, and a thin link has the user's next turn to bring too.
-const DRAWN_CALLS: usize = 100;
 
 /// The newest calls and subagents of `stored` that fit into `budget` bytes on the wire,
 /// each subagent ahead of its chat. `history` is the transcript as the clients get it,
@@ -181,99 +170,6 @@ async fn name(call: &mut ToolCall, registry: &ToolRegistry) {
     let (summary, styled, _) = asked.await.into_parts();
     call.summary = Some(summary);
     call.header = styled.as_ref().and_then(header_line);
-}
-
-/// The bodies the plugins of `lua` draw for the newest calls of `told`, as a TUI on this
-/// machine asks for them, the session's own ahead of those of its subagents. They come one
-/// by one and only as the stream is read, so no client waits for them and a live call never
-/// waits behind them all.
-pub(super) fn rows(
-    told: &[Projected],
-    stored: &StoredSession,
-    session: &SessionRef,
-    lines: ToolOutputLines,
-    lua: &LuaHost,
-) -> BoxStream<'static, Projected> {
-    let (mut calls, nested): (Vec<_>, Vec<_>) = told.iter().partition(|told| told.origin.is_none());
-    calls.extend(nested);
-    let undrawn: Vec<Undrawn> = calls
-        .into_iter()
-        .filter_map(|told| Undrawn::of(told, stored, session, lines))
-        .take(DRAWN_CALLS)
-        .collect();
-    let lua = lua.clone();
-    stream::iter(undrawn)
-        .then(move |undrawn| undrawn.draw(lua.clone()))
-        .filter_map(ready)
-        .boxed()
-}
-
-struct Undrawn {
-    origin: Option<Origin>,
-    call: RestoreItem,
-    /// The call moved and left no result. What it has is the receipt, which no row and no
-    /// tab may pass off as one.
-    has_receipt: bool,
-}
-
-impl Undrawn {
-    /// `None` for an output the clients draw themselves, like a diff.
-    fn of(
-        told: &Projected,
-        stored: &StoredSession,
-        session: &SessionRef,
-        lines: ToolOutputLines,
-    ) -> Option<Self> {
-        let SessionEvent::ToolCall { call } = &told.event else {
-            return None;
-        };
-        let output = call.output.as_deref()?;
-        if output.structured_display_text().is_some() {
-            return None;
-        }
-        let text = output.as_text();
-        // It has the state of the plugin, which no client gets.
-        let kept = stored.tool_outputs().get(&call.id.0)?;
-        let origin = told.origin.clone();
-        let task = origin.as_ref().map(|origin| &origin.parent_tool_call.0);
-        Some(Self {
-            has_receipt: call.moved_at.is_some() && kept.as_text() == text,
-            call: RestoreItem {
-                tool: Arc::from(call.tool.as_str()),
-                tool_use_id: call.id.0.clone(),
-                output: text,
-                input: call.raw_input.as_deref()?.clone(),
-                is_error: call.status != ToolStatus::Done,
-                tool_output_lines: lines,
-                theme_gen: None,
-                clicks: Vec::new(),
-                state: kept.state().cloned(),
-                session_id: Some(session.clone()),
-                task_id: task.map(|task| Arc::from(task.as_str())),
-                reason: RestoreReason::Load,
-            },
-            origin,
-        })
-    }
-
-    async fn draw(self, lua: LuaHost) -> Option<Projected> {
-        let call = ToolCallId(self.call.tool_use_id.clone());
-        let body = lua.restored(self.call).await?;
-        let shown = match self.has_receipt {
-            true => body.head,
-            false => body.lines.len(),
-        };
-        Some(Projected {
-            origin: self.origin,
-            event: SessionEvent::ToolBody {
-                call,
-                body: ToolBodyPatch::Replace {
-                    head: saturate(body.head),
-                    lines: body.lines.iter().take(shown).cloned().collect(),
-                },
-            },
-        })
-    }
 }
 
 /// Where in a transcript something happened: the message, and the block of it.
@@ -677,7 +573,6 @@ mod tests {
     };
     use maki_agent::types::tool_results;
     use maki_agent::{BufferSnapshot, ImageSource};
-    use maki_lua::test_support::probed_event_handle;
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, Cursor, CursorSide,
@@ -695,6 +590,7 @@ mod tests {
 
     use super::*;
     use crate::host::{HostParams, HostSettings, LocalHost, session_ref};
+    use crate::lua::LuaHost;
     use crate::testing::{ScriptedProvider, ScriptedStack, Turn, scripted_host};
 
     const MODEL: &str = "scripted/scripted-model";
@@ -746,11 +642,18 @@ maki.api.register_tool({
   end,
   restore = function(input, output, _, ctx)
     local buf = maki.ui.buf()
-    buf:set_lines({ "$ " .. input.of, output .. (ctx:state() or "") }, { head = 1 })
+    local folded = { "$ " .. input.of, output .. (ctx:state() or "") }
+    local open = false
+    buf:on("click", function()
+      open = not open
+      buf:set_lines(open and { "all of it" } or folded, { head = 1 })
+    end)
+    buf:set_lines(folded, { head = 1 })
     return buf
   end,
 })
 "#;
+    const UNFOLDED: &str = "all of it";
     const NOT_THE_REPLAY: &str = "a client that attaches later must fold the same";
 
     fn image() -> ImageSource {
@@ -998,6 +901,16 @@ maki.api.register_tool({
             })
             .await;
             (subscription, view)
+        }
+
+        async fn draw(&self, client: &Subscription, id: &str, click: Option<u32>) {
+            let command = Command::DrawCall {
+                call: ToolCallId(id.into()),
+                child: None,
+                click,
+            };
+            let sent = self.host.send(&client.id, CommandKey(mint()), command);
+            sent.await.unwrap();
         }
 
         async fn send(&self, client: &Subscription, command: Command) {
@@ -1265,70 +1178,57 @@ maki.api.register_tool({
         Some(BufferSnapshot::from_arc(Arc::new(body.lines.clone())).text())
     }
 
-    /// Like a tab on the machine of the session. A client draws a diff itself, and a
-    /// receipt is no result.
-    #[test_case(CALL, Some(format!("$ {CALL}\n{SAID}")) ; "a_call")]
-    #[test_case(BATCH, Some(format!("$ {BATCH}\n{SAID}{STATE}")) ; "from_the_state_it_kept")]
-    #[test_case(MOVED, Some(format!("$ {MOVED}\n{RESULT}")) ; "a_moved_call")]
-    #[test_case(LOST, Some(format!("$ {LOST}")) ; "without_a_result")]
-    #[test_case(EDIT, None ; "a_diff")]
+    /// The body of the call `id` once it is another than `was`.
+    async fn drawn(
+        client: &mut Subscription,
+        view: &mut SessionView,
+        id: &str,
+        was: Option<String>,
+    ) -> Option<String> {
+        while row(&view.root, id) == was {
+            let told = client.events.next().await.expect(NOT_DRAWN);
+            view.apply(&told);
+        }
+        row(&view.root, id)
+    }
+
+    /// A receipt is no result.
+    #[test_case(CALL, format!("$ {CALL}\n{SAID}") ; "a_call")]
+    #[test_case(BATCH, format!("$ {BATCH}\n{SAID}{STATE}") ; "from_the_state_it_kept")]
+    #[test_case(MOVED, format!("$ {MOVED}\n{RESULT}") ; "a_moved_call")]
+    #[test_case(LOST, format!("$ {LOST}") ; "without_a_result")]
     #[tokio::test]
-    async fn the_plugins_draw_the_rows_of_earlier_turns(id: &str, drawn: Option<String>) {
+    async fn a_plugin_draws_the_row_a_client_asks_for(id: &str, expected: String) {
         let plugins = plugins();
         let lua = LuaHost::shared(plugins.event_handle());
         let rig = Rig::with_plugins(full_session(), lua).await;
         let (mut client, mut view) = rig.attach().await;
 
-        // Those of the subagents come last.
-        let is_drawn = |thread: &ThreadView| thread.calls.values().all(|it| it.body.is_some());
-        while !view.children.values().all(is_drawn) {
-            let told = client.events.next().await.expect(NOT_DRAWN);
-            view.apply(&told);
-        }
+        rig.draw(&client, id, None).await;
 
-        assert_eq!(view.children.len(), 3);
-        assert_eq!(row(&view.root, id), drawn);
-        let (_, mut late) = rig.attach().await;
-        late.clients.clone_from(&view.clients);
-        assert_eq!(late, view, "{NOT_THE_REPLAY}");
+        let body = drawn(&mut client, &mut view, id, None).await;
+        assert_eq!(body, Some(expected));
     }
 
+    /// Whoever attaches later sees it unfolded too, and the host plays the clicks again on
+    /// what it draws next.
     #[tokio::test]
-    async fn only_the_newest_rows_are_drawn_the_newest_first() {
+    async fn a_click_unfolds_a_finished_call_for_every_client() {
         let plugins = plugins();
         let lua = LuaHost::shared(plugins.event_handle());
-        let stored = many(DRAWN_CALLS + 1, None, 0);
-        let told = told(
-            &stored,
-            stored.messages(),
-            &ToolRegistry::new(),
-            |_| None,
-            usize::MAX,
-        )
-        .await;
+        let rig = Rig::with_plugins(full_session(), lua).await;
+        let (mut client, mut view) = rig.attach().await;
+        rig.draw(&client, CALL, None).await;
+        let folded = drawn(&mut client, &mut view, CALL, None).await;
 
-        let session = SessionRef::from(stored.id);
-        let drawn = rows(&told, &stored, &session, ToolOutputLines::DEFAULT, &lua);
-        let drawn = drawn.map(|drawn| match drawn.event {
-            SessionEvent::ToolBody { call, .. } => call.0,
-            other => panic!("{other:?}"),
-        });
+        rig.draw(&client, CALL, Some(1)).await;
+        let open = drawn(&mut client, &mut view, CALL, folded.clone()).await;
+        assert_eq!(open.as_deref(), Some(UNFOLDED));
+        let (_, late) = rig.attach().await;
+        assert_eq!(row(&late.root, CALL), open);
 
-        let newest_first: Vec<String> = (1..=DRAWN_CALLS).rev().map(nth).collect();
-        assert_eq!(drawn.collect::<Vec<_>>().await, newest_first);
-    }
-
-    #[tokio::test]
-    async fn a_plugin_host_that_hangs_leaves_the_plain_output() {
-        let (hangs, _requests) = probed_event_handle();
-        let rig = Rig::with_plugins(full_session(), LuaHost::shared(hangs)).await;
-
-        for _ in 0..2 {
-            let (_, view) = rig.attach().await;
-            let mut calls = view.root.calls.values();
-            assert!(calls.all(|it| it.call.output.is_some() && it.body.is_none()));
-            assert!(!view.root.calls.is_empty());
-        }
+        rig.draw(&client, CALL, Some(1)).await;
+        assert_eq!(drawn(&mut client, &mut view, CALL, open).await, folded);
     }
 
     /// A plugin's tool, whose header comes from its own thread, or never.

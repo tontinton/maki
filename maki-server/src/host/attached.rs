@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arc_swap::ArcSwap;
-use futures::{StreamExt, stream};
 #[cfg(any(test, feature = "testing"))]
 use maki_agent::Envelope;
 use maki_agent::headless::{AttachedParams, Connector};
@@ -41,6 +40,7 @@ use super::driver::{Driver, Opening};
 use super::earlier;
 use super::lists::Lists;
 use super::paths::{Plans, named_plan};
+use super::rows::Rows;
 use super::shell::Shells;
 use super::{
     HostParams, Hosted, LocalHost, LocalSession, Registration, agent_mode, chat_options,
@@ -221,10 +221,13 @@ impl AttachingHost {
         let prefix = history.as_slice().to_vec();
         let usage = usage_log(&host.params.storage, id, Arc::clone(&usage_cwd));
         let (raise, raised) = unbounded_channel();
+        let lua = LuaHost::shared(plugins.clone());
+        let registry = Arc::clone(ToolRegistry::global_arc());
+        let rows = Rows::new(Some(lua.clone()), registry, stack.tool_output_lines);
         // With the plugin off no session has the tool, whoever calls it.
         let has_question = ToolRegistry::global().has(QUESTION_TOOL_NAME);
         let question = has_question.then(|| {
-            let tool = question_tool(raise, Some(LuaHost::shared(plugins.clone())));
+            let tool = question_tool(raise, Some(lua));
             (QUESTION_TOOL_NAME.to_owned(), tool)
         });
         let local_tools: LocalTools = Arc::new(question.into_iter().collect());
@@ -300,8 +303,7 @@ impl AttachingHost {
             usage_cwd: Some(usage_cwd),
             history: prefix,
             earlier,
-            // Its frontend asks for them itself.
-            rows: stream::empty().boxed(),
+            rows,
             context_window,
             context_cap: config.context_window,
             carried: None,

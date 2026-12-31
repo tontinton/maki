@@ -210,7 +210,7 @@ impl World {
         if self.is_ahead {
             held.add(session);
         }
-        let nth = self.tab.session().restored.spoken.session;
+        let nth = self.tab.session().spoken.session;
         self.overheard.took(nth, session, held);
         self.wanted = Wanted::of(session);
         let meta = &session.meta;
@@ -314,8 +314,7 @@ impl World {
         let taken = self.tab.app.saved.take().ok_or(NOT_GIVEN_BACK)?;
         self.phone.host.seal_sessions();
         // The tab is gone before it heard what is left.
-        while let Ok((session, envelope)) = try_recv(&mut self.tab.session_mut().restored.spoken.rx)
-        {
+        while let Ok((session, envelope)) = try_recv(&mut self.tab.session_mut().spoken.rx) {
             self.overhear(session, &envelope);
         }
         Ok(taken)

@@ -15,8 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use futures::stream::BoxStream;
-use futures::{FutureExt, StreamExt};
+use futures::FutureExt;
 use maki_agent::agent::{live_snapshot, retitle_live};
 use maki_agent::headless::{self, Batch, Canceller, SessionInput, batch_key};
 use maki_agent::mcp::McpHandle;
@@ -52,6 +51,7 @@ use super::lists::Lists;
 use super::log::{EventLog, Gone};
 use super::moves::Moves;
 use super::paths::Found;
+use super::rows::{self, Rows};
 use super::rules::{Rules, Work};
 use super::shell::Shells;
 use super::{
@@ -128,10 +128,7 @@ pub(super) struct Opening {
     ///
     /// [`earlier::told`]: super::earlier::told
     pub(super) earlier: Vec<Projected>,
-    /// The rows of those calls, see [`earlier::rows`].
-    ///
-    /// [`earlier::rows`]: super::earlier::rows
-    pub(super) rows: BoxStream<'static, Projected>,
+    pub(super) rows: Rows,
     /// The window it runs with.
     pub(super) context_window: u32,
     /// The session's own cap on that window.
@@ -265,8 +262,7 @@ pub(super) struct Driver {
     gone: UnboundedReceiver<Gone>,
     lua: Option<LuaHost>,
     projection: Projection<fn() -> String>,
-    /// See [`Opening::rows`].
-    rows: BoxStream<'static, Projected>,
+    rows: Rows,
     lifecycle: Lifecycle,
     events: RuntimeEvents,
     events_ended: bool,
@@ -307,8 +303,8 @@ pub(super) struct Driver {
     requests_ended: bool,
     registration: Registration,
     acks: Acks,
-    /// The acks of drafts, which come with every keystroke and would push out
-    /// those of prompts. Kept, as a draft that acts twice undoes what was typed
+    /// The acks of drafts and of rows to draw, which come with every keystroke and would push
+    /// out those of prompts. Kept, as a draft that acts twice undoes what was typed
     /// since on another client.
     draft_acks: Acks,
     dispatched: Option<Dispatch>,
@@ -550,7 +546,7 @@ impl Driver {
     /// after requests, so an answer that arrives with its `deny_after` still
     /// wins. A wake comes after requests too, so a prompt or a hold sent before
     /// it goes first. A live tool body comes after them all, so a chatty call
-    /// can't starve them, and the rows of earlier turns after that. The end comes last,
+    /// can't starve them, and the rows of finished calls after that. The end comes last,
     /// once the session said everything.
     ///
     /// Each step ends in a checkpoint, but one that only streamed a piece of
@@ -632,10 +628,13 @@ impl Driver {
                     self.publish_projected(projected, None);
                 }
                 // The file has none of it, so there is nothing to checkpoint.
-                Some(Projected { origin, event }) = self.rows.next(),
+                Some(drawing) = self.rows.drawn(),
                     if matches!(self.lifecycle, Lifecycle::Running(_)) =>
                 {
-                    self.log.publish(origin, None, event);
+                    let news = self.rows.news(drawing, &self.log.view, &self.recorder);
+                    if let Some(Projected { origin, event }) = news {
+                        self.log.publish(origin, None, event);
+                    }
                     continue;
                 }
                 finished = finished(&mut self.lifecycle) => {
@@ -1632,7 +1631,7 @@ impl Driver {
         if matches!(command, Command::HoldWakes { .. }) {
             return self.act(&by, &key, command, found, local).map(Some);
         }
-        let is_draft = matches!(command, Command::SetDraft { .. });
+        let is_frequent = matches!(command, Command::SetDraft { .. } | Command::DrawCall { .. });
         for acks in [&self.acks, &self.draft_acks] {
             if let Some(resent) = acks.resend(&key) {
                 return Ok(Some(resent));
@@ -1655,7 +1654,7 @@ impl Driver {
             return Ok(None);
         }
         let ack = self.act(&by, &key, command, found, local)?;
-        let acks = match is_draft {
+        let acks = match is_frequent {
             true => &mut self.draft_acks,
             false => &mut self.acks,
         };
@@ -1712,6 +1711,13 @@ impl Driver {
                 self.set_plan_file(path, shown, by)
             }
             Command::Rewind { to } => self.rewind(&to, by),
+            Command::DrawCall { call, child, click } => {
+                let asked = rows::Asked { call, child, click };
+                let session = session_ref(&self.session)?;
+                self.rows
+                    .ask(asked, session, &self.log.view, &self.recorder);
+                Ok(CommandAck::Accepted)
+            }
             Command::Background { .. } => Err(unsupported(feature::BACKGROUND)),
             Command::TaskStop { call } => self.stop_task(&call),
             Command::TaskForget { call, part } => self.forget_task(call, part, by),

@@ -632,7 +632,6 @@ impl App {
             Some(id),
             part.name.clone(),
             self.ui_config.clone(),
-            self.lua_event_handle.clone(),
         );
         chat.plugin = Some(tool_owner(&tool));
         chat.parent = Some(TaskParent::Part(Arc::from(call)));

@@ -2009,12 +2009,15 @@ no subagent at all. The TUI reads those from the file, which no remote client ca
 - **Over the budget** the oldest have no `ToolCall`. A client shows the result the transcript has, as
   for a call whose output was never stored. One output that is too large by itself is left out and
   the ones before it still go. A subagent goes with its whole chat or not at all.
-- **Rows.** A host that serves clients over a wire has its plugins draw the newest 100 calls again,
-  as a TUI does for a tab on its own machine, those of the session ahead of those of its subagents.
-  It asks for one at a time, behind the opening, and each comes as a `ToolBody` once it is drawn. So
-  no client waits for them, and one that attaches later has them in its prefix. A plugin that hangs
-  leaves the plain output. No client asks for a row, as each would ask for the same ones and wait a
-  round trip for them. A diff has none, since clients draw it.
+- **Rows.** The plugins draw a row again once a client asks for it with `Command::DrawCall`, as it
+  comes on its screen, so the age of a call does not matter and a call nobody looks at costs
+  nothing. It comes as a `ToolBody`, so one that attaches later has it in its prefix. A plugin that
+  hangs leaves the plain output. A diff has none, since clients draw it. A click on a finished call
+  is the same command with a line. The host keeps the clicks of a call and plays them again on what
+  the plugin draws next, so an unfolded row is unfolded for every client. It is no `UiInput`: that is
+  about windows, which only `maki host` has and only a client with a `Screen` gets.
+- **A tab of the same process** opens by the same events. No wire carries them, so there is no
+  budget, and the plugins are asked for a header with the row and not at the open.
 - **What the file does not have** is left out: how long a call ran, who allowed it, the parts of a
   moved call and the note its plugin gave its result. A subagent that failed says why, and of any other the
   file knows only that it ended. One whose process went first is `Cancelled` and has no `ended_at`.

@@ -923,6 +923,12 @@ mod tests {
                 Command::Compact { instructions: Some(TEXT.into()) },
                 Command::Background { call: call() },
                 Command::TaskStop { call: call() },
+                Command::DrawCall { call: call(), child: None, click: None },
+                Command::DrawCall {
+                    call: call(),
+                    child: Some(SessionId(CHILD.into())),
+                    click: Some(1),
+                },
                 Command::TaskForget { call: call(), part: Some(ITEM.into()) },
                 Command::TaskForget { call: call(), part: None },
                 Command::HoldWakes { on: true },

@@ -105,6 +105,7 @@ fn could_repeat(command: &Command) -> bool {
                 | Command::Steer { .. }
                 | Command::Compact { .. }
                 | Command::SubagentSend { .. }
+                | Command::DrawCall { click: Some(_), .. }
         )
 }
 

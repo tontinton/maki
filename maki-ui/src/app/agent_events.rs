@@ -1,6 +1,7 @@
 //! What the tab gets beside the stream of its host, which [`App::follow`] draws: the
-//! restored rows of plugins and the inboxes of subagents. Then the asks of the host.
+//! inboxes of subagents. Then the asks of the host.
 
+#[cfg(test)]
 use maki_agent::{AgentEvent, Envelope};
 use maki_config::ToolKey;
 use maki_protocol::{
@@ -18,8 +19,6 @@ use maki_server::projection::{Child, Input, Projected, Projection};
 #[cfg(test)]
 use maki_storage::id::MakiId;
 
-#[cfg(test)]
-use super::RESTORE_RUNS_FROM;
 use super::elsewhere::project_answers;
 use super::{App, MAIN_CHAT};
 #[cfg(test)]
@@ -130,10 +129,6 @@ impl App {
     pub(crate) fn hear(&mut self, envelope: Envelope, mut heard: impl FnMut(&SessionEvent)) {
         // Nothing here reorders runs, so all before the tab's own are left.
         self.first_live = self.first_live.max(self.run_id);
-        if envelope.run_id >= RESTORE_RUNS_FROM {
-            self.restored(envelope);
-            return;
-        }
         self.store_alone(&envelope.event, envelope.subagent.as_ref());
         // As the host does, whose subagents live on as it tells of them.
         let _speaker = envelope.subagent.clone();
@@ -206,35 +201,6 @@ impl App {
     pub(super) fn resume_chat(&mut self, idx: usize, call: &str) {
         self.show_inbox(idx, call);
         self.show_logins(|_, chat| chat == idx);
-    }
-
-    /// What Lua drew goes to the chat that asked under the `run_id` alone. Another one
-    /// can have a call of the same id, and so can the session before this one.
-    pub(crate) fn restored(&mut self, Envelope { event, run_id, .. }: Envelope) {
-        let (id, snapshot, theme_gen, is_header) = match event {
-            AgentEvent::ToolSnapshot {
-                id,
-                snapshot,
-                theme_gen,
-            } => (id, snapshot, theme_gen, false),
-            AgentEvent::ToolHeaderSnapshot {
-                id,
-                snapshot,
-                theme_gen,
-            } => (id, snapshot, theme_gen, true),
-            _ => return,
-        };
-        let mut chats = self.chats.iter_mut();
-        let asker = chats.find(|chat| chat.restore_run() == run_id && chat.has_tool(&id));
-        let Some(chat) = asker else {
-            tracing::debug!(tool_id = %id, "restore snapshot dropped: the row that asked is gone");
-            return;
-        };
-        if is_header {
-            chat.tool_header_snapshot(&id, snapshot, theme_gen);
-        } else {
-            chat.tool_snapshot(&id, snapshot, theme_gen);
-        }
     }
 
     fn ask_permission(

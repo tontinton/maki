@@ -28,8 +28,7 @@ use maki_acp::{LinkState, RemoteHost};
 use maki_agent::agent::SessionExport;
 use maki_agent::command::CustomCommand;
 use maki_agent::{
-    AgentInput, CancelToken, CompactTrigger, Envelope, McpConfigErrors, SessionMailbox, Transcript,
-    UiWaker,
+    AgentInput, CancelToken, CompactTrigger, McpConfigErrors, SessionMailbox, Transcript, UiWaker,
 };
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, UiConfig};
@@ -1032,8 +1031,6 @@ enum Wake {
     /// Nothing to handle either. The tick takes in what the worker finished
     /// for the chat input.
     Decor,
-    /// Lua drew a row the tab asked for.
-    Restored(usize, Box<Envelope>),
     Host(usize, HostUpdate),
     Warn(String),
     Pack(Box<PackPreparation>),
@@ -1174,25 +1171,20 @@ async fn delete_stored(
     }
 }
 
-/// The first host update, restored row or model of a login from any session.
+/// The first host update or model of a login from any session.
 async fn session_wake(sessions: &mut [SessionTab]) -> Wake {
     let waits: Vec<LocalBoxFuture<'_, Wake>> = sessions
         .iter_mut()
         .enumerate()
         .flat_map(|(i, rt)| {
-            let (restored_rx, host_rx) = match &mut rt.end {
-                TabEnd::Here(session) => (Some(&mut session.restored.rx), &mut session.host_rx),
-                TabEnd::There(tab) => (None, &mut tab.host_rx),
+            let host_rx = match &mut rt.end {
+                TabEnd::Here(session) => &mut session.host_rx,
+                TabEnd::There(tab) => &mut tab.host_rx,
             };
             let login = &mut rt.login;
             [
-                Box::pin(async move {
-                    match restored_rx {
-                        Some(rx) => Wake::Restored(i, Box::new(next_or_pending(rx).await)),
-                        None => pending().await,
-                    }
-                }) as LocalBoxFuture<'_, Wake>,
-                Box::pin(async move { Wake::Host(i, next_or_pending(host_rx).await) }),
+                Box::pin(async move { Wake::Host(i, next_or_pending(host_rx).await) })
+                    as LocalBoxFuture<'_, Wake>,
                 Box::pin(async move {
                     match answered(login).await {
                         Some(spec) => Wake::LoggedIn(i, spec),
@@ -1706,7 +1698,6 @@ impl<'t> EventLoop<'t> {
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.handle_ui_action(action),
             Wake::PluginWindow | Wake::Decor => {}
-            Wake::Restored(i, envelope) => self.sessions[i].app.restored(*envelope),
             Wake::Host(i, update) => self.handle_host(i, update),
             Wake::Warn(warning) => self.focused_app().flash(warning),
             Wake::Pack(preparation) => self.finish_pack(*preparation),

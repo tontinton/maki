@@ -540,6 +540,12 @@ impl MessageQueue {
         }
     }
 
+    pub(super) fn draw_call(&self, call: ToolCallId, child: Option<SessionId>, click: Option<u32>) {
+        if let Some(shared) = &self.shared {
+            shared.draw_call(call, child, click);
+        }
+    }
+
     /// See [`TabQueue::inbox`].
     pub(super) fn inbox(&self, call: &str) -> Option<Arc<SessionControl>> {
         self.shared.as_ref()?.inbox(call)

@@ -126,6 +126,7 @@ impl App {
             .cloned()
             .collect();
         self.apply_selection(frame, render_chat, &thumbs);
+        self.ask_for_rows();
         self.keyboard_caret(owner, caret, prompt_caret, picker_caret)
     }
 

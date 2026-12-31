@@ -41,12 +41,12 @@ use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, Permissio
 use maki_agent::session::{NOTHING_TO_STORE, tool_use_ids};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
-    AgentMode, BackgroundNotice, BufferSnapshot, CallRecord, CompactTrigger, Cutter, DoneReason,
-    EndReason, HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg,
-    McpPromptInfo, McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin,
-    RunTotals, SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind,
-    SubagentInfo, TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript,
-    TurnCompleteEvent, result_notice,
+    AgentMode, BackgroundNotice, CallRecord, CompactTrigger, Cutter, DoneReason, EndReason,
+    HistorySnapshot, ImageMediaType, ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo,
+    McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals,
+    SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
+    TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, Transcript, TurnCompleteEvent,
+    result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
@@ -96,7 +96,6 @@ use std::fs;
 use std::iter;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -104,8 +103,6 @@ use tokio::runtime::EnterGuard;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
-use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Level, Metadata, Subscriber};
 
 mod hosted;
 
@@ -2708,104 +2705,6 @@ fn tasks_name_the_tool_behind_their_call() {
     assert_eq!(tool(2), Some(TASK_TOOL));
 }
 
-#[derive(Default)]
-struct WarnCounter(AtomicUsize);
-
-impl Subscriber for WarnCounter {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        *metadata.level() == Level::WARN
-    }
-    fn new_span(&self, _: &Attributes<'_>) -> Id {
-        Id::from_u64(1)
-    }
-    fn record(&self, _: &Id, _: &Record<'_>) {}
-    fn record_follows_from(&self, _: &Id, _: &Id) {}
-    fn event(&self, _: &Event<'_>) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-    fn enter(&self, _: &Id) {}
-    fn exit(&self, _: &Id) {}
-}
-
-/// A resumed session asks Lua to restore every tool of every chat, and all the
-/// replies come back on one channel. Each must land only in the chat that asked,
-/// or every other chat logs a warning for it.
-#[test]
-fn restore_snapshots_reach_only_their_owning_chat() {
-    const MAIN_TOOL: &str = "main_t1";
-    const SUBAGENT_TOOL: &str = "sub_t1";
-    const PLUGIN_TOOL: &str = "plugin_t1";
-    let mut app = app_with_subagent();
-    app.update(agent_msg(tool_start(MAIN_TOOL, "bash")));
-    app.update(subagent_msg(
-        tool_start(SUBAGENT_TOOL, "bash"),
-        TASK_ID,
-        None,
-    ));
-    plugin_event(&mut app, tool_start(PLUGIN_TOOL, "bash"));
-    let owners = [MAIN_TOOL, SUBAGENT_TOOL, PLUGIN_TOOL];
-    assert_eq!(app.chats.len(), owners.len());
-    let runs: Vec<u64> = app.chats.iter().map(Chat::restore_run).collect();
-
-    let restored = |id: &str| format!("restored {id}");
-    let warnings = Arc::new(WarnCounter::default());
-    tracing::subscriber::with_default(Arc::clone(&warnings), || {
-        for (id, run) in iter::zip(owners, runs) {
-            let event = AgentEvent::ToolHeaderSnapshot {
-                id: id.into(),
-                snapshot: BufferSnapshot::plain_text(restored(id)),
-                theme_gen: Some(theme::generation()),
-            };
-            app.update(agent_msg_with_run_id(event, run));
-        }
-    });
-
-    assert_eq!(warnings.0.load(Ordering::Relaxed), 0);
-    for (chat, id) in app.chats.iter().zip(owners) {
-        assert_eq!(chat.last_message_text(), restored(id));
-    }
-}
-
-/// Some providers number their calls, so a subagent and the session before this
-/// one can have a call of the same id. Only the row that asked is drawn again.
-#[test]
-fn a_restored_row_leaves_its_namesakes_alone() {
-    const NAMESAKE: &str = "call_0";
-    const VIEW: &str = "unfolded";
-    let mut app = app_with_subagent();
-    let subagent = app.chat_of_task(TASK_ID).unwrap();
-    app.update(agent_msg(tool_start(NAMESAKE, "bash")));
-    app.update(subagent_msg(tool_start(NAMESAKE, "bash"), TASK_ID, None));
-    let runs = [MAIN_CHAT, subagent].map(|idx| app.chats[idx].restore_run());
-    let view_for = |run| {
-        let event = AgentEvent::ToolSnapshot {
-            id: NAMESAKE.into(),
-            snapshot: BufferSnapshot::plain_text(VIEW.into()),
-            theme_gen: None,
-        };
-        agent_msg_with_run_id(event, run)
-    };
-    let shown = |app: &App, idx: usize| {
-        let row = app.chats[idx].tool_message(NAMESAKE).unwrap();
-        row.render_snapshot.map(|body| body.text())
-    };
-
-    app.update(view_for(runs[1]));
-    assert_eq!(shown(&app, MAIN_CHAT), None);
-    assert_eq!(shown(&app, subagent).as_deref(), Some(VIEW));
-
-    let namesake = crate::chat::history_to_display(
-        &[tool_use_msg(NAMESAKE)],
-        |_| None,
-        &app.ui_config.tool_output_lines,
-        app.ui_config.clock_format,
-    );
-    app.reset_session();
-    app.chats[MAIN_CHAT].load_messages(namesake);
-    app.update(view_for(runs[0]));
-    assert_eq!(shown(&app, MAIN_CHAT), None);
-}
-
 /// A rewind rebuilds the main chat, not the monitor a plugin runs beside it.
 /// The live task keeps its tab, its cost and its status, and a transcript
 /// no tool use in the history anchors is not pruned as an orphan.
@@ -4597,21 +4496,13 @@ fn waiting_tool_animates_at_the_spinner_rate() {
     assert_eq!(app.cadence(), Cadence::SPINNER);
 }
 
-/// The bar spins for a whole streaming turn, again while a restore is in
-/// flight, and once more for a retry countdown. The old `is_animating` only
-/// knew about the restore, so the other two froze mid turn.
-#[test_case(Status::Streaming, false, false => Cadence::SPINNER ; "streaming_turn")]
-#[test_case(Status::Idle, true, false => Cadence::SPINNER ; "restoring_session")]
-#[test_case(Status::Idle, false, true => Cadence::SPINNER ; "retry_countdown")]
-#[test_case(Status::Idle, false, false => Cadence::IDLE ; "nothing_in_flight")]
-fn status_bar_motion_reaches_app_cadence(
-    status: Status,
-    restoring: bool,
-    retrying: bool,
-) -> Cadence {
+/// The bar spins for a whole streaming turn, and again for a retry countdown.
+#[test_case(Status::Streaming, false => Cadence::SPINNER ; "streaming_turn")]
+#[test_case(Status::Idle, true => Cadence::SPINNER ; "retry_countdown")]
+#[test_case(Status::Idle, false => Cadence::IDLE ; "nothing_in_flight")]
+fn status_bar_motion_reaches_app_cadence(status: Status, retrying: bool) -> Cadence {
     let mut app = app_without_splash();
     app.status = status;
-    app.restoring.store(restoring, Ordering::Relaxed);
     if retrying {
         app.retry_info = Some(RetryInfo {
             attempt: 1,
@@ -12890,98 +12781,6 @@ fn mid_batch_checkpoint_does_not_shadow_the_real_tool_results() {
         panic!("expected one real tool result: {:?}", loaded.messages()[2]);
     };
     assert_eq!((content.as_str(), *is_error), (MID_BATCH_RESULT, false));
-}
-
-/// The plugin behind a restored call sees only the item, so a session picked
-/// from the picker has to file its calls under its own id and as a load,
-/// never under whichever session was on screen when the restore ran.
-#[test]
-fn loading_a_session_stamps_its_restores_as_a_load_of_that_session() {
-    let (_tmp, dir, _writer, mut app) = tempdir_app();
-    let mut stored = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
-    stored.push_message(tool_use_msg(SUB_TOOL_ID));
-    stored.push_message(tool_result_msg(SUB_TOOL_ID, &tool_text(SUB_TOOL_ID)));
-    stored
-        .save(&SessionClaim::acquire(stored.id, &dir).unwrap(), &dir)
-        .unwrap();
-    let probe = probe_events(&mut app);
-    app.restore_event_tx = Some(maki_agent::EventSender::new(unbounded_channel().0, 0));
-
-    load_session(&mut app, stored.id, &test_model());
-
-    let item = probe
-        .try_recv_restore_item()
-        .expect("the stored call is restored");
-    assert_eq!(item.session_id.map(|s| s.id()), Some(stored.id));
-    assert_eq!(item.task_id, None);
-    assert_eq!(item.reason, maki_lua::RestoreReason::Load);
-}
-
-/// The plugins still hold the rows of before, unfolded as the user left them. Unless they
-/// restore the new ones, a row shows folded and the next click folds what they hold.
-#[test]
-fn a_subagents_chat_drawn_anew_is_restored_once_it_is_seen() {
-    let mut app = streaming_app();
-    let probe = probe_events(&mut app);
-    app.restore_event_tx = Some(maki_agent::EventSender::new(unbounded_channel().0, 0));
-    start_subagent(&mut app, TASK_ID, RESEARCH_NAME);
-    let mut view = Box::new(app.told().clone());
-    let messages = [
-        tool_use_msg(SUB_TOOL_ID),
-        tool_result_msg(SUB_TOOL_ID, &tool_text(SUB_TOOL_ID)),
-    ];
-    let told = messages.into_iter().enumerate();
-    let told = told.map(|(at, message)| CommittedMessage {
-        id: MessageId(at.to_string()),
-        message: message.into(),
-    });
-    view.children.values_mut().next().unwrap().transcript = told.collect();
-
-    app.resync(Resync {
-        view,
-        run: Some(1),
-        attached: false,
-        missed_end: false,
-        rewind_taken: None,
-    });
-    assert!(
-        probe.try_recv_restore_item().is_none(),
-        "nobody sees it yet"
-    );
-
-    app.active_chat = app.chat_of_task(TASK_ID).unwrap();
-    rendered(&mut app);
-    let item = probe.try_recv_restore_item().expect("the call is restored");
-    assert_eq!(item.tool_use_id, SUB_TOOL_ID);
-    assert_eq!(item.task_id.as_deref(), Some(TASK_ID));
-}
-
-/// A chat is stamped with its session when built, so the reset has to swap
-/// the session before it rebuilds the chats, or every later click and theme
-/// change would restore under the session that just ended.
-#[test]
-fn reset_session_stamps_the_new_main_chat_with_the_new_session() {
-    let mut app = test_app();
-    let previous = app.state.session.id;
-    let probe = probe_events(&mut app);
-    app.restore_event_tx = Some(maki_agent::EventSender::new(unbounded_channel().0, 0));
-    let display = crate::chat::history_to_display(
-        &[
-            tool_use_msg(SUB_TOOL_ID),
-            tool_result_msg(SUB_TOOL_ID, &tool_text(SUB_TOOL_ID)),
-        ],
-        |_| None,
-        &app.ui_config.tool_output_lines,
-        app.ui_config.clock_format,
-    );
-
-    app.reset_session();
-    app.chats[0].load_messages(display);
-    app.chats[0].request_restores();
-
-    let item = probe.try_recv_restore_item().expect("the call is restored");
-    assert_ne!(app.state.session.id, previous);
-    assert_eq!(item.session_id.map(|s| s.id()), Some(app.state.session.id));
 }
 
 /// The tab keeps the mirror through a rewind, so what reaches disk is the

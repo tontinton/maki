@@ -149,7 +149,7 @@ fn reads_saved(event: &SessionEvent) -> bool {
 /// Whether the run got past the failure it was about to retry.
 fn ends_retry(event: &SessionEvent) -> bool {
     match event {
-        SessionEvent::ToolCall { call } => call.moved_at.is_none(),
+        SessionEvent::ToolCall { call } => call.moved_at.is_none() && is_open(call),
         SessionEvent::RunStarted { .. }
         | SessionEvent::RunEnded { .. }
         | SessionEvent::SessionEnded { .. }
@@ -1233,7 +1233,6 @@ mod tests {
     use maki_protocol::{AskId, CommittedMessage, MessageId, Seq};
     use maki_providers::{ImageMediaType, ImageSource, Message};
     use maki_server::testing::{LiveBody, body_edit, body_runner};
-    use proptest::bool::weighted;
     use proptest::collection::vec;
     use proptest::prop_assert_eq;
     use serde_json::json;
@@ -1291,8 +1290,6 @@ mod tests {
     /// Each case builds an app.
     const CASES: u32 = 64;
     const MAX_EDITS: usize = 40;
-    /// How often a restore comes before an edit.
-    const RESTORES: f64 = 0.1;
     const CALLED_AT_MS: u64 = 1_700_003_600_000;
     const CUT_RUN_SHOWN: &str = "a run the tab stopped following still draws";
 
@@ -2237,12 +2234,10 @@ mod tests {
         }
     }
 
-    /// The row patches its own lines, and a restore can put others there. The
-    /// next patch brings back what the host has.
+    /// The row patches its own lines.
     #[test]
     fn a_row_has_the_body_the_host_has() {
-        let step = (body_edit(), weighted(RESTORES));
-        let outcome = body_runner(CASES).run(&vec(step, 1..MAX_EDITS), |steps| {
+        let outcome = body_runner(CASES).run(&vec(body_edit(), 1..MAX_EDITS), |edits| {
             let mut app = streaming_app();
             let (mut live, started) = LiveBody::start(CALL);
             let follow = |app: &mut App, event| {
@@ -2257,25 +2252,16 @@ mod tests {
             started
                 .into_iter()
                 .for_each(|event| follow(&mut app, event));
-            let mut is_hosts = true;
-            for (edit, restored) in steps {
-                if restored {
-                    let body = BufferSnapshot::plain_text(FINAL_OUTPUT.into());
-                    app.chats[MAIN_CHAT].tool_snapshot(CALL, body, Some(0));
-                    is_hosts = false;
-                }
+            for edit in edits {
                 for event in live.edit(edit) {
                     follow(&mut app, event);
-                    is_hosts = true;
                 }
-                if is_hosts {
-                    let row = app.chats[MAIN_CHAT].tool_message(CALL).unwrap();
-                    let told = live.told().map(|body| BufferSnapshot {
-                        lines: Arc::new(body.lines.clone()),
-                        head: body.head as usize,
-                    });
-                    prop_assert_eq!(row.render_snapshot, told);
-                }
+                let row = app.chats[MAIN_CHAT].tool_message(CALL).unwrap();
+                let told = live.told().map(|body| BufferSnapshot {
+                    lines: Arc::new(body.lines.clone()),
+                    head: body.head as usize,
+                });
+                prop_assert_eq!(row.render_snapshot, told);
             }
             Ok(())
         });

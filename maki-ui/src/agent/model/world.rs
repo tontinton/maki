@@ -1029,7 +1029,7 @@ impl World {
     /// The world hears one event of an agent, which the tab knows nothing of. `false` once
     /// there is no more.
     pub(super) fn tap(&mut self) -> bool {
-        let spoken = &mut self.tab.session_mut().restored.spoken;
+        let spoken = &mut self.tab.session_mut().spoken;
         let Ok((session, envelope)) = try_recv(&mut spoken.rx) else {
             return false;
         };

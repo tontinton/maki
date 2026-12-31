@@ -53,7 +53,6 @@ pub struct UsageStats {
 /// bar can't keep painting.
 pub struct Motion<'a> {
     pub working: bool,
-    pub restoring: bool,
     pub retry: Option<&'a RetryInfo>,
     /// What is wrong with the way to the host of the session.
     pub trouble: Option<String>,
@@ -180,7 +179,6 @@ impl StatusBar {
     pub fn cadence(&self, motion: &Motion) -> Cadence {
         Cadence::when(
             motion.working
-                || motion.restoring
                 || motion.retry.is_some()
                 || motion.trouble.is_some()
                 || !self.queued.is_empty(),
@@ -194,14 +192,6 @@ impl StatusBar {
         if ctx.motion.working {
             let ch = spinner_frame(self.started_at.elapsed().as_millis());
             left_spans.push(Span::styled(format!(" {ch}"), theme::current().spinner));
-        }
-
-        if ctx.motion.restoring {
-            let ch = spinner_frame(self.started_at.elapsed().as_millis());
-            left_spans.push(Span::styled(
-                format!(" {ch}"),
-                theme::current().status_notice,
-            ));
         }
 
         left_spans.push(Span::styled(format!(" {}", ctx.mode_label), ctx.mode_style));
@@ -504,7 +494,6 @@ mod tests {
     const COUNTDOWN: &str = "retrying in";
     const STILL: Motion = Motion {
         working: false,
-        restoring: false,
         retry: None,
         trouble: None,
     };
@@ -829,22 +818,19 @@ mod tests {
         text.contains(COUNTDOWN)
     }
 
-    #[test_case(false, false ; "still")]
-    #[test_case(true,  false ; "working")]
-    #[test_case(false, true  ; "restoring")]
-    fn a_spinner_is_drawn_exactly_while_the_bar_claims_frames(working: bool, restoring: bool) {
+    #[test_case(false ; "still")]
+    #[test_case(true  ; "working")]
+    fn a_spinner_is_drawn_exactly_while_the_bar_claims_frames(working: bool) {
         let bar = StatusBar::new(FLASH_TTL);
         let still = context(&Status::Idle, None, false, false);
         let mut ctx = context(&Status::Idle, None, false, false);
         ctx.motion = Motion {
             working,
-            restoring,
             retry: None,
             trouble: None,
         };
         let drawn = draw_bar(&bar, &ctx) != draw_bar(&bar, &still);
         let ticking = bar.cadence(&ctx.motion) == Cadence::SPINNER;
-        let moving = working || restoring;
-        assert_eq!((drawn, ticking), (moving, moving));
+        assert_eq!((drawn, ticking), (working, working));
     }
 }

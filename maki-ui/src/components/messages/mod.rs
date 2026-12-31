@@ -16,15 +16,14 @@ use self::segment::{Segment, SegmentCache, body_width};
 use super::tool_display::{
     MOVABLE_HINT, RenderCtx, RoleStyle, ToolLines, append_right_info, assistant_style,
     build_instructions_lines, build_tool_lines, done_style, error_style, format_timestamp_now,
-    hint_columns, instructions_search_text, notice_style, outcome_glyph, replace_header,
-    search_text_for, thinking_style, truncate_to_header, user_style,
+    hint_columns, instructions_search_text, notice_style, outcome_glyph, search_text_for,
+    thinking_style, truncate_to_header, user_style,
 };
 use super::{
     BackgroundBadge, BackgroundOutcome, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER,
     NoticeDetail, PluginItemRole, ToolRole, ToolStatus, code_view::SectionFlags,
 };
 use crate::animation::spinner_str;
-use crate::app::RESTORE_RUNS_FROM;
 use crate::components::keybindings::key;
 use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
 use crate::render_worker::RenderWorker;
@@ -39,23 +38,16 @@ use ratatui_image::picker::Picker;
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::scrollbar::{self, ScrollOwner, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
 use super::thinking;
-use maki_agent::tools::ToolRegistry;
 use maki_agent::types::append_annotation;
-use maki_agent::{
-    AgentEvent, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
-    ToolOutput,
-};
-use maki_lua::{
-    ChatItem, ChatItemStatus, Documents, EventHandle, LuaCommandInfo, RestoreItem, WinView,
-};
+use maki_agent::{BufferSnapshot, ImageSource, InstructionBlock, NO_FILES_FOUND, ToolOutput};
+use maki_lua::{ChatItem, ChatItemStatus, Documents, LuaCommandInfo, WinView};
 use maki_protocol::{ToolBodyPatch, splice_lines};
-use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::id::MakiId;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -63,7 +55,6 @@ use ratatui::layout::Rect;
 use crate::repaint::{Cadence, Dirty};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use tracing::warn;
 
 const REFLOW_MARGIN_VIEWPORTS: u32 = 1;
 /// How far outside the drawn range an image keeps its encoded protocol.
@@ -73,16 +64,14 @@ const CLICKABLE: bool = true;
 const NOTICE_COLLAPSED_MARK: &str = " ▸";
 const NOTICE_EXPANDED_MARK: &str = " ▾";
 const NOTICE_DETAIL_DIM: f32 = 0.25;
-static NEXT_RESTORE_RUN: AtomicU64 = AtomicU64::new(RESTORE_RUNS_FROM);
 
-/// Who drew the body a row shows.
-#[derive(PartialEq)]
-enum BodyBy {
-    /// The host, patch by patch since a `Replace`.
-    Host,
-    /// A click on a call that is over for Lua. What the host still sends of it
-    /// was drawn before.
-    Click,
+/// A row the host shall draw, see [`Command::DrawCall`].
+///
+/// [`Command::DrawCall`]: maki_protocol::Command::DrawCall
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowAsk {
+    pub call: String,
+    pub click: Option<u32>,
 }
 
 /// What a click in the transcript asks of the app.
@@ -122,38 +111,29 @@ pub struct MessagesPanel {
     pub(crate) idle_splash: Splash,
     accent: ColorTransition,
     expanded_tools: HashMap<String, SectionFlags>,
-    /// Per-tool log of post-completion click rows, replayed on restore.
-    lua_clicks: HashMap<String, Vec<usize>>,
     /// Rows whose body [`Self::tool_body`] changed since they were last
     /// built. A chatty call patches many times a frame, so [`Self::view`]
     /// builds each once.
     patched_bodies: HashSet<String>,
-    /// By row. A restored body is nobody's, see [`Self::needs_whole_body`].
-    bodies: HashMap<String, BodyBy>,
+    /// The rows that show what the host sent, patch by patch since a `Replace`.
+    bodies: HashSet<String>,
     #[cfg(test)]
     rebuilds: usize,
     tool_output_lines: ToolOutputLines,
-    lua_event_handle: EventHandle,
-    restore_event_tx: Option<EventSender>,
-    /// Stamped on all that Lua sends for this panel, and on nothing else.
-    restore_run: u64,
-    /// Calls whose restore waits until their segment nears the viewport, so
-    /// loading a long transcript costs what is on screen, not every call in
-    /// it. Ids only: the item is built when it goes out, so the output of a
-    /// call nobody scrolls to is never copied.
+    /// Calls the host is asked to draw once their segment nears the viewport,
+    /// so loading a long transcript costs what is on screen, not every call in
+    /// it.
     pending_restores: HashSet<String>,
+    /// For [`Self::take_row_asks`].
+    row_asks: Vec<RowAsk>,
     thinking_lines: ThinkingLines,
     /// The reader's click on the live thinking, handed to its message by
     /// [`Self::flush_thinking`].
     live_thinking_expanded: bool,
     clock_format: ClockFormat,
-    /// One re-bake per tool per generation; `snapshot_theme_gen`
-    /// only bumps when colors actually land.
-    rebake_requested: HashMap<String, u64>,
     prompt_progress: Option<PromptProgress>,
-    /// The chat this panel shows, stamped on every restore it requests so a
-    /// plugin files the call where the live one went.
-    session_id: Option<SessionRef>,
+    /// The chat this panel shows.
+    session_id: Option<MakiId>,
     task_id: Option<Arc<str>>,
     /// Where the streaming segments start. `view` drops and rebuilds them
     /// every frame, so they always sit at the end of the cache.
@@ -161,7 +141,7 @@ pub struct MessagesPanel {
 }
 
 impl MessagesPanel {
-    pub fn new(ui_config: UiConfig, lua_event_handle: EventHandle) -> Self {
+    pub fn new(ui_config: UiConfig) -> Self {
         let thinking = thinking_style();
         let assistant = assistant_style();
         let ms = ui_config.typewriter_ms_per_char;
@@ -194,20 +174,16 @@ impl MessagesPanel {
             idle_splash: Splash::new(ui_config.splash_animation),
             accent: ColorTransition::new(theme::current().mode_build),
             expanded_tools: HashMap::new(),
-            lua_clicks: HashMap::new(),
             patched_bodies: HashSet::new(),
-            bodies: HashMap::new(),
+            bodies: HashSet::new(),
             #[cfg(test)]
             rebuilds: 0,
             tool_output_lines: ui_config.tool_output_lines,
-            lua_event_handle,
-            restore_event_tx: None,
-            restore_run: NEXT_RESTORE_RUN.fetch_add(1, Ordering::Relaxed),
             pending_restores: HashSet::new(),
+            row_asks: Vec::new(),
             thinking_lines: ui_config.thinking_lines,
             live_thinking_expanded: false,
             clock_format: ui_config.clock_format,
-            rebake_requested: HashMap::new(),
             prompt_progress: None,
             session_id: None,
             task_id: None,
@@ -215,36 +191,23 @@ impl MessagesPanel {
         }
     }
 
-    pub fn set_restore_channel(&mut self, event_tx: Option<EventSender>) {
-        self.restore_event_tx = event_tx.map(|tx| tx.with_run_id(self.restore_run));
-    }
-
-    pub(crate) fn restore_run(&self) -> u64 {
-        self.restore_run
-    }
-
     pub(crate) fn set_chat(&mut self, session_id: MakiId, task_id: Option<Arc<str>>) {
-        self.session_id = Some(SessionRef::from(session_id));
+        self.session_id = Some(session_id);
         self.task_id = task_id;
     }
 
     pub(crate) fn session_id(&self) -> Option<MakiId> {
-        self.session_id.as_ref().map(SessionRef::id)
-    }
-
-    fn stamp_chat(&self, item: &mut RestoreItem) {
-        item.session_id = self.session_id.clone();
-        item.task_id = self.task_id.clone();
+        self.session_id
     }
 
     pub(crate) fn task_id(&self) -> Option<&Arc<str>> {
         self.task_id.as_ref()
     }
 
-    /// The tail goes out now, because a loaded chat opens pinned to the bottom
-    /// and the restore spinner waits for what is sent before it. A call takes
-    /// at least a row, so a viewport's worth fills the screen. If the panel
-    /// guessed its height short, the first frame sends the rest.
+    /// The tail goes out now, because a loaded chat opens pinned to the bottom,
+    /// also in a tab nobody looks at yet. A call takes at least a row, so a
+    /// viewport's worth fills the screen. If the panel guessed its height short,
+    /// the first frame sends the rest.
     pub(crate) fn request_restores(&mut self) {
         self.defer_restores();
         let tail: Vec<String> = self
@@ -253,14 +216,36 @@ impl MessagesPanel {
             .take(usize::from(self.viewport_height))
             .map(str::to_owned)
             .collect();
-        for id in tail {
-            self.pending_restores.remove(&id);
-            self.send_restore(&id);
+        for call in tail
+            .into_iter()
+            .filter(|id| self.pending_restores.remove(id))
+        {
+            self.row_asks.push(RowAsk { call, click: None });
         }
     }
 
+    /// Every finished call without a body, as the host has all it drew before.
     pub(crate) fn defer_restores(&mut self) {
-        self.pending_restores = self.tool_ids().map(str::to_owned).collect();
+        self.pending_restores = self.drawable_calls(|msg| msg.render_snapshot.is_none());
+    }
+
+    fn drawable_calls(&self, picks: impl Fn(&DisplayMessage) -> bool) -> HashSet<String> {
+        let rows = self.messages.iter().filter(|msg| {
+            // A command line of the user is no call, and has no input.
+            msg.tool_raw_input.is_some() && msg.tool_output.is_some() && picks(msg)
+        });
+        rows.filter_map(|msg| match &msg.role {
+            DisplayRole::Tool(role) if role.status != ToolStatus::InProgress => {
+                Some(role.id.clone())
+            }
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// The rows to ask the host for since the last look.
+    pub(crate) fn take_row_asks(&mut self) -> Vec<RowAsk> {
+        mem::take(&mut self.row_asks)
     }
 
     pub(crate) fn tool_ids(&self) -> impl DoubleEndedIterator<Item = &str> {
@@ -268,44 +253,6 @@ impl MessagesPanel {
             DisplayRole::Tool(role) => Some(role.id.as_str()),
             _ => None,
         })
-    }
-
-    fn send_restore(&self, tool_id: &str) {
-        let Some(tx) = self.restore_event_tx.clone() else {
-            return;
-        };
-        let Some(mut item) = self.lua_restore_item(tool_id) else {
-            return self.ask_header(tool_id, tx);
-        };
-        item.reason = maki_lua::RestoreReason::Load;
-        self.lua_event_handle.request_restore(item, tx);
-    }
-
-    /// Rust draws the body of a diff, so nothing restores it, and its header is still for
-    /// its plugin to say.
-    fn ask_header(&self, tool_id: &str, tx: EventSender) {
-        let Some(msg) = self.find_tool_msg(tool_id) else {
-            return;
-        };
-        let (DisplayRole::Tool(role), Some(input)) = (&msg.role, &msg.tool_raw_input) else {
-            return;
-        };
-        if msg.render_header.is_some() || msg.tool_output.is_none() {
-            return;
-        }
-        let Some(header) = ToolRegistry::global().start_header(&role.name, input) else {
-            return;
-        };
-        let id = role.id.clone();
-        let theme_gen = Some(self.theme_generation);
-        tokio::spawn(async move {
-            let snapshot = header.await.into_snapshot();
-            tx.try_send(AgentEvent::ToolHeaderSnapshot {
-                id,
-                snapshot,
-                theme_gen,
-            });
-        });
     }
 
     /// Hands back the index of the message, which [`Self::replace`] needs to
@@ -331,10 +278,8 @@ impl MessagesPanel {
         self.messages = msgs;
         self.cache.clear();
         self.expanded_tools.clear();
-        self.lua_clicks.clear();
         self.patched_bodies.clear();
         self.bodies.clear();
-        self.rebake_requested.clear();
         self.pending_restores.clear();
         self.highlight_segment = None;
         self.live_thinking_expanded = false;
@@ -397,21 +342,13 @@ impl MessagesPanel {
             None => self.open_row(id.clone(), Arc::clone(&call.tool)),
         };
         let max_output_lines = self.tool_output_lines.get(&call.tool);
-        call.show_on(
-            &mut self.messages[index],
-            max_output_lines,
-            self.theme_generation,
-        );
+        call.show_on(&mut self.messages[index], max_output_lines);
         self.rebuild_tool_segment(&id);
     }
 
     /// A change to the body of `tool_id`, a call's or a part's. It extends the
     /// row's own lines in place, so a long output is never copied per patch.
     pub fn tool_body(&mut self, tool_id: &str, patch: &ToolBodyPatch) {
-        if self.bodies.get(tool_id) == Some(&BodyBy::Click) {
-            return;
-        }
-        let theme_generation = self.theme_generation;
         let Some(msg) = self.find_tool_msg_mut(tool_id) else {
             return;
         };
@@ -439,20 +376,18 @@ impl MessagesPanel {
             }
         }
         truncate_to_header(&mut msg.text);
-        msg.snapshot_theme_gen = theme_generation;
-        if matches!(patch, ToolBodyPatch::Replace { .. }) && !self.bodies.contains_key(tool_id) {
-            self.bodies.insert(tool_id.to_owned(), BodyBy::Host);
+        if matches!(patch, ToolBodyPatch::Replace { .. }) && !self.bodies.contains(tool_id) {
+            self.bodies.insert(tool_id.to_owned());
         }
         if !self.patched_bodies.contains(tool_id) {
             self.patched_bodies.insert(tool_id.to_owned());
         }
     }
 
-    /// Whether the row of `tool_id` shows a body the host's next patch does not
-    /// start from, so it needs the whole one: a restore wrote it, or the row is
-    /// new.
+    /// Whether the row of `tool_id` is new and shows no body the host's next
+    /// patch starts from, so it needs the whole one.
     pub fn needs_whole_body(&self, tool_id: &str) -> bool {
-        !self.bodies.contains_key(tool_id) && self.tool_index(tool_id).is_some()
+        !self.bodies.contains(tool_id) && self.tool_index(tool_id).is_some()
     }
 
     /// Takes the body off the row of `tool_id`.
@@ -569,26 +504,6 @@ impl MessagesPanel {
         self.find_tool_msg(tool_id).is_some()
     }
 
-    pub fn tool_snapshot(
-        &mut self,
-        tool_id: &str,
-        snapshot: BufferSnapshot,
-        theme_gen: Option<u64>,
-    ) {
-        self.store_snapshot(tool_id, snapshot, false, theme_gen);
-    }
-
-    pub fn tool_header_snapshot(
-        &mut self,
-        tool_id: &str,
-        snapshot: BufferSnapshot,
-        theme_gen: Option<u64>,
-    ) {
-        self.store_snapshot(tool_id, snapshot, true, theme_gen);
-    }
-
-    /// A subagent stamps its own cumulative usage on the task header, and that
-    /// header is usually the last tool of the turn, so an existing stamp wins.
     pub fn set_turn_usage_on_last_tool(&mut self, usage: String) {
         let last_tool = self.messages.iter().rev().find_map(|msg| match &msg.role {
             DisplayRole::Tool(tool) => Some((tool.id.clone(), msg.turn_usage.is_none())),
@@ -754,16 +669,6 @@ impl MessagesPanel {
     }
 
     #[cfg(test)]
-    pub fn rebake_requested_gen(&self, tool_id: &str) -> Option<u64> {
-        self.rebake_requested.get(tool_id).copied()
-    }
-
-    #[cfg(test)]
-    pub fn snapshot_gen_of(&self, tool_id: &str) -> Option<u64> {
-        self.current_snapshot_gen(tool_id)
-    }
-
-    #[cfg(test)]
     pub fn streaming_text_is_empty(&self) -> bool {
         self.streaming_text.is_empty()
     }
@@ -924,14 +829,6 @@ impl MessagesPanel {
             .then(|| ClickOutcome::MoveCall(tool_id.to_owned()))
     }
 
-    pub(crate) fn is_plugin_drawn(&self, row: u16, area: Rect) -> bool {
-        let row = u32::from(row.saturating_sub(area.y));
-        let pos = self.layout().advance(self.scroll, row);
-        let seg = self.cache.get(pos.seg);
-        seg.and_then(|seg| seg.tool_id.as_deref())
-            .is_some_and(|tool_id| self.has_snapshot(tool_id))
-    }
-
     fn toggle_at(&mut self, row: u16, area: Rect) -> bool {
         if area.height == 0 {
             return false;
@@ -961,34 +858,13 @@ impl MessagesPanel {
             return false;
         }
 
-        if self.has_snapshot(tool_id)
-            && let Some(chat) = self.session_id()
-        {
-            let buf_row = seg
-                .source_line_at(pos.row, width)
-                .map_or(0, |l| seg.buf_row(l));
-            let mut fallback = None;
-            if !self.tool_in_progress(tool_id) {
-                // Recorded even when the runtime serves the click warm: theme
-                // rebake and session restore replay the full sequence.
-                let clicks = self.lua_clicks.entry(tool_id.to_owned()).or_default();
-                clicks.push(buf_row);
-                let clicks = clicks.clone();
-                fallback = self
-                    .lua_restore_item(tool_id)
-                    .map(|item| RestoreItem { clicks, ..item });
-            }
-            // A running call gets the channel too, as it can be over before
-            // the runtime gets to the click.
-            if let Some(tx) = self.restore_event_tx.clone() {
-                self.lua_event_handle.request_answered_click(
-                    chat,
-                    tool_id.to_owned(),
-                    buf_row,
-                    tx,
-                    fallback,
-                );
-            }
+        if self.has_snapshot(tool_id) {
+            let line = seg.source_line_at(pos.row, width);
+            let line = line.map_or(0, |line| seg.buf_row(line));
+            self.row_asks.push(RowAsk {
+                call: tool_id.to_owned(),
+                click: Some(u32::try_from(line).unwrap_or(u32::MAX)),
+            });
             return true;
         }
 
@@ -1122,7 +998,11 @@ impl MessagesPanel {
             self.theme_generation = theme_gen;
         }
         if theme_changed {
-            self.rebake_stale_snapshots(theme_gen);
+            // Their plugins drew them with the colors of the theme before.
+            let is_drawn =
+                |msg: &DisplayMessage| msg.render_snapshot.is_some() || msg.render_header.is_some();
+            let drawn = self.drawable_calls(is_drawn);
+            self.pending_restores.extend(drawn);
         }
 
         // Last frame's streaming segments go first. Otherwise a message that
@@ -1369,108 +1249,9 @@ impl MessagesPanel {
         selection::extract_selection_text(&self.cache, self.viewport_width, sel, msg_area)
     }
 
-    fn tool_in_progress(&self, tool_id: &str) -> bool {
-        self.find_tool_msg(tool_id).is_some_and(
-            |m| matches!(&m.role, DisplayRole::Tool(t) if t.status == ToolStatus::InProgress),
-        )
-    }
-
     fn has_snapshot(&self, tool_id: &str) -> bool {
         self.find_tool_msg(tool_id)
             .is_some_and(|m| m.render_snapshot.is_some())
-    }
-
-    fn lua_restore_item(&self, tool_id: &str) -> Option<RestoreItem> {
-        self.restore_item_for(self.find_tool_msg(tool_id)?, self.theme_generation)
-    }
-
-    fn restore_item_for(
-        &self,
-        msg: &DisplayMessage,
-        theme_gen: u64,
-    ) -> Option<maki_lua::RestoreItem> {
-        let mut item = crate::chat::restore_item_for(msg, self.tool_output_lines, theme_gen)?;
-        self.stamp_chat(&mut item);
-        Some(item)
-    }
-
-    /// Re-restores every snapshot still painted with old-theme colors.
-    /// Replies carry a generation so stale ones can't overwrite fresher colors.
-    fn rebake_stale_snapshots(&mut self, current_gen: u64) {
-        let Some(tx) = self.restore_event_tx.clone() else {
-            return;
-        };
-        let eh = &self.lua_event_handle;
-        self.rebake_requested.retain(|_, g| *g >= current_gen);
-        let mut requested = Vec::new();
-        for msg in &self.messages {
-            let DisplayRole::Tool(role) = &msg.role else {
-                continue;
-            };
-            if !msg.snapshot_is_stale(current_gen)
-                || self.rebake_requested.get(&role.id) == Some(&current_gen)
-            {
-                continue;
-            }
-            if let Some(mut item) = self.restore_item_for(msg, current_gen) {
-                item.clicks = self.lua_clicks.get(&role.id).cloned().unwrap_or_default();
-                eh.request_restore(item, tx.clone());
-                requested.push(role.id.clone());
-            }
-        }
-        for id in requested {
-            self.rebake_requested.insert(id, current_gen);
-        }
-    }
-
-    /// Live snapshots (`None`) get the panel's current generation.
-    /// Re-bake replies are monotonic: drop if something newer landed.
-    fn resolve_snapshot_gen(&self, tool_id: &str, incoming: Option<u64>) -> Option<u64> {
-        let Some(incoming_gen) = incoming else {
-            return Some(self.theme_generation);
-        };
-        match self.current_snapshot_gen(tool_id) {
-            Some(applied) if applied > incoming_gen => None,
-            _ => Some(incoming_gen),
-        }
-    }
-
-    fn current_snapshot_gen(&self, tool_id: &str) -> Option<u64> {
-        self.find_tool_msg(tool_id).map(|m| m.snapshot_theme_gen)
-    }
-
-    fn store_snapshot(
-        &mut self,
-        tool_id: &str,
-        snapshot: BufferSnapshot,
-        is_header: bool,
-        theme_gen: Option<u64>,
-    ) {
-        let Some(applied_gen) = self.resolve_snapshot_gen(tool_id, theme_gen) else {
-            return;
-        };
-        // Only a restore names a generation.
-        match theme_gen {
-            _ if is_header => {}
-            Some(_) => _ = self.bodies.remove(tool_id),
-            None => _ = self.bodies.insert(tool_id.to_owned(), BodyBy::Click),
-        }
-        if let Some(msg) = self.find_tool_msg_mut(tool_id) {
-            if is_header {
-                replace_header(&mut msg.text, &snapshot.first_line_text());
-                msg.render_header = Some(snapshot);
-            } else {
-                truncate_to_header(&mut msg.text);
-                msg.render_snapshot = Some(snapshot);
-            }
-            msg.snapshot_theme_gen = applied_gen;
-            self.rebuild_tool_segment(tool_id);
-        } else {
-            warn!(
-                tool_id,
-                is_header, "snapshot dropped: no tool message with this id"
-            );
-        }
     }
 
     fn tool_index(&self, tool_id: &str) -> Option<usize> {
@@ -1792,13 +1573,10 @@ impl MessagesPanel {
     /// The reflow window is what the reader is about to see, which makes it
     /// the moment a held back restore becomes worth its cost.
     fn send_pending_restore(&mut self, seg_idx: usize) {
-        if let Some(id) = self
-            .cache
-            .get(seg_idx)
-            .and_then(|s| s.tool_id.as_deref())
-            .and_then(|id| self.pending_restores.take(id))
-        {
-            self.send_restore(&id);
+        let seg = self.cache.get(seg_idx);
+        let id = seg.and_then(|seg| seg.tool_id.as_deref());
+        if let Some(call) = id.and_then(|id| self.pending_restores.take(id)) {
+            self.row_asks.push(RowAsk { call, click: None });
         }
     }
 
@@ -1847,11 +1625,11 @@ impl CallRow {
         }));
         let max_output_lines = tool_output_lines.get(&self.tool);
         let mut msg = DisplayMessage::new(role, String::new());
-        self.show_on(&mut msg, max_output_lines, theme::generation());
+        self.show_on(&mut msg, max_output_lines);
         msg
     }
 
-    fn show_on(self, msg: &mut DisplayMessage, max_output_lines: usize, theme_generation: u64) {
+    fn show_on(self, msg: &mut DisplayMessage, max_output_lines: usize) {
         let ended = self.badge.as_ref().and_then(|badge| badge.outcome);
         // The row a call moved out of keeps its receipt. The final result is
         // the task tab's to show, and a stop that was drawn already stands.
@@ -1870,7 +1648,6 @@ impl CallRow {
         msg.annotation = self.annotation;
         if self.header.is_some() {
             msg.render_header = self.header;
-            msg.snapshot_theme_gen = theme_generation;
         }
         if self.input.is_some() {
             msg.tool_input = self.input;

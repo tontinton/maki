@@ -921,12 +921,6 @@ pub fn truncate_to_header(text: &mut String) {
     text.truncate(header_end(text));
 }
 
-/// A restored row with no body view holds its only copy of the output below
-/// the header.
-pub fn replace_header(text: &mut String, header: &str) {
-    text.replace_range(..header_end(text), header);
-}
-
 fn header_end(text: &str) -> usize {
     text.find('\n').unwrap_or(text.len())
 }
@@ -1058,7 +1052,6 @@ mod tests {
             turn_usage: None,
             render_snapshot: None,
             render_header: None,
-            snapshot_theme_gen: 0,
             thinking_expanded: false,
             images: Vec::new(),
             movable: false,
@@ -1272,7 +1265,6 @@ mod tests {
             truncated_lines: 0,
             render_snapshot: None,
             render_header: None,
-            snapshot_theme_gen: 0,
             thinking_expanded: false,
             images: Vec::new(),
             movable: false,
@@ -1372,7 +1364,6 @@ mod tests {
             truncated_lines: 0,
             render_snapshot: None,
             render_header: None,
-            snapshot_theme_gen: 0,
             thinking_expanded: false,
             images: Vec::new(),
             movable: false,
@@ -1417,7 +1408,6 @@ mod tests {
             truncated_lines: 0,
             render_snapshot: Some(snapshot),
             render_header: None,
-            snapshot_theme_gen: 0,
             thinking_expanded: false,
             images: Vec::new(),
             movable: false,
@@ -1731,7 +1721,6 @@ mod tests {
             turn_usage: None,
             render_snapshot: None,
             render_header: None,
-            snapshot_theme_gen: 0,
             thinking_expanded: false,
             images: Vec::new(),
             movable: false,
@@ -1837,7 +1826,6 @@ mod tests {
             turn_usage: None,
             render_snapshot: None,
             render_header: None,
-            snapshot_theme_gen: 0,
             thinking_expanded: false,
             images: Vec::new(),
             movable: false,
@@ -1952,7 +1940,6 @@ mod tests {
             truncated_lines: 0,
             render_snapshot: Some(snapshot),
             render_header: None,
-            snapshot_theme_gen: 0,
             thinking_expanded: false,
             images: Vec::new(),
             movable: false,
@@ -1990,7 +1977,6 @@ mod tests {
             truncated_lines: 0,
             render_snapshot: Some(snapshot),
             render_header: None,
-            snapshot_theme_gen: 0,
             thinking_expanded: false,
             images: Vec::new(),
             movable: false,
@@ -2025,7 +2011,6 @@ mod tests {
             truncated_lines: 0,
             render_snapshot: None,
             render_header: None,
-            snapshot_theme_gen: 0,
             thinking_expanded: false,
             images: Vec::new(),
             movable: false,

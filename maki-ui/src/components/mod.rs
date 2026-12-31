@@ -517,7 +517,6 @@ pub struct DisplayMessage {
     pub truncated_lines: usize,
     pub render_snapshot: Option<BufferSnapshot>,
     pub render_header: Option<BufferSnapshot>,
-    pub snapshot_theme_gen: u64,
     /// Only a click sets it, so thinking starts the way `ui.thinking_lines`
     /// says however the message got here.
     pub thinking_expanded: bool,
@@ -606,7 +605,6 @@ impl DisplayMessage {
             truncated_lines: 0,
             render_snapshot: None,
             render_header: None,
-            snapshot_theme_gen: 0,
             thinking_expanded: false,
             movable: false,
             background: None,
@@ -643,7 +641,6 @@ impl DisplayMessage {
             truncated_lines: 0,
             render_snapshot: None,
             render_header: None,
-            snapshot_theme_gen: 0,
             thinking_expanded: false,
             movable: false,
             background: None,
@@ -651,11 +648,6 @@ impl DisplayMessage {
             detail_expanded: false,
             task_end: None,
         }
-    }
-
-    pub fn snapshot_is_stale(&self, current_gen: u64) -> bool {
-        (self.render_snapshot.is_some() || self.render_header.is_some())
-            && self.snapshot_theme_gen != current_gen
     }
 }
 
@@ -753,47 +745,15 @@ pub(crate) fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maki_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
     use ratatui::widgets::Widget;
     use test_case::test_case;
 
-    const SNAPSHOT_GEN: u64 = 7;
     const FIELD_PREFIX: &str = "❯ ";
     const FIELD_AREA: Rect = Rect::new(5, 7, 10, 3);
     const FIELD_SCREEN: Rect = Rect::new(0, 0, 40, 20);
 
     fn field_cell(col: u16, row: u16) -> Option<Position> {
         Some(Position::new(FIELD_AREA.x + col, FIELD_AREA.y + row))
-    }
-
-    fn snapshot() -> BufferSnapshot {
-        BufferSnapshot::from_arc(Arc::new(vec![SnapshotLine {
-            spans: vec![SnapshotSpan {
-                text: "baked".into(),
-                style: SpanStyle::Default,
-            }],
-            layout: None,
-        }]))
-    }
-
-    #[test_case(false, false, false => false ; "no_snapshot_never_stale")]
-    #[test_case(true,  false, true  => false ; "has_snapshot_matching_gen_fresh")]
-    #[test_case(true,  false, false => true  ; "has_snapshot_mismatched_gen_stale")]
-    fn snapshot_is_stale_cases(has_body: bool, has_header: bool, gen_match: bool) -> bool {
-        let mut msg = DisplayMessage::new(DisplayRole::Assistant, "hi".into());
-        msg.snapshot_theme_gen = SNAPSHOT_GEN;
-        if has_body {
-            msg.render_snapshot = Some(snapshot());
-        }
-        if has_header {
-            msg.render_header = Some(snapshot());
-        }
-        let current_gen = if gen_match {
-            SNAPSHOT_GEN
-        } else {
-            SNAPSHOT_GEN + 1
-        };
-        msg.snapshot_is_stale(current_gen)
     }
 
     #[test_case(10, 3, 7   ; "scroll_up")]

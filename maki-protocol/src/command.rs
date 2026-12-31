@@ -116,6 +116,22 @@ pub enum Command {
     TaskStop {
         call: ToolCallId,
     },
+    /// Has the plugin of a finished call draw its row. A client asks once the row of a call
+    /// without a body comes on its screen, and any time it wants it drawn anew. What the plugin
+    /// draws comes as a `SessionEvent::ToolBody` that replaces the body and a header of the
+    /// `ToolCall`, for every client. Nothing comes for a row that stays as it is, like one
+    /// of a tool no plugin draws or of a call the session does not have.
+    DrawCall {
+        call: ToolCallId,
+        /// The subagent that made the call, by its `Origin::child`. `None` for the session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child: Option<SessionId>,
+        /// The user clicked this line of the body, 1-based, or 0 for its header. Most plugins
+        /// unfold the row or fold it again, and the host draws it like that from then on. A call
+        /// that still runs hears of the click too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        click: Option<u32>,
+    },
     /// Drops a finished task from the task list and from storage, by the call
     /// that opened it. `TaskForgotten` tells every client. One that still
     /// runs, or that a plugin keeps open, is `RejectCode::StillRunning`. One

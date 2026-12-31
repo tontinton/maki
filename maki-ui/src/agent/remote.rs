@@ -649,24 +649,25 @@ mod tests {
     use maki_agent::permissions::PermissionAnswer;
     use maki_agent::tools::ToolRegistry;
     use maki_agent::user_shell::told_as;
-    use maki_agent::{AgentInput, AgentMode, InputSource, SnapshotLine};
+    use maki_agent::{AgentInput, AgentMode, InputSource, SnapshotLine, ToolOutput};
     use maki_config::{
         ModelDefaults, PluginsConfig, SessionDefaults, UiConfig, install_model_settings,
     };
     use maki_lua::{PackCommand, PluginHost};
     use maki_protocol::{
-        Ask, AskAnswer, AskId, BackgroundTask, CallBody, CallState, CancelTarget, CommandInfo,
+        Ask, AskAnswer, AskId, BackgroundTask, CallState, CancelTarget, CommandInfo,
         CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, MessageId,
         Mode, ModelInfo, OpenSession, PermissionAsk, PermissionRule, PermissionRules, PlanFile,
         ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork, RejectCode,
         RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate, StartConfig,
-        ToolCall, ToolCallId, ToolStatus,
+        ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
     };
-    use maki_providers::{Message, Model, ModelTier};
+    use maki_providers::{ContentBlock, Message, Model, ModelTier};
     use maki_storage::StateDir;
     use maki_storage::sessions::{Effort, StoredThinking};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use serde_json::Value;
     use strum::IntoEnumIterator;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1599,6 +1600,26 @@ mod tests {
         assert!(matches!(&actions[..], [Action::AnswerAsk { .. }]));
     }
 
+    fn finished_call() -> SessionView {
+        let mut view = running_call();
+        view.root.runs.clear();
+        for state in view.root.calls.values_mut() {
+            state.movable = false;
+            state.call.status = ToolStatus::Done;
+            state.call.raw_input = Some(Arc::default());
+            state.call.output = Some(Arc::new(ToolOutput::Plain(PROMPT.into())));
+        }
+        view.root.transcript = vec![CommittedMessage {
+            id: MessageId(CALL.into()),
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(CALL, BASH, Value::Null)],
+                ..Message::default()
+            },
+        }];
+        view
+    }
+
     fn running_call() -> SessionView {
         let call = ToolCall {
             id: ToolCallId(CALL.into()),
@@ -2198,17 +2219,30 @@ mod tests {
         assert_eq!(there.app.input_box.buffer.value(), TYPED);
     }
 
-    /// The plugin that would unfold it is on the host.
+    fn draws(click: Option<u32>, child: Option<SessionId>) -> Command {
+        Command::DrawCall {
+            call: ToolCallId(CALL.into()),
+            child,
+            click,
+        }
+    }
+
+    /// The plugin that draws the row is on the host, which tells every client what the row
+    /// shows from then on.
     #[test]
-    fn a_click_on_a_call_says_that_it_does_nothing() {
-        let mut view = running_call();
-        let id = ToolCallId(CALL.into());
-        let call = view.root.calls.get_mut(&id).unwrap();
-        call.body = Some(CallBody {
-            head: 0,
-            lines: vec![SnapshotLine::plain(LINE.into())],
-        });
-        let mut there = There::open(view);
+    fn a_click_unfolds_a_finished_call_on_a_remote_tab() {
+        let drawn = |text: &str| SessionEvent::ToolBody {
+            call: ToolCallId(CALL.into()),
+            body: ToolBodyPatch::Replace {
+                head: 0,
+                lines: vec![SnapshotLine::plain(text.into())],
+            },
+        };
+        let mut there = There::open(finished_call());
+        there.screen();
+        assert_eq!(there.posts(), [draws(None, None)]);
+
+        there.tell(drawn(LINE));
         let screen = there.screen();
         let row = screen.lines().position(|line| line.contains(LINE));
         let row = row.expect(&screen) as u16;
@@ -2221,7 +2255,12 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             }));
         }
-        assert_eq!(there.flash(), NOT_HERE_MSG);
+        assert_eq!(there.posts(), [draws(Some(1), None)]);
+
+        there.tell(drawn(TYPED));
+        let screen = there.screen();
+        assert!(screen.contains(TYPED), "{screen}");
+        assert!(there.posts().is_empty(), "{SAYS_NOTHING}");
     }
 
     /// The wheel and the thumb scroll the form, and not the chat behind it.

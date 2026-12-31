@@ -522,7 +522,7 @@ impl World {
     pub(super) fn wait_for(&mut self, is_wanted: impl Fn(&AgentEvent) -> bool) {
         let deadline = Instant::now() + WAIT;
         loop {
-            let spoken = &mut self.handles.restored.spoken;
+            let spoken = &mut self.handles.spoken;
             let (session, envelope) = wait_next(
                 &mut spoken.rx,
                 deadline.saturating_duration_since(Instant::now()),

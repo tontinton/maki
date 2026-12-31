@@ -8,10 +8,7 @@ use crate::repaint::expect::QUIET;
 use crate::selection::{DocPos, Selection, SelectionZone};
 use crate::theme::Theme;
 use crate::wrap;
-use maki_agent::tools::test_support::{MOCK_HEADER, mock_tool};
-use maki_agent::tools::{
-    BASH_TOOL_NAME, GREP_TOOL_NAME, ToolAudience, ToolSource, WRITE_TOOL_NAME,
-};
+use maki_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, WRITE_TOOL_NAME};
 use maki_agent::{
     AgentEvent, GrepFileEntry, GrepMatchGroup, LineLayout, SnapshotLine, SnapshotSpan, SpanStyle,
     TextOutput, ToolDoneEvent, ToolOutput, reveal_style, syntax_style_name,
@@ -31,7 +28,6 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Duration;
 use test_case::test_case;
-use tokio::sync::mpsc::unbounded_channel;
 
 const UNDECODABLE_IMAGE: &str = "invalid image";
 const VIEW_WIDTH: u16 = 80;
@@ -61,7 +57,11 @@ fn tool_images_survive_snapshot_rebuilds(loaded: bool) {
         panel.load_messages(panel.messages.clone());
         rebuild(&mut panel);
     }
-    panel.tool_snapshot(TOOL_ID, BufferSnapshot::plain_text(CAPTION.into()), None);
+    show_body(
+        &mut panel,
+        TOOL_ID,
+        BufferSnapshot::plain_text(CAPTION.into()),
+    );
     let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
     let index = panel.cache.find_by_tool_id(TOOL_ID).unwrap();
     let segment = panel.cache.get(index).unwrap();
@@ -189,11 +189,31 @@ fn first_line(panel: &MessagesPanel, id: &str) -> Option<String> {
 }
 
 fn panel_with_tools(ids: &[(&str, &'static str)]) -> MessagesPanel {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     for &(id, tool) in ids {
         show(&mut panel, &running(id, tool));
     }
     panel
+}
+
+/// A whole body, drawn as a frame draws it.
+fn show_body(panel: &mut MessagesPanel, id: &str, body: BufferSnapshot) {
+    let patch = ToolBodyPatch::Replace {
+        head: body.head as u32,
+        lines: body.lines.to_vec(),
+    };
+    panel.tool_body(id, &patch);
+    panel.rebuild_patched_bodies();
+}
+
+/// The lines clicked since the last look, all of the call `id`.
+fn clicks_on(panel: &mut MessagesPanel, id: &str) -> Vec<Option<u32>> {
+    let asks = panel.take_row_asks().into_iter();
+    asks.map(|ask| {
+        assert_eq!(ask.call, id);
+        ask.click
+    })
+    .collect()
 }
 
 fn finish_streamed(panel: &mut MessagesPanel, id: &str, text: &str, is_error: bool) {
@@ -264,7 +284,7 @@ fn a_grep_result_shows_matches() {
 
 #[test]
 fn a_new_call_flushes_streaming_text() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.streaming_text.set_buffer("partial response");
 
     show(&mut panel, &running("t1", "read"));
@@ -278,7 +298,7 @@ fn a_new_call_flushes_streaming_text() {
 fn a_flush_leaves_one_copy_of_the_text() {
     const STREAMED: &str = "one two three";
 
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.text_delta(STREAMED);
     render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
 
@@ -291,7 +311,7 @@ fn a_flush_leaves_one_copy_of_the_text() {
 
 #[test]
 fn thinking_delta_separate_from_text() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.thinking_delta("reasoning");
     assert_eq!(panel.streaming_thinking.buffer(), "reasoning");
     assert!(panel.streaming_text.is_empty());
@@ -305,7 +325,7 @@ fn thinking_delta_separate_from_text() {
 
 #[test]
 fn scroll_up_pins_viewport_during_streaming() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.streaming_text.set_buffer(&"a\n".repeat(30));
     render(&mut panel, 80, 10);
 
@@ -347,7 +367,7 @@ fn rebuild(panel: &mut MessagesPanel) {
 
 #[test]
 fn ctrl_d_to_bottom_re_enables_auto_scroll() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.streaming_text.set_buffer(&"a\n".repeat(30));
     render(&mut panel, 80, 10);
     assert!(panel.auto_scroll);
@@ -364,7 +384,7 @@ fn ctrl_d_to_bottom_re_enables_auto_scroll() {
 
 #[test]
 fn a_result_without_a_row_gets_none() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &finished("orphan"));
     assert!(panel.messages.is_empty());
 }
@@ -411,7 +431,7 @@ fn has_scrollbar_thumb(terminal: &ratatui::Terminal<TestBackend>) -> bool {
 #[test_case(40, true  ; "rendered_when_content_overflows")]
 #[test_case(1,  false ; "hidden_when_content_fits")]
 fn scrollbar_visibility(line_count: usize, expected: bool) {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel
         .streaming_text
         .set_buffer(&"line\n".repeat(line_count));
@@ -514,7 +534,7 @@ fn a_command_of_the_user_says_how_it_ended(
 
 #[test]
 fn bash_live_output_with_code_input() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show_command(&mut panel, "echo hello", "", None);
     rebuild(&mut panel);
 
@@ -595,7 +615,7 @@ fn cadence_while_a_tool_is_in_progress(text_streaming: bool) -> Cadence {
 /// off screen.
 #[test]
 fn splash_stops_driving_cadence_once_a_message_exists() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     assert_eq!(
         panel.cadence(),
         Cadence::SMOOTH,
@@ -614,7 +634,7 @@ fn splash_stops_driving_cadence_once_a_message_exists() {
 /// drain into a failure instead of a hang.
 #[test]
 fn tick_drains_the_highlight_worker() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running("t1", "read"));
     show(
         &mut panel,
@@ -677,7 +697,7 @@ fn tool_done_after_cancel_in_progress_does_not_underflow() {
 
 #[test]
 fn selection_freezes_viewport_during_auto_scroll() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.streaming_text.set_buffer(&"a\n".repeat(30));
     render(&mut panel, 80, 10);
     assert!(panel.auto_scroll);
@@ -706,7 +726,7 @@ fn seg_search(panel: &MessagesPanel, tool_id: &str) -> String {
 
 #[test]
 fn search_text_grep_result_includes_structured_output() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running("t1", "grep"));
     show(&mut panel, &finished_with("t1", "grep", grep_output(2)));
     rebuild(&mut panel);
@@ -716,7 +736,7 @@ fn search_text_grep_result_includes_structured_output() {
 
 #[test]
 fn search_text_diff_output_includes_hunks() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running("t1", "edit"));
     show(
         &mut panel,
@@ -738,7 +758,7 @@ fn search_text_diff_output_includes_hunks() {
 
 #[test]
 fn search_text_bash_with_code_input() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show_command(&mut panel, "echo hello", "", None);
     show_command(&mut panel, "echo hello", "hello", DONE);
     rebuild(&mut panel);
@@ -755,7 +775,7 @@ fn search_text_instruction_segment_indexes_its_own_blocks() {
     const PATH: &str = "agents.md";
     const BODY: &str = "follow style guide";
 
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running("t1", "read"));
     show(
         &mut panel,
@@ -797,7 +817,7 @@ fn user_message_shows_as_typed(text: &str) {
 #[test]
 fn search_text_includes_role_label() {
     let md = "# Heading\n\nSome **bold** text";
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
     panel.push(DisplayMessage::new(DisplayRole::Assistant, md.into()));
     panel.push(DisplayMessage::new(DisplayRole::Thinking, "hmm".into()));
@@ -832,7 +852,7 @@ fn win_view_clamps_a_restored_offset_past_the_end() {
     const LINES: u16 = 15;
     const HEIGHT: u16 = 10;
 
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel
         .streaming_text
         .set_buffer(&"a\n".repeat(LINES as usize));
@@ -906,7 +926,7 @@ fn a_wider_wrap_keeps_the_scroll_inside_its_segment() {
     /// Deep into the tall segment, but short of the messages that follow it.
     const DEEP_SCROLL: i32 = -200;
 
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     let text = (0..LINES)
         .map(|i| format!("line{i:02} {}", "w".repeat(LINE_WIDTH)))
         .collect::<Vec<_>>()
@@ -947,7 +967,7 @@ fn collapsing_a_tool_keeps_the_scroll_inside_its_segment() {
 /// answers on the first tick back up instead of eating three dead ones.
 #[test]
 fn overscrolling_down_banks_no_rows() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.streaming_text.set_buffer(&"a\n".repeat(15));
     render(&mut panel, 80, 10);
     let bottom = panel.scroll;
@@ -967,7 +987,7 @@ fn overscrolling_down_banks_no_rows() {
 
 #[test]
 fn tool_start_upgrades_pending_in_place() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     pending(&mut panel, "t1", BASH_TOOL_NAME);
     assert_eq!(panel.messages.len(), 1);
     assert_eq!(panel.in_progress_count(), 1);
@@ -1004,7 +1024,7 @@ fn chat_item(
 /// finished row never keeps its stale progress text or its old label.
 #[test]
 fn a_closed_plugin_item_updates_label_and_text() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.upsert_plugin_item(&chat_item(
         "job-1",
         "monitor",
@@ -1094,7 +1114,7 @@ fn make_sel(
 }
 
 fn panel_with_msgs(texts: &[&str], width: u16, height: u16) -> MessagesPanel {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     for &text in texts {
         panel.push(DisplayMessage::new(DisplayRole::Assistant, text.into()));
     }
@@ -1126,7 +1146,7 @@ fn extract_skips_out_of_range_segments() {
 
 #[test]
 fn extract_off_screen_rows_via_temp_buffer() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     let text = (0..20)
         .map(|i| format!("line {i}"))
         .collect::<Vec<_>>()
@@ -1159,7 +1179,7 @@ fn extract_mixed_fully_enclosed_and_partial() {
 #[test_case(&["line-0\nline-1\nline-2\nline-3"], "line-0", "line-3" ; "single_segment")]
 #[test_case(&["seg-A-text", "seg-B-text"],      "seg-A-text", "seg-B-text" ; "across_segments")]
 fn extract_partial_col_symmetric(msgs: &[&str], expect_start: &str, expect_end: &str) {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     for &text in msgs {
         panel.push(DisplayMessage::new(DisplayRole::Assistant, text.into()));
     }
@@ -1180,7 +1200,7 @@ fn extract_partial_col_symmetric(msgs: &[&str], expect_start: &str, expect_end: 
 fn extract_wrapped_no_soft_breaks(template: &str, anchor: (u32, u16)) {
     let long = "x".repeat(200);
     let msg = template.replace("{L}", &long);
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.push(DisplayMessage::new(DisplayRole::Assistant, msg));
     render(&mut panel, 40, 30);
     let total = panel.layout().total_rows();
@@ -1195,7 +1215,7 @@ fn extract_wrapped_no_soft_breaks(template: &str, anchor: (u32, u16)) {
 
 #[test]
 fn extract_partial_last_line_truncated() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.push(DisplayMessage::new(
         DisplayRole::Assistant,
         "first\nABCDEFGHIJKLMNOP".into(),
@@ -1213,7 +1233,7 @@ fn panel_with_long_tool(line_count: usize) -> MessagesPanel {
         .map(|i| format!("line {i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running("t1", BASH_TOOL_NAME));
     show(
         &mut panel,
@@ -1260,7 +1280,7 @@ fn copy_after_resize_keeps_offscreen_text() {
     const MSGS: usize = 30;
     let body = "x".repeat(60);
 
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     for i in 0..MSGS {
         panel.push(DisplayMessage::new(
             DisplayRole::Assistant,
@@ -1294,7 +1314,7 @@ fn panel_with_grep_tool(match_count: usize) -> MessagesPanel {
             .map(|i| GrepMatchGroup::single(i, format!("match_{i}")))
             .collect(),
     }];
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running("t1", GREP_TOOL_NAME));
     show(
         &mut panel,
@@ -1335,7 +1355,7 @@ fn buffer_text(terminal: &ratatui::Terminal<TestBackend>) -> String {
 
 #[test]
 fn streaming_with_cached_segments_shows_end_on_auto_scroll() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.push(DisplayMessage::new(
         DisplayRole::User,
         "a\n".repeat(20).trim().into(),
@@ -1361,7 +1381,7 @@ fn search_text_includes_truncated_bash_output() {
         .map(|i| format!("line {i}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show_command(&mut panel, "echo lines", "", None);
     show_command(&mut panel, "echo lines", &full_output, DONE);
     rebuild(&mut panel);
@@ -1409,7 +1429,7 @@ fn a_late_instruction_segment_keeps_the_scroll_on_its_segment() {
     const HEIGHT: u16 = 10;
     const SLOW_TOOL: &str = "t2";
 
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running("t1", "read"));
     show(&mut panel, &running(SLOW_TOOL, BASH_TOOL_NAME));
     push_tail_msgs(&mut panel);
@@ -1437,7 +1457,7 @@ fn a_late_instruction_segment_keeps_the_scroll_on_its_segment() {
 fn a_late_instruction_segment_moves_no_index() {
     const SLOW_TOOL: &str = "t2";
 
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running("t1", "read"));
     show(&mut panel, &running(SLOW_TOOL, BASH_TOOL_NAME));
     push_tail_msgs(&mut panel);
@@ -1463,7 +1483,7 @@ fn a_late_instruction_segment_moves_no_index() {
 
 #[test]
 fn instruction_segment_has_spacer_before_it() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running("t1", "read"));
     show(
         &mut panel,
@@ -1492,7 +1512,7 @@ fn seg_line_count(panel: &MessagesPanel, tool_id: &str) -> usize {
 
 #[test]
 fn toggle_instruction_segment_expands_and_collapses() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     let blocks = vec![InstructionBlock {
         path: "agents.md".into(),
         content: "x\n".repeat(100),
@@ -1518,7 +1538,7 @@ fn toggle_instruction_segment_expands_and_collapses() {
 
 #[test]
 fn handle_click_returns_nothing_when_no_segment_at_row() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     render(&mut panel, 80, 24);
     let area = Rect::new(0, 0, 80, 24);
     assert_eq!(panel.handle_click(23, 0, area), ClickOutcome::None);
@@ -1550,36 +1570,6 @@ fn only_the_collapsed_view_expands_streaming_thinking(click_row: fn(u32, u32) ->
 }
 
 #[test]
-fn handle_click_on_done_tool_records_click_row() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.set_chat(MakiId::generate(), None);
-    show(&mut panel, &running("t1", BASH_TOOL_NAME));
-    show(&mut panel, &finished("t1"));
-    panel.tool_snapshot(
-        "t1",
-        BufferSnapshot::from_arc(Arc::new(vec![snap_line("rendered")])),
-        None,
-    );
-    render(&mut panel, 80, 24);
-    let area = Rect::new(0, 0, 80, 24);
-    assert_eq!(panel.handle_click(area.y, 0, area), ClickOutcome::Handled);
-    assert_eq!(panel.lua_clicks.get("t1").map(Vec::len), Some(1));
-}
-
-#[test]
-fn handle_click_on_running_tool_forwards_live_without_recording() {
-    let (mut panel, probe) = probed_panel();
-    show(&mut panel, &running_command("t1"));
-    stream_body(&mut panel, "t1", 0, &["streaming"]);
-
-    click_top(&mut panel);
-
-    assert!(panel.lua_clicks.is_empty());
-    assert_eq!(probe.try_recv(), Some(("click", vec![])));
-    assert_eq!(probe.try_recv(), None);
-}
-
-#[test]
 fn handle_click_returns_toggled_for_truncated_tool_without_snapshot() {
     let mut panel = panel_with_long_tool(200);
     let area = Rect::new(0, 0, 80, 24);
@@ -1588,7 +1578,7 @@ fn handle_click_returns_toggled_for_truncated_tool_without_snapshot() {
 
 #[test]
 fn handle_click_non_tool_segment_returns_nothing() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.push(DisplayMessage::new(
         DisplayRole::User,
         "user message".into(),
@@ -1598,47 +1588,34 @@ fn handle_click_non_tool_segment_returns_nothing() {
     assert_eq!(panel.handle_click(area.y, 0, area), ClickOutcome::None);
 }
 
-fn probed_panel() -> (MessagesPanel, maki_lua::test_support::RequestProbe) {
-    let (eh, probe) = maki_lua::test_support::probed_event_handle();
-    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
-    panel.set_chat(MakiId::generate(), None);
-    panel.set_restore_channel(Some(test_event_sender()));
-    (panel, probe)
-}
-
 fn click_top(panel: &mut MessagesPanel) {
     render(panel, 80, 24);
     let area = Rect::new(0, 0, 80, 24);
     assert_eq!(panel.handle_click(area.y, 0, area), ClickOutcome::Handled);
 }
 
-/// Every click on a finished row carries the full recorded click list as a
-/// restore fallback: the runtime serves it warm when it can and restores
-/// otherwise, so the UI never guesses runtime state.
-#[test_case(false ; "success")]
-#[test_case(true ; "error_finish")]
-fn a_click_on_a_finished_row_leaves_the_way_to_the_runtime(is_error: bool) {
-    let (mut panel, probe) = probed_panel();
-    finish_streamed(&mut panel, "t1", "body", is_error);
+/// The host has the plugin that drew the row, running or not.
+#[test_case(|_| {} ; "running")]
+#[test_case(|panel| show(panel, &finished("t1")) ; "finished")]
+fn a_click_on_a_drawn_row_goes_to_the_host(end: fn(&mut MessagesPanel)) {
+    let mut panel = MessagesPanel::new(UiConfig::default());
+    show(&mut panel, &running_command("t1"));
+    stream_body(&mut panel, "t1", 0, &["body"]);
+    end(&mut panel);
 
-    for clicks in 1..=2 {
+    for _ in 0..2 {
         click_top(&mut panel);
-        let recorded = panel.lua_clicks["t1"].clone();
-        assert_eq!(recorded.len(), clicks);
-        assert_eq!(probe.try_recv(), Some(("click_fallback", recorded)));
-        assert_eq!(probe.try_recv(), None);
+        assert_eq!(clicks_on(&mut panel, "t1"), [Some(0)]);
     }
 }
 
-/// The runtime answers a warm click with the view alone, which carries no
-/// theme generation.
 #[test]
 fn the_view_a_click_made_shows_on_the_finished_row() {
-    let (mut panel, _probe) = probed_panel();
+    let mut panel = MessagesPanel::new(UiConfig::default());
     finish_streamed(&mut panel, "t1", "before", false);
 
     for view in ["after", "after the next"] {
-        panel.tool_snapshot("t1", BufferSnapshot::plain_text(view.into()), None);
+        show_body(&mut panel, "t1", BufferSnapshot::plain_text(view.into()));
         assert_eq!(first_line(&panel, "t1").as_deref(), Some(view));
     }
     assert_eq!(
@@ -1648,24 +1625,6 @@ fn the_view_a_click_made_shows_on_the_finished_row() {
     );
 }
 
-/// A click can reach Lua just as the call ends, and its answer can overtake what
-/// the host still has to say of the call. That is all older. A call of the same
-/// id in a retry starts anew.
-#[test]
-fn a_late_patch_of_the_host_leaves_the_view_a_click_made() {
-    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
-    stream_body(&mut panel, "t1", 0, &["folded"]);
-
-    panel.tool_snapshot("t1", BufferSnapshot::plain_text("unfolded".into()), None);
-    stream_body(&mut panel, "t1", 0, &["folded, last"]);
-    show(&mut panel, &finished("t1"));
-    assert_eq!(first_line(&panel, "t1").as_deref(), Some("unfolded"));
-
-    pending(&mut panel, "t1", BASH_TOOL_NAME);
-    stream_body(&mut panel, "t1", 0, &["retried"]);
-    assert_eq!(first_line(&panel, "t1").as_deref(), Some("retried"));
-}
-
 /// The body carries no width, so each resize lays it out again, and a click on
 /// what it drew still names the line of the buf.
 #[test]
@@ -1673,11 +1632,7 @@ fn a_markdown_body_follows_the_width_of_the_panel() {
     const RULE_CHAR: char = '─';
     const NOTE: &str = "(click to expand)";
     const SOURCE: [&str; 5] = ["---", "", "one", "two", "three"];
-    let (eh, probe) = maki_lua::test_support::probed_event_handle();
-    let (tx, _rx) = unbounded_channel();
-    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
-    panel.set_chat(MakiId::generate(), None);
-    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
+    let mut panel = MessagesPanel::new(UiConfig::default());
     let mut lines = SOURCE.map(snap_line).to_vec();
     lines[0].layout = Some(LineLayout::Markdown {
         lines: SOURCE.len(),
@@ -1694,7 +1649,7 @@ fn a_markdown_body_follows_the_width_of_the_panel() {
         ..SnapshotLine::default()
     });
     show(&mut panel, &running_command("t1"));
-    panel.tool_snapshot("t1", BufferSnapshot::from_arc(Arc::new(lines)), None);
+    show_body(&mut panel, "t1", BufferSnapshot::from_arc(Arc::new(lines)));
     show(&mut panel, &finished("t1"));
 
     for width in [80, 50, 100] {
@@ -1704,14 +1659,13 @@ fn a_markdown_body_follows_the_width_of_the_panel() {
         assert_eq!(drawn.matches(RULE_CHAR).count(), expected, "{drawn}");
         let note = drawn.lines().position(|line| line.contains(NOTE)).unwrap();
         let area = Rect::new(0, 0, width, VIEW_HEIGHT);
-        panel.lua_clicks.clear();
         assert_eq!(
             panel.handle_click(u16::try_from(note).unwrap(), 5, area),
             ClickOutcome::Handled
         );
         assert_eq!(
-            probe.try_recv(),
-            Some(("click_fallback", vec![SOURCE.len() + 1])),
+            clicks_on(&mut panel, "t1"),
+            [Some(SOURCE.len() as u32 + 1)],
             "the note is the last line of the buf"
         );
     }
@@ -1722,7 +1676,7 @@ fn a_markdown_body_follows_the_width_of_the_panel() {
 /// last and stays clickable.
 #[test]
 fn a_cancelled_call_still_takes_its_body_and_clicks() {
-    let (mut panel, probe) = probed_panel();
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running_command("t1"));
     stream_body(&mut panel, "t1", 0, &["body"]);
 
@@ -1736,50 +1690,7 @@ fn a_cancelled_call_still_takes_its_body_and_clicks() {
     assert_eq!(first_line(&panel, "t1").as_deref(), Some("after-cancel"));
 
     click_top(&mut panel);
-    assert_eq!(probe.try_recv(), Some(("click", vec![])));
-    assert_eq!(probe.try_recv(), None);
-}
-
-/// The runtime lets go of the old-theme view as it gets to a rebake, so a click
-/// in the request/reply window has to come behind it and bring its fallback.
-#[test]
-fn a_click_behind_a_rebake_brings_its_fallback() {
-    let (mut panel, probe) = probed_panel();
-    finish_streamed(&mut panel, "t1", "old-theme", false);
-    let next_gen = panel.snapshot_gen_of("t1").unwrap() + 1;
-
-    panel.rebake_stale_snapshots(next_gen);
-    click_top(&mut panel);
-
-    assert_eq!(probe.try_recv(), Some(("restore", vec![])));
-    let recorded = panel.lua_clicks["t1"].clone();
-    assert_eq!(probe.try_recv(), Some(("click_fallback", recorded)));
-    assert_eq!(probe.try_recv(), None);
-}
-
-const REBAKE_TASK_ID: &str = "toolu_sub";
-
-/// A rebake replays one call for its colors. The plugin behind it only sees
-/// the item, so the item has to say which chat it is and that nothing but
-/// the buf is wanted, or a stateful tool (the todo panel) would treat a
-/// years-old call as news from the main chat.
-#[test]
-fn rebake_stamps_the_chat_and_asks_for_a_rerender() {
-    let (eh, probe) = maki_lua::test_support::probed_event_handle();
-    let session_id = MakiId::generate();
-    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
-    panel.set_chat(session_id, Some(Arc::from(REBAKE_TASK_ID)));
-    panel.set_restore_channel(Some(test_event_sender()));
-    finish_streamed(&mut panel, "t1", "old-theme", false);
-
-    panel.rebake_stale_snapshots(panel.snapshot_gen_of("t1").unwrap() + 1);
-
-    let item = probe
-        .try_recv_restore_item()
-        .expect("rebake requests a restore");
-    assert_eq!(item.session_id.map(|s| s.id()), Some(session_id));
-    assert_eq!(item.task_id.as_deref(), Some(REBAKE_TASK_ID));
-    assert_eq!(item.reason, maki_lua::RestoreReason::Rerender);
+    assert_eq!(clicks_on(&mut panel, "t1"), [Some(0)]);
 }
 
 const PATCHES: usize = 1_000;
@@ -1954,13 +1865,10 @@ fn a_patch_to_one_copy_of_a_row_leaves_the_other() {
 
 #[test]
 fn a_result_keeps_the_body_drawn_before_it() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running("t1", BASH_TOOL_NAME));
-    panel.tool_snapshot(
-        "t1",
-        BufferSnapshot::from_arc(Arc::new(vec![snap_line("pre-existing")])),
-        None,
-    );
+    let body = vec![snap_line("pre-existing")];
+    show_body(&mut panel, "t1", BufferSnapshot::from_arc(Arc::new(body)));
     show(&mut panel, &finished("t1"));
 
     let msg = panel.find_tool_msg_mut("t1").unwrap();
@@ -1970,77 +1878,17 @@ fn a_result_keeps_the_body_drawn_before_it() {
     );
 }
 
-const REQUEST_RECORDED_MSG: &str = "a fired re-bake records the requested generation";
-const NOT_RESTAMPED_MSG: &str =
-    "the re-bake walk must not optimistically stamp the displayed generation";
-const NO_REQUEST_MSG: &str = "snapshot-free message must not trigger a re-bake request";
-const SUPERSEDED_DROP_MSG: &str =
-    "a re-bake reply older than the applied generation must be dropped (monotonic)";
-
-fn bash_tool_with_snapshot(id: &str) -> MessagesPanel {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    show(&mut panel, &running(id, BASH_TOOL_NAME));
-    show(&mut panel, &finished(id));
-    panel.tool_snapshot(
-        id,
-        BufferSnapshot::from_arc(Arc::new(vec![snap_line("rendered")])),
-        None,
-    );
-    panel
-}
-
-fn rendered_snapshot() -> BufferSnapshot {
-    BufferSnapshot::from_arc(Arc::new(vec![snap_line("rendered")]))
-}
-
+/// Its plugin drew the row in the colors of the theme before.
 #[test]
-fn rebake_walk_requests_without_stamping_displayed_generation() {
-    let mut panel = bash_tool_with_snapshot("t1");
-    panel.find_tool_msg_mut("t1").unwrap().tool_raw_input =
-        Some(Arc::new(serde_json::json!({ "command": "echo" })));
-    panel.push(DisplayMessage::new(DisplayRole::Assistant, "plain".into()));
-    panel.set_restore_channel(Some(test_event_sender()));
+fn a_new_theme_has_the_rows_on_screen_drawn_again() {
+    let mut panel = MessagesPanel::new(UiConfig::default());
+    finish_streamed(&mut panel, "t1", "old-theme", false);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(clicks_on(&mut panel, "t1").is_empty());
 
-    let baked_gen = panel.snapshot_gen_of("t1").unwrap();
-    let next_gen = baked_gen + 1;
-    panel.rebake_stale_snapshots(next_gen);
-
-    assert_eq!(
-        panel.snapshot_gen_of("t1"),
-        Some(baked_gen),
-        "{NOT_RESTAMPED_MSG}"
-    );
-    assert_eq!(
-        panel.rebake_requested_gen("t1"),
-        Some(next_gen),
-        "{REQUEST_RECORDED_MSG}"
-    );
-    assert_eq!(panel.messages[1].snapshot_theme_gen, 0, "{NO_REQUEST_MSG}");
-}
-
-#[test]
-fn superseded_rebake_reply_is_dropped() {
-    let mut panel = bash_tool_with_snapshot("t1");
-    let baked = panel.snapshot_gen_of("t1").unwrap();
-    let newer = baked + 3;
-    panel.tool_snapshot("t1", rendered_snapshot(), Some(newer));
-    panel.tool_snapshot("t1", rendered_snapshot(), Some(baked + 1));
-    assert_eq!(
-        panel.snapshot_gen_of("t1"),
-        Some(newer),
-        "{SUPERSEDED_DROP_MSG}"
-    );
-}
-
-fn test_event_sender() -> maki_agent::EventSender {
-    let (tx, _rx) = unbounded_channel();
-    maki_agent::EventSender::new(tx, 0)
-}
-
-fn drain_restore_ids(probe: &maki_lua::test_support::RequestProbe) -> Vec<String> {
-    std::iter::from_fn(|| probe.try_recv_restore_item())
-        .map(|item| item.tool_use_id)
-        .collect()
+    panel.theme_generation = panel.theme_generation.wrapping_sub(1);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(clicks_on(&mut panel, "t1"), [None]);
 }
 
 /// A loaded transcript restores the screen it opens on, and every other call
@@ -2050,10 +1898,11 @@ fn drain_restore_ids(probe: &maki_lua::test_support::RequestProbe) -> Vec<String
 fn loaded_restores_wait_until_their_call_nears_the_viewport() {
     const CALLS: usize = VIEW_HEIGHT as usize * 8;
 
-    let (eh, probe) = maki_lua::test_support::probed_event_handle();
-    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
-    panel.set_chat(MakiId::generate(), None);
-    panel.set_restore_channel(Some(test_event_sender()));
+    let asked = |panel: &mut MessagesPanel| -> Vec<String> {
+        let asks = panel.take_row_asks().into_iter();
+        asks.map(|ask| ask.call).collect()
+    };
+    let mut panel = MessagesPanel::new(UiConfig::default());
     let ids: Vec<String> = (0..CALLS).map(|i| format!("t{i}")).collect();
     for id in &ids {
         show(&mut panel, &running_command(id));
@@ -2063,19 +1912,19 @@ fn loaded_restores_wait_until_their_call_nears_the_viewport() {
     let (first, last) = (&ids[0], &ids[CALLS - 1]);
 
     panel.request_restores();
-    let mut sent = drain_restore_ids(&probe);
+    let mut sent = asked(&mut panel);
     assert!(
         sent.contains(last),
         "the screen a chat opens on goes at once"
     );
 
     render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    sent.extend(drain_restore_ids(&probe));
+    sent.extend(asked(&mut panel));
     assert!(!sent.contains(first), "the top is far off screen");
 
     panel.scroll_to_top();
     render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
-    sent.extend(drain_restore_ids(&probe));
+    sent.extend(asked(&mut panel));
     assert!(
         sent.contains(first),
         "scrolling up restores what comes into view"
@@ -2087,55 +1936,13 @@ fn loaded_restores_wait_until_their_call_nears_the_viewport() {
     );
 }
 
-/// The registry answers with the tool's bare name until its plugin did.
-#[tokio::test]
-async fn a_loaded_diff_gets_its_header_from_its_plugin() {
-    const DIFFS: &str = "diffs";
-    let source = ToolSource {
-        plugin: Arc::from(DIFFS),
-    };
-    let tool = mock_tool(DIFFS, ToolAudience::all());
-    ToolRegistry::global().register(tool, source).unwrap();
-    let row = DisplayMessage {
-        tool_raw_input: Some(Arc::new(serde_json::json!({}))),
-        tool_output: Some(Arc::new(ToolOutput::Diff {
-            path: "main.rs".into(),
-            before: "old\n".into(),
-            after: "new\n".into(),
-            summary: String::new(),
-        })),
-        ..DisplayMessage::new(
-            DisplayRole::Tool(Box::new(ToolRole {
-                id: "t1".into(),
-                status: ToolStatus::Success,
-                name: DIFFS.into(),
-            })),
-            DIFFS.into(),
-        )
-    };
-    let (tx, mut replies) = unbounded_channel();
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
-    panel.load_messages(vec![row]);
-
-    panel.request_restores();
-
-    let reply = replies.recv().await.unwrap().event;
-    let AgentEvent::ToolHeaderSnapshot { id, snapshot, .. } = reply else {
-        panic!("Rust draws the body, so the header alone is asked for");
-    };
-    assert_eq!((id.as_str(), &*snapshot.text()), ("t1", MOCK_HEADER));
-}
-
 const RAW_INPUT_SET_MSG: &str = "tool_raw_input must be set from event payload";
-const HEADER_GEN_MSG: &str = "header snapshot must stamp the provided generation";
-const LIVE_PANEL_GEN_MSG: &str = "live snapshot (None gen) must stamp with panel theme_generation";
 const REBAKE_NOOP_MSG: &str = "rebake without channel must be a no-op (no requested gen)";
 
 #[test_case(false ; "fresh_start")]
 #[test_case(true  ; "upgrade_from_pending")]
 fn tool_start_propagates_raw_input(pre_pending: bool) {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     if pre_pending {
         pending(&mut panel, "t1", BASH_TOOL_NAME);
     }
@@ -2158,67 +1965,12 @@ fn tool_start_propagates_raw_input(pre_pending: bool) {
     );
 }
 
-#[test]
-fn header_snapshot_stamps_gen_on_top_level() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    show(&mut panel, &running("t1", BASH_TOOL_NAME));
-    panel.tool_header_snapshot("t1", rendered_snapshot(), Some(5));
-
-    assert_eq!(panel.snapshot_gen_of("t1"), Some(5), "{HEADER_GEN_MSG}");
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
-    assert!(msg.render_header.is_some(), "render_header must be set");
-}
-
-/// A headless session stores no tool outputs, so a reopened failed call has
-/// its error only in the row text. The header must keep it, and a body view
-/// must replace it, or a tail view of a long error draws it twice.
-#[test]
-fn restored_row_text_stays_until_a_body_view_lands() {
-    const ERROR_BODY: &str = "error: path not found";
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    show(&mut panel, &running("t1", BASH_TOOL_NAME));
-    panel.find_tool_msg_mut("t1").unwrap().text = format!("t1\n{ERROR_BODY}");
-
-    panel.tool_header_snapshot("t1", rendered_snapshot(), Some(1));
-    assert_eq!(
-        panel.find_tool_msg_mut("t1").unwrap().text,
-        format!("rendered\n{ERROR_BODY}")
-    );
-
-    panel.tool_snapshot("t1", rendered_snapshot(), Some(1));
-    assert_eq!(panel.find_tool_msg_mut("t1").unwrap().text, "rendered");
-}
-
-#[test]
-fn live_snapshot_uses_panel_generation() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    show(&mut panel, &running("t1", BASH_TOOL_NAME));
-    panel.tool_snapshot("t1", rendered_snapshot(), None);
-
-    assert_eq!(panel.snapshot_gen_of("t1"), Some(0), "{LIVE_PANEL_GEN_MSG}");
-}
-
-#[test]
-fn rebake_without_channel_is_noop() {
-    let mut panel = bash_tool_with_snapshot("t1");
-    panel.find_tool_msg_mut("t1").unwrap().tool_raw_input =
-        Some(Arc::new(serde_json::json!({"command": "echo"})));
-    let baked_gen = panel.snapshot_gen_of("t1").unwrap();
-
-    panel.rebake_stale_snapshots(baked_gen + 1);
-
-    assert!(
-        panel.rebake_requested_gen("t1").is_none(),
-        "{REBAKE_NOOP_MSG}"
-    );
-}
-
 fn thinking_panel(thinking_lines: ThinkingLines) -> MessagesPanel {
     let config = UiConfig {
         thinking_lines,
         ..UiConfig::default()
     };
-    MessagesPanel::new(config, EventHandle::disconnected_for_test())
+    MessagesPanel::new(config)
 }
 
 fn steps(count: usize) -> String {
@@ -2273,7 +2025,7 @@ fn view_area() -> Rect {
 #[test_case(false ; "streaming")]
 #[test_case(true  ; "cached")]
 fn default_collapses_to_header_and_last_rows(flushed: bool) {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     add_thinking(&mut panel, &steps(STEP_COUNT), flushed);
     let text = view_text(&mut panel);
 
@@ -2349,7 +2101,7 @@ fn zero_rows_collapses_to_the_header(flushed: bool) {
 #[test_case(false ; "streaming")]
 #[test_case(true  ; "cached")]
 fn thinking_that_fits_is_shown_in_full_and_not_clickable(flushed: bool) {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     add_thinking(&mut panel, &steps(TAIL_ROWS + 1), flushed);
     let text = view_text(&mut panel);
 
@@ -2541,7 +2293,7 @@ fn resize_leaves_the_document_a_fresh_panel_would_build() {
 
 #[test]
 fn resize_reflows_only_viewport_segments() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     // 30 messages, each ~60 chars beyond the label — enough to exceed
     // viewport (10) + reflow margin (1 * 10 = 10 lines) so top segments
     // stay out of the reflow range when auto-scrolled to the bottom.
@@ -2605,7 +2357,7 @@ fn msg_seg_text(panel: &MessagesPanel, msg_idx: usize) -> String {
 
 #[test]
 fn reflow_rebuilds_collapsed_thinking_instead_of_only_stamping() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.thinking_lines = ThinkingLines::Tail(0);
     panel.push(DisplayMessage::new(
         DisplayRole::Thinking,
@@ -2632,7 +2384,7 @@ fn reflow_rebuilds_collapsed_thinking_instead_of_only_stamping() {
 
 #[test]
 fn reflow_runs_without_a_width_or_scroll_change() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     for i in 0..5 {
         panel.push(DisplayMessage::new(
             DisplayRole::Assistant,
@@ -2653,7 +2405,7 @@ fn reflow_runs_without_a_width_or_scroll_change() {
 
 #[test]
 fn resize_reflows_tool_segment_and_keeps_instruction_segment() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running("t1", "read"));
     show(
         &mut panel,
@@ -2707,7 +2459,11 @@ fn a_row_of_a_body_follows_the_width_of_the_panel() {
     };
     let mut panel = panel_with_tools(&[(ID, BASH_TOOL_NAME)]);
     show(&mut panel, &finished(ID));
-    panel.tool_snapshot(ID, BufferSnapshot::from_arc(Arc::new(vec![line])), None);
+    show_body(
+        &mut panel,
+        ID,
+        BufferSnapshot::from_arc(Arc::new(vec![line])),
+    );
 
     for width in [WIDE, VIEW_WIDTH, 40, WIDE] {
         render(&mut panel, width, VIEW_HEIGHT);
@@ -2722,7 +2478,7 @@ fn a_row_of_a_body_follows_the_width_of_the_panel() {
 
 #[test]
 fn big_widen_keeps_no_stale_segment_in_the_viewport() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     for i in 0..40 {
         panel.push(DisplayMessage::new(
             DisplayRole::Assistant,
@@ -2750,7 +2506,7 @@ fn resize_low_in_a_tall_segment_leaves_no_stale_segment_in_the_viewport() {
     const VIEWPORT_HEIGHT: u16 = 10;
     const TALL_LINES: usize = 100;
 
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     let tall = (0..TALL_LINES)
         .map(|i| format!("line {i:03}"))
         .collect::<Vec<_>>()
@@ -2781,7 +2537,7 @@ fn resize_low_in_a_tall_segment_leaves_no_stale_segment_in_the_viewport() {
 /// Wrapped messages with the viewport parked mid-transcript, away from the
 /// bottom pin that would otherwise do the positioning for us.
 fn panel_scrolled_to_the_middle() -> MessagesPanel {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     for i in 0..40 {
         panel.push(DisplayMessage::new(
             DisplayRole::Assistant,
@@ -2867,7 +2623,7 @@ fn drain_highlight_worker(panel: &mut MessagesPanel) {
 #[test]
 fn theme_switch_repaints_highlighted_code() {
     theme::set(theme::load_by_name("dracula").unwrap());
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running("t1", "read"));
     show(
         &mut panel,
@@ -2963,7 +2719,7 @@ user_bg = { bg = "surface" }
 #[test]
 fn user_message_uses_user_bg_and_user_text() {
     crate::theme::set(Theme::from_toml(USER_BG_THEME).unwrap());
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.push(DisplayMessage::new(
         DisplayRole::User,
         "hello\nworld".into(),
@@ -2990,7 +2746,7 @@ fn user_message_uses_user_bg_and_user_text() {
 /// vector no longer holds.
 #[test]
 fn replace_repaints_the_corrected_bubble_in_place() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.push(DisplayMessage::new(DisplayRole::User, FIRST_TEXT.into()));
     let bubble = panel.push(DisplayMessage::new(DisplayRole::Done, DONE_TEXT.into()));
     panel.push(DisplayMessage::new(
@@ -3020,7 +2776,7 @@ fn replace_repaints_the_corrected_bubble_in_place() {
 
 #[test]
 fn replace_past_the_end_is_a_noop() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.push(DisplayMessage::new(DisplayRole::Done, DONE_TEXT.into()));
     rebuild(&mut panel);
 
@@ -3063,7 +2819,7 @@ fn assert_no_stale_segment_in_the_viewport(panel: &MessagesPanel) {
 /// Without that the view yanks to the bottom the moment the turn ends.
 #[test]
 fn scroll_position_survives_a_flush() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.push(DisplayMessage::new(DisplayRole::User, "go".into()));
     panel.streaming_text.set_buffer(
         &(0..60)
@@ -3085,17 +2841,14 @@ fn scroll_position_survives_a_flush() {
 }
 
 fn panel_with_snapshot_tools(count: usize) -> MessagesPanel {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.set_chat(MakiId::generate(), None);
     for i in 0..count {
         let id = format!("t{i}");
         show(&mut panel, &running(&id, BASH_TOOL_NAME));
         show(&mut panel, &finished(&id));
-        panel.tool_snapshot(
-            &id,
-            BufferSnapshot::from_arc(Arc::new(vec![snap_line(&format!("out {i}"))])),
-            None,
-        );
+        let body = vec![snap_line(&format!("out {i}"))];
+        show_body(&mut panel, &id, BufferSnapshot::from_arc(Arc::new(body)));
     }
     panel
 }
@@ -3120,8 +2873,7 @@ fn a_click_on_the_top_row_reaches_the_scrolled_segment() {
         );
     }
 
-    assert_eq!(panel.lua_clicks.get(TARGET).map(Vec::len), Some(2));
-    assert_eq!(panel.lua_clicks.len(), 1, "no other tool was clicked");
+    assert_eq!(clicks_on(&mut panel, TARGET).len(), 2);
 }
 
 /// A document row used to be a `u16`, so a long session silently clamped: the
@@ -3132,7 +2884,7 @@ fn transcript_past_u16_max_rows_keeps_its_document_rows() {
     const MSGS: usize = 700;
     const LINES: usize = 100;
 
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     let body = (0..LINES)
         .map(|i| format!("line {i:03}"))
         .collect::<Vec<_>>()
@@ -3173,7 +2925,7 @@ fn selection_survives_a_resize() {
     const ALPHA: &str = "alpha";
     const BETA: &str = "beta";
 
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.push(DisplayMessage::new(DisplayRole::Assistant, "x".repeat(200)));
     panel.push(DisplayMessage::new(DisplayRole::Assistant, ALPHA.into()));
     panel.push(DisplayMessage::new(DisplayRole::Assistant, BETA.into()));
@@ -3435,7 +3187,7 @@ fn moved_row_shows_elapsed_since_the_move() {
 }
 
 fn notice_panel(detail: Option<&str>) -> MessagesPanel {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     let mut notice = DisplayMessage::new(DisplayRole::Notice, NOTICE_TEXT.into());
     notice.detail = detail.map(|text| NoticeDetail {
         text: text.into(),
@@ -3505,7 +3257,7 @@ fn scrollbar_sits_on_the_theme_window_background() {
         .toml;
     crate::theme::set(crate::theme::Theme::from_toml(dracula).unwrap());
 
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.streaming_text.set_buffer(&"line\n".repeat(40));
     let backend = TestBackend::new(80, 10);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -3551,7 +3303,7 @@ fn screen_rows(panel: &mut MessagesPanel) -> Vec<String> {
 #[test_case(DisplayRole::Error ; "error")]
 fn wrapped_prose_starts_flush_left(role: DisplayRole) {
     let label = message_style(&role).label;
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.push(DisplayMessage::new(role, LONG_PROSE.into()));
     let rows = screen_rows(&mut panel);
     assert!(rows.len() > 1, "prose must wrap: {rows:?}");
@@ -3563,7 +3315,7 @@ fn wrapped_prose_starts_flush_left(role: DisplayRole) {
 
 #[test]
 fn streaming_text_lays_out_like_the_flushed_message() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.streaming_text.set_buffer(LONG_PROSE);
     let streaming = screen_rows(&mut panel);
     panel.flush();
@@ -3572,7 +3324,7 @@ fn streaming_text_lays_out_like_the_flushed_message() {
 
 #[test]
 fn thinking_starting_with_heading_keeps_markdown() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     panel.push(DisplayMessage::new(
         DisplayRole::Thinking,
         "# Plan\n- a".into(),
@@ -3591,7 +3343,7 @@ fn thinking_starting_with_heading_keeps_markdown() {
 fn tool_output_wraps_behind_the_gutter_and_copies_without_it() {
     const TOKEN: &str = "abcdefghij";
     let output = format!("{TOKEN} ").repeat(12);
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let mut panel = MessagesPanel::new(UiConfig::default());
     show(&mut panel, &running("t1", BASH_TOOL_NAME));
     let output = ToolOutput::Plain(output.trim_end().into());
     show(&mut panel, &finished_with("t1", BASH_TOOL_NAME, output));
@@ -3633,7 +3385,7 @@ fn reveal_types_while_running_and_stops_once_done() {
             text: REVEAL_TEXT.into(),
             style: reveal_style(1, "tool"),
         }])]));
-    panel.tool_snapshot(REVEAL_TOOL, snapshot, None);
+    show_body(&mut panel, REVEAL_TOOL, snapshot);
     assert_eq!(panel.cadence(), Cadence::SMOOTH);
 
     show(&mut panel, &finished(REVEAL_TOOL));

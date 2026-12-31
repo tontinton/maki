@@ -33,7 +33,6 @@ use std::env;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -55,6 +54,7 @@ use crate::components::list_picker::ListPicker;
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::lua_float::FloatManager;
 use crate::components::mcp_picker::{McpPicker, McpPickerAction};
+use crate::components::messages::RowAsk;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction, PickerMemory};
 use crate::components::pack_review::{PackReview, PackReviewAction};
 use crate::components::permission_prompt::{AnsweredRequest, PermissionPrompt};
@@ -90,7 +90,8 @@ use maki_lua::{
     PluginReach, WinView, is_reserved,
 };
 use maki_protocol::{
-    AskAnswer, AskId, BtwId, CommandKey, ConfigChange, Cursor, SessionView, ShellId, ToolCallId,
+    AskAnswer, AskId, BtwId, CommandKey, ConfigChange, Cursor, SessionId, SessionView, ShellId,
+    ToolCallId,
 };
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, ThinkingConfig};
@@ -131,9 +132,6 @@ const CANCEL_MSG: &str = "Cancelled.";
 const MAIN_CHAT: usize = 0;
 const EXIT_WORD: &str = "exit";
 const EXIT_COMMAND: &str = "/exit";
-/// From here on a number names a chat that asks Lua for its rows and no run of
-/// an agent.
-pub(crate) const RESTORE_RUNS_FROM: u64 = 1 << 63;
 const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
 // Short, because the flash shares the status bar with the model and cost.
@@ -737,8 +735,6 @@ pub struct App {
     /// plan row handler answers long after the key press that started it.
     pub(super) pending_actions: Vec<Action>,
     typeahead: Typeahead,
-    pub(crate) restore_event_tx: Option<maki_agent::EventSender>,
-    pub(super) restoring: Arc<AtomicBool>,
     /// The agent's mailbox, held here so the live session outlives every
     /// write of its receipts.
     pub(crate) mailbox: Option<SessionMailbox>,
@@ -787,7 +783,6 @@ impl App {
                 None,
                 "Main".into(),
                 ui_config.clone(),
-                lua_event_handle.clone(),
             )],
             active_chat: 0,
             chat_index: HashMap::new(),
@@ -876,9 +871,7 @@ impl App {
             plan_answers: PlanAnswers::default(),
             pending_actions: Vec::new(),
             typeahead: Typeahead::default(),
-            restore_event_tx: None,
             mailbox: None,
-            restoring: Arc::new(AtomicBool::new(false)),
         };
         // The manager arrives forked from the prototype the process was
         // started with, so a tab that resumes or spawns blank runs on
@@ -2580,7 +2573,6 @@ impl App {
     fn status_motion(&self) -> Motion<'_> {
         Motion {
             working: self.is_working(),
-            restoring: self.restoring.load(Ordering::Relaxed),
             retry: self.retry_info.as_ref(),
             trouble: self.link_trouble(),
         }
@@ -2936,6 +2928,7 @@ impl App {
     /// Every poller that feeds the screen, in one place and never in `view`;
     /// see [`crate::repaint`] for why.
     pub fn tick(&mut self) -> Dirty {
+        self.ask_for_rows();
         // `|` never short-circuits: every poller must run on every tick.
         #[cfg(test)]
         let projected = self.tick_projection();
@@ -3042,17 +3035,29 @@ impl App {
         ])
     }
 
-    /// A chat of this session that can ask Lua to restore its tool bodies.
     fn new_chat(&self, id: Option<&str>, name: String) -> Chat {
-        let mut chat = Chat::new(
-            self.state.session.id,
-            id,
-            name,
-            self.ui_config.clone(),
-            self.lua_event_handle.clone(),
-        );
-        chat.set_restore_channel(self.restore_event_tx.clone());
-        chat
+        Chat::new(self.state.session.id, id, name, self.ui_config.clone())
+    }
+
+    /// Has the host draw the rows of finished calls that came into view or were clicked.
+    pub(super) fn ask_for_rows(&mut self) {
+        for idx in 0..self.chats.len() {
+            for RowAsk { call, click } in self.chats[idx].take_row_asks() {
+                let child = self.maker_of(idx, &call);
+                self.queue.draw_call(ToolCallId(call), child, click);
+            }
+        }
+    }
+
+    /// The subagent whose `call` chat `idx` shows. The tab of a moved call opens with a call of
+    /// another thread than its own.
+    fn maker_of(&self, idx: usize, call: &str) -> Option<SessionId> {
+        let chat = &self.chats[idx];
+        let task = chat.task_id()?;
+        match **task == *call {
+            true => chat.called_in.clone(),
+            false => self.child_of(task),
+        }
     }
 
     /// Marks the subagent chats of the turn that are still running as ended.

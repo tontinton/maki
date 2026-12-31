@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use crate::agent::{Kept, Resync};
 use crate::app::tasks::BackgroundMoves;
@@ -250,7 +249,6 @@ impl App {
         self.last_esc = None;
         self.last_quit = None;
         self.background_moves = BackgroundMoves::default();
-        self.restoring = Arc::new(AtomicBool::new(false));
         self.plan_form.reset();
         // The draft this chrome belonged to is gone, and the Lua thread still
         // owes answers about it. Retiring them here is what keeps a handler
@@ -267,7 +265,6 @@ impl App {
         });
         // The host measures the context only with the next turn.
         self.set_context_size(MAIN_CHAT, self.state.context_size);
-        self.await_restores();
     }
 
     pub(super) fn restore_draft(&mut self) {
@@ -275,19 +272,6 @@ impl App {
         if let Some(draft) = meta.input_draft.clone() {
             let writers = meta.input_draft_writers;
             self.restore_input(&draft, writers);
-        }
-    }
-
-    /// The tab reads as busy until the plugins restored the rows it asked for.
-    fn await_restores(&mut self) {
-        let restoring = Arc::new(AtomicBool::new(true));
-        self.restoring = restoring.clone();
-        let eh = &self.lua_event_handle;
-        if eh.is_disconnected() {
-            self.restoring
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            eh.send_restore_complete(restoring);
         }
     }
 
@@ -684,7 +668,6 @@ impl App {
         self.set_context_size(MAIN_CHAT, context_size);
         self.main_chat().cost = cost;
         self.redraw();
-        self.await_restores();
         for badge in badges {
             let id = badge.id.clone();
             self.chats[MAIN_CHAT].set_tool_background(&id, badge);

@@ -22,6 +22,7 @@ mod moves;
 mod paths;
 #[cfg(test)]
 mod restored;
+mod rows;
 mod rules;
 mod shell;
 mod shutdown;
@@ -39,7 +40,6 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use futures::future::join;
-use futures::{StreamExt, stream};
 use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
@@ -47,7 +47,7 @@ use maki_agent::{
     AgentInput, AgentMode, CompactTrigger, History, InputId, SessionControl, SessionDefaults,
     SessionEndReason, cut_size, owe_cut_answers,
 };
-use maki_config::{ModelPolicy, UnattendedAsks};
+use maki_config::{ModelPolicy, ToolOutputLines, UnattendedAsks};
 use maki_lua::sanitize_message;
 use maki_protocol::{
     ApiError, BackgroundMode, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
@@ -77,6 +77,7 @@ pub use self::earlier::stored_view;
 use self::inboxes::Inboxes;
 use self::lists::Lists;
 use self::paths::{Found, Plans, named_plan};
+use self::rows::Rows;
 use self::shell::Shells;
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
@@ -864,7 +865,6 @@ impl LocalHost {
         } = start;
         let stored = resumed.session.clone();
         let session = SessionId(resumed.id.to_string());
-        let reference = resumed.id.clone();
         resumed.history = opened_history(mem::take(&mut resumed.history), resumed.id.id());
         let history_cwd = stored
             .as_ref()
@@ -982,14 +982,7 @@ impl LocalHost {
             }
             None => Vec::new(),
         };
-        // Only a host that serves a wire has clients that cannot draw them.
-        let lua = self.params.lua.as_ref();
-        let rows = match (&settled, lua.filter(|_| settings.folder.is_some())) {
-            (Some(settled), Some(lua)) => {
-                earlier::rows(&earlier, settled, &reference, tool_output_lines, lua)
-            }
-            _ => stream::empty().boxed(),
-        };
+        let rows = Rows::new(self.params.lua.clone(), registry, tool_output_lines);
         let carried = settled.map(|settled| carried(&settled, unpriced));
         let opening = Opening {
             session: session.clone(),

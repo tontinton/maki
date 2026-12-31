@@ -15,7 +15,7 @@ use crate::image;
 use crate::repaint::Dirty;
 
 use super::image_paste::{spawn_read, take_ready};
-use super::{App, InputWriter, MAIN_CHAT, Msg, NOT_HERE_MSG, ScrollDrag};
+use super::{App, InputWriter, MAIN_CHAT, Msg, ScrollDrag};
 
 pub(super) const EDGE_SCROLL_LINES: i32 = 1;
 pub(super) const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -149,13 +149,6 @@ impl App {
             }
             outcome => outcome,
         };
-        // Its plugin is on the host, which hears of no clicks yet.
-        if self.elsewhere.is_some()
-            && outcome == ClickOutcome::Handled
-            && self.chats[chat].is_plugin_drawn(row, area)
-        {
-            self.flash(NOT_HERE_MSG.into());
-        }
         self.handle_click_outcome(outcome);
     }
 
