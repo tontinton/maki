@@ -479,7 +479,7 @@ impl TerminalCaps {
 /// `TERM`, which kitty sets itself and forwards over ssh.
 fn outer_image_protocol(get: impl Fn(&str) -> Option<String>) -> Option<ProtocolType> {
     match get("TERM_PROGRAM").as_deref() {
-        Some("ghostty" | "kitty") => return Some(ProtocolType::Kitty),
+        Some("ghostty" | "kitty" | "tililix") => return Some(ProtocolType::Kitty),
         Some("iTerm.app" | "WezTerm") => return Some(ProtocolType::Iterm2),
         _ => {}
     }
