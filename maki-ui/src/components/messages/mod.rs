@@ -499,13 +499,6 @@ impl MessagesPanel {
         self.find_tool_msg(tool_id).cloned()
     }
 
-    pub fn tool_name(&self, tool_id: &str) -> Option<Arc<str>> {
-        match &self.find_tool_msg(tool_id)?.role {
-            DisplayRole::Tool(tool) => Some(Arc::clone(&tool.name)),
-            _ => None,
-        }
-    }
-
     pub fn has_tool(&self, tool_id: &str) -> bool {
         self.find_tool_msg(tool_id).is_some()
     }

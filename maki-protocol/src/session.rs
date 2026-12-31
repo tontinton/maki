@@ -308,7 +308,8 @@ pub enum CommandAck {
     Queued {
         item: QueueItemId,
     },
-    /// How many of `UiInput::Keys` the window took, from the first on.
+    /// How many of `UiInput::Keys` the window took, from the first on, or whether
+    /// a handler took the one for no window.
     Took {
         count: u32,
     },

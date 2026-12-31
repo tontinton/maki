@@ -747,9 +747,9 @@ impl TabQueue {
     /// comes back under the key this returns, see [`super::HostUpdate::UiAnswered`].
     pub(crate) fn tell_ui(&self, input: UiInput) -> CommandKey {
         let key = mint_key();
-        let is_typed = matches!(input, UiInput::Keys { .. } | UiInput::Run { .. });
+        let is_for_a_plugin = input.is_for_a_plugin();
         let command = Command::Ui(input);
-        match is_typed {
+        match is_for_a_plugin {
             true => self.ask(key.clone(), command, Asked::Ui(key.clone())),
             false => self.post(command),
         }

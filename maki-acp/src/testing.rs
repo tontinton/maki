@@ -179,8 +179,10 @@ mod stuck_moves {
     use maki_protocol::{
         ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, OpenSession, SessionApi,
         SessionId, SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscription,
-        SubscriptionId, UiInput,
+        SubscriptionId,
     };
+
+    use crate::outbox::is_for_a_plugin;
 
     /// The fake, whose plugins never answer a move and never end a command, and
     /// whose disk never says anything of the permission rules.
@@ -194,13 +196,13 @@ mod stuck_moves {
             key: CommandKey,
             cmd: Command,
         ) -> Result<CommandAck, ApiError> {
-            let waits = matches!(
-                cmd,
-                Command::Background { .. }
-                    | Command::ReadPermissionRules
-                    | Command::RemovePermissionRule { .. }
-                    | Command::Ui(UiInput::Keys { .. } | UiInput::Run { .. })
-            );
+            let waits = is_for_a_plugin(&cmd)
+                || matches!(
+                    cmd,
+                    Command::Background { .. }
+                        | Command::ReadPermissionRules
+                        | Command::RemovePermissionRule { .. }
+                );
             if waits {
                 pending::<()>().await;
             }

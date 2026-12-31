@@ -21,7 +21,7 @@ use futures::Stream;
 use maki_protocol::{
     AttachedClient, CallBody, CommittedMessage, ContextFill, EndReason, LogEpoch, Origin, PlanFile,
     ResumePoint, Seq, Sequenced, SessionEvent, SessionTotals, SessionView, ShellRun, ShellUpdate,
-    Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch, UiEvent,
+    Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch, UiEvent, UiLists,
 };
 use serde::Serialize;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
@@ -475,8 +475,8 @@ fn prefix(view: &SessionView, seq: Seq) -> Vec<Sequenced> {
 
 /// Ordinary events, all at `seq`, that fold to `view` from an empty one
 /// (decision 11): the full-replace state, then each thread's history, runs,
-/// calls, spend and what is still streaming, then the asks and the open windows
-/// of plugins, each once and as it is by now. The background
+/// calls, spend and what is still streaming, then the asks and what plugins show
+/// and wait for, each once and as it is by now. The background
 /// list follows the root's calls, as it does live, so it names only calls the
 /// client heard of. Forgotten tasks come ahead of the calls, so no client
 /// lists one for a moment. Shell commands follow the root's history, whose reset
@@ -601,19 +601,33 @@ fn prefix_in(piece_bytes: usize, view: &SessionView, seq: Seq) -> Vec<Sequenced>
             },
         );
     }
+    if view.ui_lists != UiLists::default() {
+        prefix.ui(UiEvent::Lists(view.ui_lists.clone()));
+    }
     for window in &view.ui {
-        prefix.push(
-            None,
-            SessionEvent::Ui(UiEvent::Open {
-                win: window.win.clone(),
-                to: window.to.clone(),
-                focus: window.focus,
-                keys: window.keys.clone(),
-                config: window.config.clone(),
-                lines: window.lines.clone(),
-                cursor: window.cursor,
-            }),
-        );
+        prefix.ui(UiEvent::Open {
+            win: window.win.clone(),
+            to: window.to.clone(),
+            focus: window.focus,
+            keys: window.keys.clone(),
+            config: window.config.clone(),
+            lines: window.lines.clone(),
+            cursor: window.cursor,
+        });
+    }
+    for pick in &view.picks {
+        prefix.ui(UiEvent::Pick {
+            win: pick.win.clone(),
+            to: pick.to.clone(),
+            list: pick.list.clone(),
+        });
+    }
+    for asked in &view.ui_calls {
+        prefix.ui(UiEvent::Call {
+            call: asked.call.clone(),
+            to: asked.to.clone(),
+            ask: asked.ask.clone(),
+        });
     }
     prefix.events
 }
@@ -634,6 +648,10 @@ struct Prefix {
 impl Prefix {
     fn push(&mut self, origin: Option<&Origin>, event: SessionEvent) {
         self.push_by(origin, None, event);
+    }
+
+    fn ui(&mut self, event: UiEvent) {
+        self.push(None, SessionEvent::Ui(event));
     }
 
     fn push_by(
@@ -809,12 +827,14 @@ mod tests {
 
     use futures::StreamExt;
     use maki_agent::float::FloatConfig;
+    use maki_agent::pick::{PickList, PickPatch};
     use maki_agent::{SnapshotLine, ToolOutput};
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
         AskKinds, ClientInfo, ClientKind, CommittedMessage, DraftWriters, McpServer, McpStatus,
         MessageId, PermissionRules, ProviderQuota, QueueItemId, QuotaState, RunCause, RunId,
-        SessionId, ShellEnd, ShellId, SteerKind, ToolCall, ToolCallId, ToolPart, ToolStatus, WinId,
+        SessionId, ShellEnd, ShellId, SteerKind, ToolCall, ToolCallId, ToolPart, ToolStatus, UiAsk,
+        UiCallId, WinId,
     };
     use maki_providers::{ContentBlock, Message, Role};
     use proptest::collection::vec;
@@ -1348,6 +1368,58 @@ mod tests {
             let caught_up = prefix(&had, Seq(0));
             let is_window = |told: &&Sequenced| matches!(told.event, SessionEvent::Ui(_));
             assert_eq!(caught_up.iter().filter(is_window).count(), had.ui.len());
+            let attached = fold(caught_up.into_iter().chain(after.to_vec()));
+            assert_eq!(attached, live, "joined after {joined} events");
+        }
+    }
+
+    /// The same for the lists to pick from, what a plugin waits for, and its hints.
+    #[test]
+    fn a_late_client_has_what_else_plugins_show_and_ask() {
+        let list = PickList {
+            title: TITLE.into(),
+            ..PickList::default()
+        };
+        let changed = PickPatch {
+            notice: Some(TOOL.into()),
+            ..PickPatch::default()
+        };
+        let asked = |call: &str| UiEvent::Call {
+            call: UiCallId(call.into()),
+            to: SubscriptionId(CLIENT.into()),
+            ask: UiAsk::ShowTask { task: CALL.into() },
+        };
+        let hinted = |hint: &str| {
+            UiEvent::Lists(UiLists {
+                hints: vec![(hint.into(), TITLE.into())],
+                ..UiLists::default()
+            })
+        };
+        let events = [
+            hinted(TITLE),
+            UiEvent::Pick {
+                win: WinId(PART.into()),
+                to: None,
+                list,
+            },
+            asked(PART),
+            asked(OTHER_PART),
+            UiEvent::PickChange {
+                win: WinId(PART.into()),
+                patch: changed,
+            },
+            UiEvent::CallOver {
+                call: UiCallId(PART.into()),
+            },
+            hinted(TOOL),
+        ]
+        .map(|event| at_root(SessionEvent::Ui(event)));
+        let live = fold(events.clone());
+        assert_eq!((live.picks.len(), live.ui_calls.len()), (1, 1));
+
+        for joined in 0..=events.len() {
+            let (before, after) = events.split_at(joined);
+            let caught_up = prefix(&fold(before.to_vec()), Seq(0));
             let attached = fold(caught_up.into_iter().chain(after.to_vec()));
             assert_eq!(attached, live, "joined after {joined} events");
         }

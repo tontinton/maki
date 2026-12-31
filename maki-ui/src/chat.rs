@@ -4,10 +4,10 @@
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::app::shell::{SHELL_TOOL, command_of, shell_code};
-use crate::app::tasks::{TaskClock, TaskOutcome, TaskParent, TaskStatus};
+use crate::app::tasks::{TaskOutcome, TaskParent, TaskStatus};
 use crate::components::input::Draft;
 use crate::components::messages::{
     CallFacts, CallRow, ClickOutcome, MessagesPanel, PromptProgress, RowAsk, ScrollPos,
@@ -98,7 +98,8 @@ pub struct Chat {
     /// The subagent whose thread made the call of this tab, `None` for the
     /// session's own.
     pub(crate) called_in: Option<SessionId>,
-    pub(crate) clock: Option<TaskClock>,
+    /// When this tab showed its task as ended.
+    pub(crate) ended: Option<SystemTime>,
     pub cost: Option<f64>,
     /// This chat's slice of the session's list-price reference cost; mirrors
     /// `cost`, but only ever set for subsidised models.
@@ -149,7 +150,7 @@ impl Chat {
             mirrors_body: false,
             parent: None,
             called_in: None,
-            clock: None,
+            ended: None,
             cost: None,
             list_cost: None,
             context_size: 0,
@@ -701,9 +702,7 @@ impl Chat {
             return;
         }
         self.messages_panel.flush();
-        if let Some(clock) = &mut self.clock {
-            clock.stop();
-        }
+        self.ended = Some(SystemTime::now());
         let control = self.control.take();
         let undelivered =
             control.as_ref().map_or(0, |control| control.len()) + self.unread.drain(..).count();
@@ -742,9 +741,7 @@ impl Chat {
     /// for [`Self::show_inbox`].
     pub(crate) fn reopen(&mut self) {
         self.finish = None;
-        if let Some(clock) = &mut self.clock {
-            clock.resume();
-        }
+        self.ended = None;
     }
 
     pub fn is_finished(&self) -> bool {
@@ -784,10 +781,6 @@ impl Chat {
 
     pub(crate) fn opens_with_tool(&self, tool_id: &str) -> bool {
         self.messages_panel.opens_with_tool(tool_id)
-    }
-
-    pub(crate) fn tool_name(&self, tool_id: &str) -> Option<Arc<str>> {
-        self.messages_panel.tool_name(tool_id)
     }
 
     pub(crate) fn settle_tool(&mut self, tool_id: &str, status: ToolStatus) {

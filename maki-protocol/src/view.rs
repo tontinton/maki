@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use maki_agent::SnapshotLine;
 use maki_agent::float::FloatConfig;
+use maki_agent::pick::{PickList, PickPatch, RowSplice};
 use maki_providers::ContentBlock;
 
 use crate::ask::Ask;
@@ -16,9 +17,11 @@ use crate::event::{
     Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SubagentEnd, SubagentOptions,
     ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, splice_lines,
 };
-use crate::ids::{AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId, WinId};
+use crate::ids::{
+    AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId, UiCallId, WinId,
+};
 use crate::session::{LiveState, SessionTotals};
-use crate::ui::UiEvent;
+use crate::ui::{UiAsk, UiEvent, UiLists};
 
 /// Turns the stream into a frontend's output. `on_event` runs right after
 /// `SessionView::apply` took `event`, so `view` holds the state the event
@@ -79,6 +82,13 @@ pub struct SessionView {
     /// The open windows of plugins, in the order they opened, those for other
     /// clients too (`OpenWindow::to`). None is left once the session ended.
     pub ui: Vec<OpenWindow>,
+    /// The lists plugins have open to pick from, at most one for each client. Told
+    /// and ended like `ui`.
+    pub picks: Vec<OpenPick>,
+    /// What plugins wait for a client to do, oldest first. Told and ended like `ui`.
+    pub ui_calls: Vec<PendingCall>,
+    /// Empty once the session ended.
+    pub ui_lists: UiLists,
 }
 
 /// What one session of the tree said: the root's, or a subagent's. In a tree
@@ -176,6 +186,52 @@ pub struct OpenWindow {
     pub config: FloatConfig,
     pub lines: Vec<SnapshotLine>,
     pub cursor: Option<u32>,
+}
+
+/// A `UiEvent::Pick` with every `UiEvent::PickChange` since folded in. What the user typed
+/// and where his cursor is only his client knows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenPick {
+    pub win: WinId,
+    /// As in [`OpenWindow`].
+    pub to: Option<SubscriptionId>,
+    pub list: PickList,
+}
+
+impl OpenPick {
+    fn patch(&mut self, patch: &PickPatch) {
+        let PickPatch {
+            title,
+            footer,
+            notice,
+            cursor,
+            rows,
+        } = patch;
+        let list = &mut self.list;
+        if let Some(title) = title {
+            list.title.clone_from(title);
+        }
+        if let Some(footer) = footer {
+            list.footer.clone_from(footer);
+        }
+        if let Some(notice) = notice {
+            list.notice.clone_from(notice);
+        }
+        if cursor.is_some() {
+            list.cursor.clone_from(cursor);
+        }
+        if let Some(RowSplice { start, end, rows }) = rows {
+            splice_lines(&mut list.rows, *start, *end, rows.iter().cloned());
+        }
+    }
+}
+
+/// A `UiEvent::Call` that nothing ended yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingCall {
+    pub call: UiCallId,
+    pub to: SubscriptionId,
+    pub ask: UiAsk,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -410,6 +466,9 @@ impl SessionView {
             SessionEvent::SessionEnded { totals, .. } => {
                 self.root.totals.clone_from(totals);
                 self.ui.clear();
+                self.picks.clear();
+                self.ui_calls.clear();
+                self.ui_lists = UiLists::default();
             }
             SessionEvent::Queue { items } => self.queue.clone_from(items),
             SessionEvent::ItemDropped { item, .. } => {
@@ -566,7 +625,27 @@ impl SessionView {
                 }
                 window.cursor = cursor.or(window.cursor);
             }
-            UiEvent::Close { win } => self.ui.retain(|window| window.win != *win),
+            UiEvent::Close { win } => {
+                self.ui.retain(|window| window.win != *win);
+                self.picks.retain(|pick| pick.win != *win);
+            }
+            UiEvent::Pick { win, to, list } => self.picks.push(OpenPick {
+                win: win.clone(),
+                to: to.clone(),
+                list: list.clone(),
+            }),
+            UiEvent::PickChange { win, patch } => {
+                if let Some(pick) = self.picks.iter_mut().find(|pick| pick.win == *win) {
+                    pick.patch(patch);
+                }
+            }
+            UiEvent::Call { call, to, ask } => self.ui_calls.push(PendingCall {
+                call: call.clone(),
+                to: to.clone(),
+                ask: ask.clone(),
+            }),
+            UiEvent::CallOver { call } => self.ui_calls.retain(|asked| asked.call != *call),
+            UiEvent::Lists(lists) => self.ui_lists.clone_from(lists),
             UiEvent::Flash { .. } => {}
         }
     }
@@ -798,6 +877,7 @@ mod tests {
 
     use futures::executor::block_on;
     use futures::{FutureExt, StreamExt};
+    use maki_agent::pick::{PickRow, RowId};
     use maki_providers::{Message, Role};
     use serde_json::Value;
     use test_case::test_case;
@@ -847,6 +927,9 @@ mod tests {
     const WINDOW: &str = "w-1";
     const OTHER_WINDOW: &str = "w-2";
     const CLAIMED: &str = "<Tab>";
+    const PICK: &str = "w-3";
+    const OTHER_PICK: &str = "w-4";
+    const UI_CALL: &str = "c-1";
     const TITLED: &str = "notes";
 
     fn fold(events: &[Sequenced]) -> SessionView {
@@ -1871,10 +1954,138 @@ mod tests {
         );
     }
 
+    fn row(key: &str) -> PickRow {
+        PickRow {
+            id: RowId {
+                key: key.into(),
+                nth: 0,
+            },
+            label: key.into(),
+            icon: Vec::new(),
+            detail: Vec::new(),
+            elastic: None,
+            section: None,
+            section_detail: Vec::new(),
+            depth: 0,
+            locked: None,
+            confirm: Vec::new(),
+        }
+    }
+
+    fn list_of(keys: &[&str]) -> PickList {
+        PickList {
+            title: TITLED.into(),
+            notice: OUTPUT_LINE.into(),
+            cursor: Some(row(COMMAND_LINE).id),
+            rows: keys.iter().map(|key| row(key)).collect(),
+            ..PickList::default()
+        }
+    }
+
+    fn pick(win: &str, list: PickList) -> OpenPick {
+        OpenPick {
+            win: WinId(win.into()),
+            to: Some(SubscriptionId(CLIENT.into())),
+            list,
+        }
+    }
+
+    fn pick_opened(win: &str, list: PickList) -> UiEvent {
+        let OpenPick { win, to, list } = pick(win, list);
+        UiEvent::Pick { win, to, list }
+    }
+
+    fn pick_changed(patch: PickPatch) -> UiEvent {
+        UiEvent::PickChange {
+            win: WinId(PICK.into()),
+            patch,
+        }
+    }
+
+    fn rows_changed(start: u32, end: u32, keys: &[&str]) -> UiEvent {
+        pick_changed(PickPatch {
+            rows: Some(RowSplice {
+                start,
+                end,
+                rows: keys.iter().map(|key| row(key)).collect(),
+            }),
+            ..PickPatch::default()
+        })
+    }
+
+    /// What a patch leaves out stays as it is, and it reaches no other list.
+    #[test_case(rows_changed(1, 1, &[NEW_LINE]), list_of(&[COMMAND_LINE, NEW_LINE, LAST_LINE]) ; "a_row_more")]
+    #[test_case(rows_changed(0, 1, &[]), list_of(&[LAST_LINE]) ; "a_row_less")]
+    #[test_case(
+        pick_changed(PickPatch { notice: Some(String::new()), ..PickPatch::default() }),
+        PickList { notice: String::new(), ..list_of(&[COMMAND_LINE, LAST_LINE]) }
+        ; "no_notice_any_more"
+    )]
+    #[test_case(
+        pick_changed(PickPatch { cursor: Some(row(LAST_LINE).id), ..PickPatch::default() }),
+        PickList { cursor: Some(row(LAST_LINE).id), ..list_of(&[COMMAND_LINE, LAST_LINE]) }
+        ; "another_cursor"
+    )]
+    fn a_list_changes_alone_and_goes_as_it_closes(change: UiEvent, changed: PickList) {
+        let list = || list_of(&[COMMAND_LINE, LAST_LINE]);
+        let mut log = vec![
+            pick_opened(PICK, list()),
+            pick_opened(OTHER_PICK, list()),
+            change,
+        ];
+        let view = fold(&told_ui(log.clone()));
+        assert_eq!(view.picks, [pick(PICK, changed), pick(OTHER_PICK, list())]);
+
+        log.push(window_closed(PICK));
+        let view = fold(&told_ui(log));
+        assert_eq!(view.picks, [pick(OTHER_PICK, list())]);
+    }
+
+    fn asked() -> PendingCall {
+        PendingCall {
+            call: UiCallId(UI_CALL.into()),
+            to: SubscriptionId(CLIENT.into()),
+            ask: UiAsk::ShowTask { task: CALL.into() },
+        }
+    }
+
+    fn call_asked() -> UiEvent {
+        let PendingCall { call, to, ask } = asked();
+        UiEvent::Call { call, to, ask }
+    }
+
+    fn hinted(hint: &str) -> UiLists {
+        UiLists {
+            hints: vec![(hint.into(), CLAIMED.into())],
+            ..UiLists::default()
+        }
+    }
+
     #[test]
-    fn no_window_outlives_its_session() {
-        let mut log = told_ui([window_opened(WINDOW)]);
-        assert_eq!(fold(&log).ui.len(), 1);
+    fn a_call_waits_until_it_is_over() {
+        let over = UiEvent::CallOver { call: asked().call };
+        let view = fold(&told_ui([call_asked()]));
+        assert_eq!(view.ui_calls, [asked()]);
+        let view = fold(&told_ui([call_asked(), over]));
+        assert_eq!(view, SessionView::default());
+    }
+
+    #[test]
+    fn the_last_lists_are_all_there_is() {
+        let told = [hinted(TITLED), hinted(PLUGIN)].map(UiEvent::Lists);
+        assert_eq!(fold(&told_ui(told)).ui_lists, hinted(PLUGIN));
+    }
+
+    #[test]
+    fn nothing_of_a_plugin_outlives_its_session() {
+        let mut log = told_ui([
+            window_opened(WINDOW),
+            pick_opened(PICK, list_of(&[LAST_LINE])),
+            call_asked(),
+            UiEvent::Lists(hinted(TITLED)),
+        ]);
+        let open = fold(&log);
+        assert_eq!((open.ui.len(), open.picks.len()), (1, 1));
         log.push(at(
             None,
             SessionEvent::SessionEnded {
@@ -1883,7 +2094,7 @@ mod tests {
                 totals: SessionTotals::default(),
             },
         ));
-        assert!(fold(&log).ui.is_empty());
+        assert_eq!(fold(&log), SessionView::default());
     }
 
     #[test]

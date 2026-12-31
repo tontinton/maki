@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 use futures::{FutureExt, StreamExt};
 use maki_protocol::{
     ApiError, Command, EventStream, Sequenced, SessionApi, SessionId, SubscribeRequest,
-    Subscription, SubscriptionId, UiInput,
+    Subscription, SubscriptionId,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -29,6 +29,7 @@ use crate::connection::{
     Connection, Handler, METHOD_NOT_FOUND, Notification, Request, Responder, RpcError, lock,
 };
 use crate::front::{INITIALIZE, parse};
+use crate::outbox::is_for_a_plugin;
 use crate::pump::{encode, send_apart};
 use crate::remote_host::transport;
 
@@ -300,13 +301,13 @@ impl Native {
 /// Whether the ack of `command` waits for a plugin or a disk, which may never
 /// answer.
 fn acks_late(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Background { .. }
-            | Command::ReadPermissionRules
-            | Command::RemovePermissionRule { .. }
-            | Command::Ui(UiInput::Keys { .. } | UiInput::Run { .. })
-    )
+    is_for_a_plugin(command)
+        || matches!(
+            command,
+            Command::Background { .. }
+                | Command::ReadPermissionRules
+                | Command::RemovePermissionRule { .. }
+        )
 }
 
 /// Applies a lane's commands in turn, and ends once none is left.

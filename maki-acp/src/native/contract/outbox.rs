@@ -12,6 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::future::{BoxFuture, join};
 use futures::{FutureExt, StreamExt};
+use maki_agent::pick::PickDid;
 use maki_protocol::{
     ApiError, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
     LogEpoch, MessageId, OpenSession, PromptInput, QueueItemId, RunId, Seq, Sequenced, SessionApi,
@@ -1095,9 +1096,22 @@ async fn a_closed_outbox_refuses_what_is_left() {
     }
 }
 
+fn picked() -> UiInput {
+    UiInput::Pick {
+        win: WinId(OPENING.into()),
+        did: PickDid::Key {
+            key: PROMPT.into(),
+            row: None,
+            query: String::new(),
+            text: None,
+        },
+    }
+}
+
 /// The host has it, and whether its plugin is done with it is no reason to wait.
 #[test_case(UiInput::Run { line: PROMPT.into() } ; "a_command")]
-#[test_case(UiInput::Keys { win: WinId(OPENING.into()), keys: vec![UiKey::Paste(PROMPT.into())] } ; "keys")]
+#[test_case(UiInput::Keys { win: Some(WinId(OPENING.into())), keys: vec![UiKey::Paste(PROMPT.into())] } ; "keys")]
+#[test_case(picked() ; "a_pick")]
 #[tokio::test(start_paused = true)]
 async fn nobody_who_leaves_waits_for_a_plugin(input: UiInput) {
     let (dialer, [mut host]) = scripted::<1>();

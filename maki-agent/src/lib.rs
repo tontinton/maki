@@ -49,6 +49,7 @@ pub use session_loop::{CutShort, TurnHost, run_turns};
 pub mod command;
 pub mod diff;
 pub mod permissions;
+pub mod pick;
 pub mod prompt;
 pub mod template;
 pub mod tools;

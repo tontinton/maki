@@ -2,21 +2,25 @@
 //! goes by [`MAIN_TASK_ID`] and carries no status, since its work is the
 //! session's own and `maki.session.live()` already reports that.
 //!
-//! Both `maki.task.list()` and the `TaskStatusChanged` autocmd serialize the
-//! types below, so the two can never spell a status differently.
+//! Which tasks there are and how each does says [`SessionView::tasks`], for
+//! `maki.task.list()`. Here is what the tabs that show them add to it.
+//!
+//! [`SessionView::tasks`]: maki_protocol::SessionView::tasks
 
+use std::iter::once;
 use std::mem;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
 use maki_lua::MoveOutcome;
+pub(crate) use maki_protocol::TaskStatus;
 use maki_protocol::{
-    CallState, SessionId, ToolBodyPatch, ToolCall, ToolCallId, ToolPart, ToolStatus as CallStatus,
+    CallState, SessionId, Task, TaskOwner, ToolBodyPatch, ToolCall, ToolCallId, ToolPart,
+    ToolStatus as CallStatus, is_wrapper, part_task_id,
 };
 use maki_storage::id::MakiId;
 use serde::Serialize;
-use strum::IntoStaticStr;
 use tokio::sync::oneshot::Receiver;
 use tokio::sync::oneshot::error::TryRecvError;
 
@@ -41,7 +45,7 @@ const MOVED_PREFIX: &str = "Moved ";
 const MOVED_MANY_SUFFIX: &str = " calls to the background";
 pub(crate) const NOTHING_TO_MOVE_MSG: &str = "Nothing here can run in the background";
 const AWAITING_PERMISSION_SUFFIX: &str = " is waiting for your permission answer";
-const PART_SEP: char = '/';
+const MS_PER_SECOND: u64 = 1_000;
 
 /// How a chat ended, from the vaguest to the most specific. A subagent mostly
 /// closes before the result of its call, which knows whether it failed, so
@@ -102,25 +106,6 @@ impl TaskParent {
     }
 }
 
-/// `Idle` is a plugin task alive but quiet between prompts: neither a spinner
-/// nor "done" would be honest.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, IntoStaticStr)]
-#[serde(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase")]
-pub(crate) enum TaskStatus {
-    Working,
-    Idle,
-    Done,
-    Error,
-    Cancelled,
-}
-
-impl TaskStatus {
-    fn is_live(self) -> bool {
-        matches!(self, Self::Working | Self::Idle)
-    }
-}
-
 impl From<TaskOutcome> for TaskStatus {
     fn from(outcome: TaskOutcome) -> Self {
         match outcome {
@@ -129,57 +114,6 @@ impl From<TaskOutcome> for TaskStatus {
             TaskOutcome::Unknown | TaskOutcome::Done => Self::Done,
         }
     }
-}
-
-/// When a task started, or moved to the background, and when it ended. The
-/// session file keeps both as Unix seconds, so a reloaded task still says
-/// how long it ran; one written before that was recorded has no clock.
-pub(crate) struct TaskClock {
-    started: SystemTime,
-    ended: Option<SystemTime>,
-}
-
-impl TaskClock {
-    pub(crate) fn started_at(&self) -> Option<u64> {
-        unix_secs(self.started)
-    }
-
-    pub(crate) fn ended_at(&self) -> Option<u64> {
-        self.ended.and_then(unix_secs)
-    }
-
-    pub(crate) fn started_at_ms(epoch_ms: u64) -> Self {
-        Self {
-            started: UNIX_EPOCH + Duration::from_millis(epoch_ms),
-            ended: None,
-        }
-    }
-
-    /// A moved call's task counts from the call's start, as the call's own
-    /// marks do, so `/tasks` and a stop's "after 40s" agree.
-    fn of_call(call: &ToolCall) -> Option<Self> {
-        let ran = call.duration_ms.unwrap_or_default();
-        Some(Self::started_at_ms(call.moved_at?.saturating_sub(ran)))
-    }
-
-    pub(crate) fn stop(&mut self) {
-        self.ended.get_or_insert_with(SystemTime::now);
-    }
-
-    /// The end as the host saw it, `None` for work whose process went first.
-    pub(crate) fn end_at_ms(&mut self, epoch_ms: Option<u64>) {
-        self.ended = epoch_ms.map(|at| UNIX_EPOCH + Duration::from_millis(at));
-    }
-
-    pub(crate) fn resume(&mut self) {
-        self.ended = None;
-    }
-}
-
-fn unix_secs(time: SystemTime) -> Option<u64> {
-    time.duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|since| since.as_secs())
 }
 
 /// How the tab of a moved call ends, given how its row's badge did.
@@ -200,29 +134,23 @@ pub(crate) struct TaskState<'a> {
     pub(crate) plugin: Option<&'a Arc<str>>,
 }
 
-/// The wire shape of `maki.task.list()`. The main chat leaves `status`, the
-/// times and `cost` unset, a tool task `plugin`.
+/// The shape of `maki.task.list()`, a [`Task`] as its docs have it. The main chat
+/// leaves `status`, the times and `cost` unset.
 #[derive(Serialize)]
 pub(crate) struct TaskInfo {
-    id: Arc<str>,
+    id: String,
     session: MakiId,
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    status: Option<TaskStatus>,
+    status: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plugin: Option<Arc<str>>,
-    /// The tool whose call the task runs: `task` for a subagent, moved or
-    /// not, `bash` for a moved command. A session a plugin opened on its own
-    /// has none.
     #[serde(skip_serializing_if = "Option::is_none")]
-    tool: Option<Arc<str>>,
-    /// See [`Chat::parent`].
+    tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    parent: Option<Arc<str>>,
-    /// A [`TaskParent::Part`], whose stop is its parent's.
+    parent: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     part: bool,
-    /// See [`App::is_wrapper`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     wrapper: bool,
     focused: bool,
@@ -283,7 +211,22 @@ impl BackgroundMoves {
     }
 }
 
-pub(crate) fn first_line(text: &str) -> Option<&str> {
+/// Ends {task} as {chat} shows it, where that is ahead of the fold. Esc and a stop
+/// end a task here at once, and a stop stands whatever its call says after that.
+/// Nobody tells when a part ended, so it did when the tab heard of it.
+fn end_as_shown(chat: &Chat, task: &mut Task) {
+    let shown = chat.task_status();
+    let is_ahead = task.status.is_live() && !shown.is_live();
+    if is_ahead || shown == TaskStatus::Cancelled {
+        task.status = shown;
+    }
+    if is_ahead || task.part.is_some() {
+        let since = chat.ended.and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+        task.ended_at = since.and_then(|since| u64::try_from(since.as_millis()).ok());
+    }
+}
+
+fn first_line(text: &str) -> Option<&str> {
     text.lines().next().filter(|line| !line.is_empty())
 }
 
@@ -315,10 +258,6 @@ fn end_part(chat: &mut Chat, id: &str, status: &CallStatus, call_end: Option<Tas
     };
     chat.settle_tool(id, status);
     chat.end_as(outcome, outcome.text());
-}
-
-fn part_task_id(call: &str, part: &str) -> String {
-    format!("{call}{PART_SEP}{part}")
 }
 
 /// The plugin that registered {tool}, or the tool itself for one no plugin
@@ -439,7 +378,6 @@ impl App {
         chat.plugin = Some(tool_owner(&Arc::from(call.tool.as_str())));
         chat.backs_moved_call = true;
         chat.called_in = child.cloned();
-        chat.clock = TaskClock::of_call(call);
         chat.load_messages(vec![row]);
         chat.mirrors_body = true;
         self.chats.push(chat);
@@ -503,7 +441,6 @@ impl App {
             return;
         };
         let told = BackgroundOutcome::of_ended_call(&call.status);
-        let was_finished = self.chats[tab].is_finished();
         // What the call started goes down with a call that was stopped or
         // lost. One that ended by itself leaves its subagents to end by
         // themselves too.
@@ -524,9 +461,6 @@ impl App {
         };
         let (ending, text) = tab_ending(outcome);
         chat.mark_finished(ending, text);
-        if let Some(clock) = chat.clock.as_mut().filter(|_| !was_finished) {
-            clock.end_at_ms(call.ended_at);
-        }
         self.chats[origin].set_background_outcome(id, outcome);
     }
 
@@ -586,7 +520,7 @@ impl App {
                     }
                     idx
                 }
-                None => self.open_part(tab, child, call, &id, &part),
+                None => self.open_part(child, call, &id, &part),
             };
             end_part(&mut self.chats[idx], &id, &part.status, call_end);
         }
@@ -617,10 +551,9 @@ impl App {
         }
     }
 
-    /// The tab of a part of the call in {tab}, with the body it has so far.
+    /// The tab of a part of {call}, with the body it has so far.
     fn open_part(
         &mut self,
-        tab: usize,
         child: Option<&SessionId>,
         call: &str,
         id: &str,
@@ -636,10 +569,6 @@ impl App {
         chat.plugin = Some(tool_owner(&tool));
         chat.parent = Some(TaskParent::Part(Arc::from(call)));
         chat.called_in = child.cloned();
-        chat.clock = self.chats[tab].clock.as_ref().map(|clock| TaskClock {
-            started: clock.started,
-            ended: None,
-        });
         chat.push(DisplayMessage::new(
             DisplayRole::Tool(Box::new(ToolRole {
                 id: id.to_owned(),
@@ -713,22 +642,18 @@ impl App {
             .sum()
     }
 
-    /// One rule decides what `/tasks` lists and what every count counts, so
-    /// they never disagree. A call that runs other tasks, like a moved batch,
-    /// is shown through them, since each one reports to the model on its own.
-    /// It counts as itself again when it still works but none of them does,
-    /// like right before its final reply, so no count misses running work.
+    /// The rule of [`Task::is_wrapper`] for the counts, which go by what the tabs
+    /// show and have no time to list all tasks.
     pub(super) fn is_wrapper(&self, chat: &Chat) -> bool {
         let Some(id) = chat.task_id() else {
             return false;
         };
         let working = |task: &Chat| task.task_status() == TaskStatus::Working;
-        let mut children = self
+        let children = self
             .chats
             .iter()
-            .filter(|child| child.parent.as_ref().map(TaskParent::call) == Some(id))
-            .peekable();
-        children.peek().is_some() && (!working(chat) || children.any(working))
+            .filter(|child| child.parent.as_ref().map(TaskParent::call) == Some(id));
+        is_wrapper(working(chat), children.map(working))
     }
 
     /// Subagent chats only, in chat order.
@@ -743,30 +668,53 @@ impl App {
         })
     }
 
-    /// The same walk widened to every chat, so the main chat at index 0 lands
-    /// first on its own and no extra code path has to place it.
+    /// The main chat, then the tasks of the session that have a tab, in the order of
+    /// the tabs.
     pub(crate) fn tasks(&self) -> Vec<TaskInfo> {
-        self.chats
-            .iter()
-            .enumerate()
-            .map(|(idx, chat)| TaskInfo {
-                id: chat.task_id_or_main(),
-                session: self.state.session.id,
-                name: chat.name.clone(),
-                status: chat.task_id().map(|_| chat.task_status()),
-                plugin: chat.plugin.clone(),
-                tool: chat
-                    .task_id()
-                    .and_then(|id| self.chats[MAIN_CHAT].tool_name(id)),
-                parent: chat.parent.as_ref().map(TaskParent::call).cloned(),
-                part: chat.part_of().is_some(),
-                wrapper: self.is_wrapper(chat),
-                focused: idx == self.active_chat,
-                started_at: chat.clock.as_ref().and_then(TaskClock::started_at),
-                ended_at: chat.clock.as_ref().and_then(TaskClock::ended_at),
-                cost: chat.task_id().and(chat.cost),
-            })
-            .collect()
+        let session = self.state.session.id;
+        let main = TaskInfo {
+            id: MAIN_TASK_ID.to_owned(),
+            session,
+            name: self.chats[MAIN_CHAT].name.clone(),
+            status: None,
+            plugin: None,
+            tool: None,
+            parent: None,
+            part: false,
+            wrapper: false,
+            focused: self.active_chat == MAIN_CHAT,
+            started_at: None,
+            ended_at: None,
+            cost: None,
+        };
+        let told = self.view.tasks().into_iter();
+        let shown = told.filter_map(|mut task| {
+            let tab = self.tab_of_call(task.thread.as_ref(), &task.id())?;
+            end_as_shown(&self.chats[tab], &mut task);
+            Some((tab, task))
+        });
+        let mut shown: Vec<(usize, Task)> = shown.collect();
+        shown.sort_by_key(|(tab, _)| *tab);
+        let (tabs, tasks): (Vec<usize>, Vec<Task>) = shown.into_iter().unzip();
+        let listed = tabs.into_iter().zip(&tasks).map(|(tab, task)| TaskInfo {
+            id: task.id(),
+            session,
+            name: task.name.clone(),
+            status: Some(task.status.into()),
+            plugin: task.owner.as_ref().map(|owner| match owner {
+                TaskOwner::Plugin(plugin) => Arc::from(plugin.as_str()),
+                TaskOwner::Tool(tool) => tool_owner(&Arc::from(tool.as_str())),
+            }),
+            tool: task.tool.clone(),
+            parent: task.parent.as_ref().map(|call| call.0.clone()),
+            part: task.part.is_some(),
+            wrapper: task.is_wrapper(&tasks),
+            focused: tab == self.active_chat,
+            started_at: task.started_at.map(|at| at / MS_PER_SECOND),
+            ended_at: task.ended_at.map(|at| at / MS_PER_SECOND),
+            cost: task.cost,
+        });
+        once(main).chain(listed).collect()
     }
 
     /// The task whose transcript is on screen, in the ids `maki.task` uses.
@@ -878,9 +826,7 @@ impl App {
         }
 
         let call = self.chats[pos].part_of().map_or(id, |call| call);
-        let part = id
-            .strip_prefix(call)
-            .and_then(|part| part.strip_prefix(PART_SEP));
+        let part = id.strip_prefix(part_task_id(call, "").as_str());
         let named = (ToolCallId(call.to_owned()), part.map(str::to_owned));
         self.unforgotten.push(named);
         self.remove_chat_at(pos);
@@ -1338,7 +1284,7 @@ mod tests {
         let listed = app
             .tasks()
             .into_iter()
-            .filter(|task| task.status == Some(TaskStatus::Working) && !task.wrapper)
+            .filter(|task| task.status == Some(TaskStatus::Working.into()) && !task.wrapper)
             .count();
         assert_eq!(listed, expected, "/tasks lists what the flash counts");
 
@@ -1351,6 +1297,58 @@ mod tests {
             waiting_on, expected,
             "the input waits on what the flash counts"
         );
+    }
+
+    fn told_while_a_part_works() -> App {
+        app_with_working_part().0
+    }
+
+    fn told_the_end_of_a_call() -> App {
+        let mut app = app_with_moved_call().0;
+        finish_call(&mut app);
+        app
+    }
+
+    fn told_a_loss() -> App {
+        let mut app = app_with_moved_call().0;
+        nested_event(&mut app, AgentEvent::TextDelta { text: "x".into() });
+        lose_call(&mut app);
+        app
+    }
+
+    fn told_a_failure() -> App {
+        let mut app = app_with_two_subagents();
+        close_subagent_transcript(&mut app, TASK_ID);
+        finish_subagent(&mut app, TASK_ID, true);
+        app
+    }
+
+    fn told_the_end_of_a_prompt() -> App {
+        let mut app = app_with_plugin_task();
+        plugin_event(&mut app, done());
+        app
+    }
+
+    /// A host lists the tasks of a session from the fold alone, and the user sees that list
+    /// beside the tabs.
+    #[test_case(told_while_a_part_works ; "a_part_at_work")]
+    #[test_case(told_the_end_of_a_call ; "a_moved_call_done")]
+    #[test_case(told_a_loss ; "a_moved_call_lost_with_its_subagent")]
+    #[test_case(told_a_failure ; "a_subagent_failed_beside_one_at_work")]
+    #[test_case(app_with_two_finished_subagents ; "subagents_closed")]
+    #[test_case(app_with_plugin_task ; "a_plugin_at_a_prompt")]
+    #[test_case(told_the_end_of_a_prompt ; "a_plugin_between_prompts")]
+    fn the_fold_lists_what_the_tabs_show(told: fn() -> App) {
+        let app = told();
+        let folded = app.view.tasks().into_iter();
+        let mut folded: Vec<_> = folded.map(|it| (it.id(), it.name, it.status)).collect();
+        let tabs = app.task_states();
+        let mut shown: Vec<_> = tabs
+            .map(|tab| (tab.id.to_string(), tab.name.to_owned(), tab.status))
+            .collect();
+        folded.sort_by(|a, b| a.0.cmp(&b.0));
+        shown.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(folded, shown);
     }
 
     fn app_with_working_part() -> (App, Arc<SharedBuf>, String) {

@@ -13,7 +13,7 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use maki_protocol::{
     ApiError, CancelTarget, Command, CommandAck, CommandKey, QueueItemId, Subscription,
-    SubscriptionId, UiInput,
+    SubscriptionId,
 };
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -41,10 +41,7 @@ pub fn is_unanswered(error: &ApiError) -> bool {
 /// Whether a plugin of the host answers `command`, once its handler is done. That can take
 /// as long as it wants, so nobody who leaves waits for it.
 pub fn is_for_a_plugin(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Ui(UiInput::Keys { .. } | UiInput::Run { .. })
-    )
+    matches!(command, Command::Ui(input) if input.is_for_a_plugin())
 }
 
 type Acked = Result<CommandAck, ApiError>;

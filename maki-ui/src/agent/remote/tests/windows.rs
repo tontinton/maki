@@ -85,7 +85,7 @@ fn close() -> UiInput {
 
 fn batch(keys: Vec<UiKey>) -> UiInput {
     UiInput::Keys {
-        win: WinId(WIN.into()),
+        win: Some(WinId(WIN.into())),
         keys,
     }
 }
@@ -389,7 +389,8 @@ fn what_was_typed_ahead_lands_in_the_window_that_opens_next() {
 
     there.answer(Ok(1));
     let keys = letters("abc");
-    assert_eq!(there.sent(), [UiInput::Keys { win: next, keys }]);
+    let win = Some(next);
+    assert_eq!(there.sent(), [UiInput::Keys { win, keys }]);
 }
 
 /// Nobody knows any more whether the window took `a`.

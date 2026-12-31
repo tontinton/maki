@@ -71,7 +71,7 @@ impl Typing {
         }
         let keys = mem::take(&mut self.waiting);
         let input = UiInput::Keys {
-            win: win.clone(),
+            win: Some(win.clone()),
             keys: keys.clone(),
         };
         self.on_its_way = queue.tell_ui(input).map(|command| Batch {
@@ -336,6 +336,12 @@ impl App {
                     self.host_windows.flash = Some(clean(text));
                 }
             }
+            // Not drawn, asked or bound here yet, and the host sends none of it.
+            UiEvent::Pick { .. }
+            | UiEvent::PickChange { .. }
+            | UiEvent::Call { .. }
+            | UiEvent::CallOver { .. }
+            | UiEvent::Lists(_) => {}
         }
     }
 

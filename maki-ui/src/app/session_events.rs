@@ -20,7 +20,7 @@ use maki_providers::{ContentBlock, IMAGE_PLACEHOLDER, Role, TokenUsage, add_cost
 
 use super::session::cut_calls;
 use super::shell::{show_again, with_shells};
-use super::tasks::{TaskClock, TaskOutcome, TaskParent, tool_owner};
+use super::tasks::{TaskOutcome, TaskParent, tool_owner};
 use super::{App, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION, PendingRewind};
 use crate::agent::{QueuedMessage, Resync, Told};
 use crate::chat::{
@@ -674,7 +674,6 @@ impl App {
         let plugin = subagent.plugin.as_deref();
         let plugin = plugin.filter(|_| is_plugin_session || is_its_plugins);
         let mut chat = self.new_chat(Some(id), subagent.name.clone());
-        chat.clock = Some(TaskClock::started_at_ms(subagent.started_at));
         let idx = self.chats.len();
         if let Some(plugin) = plugin {
             chat.plugin = Some(Arc::from(plugin));
@@ -767,9 +766,6 @@ impl App {
         match why.or_else(|| told?.summary.clone()) {
             Some(error) => chat.mark_finished(TaskOutcome::Error, &error),
             None => chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT),
-        }
-        if let (Some(clock), Some(ended)) = (&mut chat.clock, ended) {
-            clock.end_at_ms(ended.ended_at);
         }
         let badge = match chat.finish_outcome() {
             Some(TaskOutcome::Error) => BackgroundOutcome::Error,

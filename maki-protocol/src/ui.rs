@@ -1,23 +1,34 @@
-//! The windows of plugins that run on the host, and what a user does in them.
+//! What plugins on the host show and ask, and what a user does there.
 //!
-//! Only `maki host` lets plugins open windows for its clients. A window is
-//! state of its session, like an ask: `SessionView::ui` has the open ones, and
-//! the prefix of a subscribe brings each of them once. It ends with its
+//! A window is state of its session, like an ask: `SessionView::ui` has the open
+//! ones, and the prefix of a subscribe brings each of them once. It ends with its
 //! `UiEvent::Close`, with its session, or with the `LogEpoch`, since a host
-//! that starts anew has none.
+//! that starts anew has none. The same holds for the lists to pick from
+//! (`SessionView::picks`) and for the calls (`SessionView::ui_calls`), and the
+//! keys and hints (`SessionView::ui_lists`) are told anew by a new host.
 //!
 //! **Who sees it.** `to` names the one client a window or a flash is for, the
 //! one whose command made the plugin act. `None` is for every client of the
 //! session. All clients get all events and fold them, and each shows only what
 //! has no `to` or its own `SubscriptionId` there. A client that cannot draw
 //! windows shows none of it.
+//!
+//! **Acks that wait for a plugin.** Those of `Run`, of `Keys` without a window
+//! and of a `Pick` that closes its list come once the handler they started, or
+//! that waited for them, ended. Or already once it showed the sender the next
+//! thing to act on: a window with `focus`, a list, or a call. Whatever came of it
+//! until then is told ahead of the ack. So the sender holds back what is typed
+//! until the ack, and knows from then on where it belongs.
+
+use std::path::PathBuf;
 
 use maki_agent::SnapshotLine;
 use maki_agent::float::FloatConfig;
+use maki_agent::pick::{PickDid, PickList, PickPatch};
 use serde::{Deserialize, Serialize};
 
 use crate::event::ToolBodyPatch;
-use crate::ids::{SubscriptionId, WinId};
+use crate::ids::{SessionId, SubscriptionId, UiCallId, WinId};
 
 /// What a plugin shows, from the host to its clients. The envelope names no
 /// `origin` and no `by`, as the plugin did it and `to` says for whom.
@@ -67,8 +78,42 @@ pub enum UiEvent {
     /// The window is gone, for every client that showed it. Sent once, whoever
     /// closed it: the plugin, a `UiInput::Close`, the unload of the plugin, or
     /// the end of the subscription in `to`. One whose stream only dropped ends
-    /// with its rebind grace.
+    /// with its rebind grace. A list ends the same way, and with a
+    /// `PickDid::Key` that closes it.
     Close { win: WinId },
+    /// A plugin opened a list to pick from, or the prefix tells of one that is
+    /// open. It is a window that the client runs by itself: it filters, moves,
+    /// asks and closes without a word to the host. While it is open it has the
+    /// keyboard, ahead of every window. A client that has it already keeps the
+    /// typed text and the cursor.
+    ///
+    /// A client shows one list. The host closes the last one of a client ahead
+    /// of the next.
+    Pick {
+        win: WinId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<SubscriptionId>,
+        /// All rows, also those that no filter leaves.
+        list: PickList,
+    },
+    /// The plugin changed an open list.
+    PickChange { win: WinId, patch: PickPatch },
+    /// A plugin wants something that only the client in `to` can do, and waits
+    /// for its `UiInput::Reply`. There is no deadline, as an editor can be open
+    /// for an hour. A client hears of a call again in a prefix, and does it only
+    /// if it did not begin before.
+    Call {
+        call: UiCallId,
+        to: SubscriptionId,
+        ask: UiAsk,
+    },
+    /// The host waits for the call no more. Sent once, after the `Reply`, or
+    /// because the plugin is gone or gave up. The end of the subscription in `to`
+    /// ends it too, as it does a window.
+    CallOver { call: UiCallId },
+    /// Everything of it, replacing the last one. Sent as the session opens if
+    /// there is any, and whenever a plugin changes it.
+    Lists(UiLists),
     /// A short note in the status bar. It is no state, so no prefix has it. A
     /// resume may bring one late.
     Flash {
@@ -78,12 +123,86 @@ pub enum UiEvent {
     },
 }
 
+/// What only a client can do. All else a plugin asks for the host answers
+/// itself: sessions, models, tasks and plans.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiAsk {
+    /// Go to this session of the host, in a tab that has it or a new one. The
+    /// host made it already if it is new. The answer goes out on the session that
+    /// asked, ahead of leaving it.
+    OpenSession { session: SessionId },
+    /// Show the transcript of this task of the session, by its `Task::id`, or
+    /// `main` for the chat itself.
+    ShowTask { task: String },
+    /// Have the user edit a file with the `$EDITOR` of the client.
+    Edit {
+        /// On the host. A copy keeps the name, as an editor goes by it.
+        path: PathBuf,
+        /// What is in the file, for a client that edits a copy. `None` comes only
+        /// from a host in the client's own process, whose file it opens itself.
+        /// A client refuses that from any other host, which could name any file
+        /// of the client's machine. The host refuses the plugin a file that is
+        /// too large or no UTF-8, and asks nobody.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+}
+
+/// What came of a [`UiAsk`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiAnswer {
+    /// The session or the task is on screen.
+    Done,
+    /// The editor is closed.
+    Edited {
+        /// Its exit code.
+        code: i32,
+        /// What the copy has now, if that is not what the host sent. The host
+        /// writes it only if the file still is as it was then, and refuses this
+        /// `Reply` otherwise with `RejectCode::InvalidValue`. The client keeps the
+        /// copy until the ack, and tells the user where it is if it is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    /// It could not, or does not know how. For the plugin, which may show it.
+    Refused { why: String },
+}
+
+/// What plugins show around the input box of a session, and the keys they bound
+/// everywhere.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiLists {
+    pub keys: Vec<UiBinding>,
+    /// Text and the name of its style, in order, on one line.
+    pub hints: Vec<(String, String)>,
+    /// The same for the segments of the status bar, each of them one.
+    pub segments: Vec<(String, String)>,
+}
+
+/// A key that a plugin bound for no window, sent as `UiInput::Keys` without one.
+/// The host leaves out what types or edits text, like letters, `<CR>`, `<Tab>`,
+/// `<BS>` and the arrows, since each would wait for the way to the host. A client
+/// ignores one it needs itself, like `<Esc>` while a run goes on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiBinding {
+    /// In `maki.keymap` notation like `<C-p>`.
+    pub key: String,
+    /// Bound for normal mode, when what is typed does not go into the input box.
+    /// Otherwise for when it does. A key for both is here twice.
+    pub normal: bool,
+    /// What it does, for the help.
+    pub desc: String,
+}
+
 /// What the user does in the UI of a plugin, from a client to the host. The
 /// sender is the client that `UiEvent`s it leads to are for (`to`).
 ///
-/// `CommandAck::Accepted` says that the host has it, and for all but `Keys` and
-/// `Run` the ack comes at once. What the plugin makes of it comes as `UiEvent`s. A host whose plugins have no UI refuses
-/// all of them with `ApiError::Unsupported`, as `feature::UI`.
+/// `CommandAck::Accepted` says that the host has it, and it comes at once but
+/// where `Self::is_for_a_plugin` says otherwise. What the plugin makes of it
+/// comes as `UiEvent`s. A host whose plugins have no UI refuses all of them with
+/// `ApiError::Unsupported`, as `feature::UI`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiInput {
@@ -91,6 +210,14 @@ pub enum UiInput {
     /// subscribe, a rebind too, and again whenever it changes. For a client
     /// that never said it, a plugin opens no window. It reads as closed at once.
     Screen { cols: u16, rows: u16 },
+    /// Which task of the session the user looks at, by its `Task::id` or `main`.
+    /// `None` while the client shows another session. Sent behind each `Screen`
+    /// that follows a subscribe, and when it changes. A client that never said it
+    /// looks at nothing.
+    Focus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+    },
     /// What was typed for an open window, in order. Either the window has the
     /// focus or each key is one of its `keys`.
     ///
@@ -99,23 +226,53 @@ pub enum UiInput {
     /// window and gathers what is typed meanwhile. What the window did not take
     /// goes to whatever has the keyboard by then, ahead of what was gathered.
     /// So nothing typed is lost, and no two parts of it change places.
-    Keys { win: WinId, keys: Vec<UiKey> },
+    ///
+    /// Without a window it is one key of `UiLists::keys`, alone. `Took` then
+    /// waits as the module says. It has a count of 0 if nobody binds the key any
+    /// more, or as soon as the handler calls `ev.fallback()`, and the client does
+    /// with the key what it would without plugins.
+    Keys {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        win: Option<WinId>,
+        keys: Vec<UiKey>,
+    },
     /// The size of the inside of the window, as the sender drew it. Sent once
     /// it drew the window first, and when that changed.
     Resize { win: WinId, width: u16, height: u16 },
-    /// The user closed the window at the client. The host closes it for all
-    /// and tells the plugin. The client need not wait for the `UiEvent::Close`.
+    /// The user closed the window or the list at the client, a list with `<Esc>`
+    /// or `<C-c>`. The host closes it for all and tells the plugin. The client
+    /// need not wait for the `UiEvent::Close`.
     Close { win: WinId },
+    /// What the user did in an open list. The plugin gets the row as it is by
+    /// then, and nothing happens for one that is gone, but that the host flashes
+    /// it.
+    ///
+    /// A key whose `PickKey::then` is not `Then::Stay` closes the list, at the
+    /// client before it sends this, and its ack waits as the module says. Any
+    /// other ack comes at once. Of `PickDid::Moved` a client has one on its way,
+    /// and sends only the newest after that. `Accepted` for a list that is gone.
+    Pick { win: WinId, did: PickDid },
+    /// The answer to a `UiEvent::Call` for the sender. The ack comes at once, for
+    /// an edited file once it is written. `Accepted` for a call that is over.
+    Reply { call: UiCallId, answer: UiAnswer },
     /// A slash command of a plugin (`CommandInfo::plugin`) as it was typed,
     /// with its slash and arguments. It runs beside a run of the agent and
-    /// queues nothing.
-    ///
-    /// The ack comes once the handler ended, or once it opened a window with
-    /// `focus` for the sender, whichever is first. So a client knows from then
-    /// on where the next key belongs, and holds back what is typed until then.
-    /// A line that names no such command, or gives it more arguments than it
-    /// takes, is `RejectCode::CommandUsage`.
+    /// queues nothing. The ack waits as the module says. A line that names no such
+    /// command, or gives it more arguments than it takes, is
+    /// `RejectCode::CommandUsage`.
     Run { line: String },
+}
+
+impl UiInput {
+    /// Whether the ack can wait for a plugin, which takes as long as it wants. So
+    /// nobody who leaves waits for it. It is about what was on screen, so it does
+    /// not wait for a lost link either, and no host that starts anew gets it again.
+    pub fn is_for_a_plugin(&self) -> bool {
+        matches!(
+            self,
+            Self::Keys { .. } | Self::Pick { .. } | Self::Run { .. }
+        )
+    }
 }
 
 /// One thing typed into a window.

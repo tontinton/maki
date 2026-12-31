@@ -53,6 +53,11 @@ id!(
     WinId(String)
 );
 id!(
+    /// Something a plugin asks a client. Minted by the host and never reused, like
+    /// a `WinId`.
+    UiCallId(String)
+);
+id!(
     /// Picked by the client, like a `CommandKey`, so it can show the answer
     /// before the host has acknowledged the question.
     BtwId(String)

@@ -2,16 +2,17 @@
 //! that can cross a wire, so no channel, closure or pointer. Both sides speak
 //! the same schema, so what one of them cannot read is an error (decision 2).
 //! An immutable `Arc` around our own data is allowed: it saves copies in the
-//! process and does not show on the wire (decision 18). Four types of others
+//! process and does not show on the wire (decision 18). Five types of others
 //! cross as they are: `Message` and `ToolOutput`, which are on disk already,
-//! `SnapshotLine` and `FloatConfig`. The schema test has a sample of each kind of
-//! the last three, and `Message` follows its own `LOG_FORMAT_VERSION` rule.
+//! `SnapshotLine`, `FloatConfig` and `PickList`. The schema test has a sample of
+//! each kind of all but `Message`, which follows its own `LOG_FORMAT_VERSION` rule.
 
 mod ask;
 mod command;
 mod event;
 mod ids;
 mod session;
+mod tasks;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod ui;
@@ -36,7 +37,7 @@ pub use event::{
 };
 pub use ids::{
     AskId, BtwId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId,
-    SubscriptionId, ToolCallId, WinId,
+    SubscriptionId, ToolCallId, UiCallId, WinId,
 };
 pub use session::{
     ApiError, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream, ExcludedTools,
@@ -45,10 +46,12 @@ pub use session::{
     SessionApi, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
     Subscriber, Subscription, TokenUsage, feature,
 };
-pub use ui::{UiEvent, UiInput, UiKey};
+pub use tasks::{Task, TaskOwner, TaskStatus, is_wrapper, part_task_id};
+pub use ui::{UiAnswer, UiAsk, UiBinding, UiEvent, UiInput, UiKey, UiLists};
 pub use view::{
-    CallBody, CallState, Chunk, ContextFill, Encoder, OpenWindow, PendingAsk, PlanFile, RunEnd,
-    RunRecord, SessionView, ShellRun, StreamingMessage, Subagent, ThreadView,
+    CallBody, CallState, Chunk, ContextFill, Encoder, OpenPick, OpenWindow, PendingAsk,
+    PendingCall, PlanFile, RunEnd, RunRecord, SessionView, ShellRun, StreamingMessage, Subagent,
+    ThreadView,
 };
 
 #[cfg(test)]
@@ -60,6 +63,9 @@ mod tests {
     use std::sync::Arc;
 
     use maki_agent::float::{Anchor, Border, Dimension, FloatConfig, Split, TitlePos};
+    use maki_agent::pick::{
+        PickDid, PickKey, PickList, PickPatch, PickRow, RowId, RowSplice, Then,
+    };
     use maki_agent::types::{DefaultColor, InlineStyle, TodoItem, TodoPriority, TodoStatus};
     use maki_agent::{
         GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock, LineLayout, SnapshotLine,
@@ -88,6 +94,7 @@ mod tests {
     const BTW: &str = "b-1";
     const SHELL: &str = "k-1";
     const WINDOW: &str = "w-1";
+    const UI_CALL: &str = "c-1";
     const RUN: &str = "r-1";
     const EPOCH: &str = "e-1";
     const FEATURE: &str = "steer";
@@ -113,8 +120,9 @@ mod tests {
     const SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
     const SOURCE_EXTENSION: &str = "rs";
     /// Where the agent declares the types that cross the wire as they are.
-    const AGENT_SOURCES: [&str; 2] = [
+    const AGENT_SOURCES: [&str; 3] = [
         include_str!("../../maki-agent/src/float.rs"),
+        include_str!("../../maki-agent/src/pick.rs"),
         include_str!("../../maki-agent/src/types.rs"),
     ];
     const ATTRIBUTE: &str = "#[";
@@ -247,6 +255,119 @@ mod tests {
 
     fn window_closed() -> UiInput {
         UiInput::Close { win: window() }
+    }
+
+    fn row_id() -> RowId {
+        RowId {
+            key: KEY.into(),
+            nth: 1,
+        }
+    }
+
+    fn pick_row() -> PickRow {
+        PickRow {
+            id: row_id(),
+            label: TEXT.into(),
+            icon: vec![styled_span()],
+            detail: vec![styled_span()],
+            elastic: Some(0),
+            section: Some(TEXT.into()),
+            section_detail: vec![styled_span()],
+            depth: 1,
+            locked: Some(TEXT.into()),
+            confirm: vec![(KEY.into(), TEXT.into())],
+        }
+    }
+
+    fn plain_row() -> PickRow {
+        PickRow {
+            id: RowId {
+                key: KEY.into(),
+                nth: 0,
+            },
+            label: TEXT.into(),
+            icon: Vec::new(),
+            detail: Vec::new(),
+            elastic: None,
+            section: None,
+            section_detail: Vec::new(),
+            depth: 0,
+            locked: None,
+            confirm: Vec::new(),
+        }
+    }
+
+    fn pick_key() -> PickKey {
+        PickKey {
+            key: KEY.into(),
+            then: Then::Stay,
+            confirm: Some(TEXT.into()),
+            prompt: Some(TEXT.into()),
+        }
+    }
+
+    fn pick_list() -> PickList {
+        PickList {
+            title: TEXT.into(),
+            footer: vec![(KEY.into(), TEXT.into())],
+            notice: TEXT.into(),
+            query: TEXT.into(),
+            cursor: Some(row_id()),
+            keys: vec![pick_key()],
+            says_moves: true,
+            rows: vec![pick_row()],
+        }
+    }
+
+    fn row_splice() -> RowSplice {
+        RowSplice {
+            start: 1,
+            end: 2,
+            rows: vec![pick_row()],
+        }
+    }
+
+    fn pick_patch() -> PickPatch {
+        PickPatch {
+            title: Some(TEXT.into()),
+            footer: Some(vec![(KEY.into(), TEXT.into())]),
+            notice: Some(TEXT.into()),
+            cursor: Some(row_id()),
+            rows: Some(row_splice()),
+        }
+    }
+
+    fn picked() -> PickDid {
+        PickDid::Key {
+            key: KEY.into(),
+            row: Some(row_id()),
+            query: TEXT.into(),
+            text: Some(TEXT.into()),
+        }
+    }
+
+    fn ui_call() -> UiCallId {
+        UiCallId(UI_CALL.into())
+    }
+
+    fn show_task() -> UiAsk {
+        UiAsk::ShowTask { task: CALL.into() }
+    }
+
+    fn ui_binding() -> UiBinding {
+        UiBinding {
+            key: KEY.into(),
+            normal: true,
+            desc: TEXT.into(),
+        }
+    }
+
+    fn ui_lists() -> UiLists {
+        UiLists {
+            keys: vec![ui_binding()],
+            hints: vec![(TEXT.into(), STYLE.into())],
+            segments: vec![(TEXT.into(), STYLE.into())],
+        }
     }
 
     fn committed() -> CommittedMessage {
@@ -944,11 +1065,37 @@ mod tests {
             ],
             UiInput as "ui_input" => [
                 UiInput::Screen { cols: 120, rows: 40 },
-                UiInput::Keys { win: window(), keys: vec![UiKey::Key(KEY.into()), UiKey::Paste(TEXT.into())] },
+                UiInput::Focus { task: Some(CALL.into()) },
+                UiInput::Focus { task: None },
+                UiInput::Keys {
+                    win: Some(window()),
+                    keys: vec![UiKey::Key(KEY.into()), UiKey::Paste(TEXT.into())],
+                },
+                UiInput::Keys { win: None, keys: vec![UiKey::Key(KEY.into())] },
                 UiInput::Resize { win: window(), width: 80, height: 24 },
                 window_closed(),
+                UiInput::Pick { win: window(), did: picked() },
+                UiInput::Reply { call: ui_call(), answer: UiAnswer::Done },
                 UiInput::Run { line: TEXT.into() },
             ],
+            UiAnswer as "ui_answer" => [
+                UiAnswer::Done,
+                UiAnswer::Edited { code: 0, text: Some(TEXT.into()) },
+                UiAnswer::Edited { code: 1, text: None },
+                UiAnswer::Refused { why: TEXT.into() },
+            ],
+            UiAsk as "ui_ask" => [
+                UiAsk::OpenSession { session: session() },
+                show_task(),
+                UiAsk::Edit { path: PATH.into(), text: Some(TEXT.into()) },
+                UiAsk::Edit { path: PATH.into(), text: None },
+            ],
+            PickDid as "pick_did" => [
+                picked(),
+                PickDid::Key { key: KEY.into(), row: None, query: String::new(), text: None },
+                PickDid::Moved { row: row_id() },
+            ],
+            Then as "then" => [Then::Stay, Then::Close, Then::Pick],
             UiKey as "ui_key" => [UiKey::Key(KEY.into()), UiKey::Paste(TEXT.into())],
             DraftWriters as "draft_writers" => [DraftWriters::Agent, DraftWriters::Unvouched],
             ImageMediaType as "image_media_type" => [
@@ -1067,6 +1214,12 @@ mod tests {
                 window_changed(),
                 UiEvent::Change { win: window(), config: None, body: None, cursor: Some(2) },
                 UiEvent::Close { win: window() },
+                UiEvent::Pick { win: window(), to: Some(subscription()), list: pick_list() },
+                UiEvent::Pick { win: window(), to: None, list: PickList::default() },
+                UiEvent::PickChange { win: window(), patch: pick_patch() },
+                UiEvent::Call { call: ui_call(), to: subscription(), ask: show_task() },
+                UiEvent::CallOver { call: ui_call() },
+                UiEvent::Lists(ui_lists()),
                 flash(Some(subscription())),
                 flash(None),
             ],
@@ -1317,6 +1470,14 @@ mod tests {
             Policy => [policy()],
             ExcludedTools => [policy().tools],
             FloatConfig => [float_config(), FloatConfig::default()],
+            PickList => [pick_list(), PickList::default()],
+            PickRow => [pick_row(), plain_row()],
+            PickKey => [pick_key(), PickKey { confirm: None, prompt: None, ..pick_key() }],
+            PickPatch => [pick_patch(), PickPatch::default()],
+            RowSplice => [row_splice()],
+            RowId => [row_id(), plain_row().id],
+            UiLists => [ui_lists()],
+            UiBinding => [ui_binding()],
             SnapshotLine => [styled_line(), markdown_line()],
             SnapshotSpan => [styled_span()],
             InlineStyle => [inline_style(), InlineStyle::default()],
@@ -1334,6 +1495,7 @@ mod tests {
             BtwId => [btw_id()],
             ShellId => [shell_id()],
             WinId => [window()],
+            UiCallId => [ui_call()],
             CommandKey => [CommandKey(ITEM.into())],
             Seq => [Seq(7)],
             LogEpoch => [LogEpoch(EPOCH.into())],

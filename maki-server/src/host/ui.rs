@@ -22,7 +22,7 @@ use maki_lua::{
 };
 use maki_protocol::{
     ApiError, CommandAck, CommandInfo, CommandKey, OpenWindow, RejectCode, SessionEvent,
-    SubscriptionId, ToolBodyPatch, UiEvent, UiInput, UiKey, WinId,
+    SubscriptionId, ToolBodyPatch, UiEvent, UiInput, UiKey, WinId, feature,
 };
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -33,7 +33,7 @@ use tracing::{info, warn};
 use super::acks::Acks;
 use super::log::{EventLog, wire_bytes};
 use super::moves::Reply;
-use super::{Registry, Request, mint, rejected};
+use super::{Registry, Request, mint, rejected, unsupported};
 use crate::lua::LuaHost;
 use crate::projection::saturate;
 use crate::services::commands::split;
@@ -204,7 +204,10 @@ impl Windows {
                 self.lua.set_screen(&by, Some((cols, rows)));
                 self.screens.insert(by);
             }
-            UiInput::Keys { win, keys } => {
+            UiInput::Keys {
+                win: Some(win),
+                keys,
+            } => {
                 let unread: VecDeque<_> =
                     keys.into_iter().map(key_event).collect::<Result<_, _>>()?;
                 if let Some(window) = self.shown_to(&by, &win)
@@ -235,6 +238,11 @@ impl Windows {
                 self.run(by, key, &line)?;
                 return Ok(None);
             }
+            // Nothing here opens a list, asks a client or tells of keys yet.
+            UiInput::Keys { win: None, .. }
+            | UiInput::Focus { .. }
+            | UiInput::Pick { .. }
+            | UiInput::Reply { .. } => return Err(unsupported(feature::UI)),
         }
         self.acks.keep(key, ack.clone());
         Ok(Some(ack))
@@ -664,7 +672,7 @@ mod tests {
     use maki_protocol::{
         AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, ExcludedTools,
         OpenSession, Policy, PromptInput, QuestionMode, SessionApi, SessionId, StartConfig,
-        Subscriber, feature,
+        Subscriber, UiAnswer, UiCallId,
     };
     use maki_providers::test_support::isolated_home;
     use maki_storage::StateDir;
@@ -676,7 +684,7 @@ mod tests {
     use tokio::time;
 
     use super::*;
-    use crate::host::{HostParams, HostSettings, LocalHost, unsupported};
+    use crate::host::{HostParams, HostSettings, LocalHost};
     use crate::testing::{ScriptedProvider, ScriptedStack, Turn, Watch};
 
     const PLUGIN: &str = "asks";
@@ -865,7 +873,7 @@ maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_e
 
     fn keys(win: &WinId, keys: &[&str]) -> UiInput {
         let keys = keys.iter().map(|&key| UiKey::Key(key.into())).collect();
-        let win = win.clone();
+        let win = Some(win.clone());
         UiInput::Keys { win, keys }
     }
 
@@ -1152,6 +1160,25 @@ maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_e
         let watch = rig.watch().await;
         assert!(watch.view.commands.iter().all(|command| !command.plugin));
         let refused = rig.ui(&watch.id, run(ASK)).await;
+        assert_eq!(refused, Err(unsupported(feature::UI)));
+    }
+
+    fn answered() -> UiInput {
+        UiInput::Reply {
+            call: UiCallId(mint()),
+            answer: UiAnswer::Done,
+        }
+    }
+
+    /// A client that took silence for an answer would wait for the plugin.
+    #[test_case(UiInput::Keys { win: None, keys: vec![UiKey::Key(CTRL_D.into())] } ; "a_key_for_no_window")]
+    #[test_case(UiInput::Focus { task: None } ; "what_is_on_screen")]
+    #[test_case(answered() ; "an_answer")]
+    #[tokio::test]
+    async fn what_the_host_has_no_use_for_yet_is_refused(input: UiInput) {
+        let rig = Rig::new(Vec::new(), true).await;
+        let watch = rig.drawing().await;
+        let refused = rig.ui(&watch.id, input).await;
         assert_eq!(refused, Err(unsupported(feature::UI)));
     }
 
