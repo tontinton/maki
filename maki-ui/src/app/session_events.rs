@@ -207,7 +207,7 @@ impl App {
                         if !cut {
                             self.run_began();
                             if run.is_none() {
-                                self.plan_answers.yield_to_run();
+                                self.yield_plan_to_run();
                             }
                         }
                     }
@@ -215,8 +215,8 @@ impl App {
                         item: Some(item), ..
                     } => self.queue.stop_awaiting(slice::from_ref(item)),
                     SessionEvent::ItemDropped { .. } => self.settle_status(),
-                    // What was due is gone, and no run of it ends to say so.
-                    SessionEvent::Background { wakes: false, .. } => self.offer_due_plan(),
+                    SessionEvent::PlanFile { .. } => self.follow_plan_file(),
+                    SessionEvent::PlanOffer { .. } => self.follow_plan_offer(),
                     SessionEvent::RunEnded { run, .. } => {
                         let mut newest_first = self.view.root.runs.iter().rev();
                         if let Some(record) = newest_first.find(|record| record.run == *run) {
@@ -799,6 +799,8 @@ impl App {
         let before = mem::replace(&mut self.view, *view);
         self.mcp_picker.show(&self.view);
         if attached {
+            self.follow_plan_file();
+            self.follow_plan_offer();
             return self.remake_host_windows();
         }
         self.note_resync();
@@ -878,6 +880,9 @@ impl App {
             // A host that restarted tells no rules until somebody asks.
             self.open_permissions();
         }
+        self.state.plan.forget_revision();
+        self.follow_plan_file();
+        self.follow_plan_offer();
         self.remake_host_windows();
     }
 

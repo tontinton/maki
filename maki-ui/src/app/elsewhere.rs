@@ -2,7 +2,7 @@
 //! so the read-only session every reader of [`SessionState::session`] sees is made from
 //! the fold, and the host's settings lead.
 //!
-//! It has no file, no claim, no mailbox and no plugin here, and a folder, a plan or a
+//! It has no file, no claim, no mailbox and no plugin here, and a folder or a
 //! login of this machine is not the host's, however alike they are named. So whatever
 //! would act on this machine is refused, see [`Reach`].
 //!
@@ -19,12 +19,11 @@ use maki_agent::McpSnapshotReader;
 use maki_agent::permissions::PermissionManager;
 use maki_config::project::ProjectConfig;
 use maki_config::{PermissionsConfig, UiConfig};
-use maki_lua::{BuiltinAction, EventHandle, InputRulesReader, KeymapReader, LuaCommandReader};
+use maki_lua::{EventHandle, InputRulesReader, KeymapReader, LuaCommandReader};
 use maki_protocol::{
     BackgroundMode, CommittedMessage, ConfigChange, DraftWriters, ExcludedTools,
-    Mode as SessionMode, OpenSession, PlanFile, Policy, ProjectAnswers as ToldAnswers,
-    QuestionMode, Sequenced, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView,
-    StartConfig,
+    Mode as SessionMode, OpenSession, Policy, ProjectAnswers as ToldAnswers, QuestionMode,
+    Sequenced, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, StartConfig,
 };
 use maki_providers::model::FastSupport;
 use maki_providers::models_cache::ModelList;
@@ -39,9 +38,10 @@ use maki_storage::sessions::{StoredWriters, THINKING_OFF};
 use tokio::sync::watch;
 
 use super::host_lists::{HostLists, provider_names};
+use super::plan_form::Implement;
 use super::session::{FORK_EMPTY_MSG, turn_writers};
 use super::session_events::{counters, subsidised};
-use super::{AUTH_EXPIRED_MSG, App, MAIN_CHAT, Msg, PlanState, Status, session_has_content};
+use super::{AUTH_EXPIRED_MSG, App, MAIN_CHAT, Msg, Status, session_has_content};
 use crate::AppSession;
 use crate::agent::{Resync, Unanswered};
 use crate::chat::ChatEventResult;
@@ -101,6 +101,8 @@ pub(crate) struct Elsewhere {
     /// The tab hears no more of the session.
     is_over: bool,
     next: Option<Next>,
+    /// The next session starts with the plan of this one.
+    first: Option<Implement>,
     pub(super) lists: HostLists,
 }
 
@@ -118,29 +120,7 @@ struct Next {
 pub(crate) struct Typed {
     draft: Draft,
     submits: bool,
-}
-
-/// As [`Action::reach`]. No wildcard, so a new one has to pick.
-pub(super) fn reach(action: BuiltinAction) -> Reach {
-    match action {
-        // The host's plan is not on this disk.
-        BuiltinAction::PlanToggle | BuiltinAction::PlanEditor => Reach::NotYet,
-        BuiltinAction::FilePicker
-        | BuiltinAction::ModelPicker
-        | BuiltinAction::PopQueue
-        | BuiltinAction::Background => Reach::Host,
-        BuiltinAction::Search
-        | BuiltinAction::Help
-        | BuiltinAction::EditInput
-        | BuiltinAction::PrevChat
-        | BuiltinAction::NextChat
-        | BuiltinAction::InputRaw
-        | BuiltinAction::Undo
-        | BuiltinAction::Redo
-        | BuiltinAction::HistoryPrev
-        | BuiltinAction::HistoryNext
-        | BuiltinAction::Newline => Reach::Same,
-    }
+    first: Option<Implement>,
 }
 
 pub(crate) fn model_not_taken(asked: &str, runs_on: &str) -> String {
@@ -325,6 +305,7 @@ impl App {
             unanswered,
             is_over: false,
             next: None,
+            first: None,
             lists: HostLists::default(),
         });
         #[cfg(test)]
@@ -338,15 +319,6 @@ impl App {
     /// come first, as the tab starts from them. The draft is the user's own
     /// from before.
     pub(crate) fn show_told(&mut self, view: SessionView) {
-        if let Some(PlanFile { path, shown }) = view.plan_file.clone() {
-            self.state.plan = match shown {
-                true => PlanState::Ready {
-                    path,
-                    revision: None,
-                },
-                false => PlanState::Drafting(path),
-            };
-        }
         if let Some(config) = &view.config {
             self.show_config(config);
         }
@@ -576,18 +548,24 @@ impl App {
     }
 
     /// The user stays in this session. The box has its draft again, and below that what he
-    /// typed for the next one.
+    /// typed for the next one, and what that was to start with.
     pub(crate) fn stay(&mut self) {
-        let next = self.elsewhere.as_mut().and_then(|it| it.next.take());
-        let Some(Next { left, .. }) = next else {
+        let next = self
+            .elsewhere
+            .as_mut()
+            .map(|it| (it.next.take(), it.first.take()));
+        let Some((Some(Next { left, .. }), first)) = next else {
             return;
         };
-        if left.text.is_empty() && left.images.is_empty() {
-            return;
+        if !(left.text.is_empty() && left.images.is_empty()) {
+            let typed = self.input_box.swap_draft(left);
+            if !typed.text.is_empty() {
+                self.keep_draft(&typed.text);
+            }
         }
-        let typed = self.input_box.swap_draft(left);
-        if !typed.text.is_empty() {
-            self.keep_draft(&typed.text);
+        // The host let go of the plan already, so only this has it carried out.
+        if let Some(first) = first {
+            self.keep_draft(&first.prompt);
         }
     }
 
@@ -603,11 +581,14 @@ impl App {
 
     /// The tab of the next session is here, and gets what was typed for it.
     pub(crate) fn take_typed(&mut self) -> Typed {
-        let next = self.elsewhere.as_mut().and_then(|it| it.next.take());
+        let next = self.elsewhere.as_mut();
+        let next = next.map(|it| (it.next.take(), it.first.take()));
+        let (next, first) = next.unwrap_or_default();
         let Next { submits, left } = next.unwrap_or_default();
         Typed {
             draft: self.input_box.swap_draft(left),
             submits,
+            first,
         }
     }
 
@@ -618,7 +599,10 @@ impl App {
         let Typed {
             draft: typed,
             submits,
+            first,
         } = typed;
+        let first = first.map(|first| self.carry_out(first));
+        let mut actions = first.unwrap_or_default();
         let submits = submits && (draft.is_some() || self.input_box.is_empty());
         if let Some(draft) = draft {
             self.restore_input(&draft, turn_writers(&draft));
@@ -629,10 +613,10 @@ impl App {
             self.keep_draft(&typed.text);
         }
         self.input_box.buffer.move_to_end();
-        match submits {
-            true => self.update(Msg::Key(KeyCode::Enter.into())),
-            false => vec![],
+        if submits {
+            actions.extend(self.update(Msg::Key(KeyCode::Enter.into())));
         }
+        actions
     }
 
     /// Keeps `key` from the session the user is about to leave. Only what sends has to
@@ -746,6 +730,22 @@ impl App {
             config,
             mcp_servers: Vec::new(),
         })]
+    }
+
+    /// `/new` for the user's answer to a plan, which goes ahead of all he types meanwhile.
+    pub(super) fn start_over_with(&mut self, first: Implement) -> Vec<Action> {
+        if self.elsewhere.is_none() {
+            let mut actions = self.reset_session();
+            actions.extend(self.carry_out(first));
+            return actions;
+        }
+        let actions = self.new_elsewhere();
+        if actions.is_empty() {
+            self.keep_draft(&first.prompt);
+        } else if let Some(elsewhere) = &mut self.elsewhere {
+            elsewhere.first = Some(first);
+        }
+        actions
     }
 
     /// The copy stops right before the prompt of `entry` and has it as its draft.

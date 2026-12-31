@@ -66,7 +66,7 @@ use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
 use crate::components::usage_modal::UsageModal;
 use crate::components::{
-    Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, Reach, RetryInfo, Status, is_ctrl,
+    Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
 };
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
@@ -88,8 +88,8 @@ use maki_lua::{
     is_reserved,
 };
 use maki_protocol::{
-    AskAnswer, AskId, BtwId, CommandKey, ConfigChange, Cursor, SessionId, SessionView, ShellId,
-    ToolCallId,
+    AskAnswer, AskId, BtwId, CommandKey, ConfigChange, Cursor, PlanAct, SessionId, SessionView,
+    ShellId, ToolCallId,
 };
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model};
@@ -668,9 +668,6 @@ pub struct App {
     root_cut: bool,
     /// Somebody deleted the session.
     is_deleted: bool,
-    /// The text of a finished plan that is offered once the run of a result, which goes
-    /// first, is over.
-    plan_due: Option<String>,
     /// The line Esc and a rewind move: the tab follows no run of its own under
     /// it. Not the newest run, since another client can reorder the queue.
     first_live: u64,
@@ -817,7 +814,6 @@ impl App {
             view: SessionView::default(),
             root_cut: false,
             is_deleted: false,
-            plan_due: None,
             first_live: 0,
             #[cfg(test)]
             alone: alone::Alone::default(),
@@ -1868,10 +1864,6 @@ impl App {
     }
 
     fn run_builtin_action(&mut self, action: BuiltinAction) -> (bool, Vec<Action>) {
-        if self.elsewhere.is_some() && elsewhere::reach(action) == Reach::NotYet {
-            self.flash(NOT_HERE_MSG.into());
-            return (false, vec![]);
-        }
         let handled = match action {
             BuiltinAction::FilePicker if self.elsewhere.is_some() => self.open_hosts_files(),
             BuiltinAction::FilePicker => {
@@ -1891,26 +1883,18 @@ impl App {
             BuiltinAction::PlanToggle => {
                 let ready = self.plan_toggle_ready();
                 if ready && self.plan_form.is_visible() {
-                    self.plan_form.hide();
-                } else if ready && !self.offer_plan_revision() {
-                    // Nothing new on disk, so bring back the form for the plan
-                    // the user already saw.
-                    if self.state.plan.is_ready() {
-                        self.open_prompt(|app| app.plan_form.toggle());
-                    } else {
-                        self.flash(FLASH_NO_PLAN.into());
-                    }
+                    self.handle_plan_form_action(PlanFormAction::Hide);
+                } else if ready {
+                    self.act_on_plan(PlanAct::Offer);
                 }
                 ready
             }
             BuiltinAction::PlanEditor => {
-                return match self.state.plan.path() {
-                    Some(p) => (true, vec![Action::OpenEditor(p.to_path_buf())]),
-                    None => {
-                        self.flash(FLASH_NO_PLAN.into());
-                        (false, vec![])
-                    }
-                };
+                if self.state.plan.path().is_none() {
+                    self.flash(FLASH_NO_PLAN.into());
+                    return (false, vec![]);
+                }
+                return (true, self.act_on_plan(PlanAct::Edit));
             }
             BuiltinAction::EditInput => return (true, vec![Action::EditInputInEditor]),
             BuiltinAction::PopQueue => {
@@ -2440,6 +2424,7 @@ impl App {
         self.runs_turn()
             || self.running_background_tasks().next().is_some()
             || !self.view.background.is_empty()
+            || self.is_plan_read()
             || self.view.wakes && !self.holds_wakes()
     }
 

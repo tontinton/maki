@@ -359,7 +359,8 @@ pub enum Action {
         /// Or in a tab behind the one on screen.
         focus: bool,
     },
-    /// The same for a file in his editor. With `text` it is one of another host.
+    /// The same for a file in his editor. It can also be the plan, which the user himself wants
+    /// to edit. With `text` it is one of another host.
     EditForPlugin {
         call: UiCallId,
         path: PathBuf,
@@ -380,7 +381,6 @@ pub enum Action {
     UnassignTier(String, ModelTier),
     RefreshModels,
     Compact(Option<String>),
-    OpenEditor(PathBuf),
     /// A URL to open in the user's browser, e.g. a provider's keys page.
     OpenUrl(String),
     EditInputInEditor,
@@ -431,7 +431,6 @@ impl Action {
             | Self::AssignTier(..)
             | Self::UnassignTier(..)
             | Self::RefreshModels
-            | Self::OpenEditor(_)
             | Self::OpenUrl(_)
             | Self::PreparePack(_) => Reach::NotYet,
         }

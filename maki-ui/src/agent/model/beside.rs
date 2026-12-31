@@ -3,6 +3,7 @@
 //! what only one of them saw or can say. The others go through what a user far away does.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io;
 use std::mem;
 use std::path::Path;
@@ -28,6 +29,7 @@ use maki_server::testing::{
 };
 use maki_server::{AttachingHost, HostSettings, LocalHost};
 use maki_storage::StateDir;
+use maki_storage::sessions::StoredMode;
 use proptest::collection::vec;
 use proptest::strategy::Strategy;
 use ratatui::Terminal;
@@ -50,7 +52,7 @@ use crate::agent::remote::{DELETED, NOT_REOPENED, RemoteTab};
 use crate::agent::{CLIENT_NAME, tui_subscriber};
 use crate::app::elsewhere::policy;
 use crate::app::tests::drawn_chats;
-use crate::app::{App, Msg};
+use crate::app::{App, Attention, Mode, Msg};
 use crate::components::keybindings::key::{FORK, POP_QUEUE};
 use crate::components::{Action, Status, key};
 use crate::event_loop::{RunNotificationState, follow_host};
@@ -101,6 +103,11 @@ const NEWER: &str = "speaks a newer wire than this maki";
 const STILL_ON: &str = "the tab goes on with a session its host does not tell";
 const NEVER_BACK: &str = "the tab let go of a session its host has stored";
 const OTHER_SCREEN: &str = "draws another screen than the local tab";
+const PLAN: &str = "# Plan\n\nFix the parser\n";
+const PLAN_STEP: &str = "Fix the parser";
+const PLAN_FORM: &str = "Plan complete";
+const PLAN_PROMPT: &str = "Implement the plan at";
+const NO_PLAN: &str = "plan mode has a file to plan in";
 
 /// What runs the sessions.
 trait Runs: Send + Sync {
@@ -454,6 +461,55 @@ fn a_remote_tab_draws_what_a_local_one_does(leaves_rows: bool, steps: &[Step]) {
         forget_the_unsaid(&mut local);
         forget_the_unsaid(&mut remote);
         ensure_alike("one that came late", local, remote)
+    });
+    if let Err(why) = checked {
+        panic!("{why}\n{}", traced());
+    }
+}
+
+/// Both are on one session. Either can answer, and only one of them has it carried out.
+#[test_case(false ; "answered_in_the_process_of_the_host")]
+#[test_case(true ; "answered_far_away")]
+fn a_plan_of_the_host_opens_the_form(is_far: bool) {
+    let checked = play_until(Feed::Kept, 0, &[], async |mut world| {
+        let mut there = Seat::beside(&world).await;
+        world.tab.app.set_mode(Mode::Plan);
+        world.wanted.mode = Some(StoredMode::Plan);
+        let path = world.tab.app.state.plan.path().expect(NO_PLAN);
+        fs::write(path, PLAN).expect(NO_PLAN);
+        for step in [Type, Rest, Finish, Rest] {
+            world.take(step).await?;
+            world.note_sent();
+        }
+        there.catch_up().await;
+        for app in [&mut world.tab.app, &mut there.app] {
+            assert_eq!(app.attention(), Some(Attention::PlanReady));
+            let screen = drawn(app, SCREEN).join("\n");
+            for shown in [PLAN_FORM, PLAN_STEP] {
+                assert!(screen.contains(shown), "{shown}: {screen}");
+            }
+        }
+
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Enter] {
+            if is_far {
+                there.press(code);
+            } else {
+                assert!(world.tab.app.update(Msg::Key(key(code))).is_empty());
+            }
+        }
+        for _ in 0..2 {
+            there.catch_up().await;
+            world.catch_up(A_MOMENT).await?;
+        }
+        for app in [&mut world.tab.app, &mut there.app] {
+            assert_eq!(app.attention(), None);
+            assert_eq!(app.state.mode, Mode::Build);
+            assert!(!drawn(app, SCREEN).join("\n").contains(PLAN_FORM));
+            let transcript = app.told().root.transcript.iter();
+            let said = transcript.filter_map(|told| told.message.user_text());
+            assert_eq!(said.filter(|text| text.starts_with(PLAN_PROMPT)).count(), 1);
+        }
+        there.laptop.check().await
     });
     if let Err(why) = checked {
         panic!("{why}\n{}", traced());

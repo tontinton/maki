@@ -1541,8 +1541,8 @@ waiting for the next prompt.
   mode. So in plan mode the path in `Config` leads and no `PlanFile` repeats it. The fold sets
   `SessionView::plan_file` from it, as not shown if it is another file than before, and a
   `PlanFile` that names another one changes nothing about the path. The host refuses such a
-  `SetPlanFile` as `invalid_value`, one without a path included, so a client that implements the
-  plan leaves plan mode first. In build mode `PlanFile` alone says it.
+  `SetPlanFile` as `invalid_value`, one without a path included, so whoever lets go of the plan
+  leaves plan mode first. In build mode `PlanFile` alone says it. `PlanAct::Take` does both.
 - **Which plan paths.** In plan mode the agent may write the plan file without asking, also after
   a later open. So a path a client could pick freely would be a grant to write anywhere. The host
   takes only one inside the folder it keeps plans in, or the one the session was stored with,
@@ -1964,9 +1964,28 @@ session is the wrong machine.
   (decision 36). A TUI that stayed says `yolo`, `fast` and the thinking level again as it opens the
   session. A host that crashed told nobody the path of a plan file it made itself, so the session
   plans in a new one.
-- **Nobody tells the text of a plan.** A client says where the file is, on the host. A host that read
-  it after each run and sent it had no client that showed it. It comes back with the first client that
-  offers the plan of a remote session.
+- **The host offers the plan.** `SessionEvent::PlanOffer { offer }` is `closed`, `reading` or
+  `open { text }`, and `Command::Plan { act }` answers it: `offer`, `dismiss`, `take` or `edit`. No
+  client reads the file, not even the TUI in the process of the host.
+- **When the host reads the plan.** As a root run ends in plan mode and nothing is queued, dispatched
+  or about to wake. A run that failed or was stopped offers nothing, as the plan may be half edited.
+  One that a result started and that failed offers what was due before, if it left the text as it was.
+  The read has two seconds and holds nothing up. One session never has two reads at a disk at once, so
+  a disk that hangs costs it one thread. A file that is gone, over 256 kB, no UTF-8 or no plain file
+  is not offered.
+- **`reading` comes ahead of the `RunEnded`,** and what came of it always follows. Else a client would
+  tell its user that the session is done, and ask him about the plan a moment later.
+- **Each text is offered once.** A text the user was asked about already opens nothing by itself, but
+  an offer that nobody answered stands through a run that leaves the plan. `PlanAct::Offer` reads the
+  file and offers it whatever was said before. A rewind takes the offer back and leaves the file.
+- **The first answer counts.** `take` is one step of the host: it checks that the offer is open and the
+  file still there, tells the text if the user edited it, goes to build mode and lets go of the file.
+  The next one is `already_resolved`. The prompt is the client's, since it can go to a new session.
+- **The text is not stored.** A host that opens the session again knows the file and that the user was
+  shown it (`shown`), and offers it when a client asks.
+- **`PlanReady` of plugins** fires on the host with each new text it offers, also in the same file.
+- **The rows plugins add** (`ui.plan_form*`) are still asked for by the tab, from the plugins of its own
+  process.
 - **MCP counts** are in `Connected`, as no other state has any. `NeedsAuth` carries no URL, since
   the login runs on the host. A config file that cannot be read has no server to show the error at,
   and a `Notice` at open would reach nobody, as no client is attached yet. So `Mcp` has `error`,

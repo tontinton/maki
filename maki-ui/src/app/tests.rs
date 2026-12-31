@@ -66,10 +66,10 @@ use maki_lua::{
 use maki_protocol::{
     Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CommandKey, CommittedMessage, Cursor,
     CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, MessageId, Mode as SessionMode,
-    PermissionAsk, ProjectAnswers as HostProjectAnswers, Question, QueueItemId, RunCause, RunId,
-    RunOutcome, Seq, Sequenced, SessionEvent, SessionTotals, SessionView, ShellEnd, ShellUpdate,
-    SubagentEnd, SubagentStatus, TaskOwner, ToolCallId, ToolStatus as WireToolStatus, UiEvent,
-    UiKey, WinId,
+    PermissionAsk, PlanAct, PlanOffer, ProjectAnswers as HostProjectAnswers, Question, QueueItemId,
+    RunCause, RunId, RunOutcome, Seq, Sequenced, SessionEvent, SessionTotals, SessionView,
+    ShellEnd, ShellUpdate, SubagentEnd, SubagentStatus, TaskOwner, ToolCallId,
+    ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -148,7 +148,6 @@ const PLAN_DRAFT_PATH: &str = "/tmp/plan.md";
 const PLAN_FILE_NAME: &str = "plan.md";
 const PLAN_V1: &str = "# Plan\n\n- step one";
 const PLAN_V2: &str = "# Plan\n\n- step two";
-const TURN_FAILED: &str = "the provider went away";
 /// The draft of the session a tab switch loads, which is not the one the
 /// abandoned pick was made against.
 const OTHER_PLAN_DRAFT_NAME: &str = "other-plan.md";
@@ -1324,7 +1323,7 @@ fn a_plan_is_shown_once_per_revision_when_the_agent_is_done() {
     end_turn(&mut app);
     assert!(!app.plan_form.is_visible(), "more work may be queued");
 
-    app.on_queue_drained();
+    app.read_plan_alone();
     assert!(app.plan_form.is_visible());
     app.update(Msg::Key(key(KeyCode::Esc)));
 
@@ -1335,21 +1334,6 @@ fn a_plan_is_shown_once_per_revision_when_the_agent_is_done() {
     drain_turn(&mut app);
     assert!(app.plan_form.is_visible());
     assert_eq!(plan_cards(&app), [PLAN_V1, PLAN_V2]);
-}
-
-/// After an error the user has that to deal with first, and build mode has
-/// no plan to review.
-#[test_case(|app: &mut App| app.state.mode = Mode::Build ; "in_build_mode")]
-#[test_case(|app: &mut App| app.status = Status::error(TURN_FAILED.into()) ; "after_an_error")]
-fn no_plan_is_offered(setup: fn(&mut App)) {
-    let mut app = test_app();
-    let _dir = draft_plan(&mut app, PLAN_V1);
-    setup(&mut app);
-
-    app.on_queue_drained();
-
-    assert!(!app.plan_form.is_visible());
-    assert!(!app.state.plan.is_ready());
 }
 
 /// With nothing layering the plan form there is nothing to ask, so a stock
@@ -1364,7 +1348,7 @@ fn an_unlayered_plan_form_opens_without_asking(hosted: bool) {
         probe
     });
     let _dir = draft_plan(&mut app, PLAN_V1);
-    app.offer_plan_revision();
+    app.read_plan_alone();
 
     assert!(app.plan_form.is_visible());
     assert!(app.plan_answers.form.is_none(), "nothing to wait for");
@@ -1381,7 +1365,7 @@ fn a_layered_plan_form_waits_for_the_slots() {
     let _dir = draft_plan(&mut app, PLAN_V1);
     app.plan_form.on_plan_ready();
 
-    app.offer_plan_revision();
+    app.read_plan_alone();
 
     assert!(!app.plan_form.is_visible(), "the chains answer first");
     assert!(app.plan_answers.form.is_some());
@@ -1844,7 +1828,7 @@ fn a_new_draft_flashes_the_pick_it_retires() {
     let pick = app.plan_answers.abandon();
     app.plan_answers.action = Some(plan_pick_action(pick, parked));
 
-    app.offer_plan_revision();
+    app.read_plan_alone();
 
     assert!(
         app.plan_answers.action.is_none(),
@@ -5727,74 +5711,19 @@ fn esc_leaves_a_result_that_is_held_alone() {
     assert!(app.view.wakes);
 }
 
-/// A plan that is finished as a result is due, whose run goes first.
-fn app_with_a_due_plan() -> (TempDir, App) {
-    let mut app = test_app();
-    let dir = draft_plan(&mut app, PLAN_V1);
-    start_turn(&mut app);
-    tell_background(&mut app, &[], true);
-    end_turn(&mut app);
-    app.on_queue_drained();
-    assert!(!app.plan_form.is_visible());
-    (dir, app)
-}
-
-fn fail_woken_run(app: &mut App) {
-    end_hosts_run(app, ran_into_an_error());
-    app.drained(None);
-}
-
-fn cut_woken_run(app: &mut App) {
-    let outcome = RunOutcome::Done {
-        reason: WireDoneReason::Cancelled,
-        num_turns: 0,
-    };
-    end_hosts_run(app, outcome);
-    app.drained(None);
-}
-
-/// That run left the plan as it was, so it is as finished as before, and offered once.
-#[test_case(|app| { wake(app); fail_woken_run(app); } ; "it_failed")]
-#[test_case(|app| { wake(app); cancel_app(app); cut_woken_run(app); } ; "esc_stopped_it")]
-#[test_case(|app| { cancel_app(app); wake(app); cut_woken_run(app); } ; "esc_stopped_it_on_its_way")]
-#[test_case(|app| { cancel_app(app); tell_background(app, &[], false); } ; "esc_stopped_it_before_it_started")]
-fn a_plan_is_offered_if_the_woken_run_comes_to_nothing(end: fn(&mut App)) {
-    let (_dir, mut app) = app_with_a_due_plan();
-
-    end(&mut app);
-    assert!(app.plan_form.is_visible());
-
-    app.plan_form.hide();
-    app.drained(None);
-    assert!(!app.plan_form.is_visible());
-    assert_eq!(plan_cards(&app), [PLAN_V1]);
-}
-
-/// Nobody knows whether the run was done with what it wrote.
-#[test_case(Some(PLAN_V2) ; "changed")]
-#[test_case(None ; "gone")]
-fn a_plan_the_failed_run_touched_is_not_offered(left: Option<&str>) {
-    let (_dir, mut app) = app_with_a_due_plan();
-    wake(&mut app);
-    match left {
-        Some(content) => rewrite_plan(&app, content),
-        None => fs::remove_file(app.state.plan.path().unwrap()).unwrap(),
-    }
-
-    fail_woken_run(&mut app);
-
-    assert!(!app.plan_form.is_visible());
-}
-
-/// The run of a result may write the plan once more.
+/// The host reads what the run left of the plan, and nobody is told that the session is done
+/// only to be asked about the plan a moment later.
 #[test]
-fn the_plan_is_offered_after_the_woken_run() {
-    let (_dir, mut app) = app_with_a_due_plan();
+fn a_session_is_at_work_until_its_plan_is_read() {
+    let mut app = test_app();
+    let _dir = draft_plan(&mut app, PLAN_V1);
+    let offer = PlanOffer::Reading;
+    app.follow(told_alone(SessionEvent::PlanOffer { offer }), |_| {});
+    assert!(app.is_working());
 
-    wake(&mut app);
-    end_woken_run(&mut app);
-    app.on_queue_drained();
-    assert!(app.plan_form.is_visible());
+    app.read_plan_alone();
+    assert!(!app.is_working());
+    assert_eq!(app.attention(), Some(Attention::PlanReady));
 }
 
 const EXIT_KEPT: &str = "a result must not make maki forget that the user leaves";
@@ -6946,17 +6875,15 @@ fn paste_routing(setup: fn(&mut App), expected_input: &str) {
 #[test_case(restored_plan("/tmp/plan.md"),                      false ; "plan_ready")]
 fn open_editor(plan: PlanState, expect_flash: bool) {
     let mut app = test_app();
-    let plan_path = plan.path().map(Path::to_path_buf);
     app.state.plan = plan;
     let actions = app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
+    assert!(actions.is_empty(), "the host has the file edited");
+    assert!(!app.plan_form.is_visible());
     if expect_flash {
-        assert!(actions.is_empty());
         assert_eq!(app.status_bar.flash_text().unwrap(), FLASH_NO_PLAN);
-        assert!(!app.plan_form.is_visible());
+        assert_eq!(app.alone.plan_acts, []);
     } else {
-        let expected = plan_path.unwrap();
-        assert!(matches!(&actions[..], [Action::OpenEditor(p)] if p == &expected));
-        assert!(!app.plan_form.is_visible());
+        assert_eq!(app.alone.plan_acts, [PlanAct::Edit]);
     }
 }
 
@@ -7375,7 +7302,7 @@ fn drain_turn(app: &mut App) {
     app.status = Status::Streaming;
     app.run_id = 1;
     end_turn(app);
-    app.on_queue_drained();
+    app.read_plan_alone();
 }
 
 /// A plan offered at the end of its turn, with the form open on it.
@@ -7445,11 +7372,9 @@ fn plan_form_implement_toggled_parallel() {
 fn plan_form_open_editor() {
     let (_dir, mut app) = plan_app();
 
-    let actions = app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
+    app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
     assert!(app.plan_form.is_visible());
-    assert!(
-        matches!(&actions[..], [Action::OpenEditor(p)] if app.state.plan.path() == Some(p.as_path()))
-    );
+    assert_eq!(app.alone.plan_acts, [PlanAct::Edit]);
 }
 
 #[test]

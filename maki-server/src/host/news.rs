@@ -1,12 +1,12 @@
 //! What plugins hear of a session apart from its turns: how it does, its title, folder,
-//! model, plan and tasks. It is what changed since they heard of it last, so nothing that
+//! model and tasks. It is what changed since they heard of it last, so nothing that
 //! changes one of them has to say so.
 
 use std::mem;
 use std::path::PathBuf;
 
 use maki_lua::agent_autocmd::HostEvent;
-use maki_protocol::{PlanFile, Task, TaskOwner, TaskStatus};
+use maki_protocol::{Task, TaskOwner, TaskStatus};
 
 use super::driver::Driver;
 
@@ -24,7 +24,6 @@ pub(super) struct News {
     title: String,
     cwd: Option<PathBuf>,
     spec: String,
-    plan: Option<PlanFile>,
     tasks: Vec<Task>,
 }
 
@@ -64,13 +63,6 @@ impl News {
             if let Some(cwd) = &self.cwd {
                 let cwd = &cwd.to_string_lossy();
                 fire(HostEvent::SessionCwdChanged { cwd });
-            }
-        }
-        if view.plan_file != self.plan {
-            self.plan.clone_from(&view.plan_file);
-            if let Some(plan) = self.plan.as_ref().filter(|plan| plan.shown) {
-                let path = &plan.path.to_string_lossy();
-                fire(HostEvent::PlanReady { path });
             }
         }
         self.tell_tasks(view.tasks(), |tool| driver.owner_of(tool), fire);

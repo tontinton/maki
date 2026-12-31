@@ -16,6 +16,7 @@ use maki_agent::channel::try_recv;
 use maki_agent::tools::{ToolRegistry, ToolSource};
 use maki_agent::{AgentEvent, Envelope, RunTracker, SharedMessages, SteerKind};
 use maki_config::{Effect, PermissionRule, ToolKey};
+use maki_lua::BuiltinAction;
 use maki_lua::agent_autocmd::host_event_for;
 use maki_lua::test_support::RequestProbe;
 use maki_protocol::{
@@ -871,15 +872,14 @@ impl World {
         Ok(())
     }
 
-    /// The run in plan mode wrote its plan and is over, so the tab shows it, and the
-    /// user goes back to build mode.
+    /// The user has a plan in the file offered, and goes back to build mode.
     fn show_plan(&mut self) {
         let app = &mut self.tab.app;
         app.set_mode(Mode::Plan);
         if let Some(path) = app.state.plan.path() {
             let _ = fs::write(path, format!("{PLAN}{}", next_name()));
         }
-        app.on_queue_drained();
+        app.run_builtin(BuiltinAction::PlanToggle);
         app.set_mode(Mode::Build);
         self.wanted.mode = Some(StoredMode::Build);
     }

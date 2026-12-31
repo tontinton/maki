@@ -99,6 +99,11 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Not::not")]
         shown: bool,
     },
+    /// What the user does about the plan of the session. `SessionEvent::PlanOffer` tells
+    /// every client what came of it.
+    Plan {
+        act: PlanAct,
+    },
     /// The host answers with a `HistoryReset` that carries no messages, once
     /// a run still open was cut, or with a `Notice` to the sender when the
     /// history changed before the cut landed (decision 17).
@@ -196,6 +201,24 @@ pub enum Command {
     /// What the user does in the UI of a plugin. Refused as `feature::UI` by a
     /// host whose plugins have none.
     Ui(UiInput),
+}
+
+/// See `Command::Plan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanAct {
+    /// Offers the plan as its file has it now, also one that was dismissed or that no run
+    /// finished. Without such a file it is `RejectCode::InvalidValue`.
+    Offer,
+    /// The user keeps planning, so nobody is asked any more.
+    Dismiss,
+    /// The user has it carried out. The host leaves plan mode and lets go of the file, and
+    /// the prompt for it is the sender's to send, here or in a new session. If the file
+    /// changed since, the host offers its text ahead of that. Of several clients the first
+    /// one gets the plan. The others are told `RejectCode::AlreadyResolved`.
+    Take,
+    /// Has the sender edit the file, as a `UiAsk::Edit` to it.
+    Edit,
 }
 
 /// What the plugins that wrote part of a draft were allowed to do. Their names

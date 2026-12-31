@@ -558,8 +558,8 @@ mod tests {
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         ApiError, AskAnswer, AskKinds, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
-        ConfigChange, McpStatus, PlanFile, PromptInput, QueueItemId, QueuedWork, RejectCode,
-        RunCause, SessionApi, SessionEvent, SessionView, SubscribeRequest, ToolCallId,
+        ConfigChange, McpStatus, PlanFile, PlanOffer, PromptInput, QueueItemId, QueuedWork,
+        RejectCode, RunCause, SessionApi, SessionEvent, SessionView, SubscribeRequest, ToolCallId,
     };
     use maki_providers::provider::BoxFuture;
     use maki_providers::{AgentError, ContentBlock, Message, Role};
@@ -1707,20 +1707,16 @@ enabled = false
         drop(teardown);
     }
 
-    /// The tab reads the file itself. A host that told the text would take back
-    /// that the user was shown the plan.
+    /// The tab reads no plan itself.
     #[tokio::test(start_paused = true)]
-    async fn a_tab_is_told_no_text_of_its_plan() {
+    async fn a_tab_is_offered_its_plan() {
         let rig = rig(vec![Turn::Text(REPLY)]);
         let path = rig.state.path().join(PLAN);
         fs::write(&path, REPLY).unwrap();
         let mode = Mode::Plan {
             path: Some(path.clone()),
         };
-        let shown = PlanFile {
-            path: path.clone(),
-            shown: true,
-        };
+        let shown = PlanFile { path, shown: true };
         let input = PromptInput {
             text: REPLY.into(),
             images: Vec::new(),
@@ -1728,10 +1724,6 @@ enabled = false
         let commands = [
             Command::Config {
                 change: ConfigChange::Mode { mode },
-            },
-            Command::SetPlanFile {
-                path: Some(path),
-                shown: true,
             },
             Command::Prompt { input },
         ];
@@ -1746,6 +1738,8 @@ enabled = false
             view.apply(&told);
         }
         assert_eq!(view.plan_file, Some(shown));
+        let text = REPLY.into();
+        assert_eq!(view.plan_offer, PlanOffer::Open { text });
         drop(rig.teardown);
     }
 

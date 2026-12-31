@@ -1,22 +1,20 @@
 use std::borrow::Cow;
-use std::fs;
-use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
 
 use crate::agent::apply_change;
-use crate::components::DisplayMessage;
 use crate::theme;
-use maki_protocol::{ConfigChange, Mode as SessionMode, SessionConfig};
+use maki_protocol::{
+    ConfigChange, Mode as SessionMode, PlanAct, PlanFile, PlanOffer, SessionConfig,
+};
 use maki_providers::Model;
 use maki_storage::StateDir;
 use maki_storage::plans;
 use ratatui::style::{Color, Modifier, Style};
-use tracing::debug;
 
 use super::elsewhere::{as_told, unknown_model};
 use super::session_state::Asked;
-use super::{App, Status};
+use super::{Action, App};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -72,6 +70,31 @@ impl PlanState {
         true
     }
 
+    /// As the host has the file. A text that this transcript showed stays known.
+    fn told(self, plan: Option<PlanFile>) -> Self {
+        let Some(PlanFile { path, shown }) = plan else {
+            return Self::None;
+        };
+        let revision = match self {
+            Self::Ready {
+                path: known,
+                revision,
+            } if known == path => revision,
+            _ => Option::None,
+        };
+        match shown {
+            true => Self::Ready { path, revision },
+            false => Self::Drafting(path),
+        }
+    }
+
+    /// The rows of the chat were drawn anew, without the plan.
+    pub(super) fn forget_revision(&mut self) {
+        if let Self::Ready { revision, .. } = self {
+            *revision = None;
+        }
+    }
+
     pub(crate) fn is_ready(&self) -> bool {
         matches!(self, Self::Ready { .. })
     }
@@ -91,82 +114,67 @@ fn model_of(spec: &str) -> Model {
 }
 
 impl App {
-    /// Whether the run that left nothing to run is one the tab follows.
-    /// `run_id` is the tab's own id of it, `None` for a run it did not send. It
-    /// is newer than the run the tab is at when that one read a prompt typed
-    /// behind a rewind the host then refused.
-    fn follows_drain(&self, run_id: Option<u64>) -> bool {
-        run_id.map_or(!self.root_cut, |run_id| run_id >= self.first_live)
-    }
-
-    /// The run `run_id` left nothing to run, see [`Self::follows_drain`].
-    pub(crate) fn drained(&mut self, run_id: Option<u64>) {
-        match self.follows_drain(run_id) {
-            true => self.on_queue_drained(),
-            false => self.offer_due_plan(),
+    /// The user answers for the plan, or asks for it. The host does the rest, see [`PlanAct`].
+    pub(super) fn act_on_plan(&mut self, act: PlanAct) -> Vec<Action> {
+        let queue = self.attached_queue();
+        #[cfg(test)]
+        if queue.is_none() {
+            return self.plan_alone(&act);
         }
-    }
-
-    /// The agent has nothing left to do, so the plan on disk is the one it
-    /// hands over. Waiting for this instead of the first write means the user
-    /// never approves a half-edited plan. After an error the user has that to
-    /// deal with first, and the run of a result that waits may edit it again.
-    pub(crate) fn on_queue_drained(&mut self) {
-        if self.state.mode == Mode::Plan && self.status == Status::Idle {
-            self.plan_due = self.plan_text();
+        if let Some(queue) = queue {
+            queue.act_on_plan(act);
         }
-        self.offer_due_plan();
+        Vec::new()
     }
 
-    /// Offers the plan that is due once no run goes ahead of it. One that failed or was
-    /// stopped on the way may have left another text half edited, and nobody is offered that.
-    pub(super) fn offer_due_plan(&mut self) {
-        let is_ahead =
-            self.view.wakes || self.status == Status::Streaming || self.open_run().is_some();
-        if self.state.mode != Mode::Plan || is_ahead {
+    /// Nobody has to be asked about the plan any more.
+    pub(super) fn dismiss_plan(&mut self) {
+        self.act_on_plan(PlanAct::Dismiss);
+    }
+
+    pub(super) fn take_plan(&mut self) -> Vec<Action> {
+        self.act_on_plan(PlanAct::Take)
+    }
+
+    /// The host reads what the last run left of the plan, so the session is not done yet.
+    pub(super) fn is_plan_read(&self) -> bool {
+        self.view.plan_offer == PlanOffer::Reading
+    }
+
+    /// The host told its plan file, which has the last word but for plan mode: there the path
+    /// of the mode leads. What the tab takes over it need not tell the host.
+    pub(super) fn follow_plan_file(&mut self) {
+        // The offer went with the file it was for, and no word of its own says so.
+        if self.view.plan_offer == PlanOffer::Closed {
+            self.close_plan_form();
+        }
+        let told = self.view.plan_file.clone();
+        let path = told.as_ref().map(|plan| plan.path.as_path());
+        if self.state.mode == Mode::Plan && self.state.plan.path() != path {
             return;
         }
-        let due = self.plan_due.take();
-        if due.is_some() && due == self.plan_text() {
-            self.offer_plan_revision();
+        let is_gone = told.is_none();
+        self.state.plan = mem::take(&mut self.state.plan).told(told);
+        if let Some(queue) = self.attached_queue() {
+            queue.adopted_plan(self.kept().plan);
+        }
+        if is_gone {
+            self.forget_plan_form();
         }
     }
 
-    fn plan_text(&self) -> Option<String> {
-        self.read_plan(self.state.plan.path()?).ok()
+    /// The host asks every client, and takes that back once one answered.
+    pub(super) fn follow_plan_offer(&mut self) {
+        match self.view.plan_offer.clone() {
+            PlanOffer::Open { text } => self.show_plan(text),
+            PlanOffer::Closed => self.close_plan_form(),
+            PlanOffer::Reading => {}
+        }
     }
 
-    /// We read the file instead of watching tool results, because a plan can
-    /// change in many ways: an edit, a write inside `batch` or
-    /// `code_execution`, a subagent, an MCP tool. The file sees all of them.
-    pub(super) fn offer_plan_revision(&mut self) -> bool {
-        let Some(path) = self.state.plan.path() else {
-            return false;
-        };
-        let content = match self.read_plan(path) {
-            Ok(content) => content,
-            Err(error) => {
-                debug!(path = %path.display(), %error, "no plan revision to offer");
-                return false;
-            }
-        };
-        let path = path.display().to_string();
-        if !self.state.plan.offer(&content) {
-            return false;
-        }
-        self.main_chat()
-            .push(DisplayMessage::plan(content, path.clone()));
-        self.offer_plan_form(&path);
-        true
-    }
-
-    /// The plan as its file has it. The one of another host is not on this disk, even if
-    /// a file of that name is.
-    pub(super) fn read_plan(&self, path: &Path) -> io::Result<String> {
-        match self.elsewhere {
-            Some(_) => Err(io::ErrorKind::Unsupported.into()),
-            None => fs::read_to_string(path),
-        }
+    /// Whether the host still asks, for a client whose answer it did not take.
+    pub(super) fn is_plan_offered(&self) -> bool {
+        matches!(self.view.plan_offer, PlanOffer::Open { .. })
     }
 
     pub(super) fn enter_plan(&mut self) {
@@ -189,7 +197,7 @@ impl App {
         self.change(ConfigChange::Mode { mode });
     }
 
-    pub(super) fn toggle_mode(&mut self) -> Vec<super::Action> {
+    pub(super) fn toggle_mode(&mut self) -> Vec<Action> {
         self.set_mode(match self.state.mode {
             Mode::Build => Mode::Plan,
             Mode::Plan => Mode::Build,
@@ -257,7 +265,11 @@ impl App {
             // The host's plan file, so every client plans into the same one.
             SessionMode::Plan { path: Some(path) } => {
                 if self.state.plan.path() != Some(path.as_path()) {
-                    self.state.plan = PlanState::Drafting(path.clone());
+                    let told = self.view.plan_file.clone();
+                    let told = told.filter(|plan| plan.path == *path);
+                    let shown = told.is_some_and(|plan| plan.shown);
+                    let path = path.clone();
+                    self.state.plan = PlanState::None.told(Some(PlanFile { path, shown }));
                 }
                 self.state.mode = Mode::Plan;
             }

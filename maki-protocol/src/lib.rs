@@ -24,16 +24,16 @@ pub use ask::{
 };
 pub use command::{
     CancelTarget, Command, ConfigChange, Cursor, CursorSide, DraftWriters, Image, ImageMediaType,
-    Mode, PromptInput,
+    Mode, PlanAct, PromptInput,
 };
 pub use event::{
     AttachedClient, BackgroundTask, BtwUpdate, ChunkKind, CommandInfo, CommittedMessage,
     CompactionStage, DoneReason, DropReason, EndReason, Failure, FailureKind, Location, McpServer,
-    McpStatus, ModelInfo, ModelSpend, Origin, PermissionRule, PermissionRules, ProviderQuota,
-    QueueItem, QueuedWork, QuotaLimit, QuotaState, RuleEffect, RuleLayer, RunCause, RunOutcome,
-    Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SteerKind, StopReason,
-    SubagentEnd, SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall, ToolInfo,
-    ToolPart, ToolStatus, splice_lines,
+    McpStatus, ModelInfo, ModelSpend, Origin, PermissionRule, PermissionRules, PlanOffer,
+    ProviderQuota, QueueItem, QueuedWork, QuotaLimit, QuotaState, RuleEffect, RuleLayer, RunCause,
+    RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SteerKind,
+    StopReason, SubagentEnd, SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall,
+    ToolInfo, ToolPart, ToolStatus, splice_lines,
 };
 pub use ids::{
     AskId, BtwId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId,
@@ -1047,6 +1047,7 @@ mod tests {
                 Command::SetCwd { cwd: CWD.into() },
                 set_plan_file(),
                 Command::SetPlanFile { path: None, shown: false },
+                Command::Plan { act: PlanAct::Take },
                 Command::Rewind { to: cursor() },
                 Command::Compact { instructions: Some(TEXT.into()) },
                 Command::Background { call: call() },
@@ -1110,6 +1111,12 @@ mod tests {
                 ImageMediaType::Jpeg,
                 ImageMediaType::Gif,
                 ImageMediaType::Webp,
+            ],
+            PlanAct as "plan_act" => [
+                PlanAct::Offer,
+                PlanAct::Dismiss,
+                PlanAct::Take,
+                PlanAct::Edit,
             ],
             CursorSide as "cursor_side" => [CursorSide::Before, CursorSide::After],
             CancelTarget as "cancel_target" => [
@@ -1179,6 +1186,7 @@ mod tests {
                 SessionEvent::Notice { text: TEXT.into() },
                 plan_file(),
                 SessionEvent::PlanFile { path: None, shown: false },
+                SessionEvent::PlanOffer { offer: PlanOffer::Closed },
                 SessionEvent::Config { config: session_config() },
                 SessionEvent::Commands {
                     commands: vec![command_info(), CommandInfo { hint: None, plugin: false, ..command_info() }],
@@ -1207,6 +1215,11 @@ mod tests {
                     failure: Some(failure()),
                     totals: totals(),
                 },
+            ],
+            PlanOffer as "plan_offer" => [
+                PlanOffer::Closed,
+                PlanOffer::Reading,
+                PlanOffer::Open { text: TEXT.into() },
             ],
             UiEvent as "ui_event" => [
                 window_opened(),

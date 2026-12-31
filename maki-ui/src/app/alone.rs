@@ -3,6 +3,8 @@
 //! its session, so what a test reads back is what a host stores.
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use maki_agent::{
@@ -10,8 +12,8 @@ use maki_agent::{
     SessionControl, SessionDefaults, SessionMailbox, SessionSpend, SharedMessages, SubagentInfo,
 };
 use maki_protocol::{
-    CommittedMessage, ConfigChange, DraftWriters, MessageId, Mode, PromptInput, QueueItem,
-    QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent, SessionView, ToolCallId,
+    CommittedMessage, ConfigChange, DraftWriters, MessageId, Mode, PlanAct, PlanOffer, PromptInput,
+    QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent, SessionView, ToolCallId,
 };
 use maki_providers::{Message, ThinkingConfig};
 use maki_server::persist::{Keep, Recorder, Recording};
@@ -19,8 +21,9 @@ use maki_server::stored_message_id;
 use maki_server::testing::stored_view;
 use maki_storage::sessions::{SessionClaim, StoredThinking, StoredWriters};
 
-use super::App;
-use crate::agent::Resync;
+use super::{App, FLASH_NO_PLAN, Mode as TabMode, PlanState};
+use crate::agent::{Resync, Told};
+use crate::components::Action;
 use crate::{AppSession, Claimed};
 
 /// What stands in for the host.
@@ -34,6 +37,8 @@ pub(crate) struct Alone {
     inboxes: HashMap<String, Weak<SessionControl>>,
     /// A real host has the session.
     pub(crate) is_hosted: bool,
+    /// What the user did about the plan.
+    pub(super) plan_acts: Vec<PlanAct>,
 }
 
 impl Alone {
@@ -74,7 +79,8 @@ impl App {
         }
         let mailbox = self.live_mailbox().cloned();
         let queued_end = |call: &str| mailbox.as_ref()?.queued_end(call);
-        let view = stored_view(&self.state.session, queued_end);
+        let mut view = stored_view(&self.state.session, queued_end);
+        view.plan_file = self.kept().plan;
         self.show_opened(Resync {
             view: Box::new(view),
             run: None,
@@ -217,6 +223,67 @@ impl App {
             self.subagent_refused(&reason.to_string());
         }
         true
+    }
+
+    fn tell_alone(&mut self, event: SessionEvent) {
+        let event = Sequenced {
+            seq: Seq(0),
+            origin: None,
+            by: None,
+            event,
+        };
+        self.follow(Told { event, run: None }, |_| {});
+    }
+
+    fn plan_on_disk(&self) -> Option<String> {
+        fs::read_to_string(self.state.plan.path()?).ok()
+    }
+
+    fn offer_alone(&mut self, text: String) {
+        let path = self.state.plan.path().map(Path::to_path_buf);
+        self.tell_alone(SessionEvent::PlanFile { path, shown: true });
+        let offer = PlanOffer::Open { text };
+        self.tell_alone(SessionEvent::PlanOffer { offer });
+    }
+
+    /// What the host does once a run that went well left nothing to run.
+    pub(crate) fn read_plan_alone(&mut self) {
+        let Some(text) = self.plan_on_disk() else {
+            return;
+        };
+        let is_known = matches!(
+            &self.state.plan,
+            PlanState::Ready { revision: Some(shown), .. } if *shown == text
+        );
+        if self.state.mode == TabMode::Plan && !is_known {
+            self.offer_alone(text);
+        }
+    }
+
+    /// What the host does about the plan as the user asks for `act`.
+    pub(super) fn plan_alone(&mut self, act: &PlanAct) -> Vec<Action> {
+        self.alone.plan_acts.push(act.clone());
+        match (act, self.plan_on_disk()) {
+            (PlanAct::Edit, _) => {}
+            (PlanAct::Dismiss, _) => {
+                let offer = PlanOffer::Closed;
+                self.tell_alone(SessionEvent::PlanOffer { offer });
+            }
+            (PlanAct::Offer, Some(text)) => self.offer_alone(text),
+            (PlanAct::Take, Some(text)) => {
+                let taking = self.plan_answers.taking.as_ref();
+                if taking.is_some_and(|taking| taking.text.as_ref() != Some(&text)) {
+                    let offer = PlanOffer::Open { text };
+                    self.tell_alone(SessionEvent::PlanOffer { offer });
+                }
+                self.state.mode = TabMode::Build;
+                let (path, shown) = (None, false);
+                self.tell_alone(SessionEvent::PlanFile { path, shown });
+                return self.plan_taken();
+            }
+            (PlanAct::Offer | PlanAct::Take, None) => self.plan_refused(FLASH_NO_PLAN.into()),
+        }
+        Vec::new()
     }
 
     /// What the host does as a plugin sets the level. The hunts and tests have none.

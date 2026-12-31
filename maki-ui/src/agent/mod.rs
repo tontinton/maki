@@ -437,9 +437,9 @@ pub(crate) mod tests {
     use maki_lua::{MoveOutcome, UiAction};
     use maki_protocol::{
         Ask, CancelTarget, Command, Cursor, CursorSide, Image, ListFilter, MessageId,
-        Mode as SessionMode, PermissionRule as ToldRule, PermissionRules, PromptInput, QueuedWork,
-        QuotaState, RuleEffect, RuleLayer, RunCause, SessionApi, SessionEvent, SessionId,
-        SessionView, SubscribeRequest, SubscriptionId, ToolCallId,
+        Mode as SessionMode, PermissionRule as ToldRule, PermissionRules, PlanOffer, PromptInput,
+        QueuedWork, QuotaState, RuleEffect, RuleLayer, RunCause, SessionApi, SessionEvent,
+        SessionId, SessionView, SubscribeRequest, SubscriptionId, ToolCallId,
     };
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::test_support::isolated_home;
@@ -1977,8 +1977,7 @@ maki.api.register_tool({
         );
     }
 
-    /// The host says nothing is left to run right behind the last end, and only
-    /// then the plan is the one to approve.
+    /// The host offers the plan once nothing is left to run, and again while nobody answered.
     #[test]
     fn a_drained_queue_offers_the_plan() {
         let steps = [
@@ -1992,7 +1991,14 @@ maki.api.register_tool({
         app.change(ConfigChange::Mode { mode });
         for (prompt, reply) in [(FIRST_PROMPT, FIRST_ANSWER), (SECOND_PROMPT, LAST_ANSWER)] {
             submit(&mut app, prompt, Vec::new());
-            let said = told_until(&mut world.handles, is_drained(app.run_id));
+            let said = told_until(&mut world.handles, |update| {
+                is_told(update, |event| {
+                    let SessionEvent::PlanOffer { offer } = event else {
+                        return false;
+                    };
+                    matches!(offer, PlanOffer::Open { .. })
+                })
+            });
             let mut notifications = take(&mut app, &world.handles, said);
 
             assert_eq!(app.attention(), Some(Attention::PlanReady));

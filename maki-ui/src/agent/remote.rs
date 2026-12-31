@@ -667,9 +667,9 @@ mod tests {
         Ask, AskAnswer, AskId, BackgroundTask, CallState, CancelTarget, CommandInfo,
         CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, Location,
         MessageId, Mode, ModelInfo, OpenSession, PermissionAsk, PermissionRule, PermissionRules,
-        PlanFile, ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork,
-        RejectCode, RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate,
-        StartConfig, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus, UiCallId,
+        PlanAct, PlanFile, ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId,
+        QueuedWork, RejectCode, RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId,
+        ShellUpdate, StartConfig, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus, UiCallId,
     };
     use maki_providers::{ContentBlock, Message, Model, ModelTier};
     use maki_storage::StateDir;
@@ -701,6 +701,7 @@ mod tests {
 
     mod mcp;
     mod pickers;
+    mod plan;
     mod tasks;
     mod waiting;
     mod windows;
@@ -1014,7 +1015,6 @@ mod tests {
             | Action::AssignTier(..)
             | Action::UnassignTier(..)
             | Action::RefreshModels
-            | Action::OpenEditor(_)
             | Action::OpenUrl(_)
             | Action::PreparePack(_) => true,
             // The editor gets the text of the input box, which is of this machine, or a copy.
@@ -1295,10 +1295,10 @@ mod tests {
                 ..config()
             })
         });
-        there.app.on_queue_drained();
         let toggle = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
         there.app.update(Msg::Key(toggle));
-        assert_eq!(there.flash(), NOT_HERE_MSG);
+        let act = PlanAct::Offer;
+        assert_eq!(there.posts(), [Command::Plan { act }]);
         assert!(!there.screen().contains(PROMPT));
         assert_eq!(there.app.main_chat().message_count(), 0);
     }
@@ -1884,7 +1884,6 @@ mod tests {
             Action::UnassignTier(name(), tier),
             Action::RefreshModels,
             Action::Compact(None),
-            Action::OpenEditor(CWD.into()),
             Action::OpenUrl(name()),
             Action::EditInputInEditor,
             Action::Btw(name()),

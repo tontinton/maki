@@ -21,8 +21,8 @@ use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, Command, CommandAck, CommandKey,
     ConfigChange, DropReason, Failure, FailureKind, LogEpoch, MessageId, Mode, Origin,
-    PermissionAsk, QueueItemId, RejectCode, ResumePoint, RunEnd, RunOutcome, RunRecord, Seq,
-    Sequenced, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, ShellId,
+    PermissionAsk, PlanAct, QueueItemId, RejectCode, ResumePoint, RunEnd, RunOutcome, RunRecord,
+    Seq, Sequenced, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, ShellId,
     Subscription, SubscriptionId, ToolBodyPatch, splice_lines,
 };
 use maki_providers::Role;
@@ -101,7 +101,11 @@ pub(crate) enum HostUpdate {
     Resync(Resync),
     /// The run the tab knows as `run_id` ended and nothing is left to run.
     /// `None` for one another client or the host started.
-    Drained { run_id: Option<u64> },
+    Drained {
+        /// Only tests tell the runs apart.
+        #[cfg_attr(not(test), allow(dead_code))]
+        run_id: Option<u64>,
+    },
     /// The settings the tab shows may have moved: the host announced new
     /// ones, or answered a change the tab made. `note` says why when the
     /// user should hear it: another client changed them, or the host
@@ -161,6 +165,10 @@ pub(crate) enum HostUpdate {
         item: QueueItemId,
         note: Option<String>,
     },
+    /// The host left plan mode and let go of the plan, which this tab is to have carried out.
+    PlanTaken,
+    /// Why the host neither offers the plan nor hands it to this tab.
+    PlanRefused { message: String },
     /// The host answered what the user typed for a plugin, behind all it told that came of
     /// it. `took` is how many keys the window took, or why it got none.
     UiAnswered {
@@ -950,6 +958,7 @@ impl TabHost {
                 self.rewind_taken = Some(key.clone());
                 self.tell(HostUpdate::RewindTaken(key));
             }
+            Asked::Plan(PlanAct::Take) => self.tell(HostUpdate::PlanTaken),
             Asked::Move(told) => {
                 let _ = told.send(MoveOutcome::Moved);
             }
@@ -1001,6 +1010,11 @@ impl TabHost {
             // The status bar says that the link is lost, and the user can ask again.
             Asked::Quota if is_lost => None,
             Asked::McpToggle | Asked::Rules | Asked::Quota => Some(HostUpdate::Refused { message }),
+            Asked::Plan(PlanAct::Dismiss) => None,
+            Asked::Plan(_) => {
+                let message = if is_lost { message } else { refusal(error) };
+                Some(HostUpdate::PlanRefused { message })
+            }
             Asked::Rewind(key) if is_lost => Some(HostUpdate::RewindLost { key, message }),
             Asked::Rewind(_) => Some(HostUpdate::RewindSkipped { message }),
             Asked::SubagentSend { child, text } => {

@@ -909,7 +909,7 @@ impl App {
                 return;
             }
             if let Some(QueuedMessage { text, images }) = self.queue.draw(item) {
-                self.plan_answers.yield_to_run();
+                self.yield_plan_to_run();
                 self.run_began();
                 self.main_chat().show_user_message(text, images);
             }
@@ -971,7 +971,7 @@ impl App {
     /// `Action::SendMessage` must go through here so `run_id` bumps exactly
     /// once per run.
     pub(super) fn start_run(&mut self, message: QueuedMessage) -> Vec<Action> {
-        self.plan_answers.yield_to_run();
+        self.yield_plan_to_run();
         self.run_id = self.queue_run() + 1;
         self.clear_exit_request();
         // New work supersedes text held for recovery after an agent error.

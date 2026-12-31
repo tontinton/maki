@@ -368,7 +368,6 @@ impl App {
         }
         self.root_cut = false;
         self.is_deleted = false;
-        self.plan_due = None;
     }
 
     /// `/new` swaps a fresh session under this tab, `Ctrl-N` spawns a new tab
@@ -610,7 +609,6 @@ impl App {
         };
         self.leave_run(through);
         self.queue.leave(through);
-        self.plan_due = None;
 
         let cost = self.main_chat().cost;
         self.reset_ui_chrome_keeping(stays);

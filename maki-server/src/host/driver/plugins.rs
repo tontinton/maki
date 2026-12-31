@@ -14,7 +14,7 @@ use maki_lua::session_snapshot::{
     MODE_BUILD, MODE_PLAN, STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING,
 };
 use maki_lua::{SessionQueueSnapshot, SessionSnapshot, UiReply};
-use maki_protocol::{Ask, Mode, PlanFile, QueuedWork, SessionView, Task};
+use maki_protocol::{Ask, Mode, PlanFile, PlanOffer, QueuedWork, SessionView, Task};
 use maki_providers::ThinkingConfig;
 use maki_providers::model::Model;
 use maki_storage::id::MakiId;
@@ -26,6 +26,7 @@ use crate::host::news::{Status, owner_name};
 use crate::host::{MS_PER_SECOND, chat_options, session_ref};
 
 const MAIN_CHAT: &str = "Main";
+const PLAN_READY: &str = "Plan ready";
 const NOT_STORED: &str = "the session is on its way out";
 const NO_THINKING: &str = "Thinking requires a model that supports it";
 const UNKNOWN_TASK: &str = "unknown task: ";
@@ -75,10 +76,13 @@ impl Driver {
 
     pub(in crate::host) fn status(&self) -> Status {
         let asked = self.log.view.asks.first();
+        let is_working = self.is_busy() || self.log.view.plan_offer == PlanOffer::Reading;
+        let plan_waits = !is_working && self.awaits_plan_answer();
         let attention = asked.map(|asked| attention(&asked.ask));
+        let attention = attention.or_else(|| plan_waits.then(|| PLAN_READY.into()));
         let name = match &attention {
             Some(_) => STATUS_NEEDS_INPUT,
-            None if self.is_busy() => STATUS_WORKING,
+            None if is_working => STATUS_WORKING,
             None => STATUS_IDLE,
         };
         Status { name, attention }

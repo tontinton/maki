@@ -645,11 +645,8 @@ pub(crate) fn follow_host(
             }
             app.resync(resync);
         }
-        HostUpdate::Drained { run_id } => {
-            // Also after a run Esc cut: an end the user saw may wait for this.
-            notifications.on_drain();
-            app.drained(run_id);
-        }
+        // Also after a run Esc cut: an end the user saw may wait for this.
+        HostUpdate::Drained { .. } => notifications.on_drain(),
         HostUpdate::CutElsewhere => app.redraw(),
         HostUpdate::ItemGone { item, note } => {
             app.queue.settled(slice::from_ref(&item));
@@ -696,6 +693,8 @@ pub(crate) fn follow_host(
         HostUpdate::ShellRefused { id, note } => app.shell_refused(&id, &note),
         HostUpdate::AnswerLost { id } => app.answer_lost(&id),
         HostUpdate::AsksStanding { asks } => app.asks_standing(&asks),
+        HostUpdate::PlanTaken => return app.plan_taken(),
+        HostUpdate::PlanRefused { message } => app.plan_refused(message),
         HostUpdate::UiAnswered { command, took } => app.host_answered(&command, took),
     }
     Vec::new()
@@ -2381,9 +2380,6 @@ impl<'t> EventLoop<'t> {
             } => {
                 let queue = self.sessions[idx].end.queue();
                 queue.run_shell(id, line, command, visible);
-            }
-            Action::OpenEditor(path) => {
-                self.open_editor(idx, &path);
             }
             Action::OpenUrl(url) => {
                 if maki_providers::browser::browser_env_uses_tty() {

@@ -29,7 +29,7 @@ use maki_storage::id::MakiId;
 use maki_storage::model::{persist_model, persist_thinking, push_recent};
 use maki_storage::sessions::{SessionClaim, SessionError};
 use serde_json::json;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender};
 use tokio::sync::oneshot;
 use tokio::task;
 
@@ -78,9 +78,9 @@ pub(super) async fn route(
 }
 
 /// Whom the code of a plugin runs for.
-struct Asker {
-    session: Option<MakiId>,
-    client: Option<Arc<str>>,
+pub(super) struct Asker {
+    pub(super) session: Option<MakiId>,
+    pub(super) client: Option<Arc<str>>,
 }
 
 impl Asker {
@@ -159,7 +159,7 @@ impl LocalHost {
                 client,
                 path,
                 reply_tx,
-            } => answer(reply_tx, self.edit(asker(session, client), path)),
+            } => answer(reply_tx, self.edit_for(asker(session, client), path)),
             action => return Some(action),
         }
         None
@@ -463,62 +463,13 @@ impl LocalHost {
         fetch_provider_usage(provider.as_ref(), &slug).await
     }
 
-    /// The exit code of the editor. The user hears why there was none.
-    async fn edit(self, asker: Asker, path: PathBuf) -> i32 {
+    async fn edit_for(self, asker: Asker, path: PathBuf) -> i32 {
         let Ok((_, hosted)) = self.live_of(&asker) else {
             return NOT_EDITED;
         };
-        // An editor can be open for an hour, and the session may end meanwhile.
-        let requests = hosted.requests.downgrade();
-        drop(hosted);
-        let tell = |request: Request| {
-            if let Some(requests) = requests.upgrade() {
-                let _ = requests.send(request);
-            }
-        };
-        let refused = |text: String| {
-            let flash = UiAction::FlashFor {
-                session: asker.session,
-                client: asker.client.clone(),
-                text,
-            };
-            tell(Request::Shown(Box::new(flash)));
-            NOT_EDITED
-        };
-        let (path, sent) = match self.is_here() {
-            true => (path, None),
-            false => match blocking(move || to_send(path))
-                .await
-                .map_err(said)
-                .flatten()
-            {
-                Ok((path, text)) => (path, Some(text)),
-                Err(why) => return refused(why),
-            },
-        };
-        let ask = UiAsk::Edit {
-            path: path.clone(),
-            text: sent.clone(),
-        };
-        let Ok(answer) = self.ask(&asker, ask) else {
-            return NOT_EDITED;
-        };
-        drop(self);
-        match (answer.await, sent) {
-            (Ok((call, UiAnswer::Edited { code, text })), Some(sent)) => {
-                let Some(text) = text else {
-                    return code;
-                };
-                let written = blocking(move || write_if_still(&path, &sent, &text)).await;
-                let failed = written.map_err(said).flatten().err();
-                let code = if failed.is_none() { code } else { NOT_EDITED };
-                tell(Request::CallOver { call, failed });
-                code
-            }
-            (Ok((_, UiAnswer::Edited { code, .. })), None) => code,
-            (Ok((_, UiAnswer::Refused { why })), _) => refused(why),
-            (Ok((_, UiAnswer::Done)) | Err(_), _) => NOT_EDITED,
-        }
+        let (requests, is_here) = (hosted.requests.downgrade(), self.is_here());
+        drop((hosted, self));
+        edit(asker, requests, is_here, path).await
     }
 
     /// Every new session starts from its file, so all that the document and the session it
@@ -604,6 +555,64 @@ impl LocalHost {
             mcp_servers: Vec::new(),
         };
         self.open(open).await.map(drop).map_err(said)
+    }
+}
+
+/// Has the client of `asker` edit the file at `path`, and returns the exit code of the editor.
+/// The user hears why there was none. The editor can be open for an hour, so this keeps neither
+/// the session of `requests` nor its host.
+pub(super) async fn edit(
+    asker: Asker,
+    requests: WeakUnboundedSender<Request>,
+    is_here: bool,
+    path: PathBuf,
+) -> i32 {
+    let tell = |request: Request| {
+        if let Some(requests) = requests.upgrade() {
+            let _ = requests.send(request);
+        }
+    };
+    let refused = |text: String| {
+        let flash = UiAction::FlashFor {
+            session: asker.session,
+            client: asker.client.clone(),
+            text,
+        };
+        tell(Request::Shown(Box::new(flash)));
+        NOT_EDITED
+    };
+    let (path, sent) = match is_here {
+        true => (path, None),
+        false => match blocking(move || to_send(path))
+            .await
+            .map_err(said)
+            .flatten()
+        {
+            Ok((path, text)) => (path, Some(text)),
+            Err(why) => return refused(why),
+        },
+    };
+    let to = asker.client.as_deref().map(|id| SubscriptionId(id.into()));
+    let ask = UiAsk::Edit {
+        path: path.clone(),
+        text: sent.clone(),
+    };
+    let (reply, answer) = oneshot::channel();
+    tell(Request::Ask { to, ask, reply });
+    match (answer.await, sent) {
+        (Ok((call, UiAnswer::Edited { code, text })), Some(sent)) => {
+            let Some(text) = text else {
+                return code;
+            };
+            let written = blocking(move || write_if_still(&path, &sent, &text)).await;
+            let failed = written.map_err(said).flatten().err();
+            let code = if failed.is_none() { code } else { NOT_EDITED };
+            tell(Request::CallOver { call, failed });
+            code
+        }
+        (Ok((_, UiAnswer::Edited { code, .. })), None) => code,
+        (Ok((_, UiAnswer::Refused { why })), _) => refused(why),
+        (Ok((_, UiAnswer::Done)) | Err(_), _) => NOT_EDITED,
     }
 }
 

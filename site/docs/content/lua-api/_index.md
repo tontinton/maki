@@ -962,8 +962,8 @@ left. `"FileIndexReady"` and `"ModeChanged"` have none.
   the text that replaced the history. `data.plugin` is the plugin whose
   `agent.compact` layer wrote the summary, and is absent when maki wrote it.
 - `"PlanReady"`: `data.path`, the absolute path of the plan shown for
-  review. Fires in the TUI only, each time the user is shown a changed
-  plan. Pass `data.session_id` to `maki.plan.read` to read it.
+  review. Fires only where a UI shows it, each time the user is asked about a
+  changed plan. Pass `data.session_id` to `maki.plan.read` to read it.
 - `"SessionFocusChanged"`: `data.previous_session_id`, absent on the
   first focus at startup.
 - `"SessionStatusChanged"`: `data.status` (`"working"`, `"needs_input"`,

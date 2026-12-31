@@ -211,6 +211,11 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Not::not")]
         shown: bool,
     },
+    /// Whether the user is asked about the finished plan, replacing the last word of it.
+    /// Another `PlanFile`, or none, takes the offer along.
+    PlanOffer {
+        offer: PlanOffer,
+    },
     Config {
         config: SessionConfig,
     },
@@ -369,6 +374,24 @@ pub enum DoneReason {
     Compact,
     /// Nothing new reached the model.
     Dropped,
+}
+
+/// See `SessionEvent::PlanOffer`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanOffer {
+    /// Nobody is asked.
+    #[default]
+    Closed,
+    /// A run in plan mode is over and left nothing to run, so the host reads the file. It
+    /// says so ahead of the `RunEnded` and says what came of it within seconds. Until then
+    /// the session is not done.
+    Reading,
+    /// Every client asks its user, and the first answer counts (`Command::Plan`).
+    Open {
+        /// What is in the file, whole.
+        text: String,
+    },
 }
 
 /// Why a model ended one turn.

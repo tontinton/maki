@@ -44,6 +44,7 @@ use tokio::task::{self, AbortHandle};
 use tokio::time;
 use unicode_segmentation::UnicodeSegmentation;
 
+use self::plan::{Plan, went_well};
 use self::wake::due;
 use super::acks::Acks;
 use super::asked::PLUGINS;
@@ -77,6 +78,7 @@ use crate::services::quota::{Asked, Quotas};
 use crate::testing::sessions::Gate;
 
 mod live;
+mod plan;
 mod plugins;
 mod wake;
 
@@ -301,6 +303,7 @@ pub(super) struct Driver {
     rules: Rules,
     shells: Shells,
     quotas: Quotas,
+    plan: Plan,
     /// The runtime's, so the host takes back a model it could not connect.
     kept_model: watch::Receiver<String>,
     storage: StateDir,
@@ -522,6 +525,7 @@ impl Driver {
             rules: Rules::new(permissions, registration.saved_rules()),
             shells,
             quotas,
+            plan: Plan::new(settings.folder.is_none()),
             storage,
             usage_cwd,
             project_answers,
@@ -616,6 +620,7 @@ impl Driver {
                 (providers, by) = self.quotas.heard() => {
                     self.log.publish(None, by, SessionEvent::Quota { providers });
                 }
+                read = self.plan.read() => self.on_plan_read(read),
                 () = self.moves.answered() => {}
                 Ok(()) = self.kept_model.changed() => self.on_model_kept(),
                 Some(gone) = self.gone.recv() => self.log.gone(&gone),
@@ -670,6 +675,7 @@ impl Driver {
             if !self.root_running() {
                 self.tell_wakes();
             }
+            self.offer_due_plan();
             self.moves.settle(&self.log.view, &mut self.acks);
             self.shells.settle(&self.log.view);
             let is_cutting = !self.rewinds.is_empty();
@@ -1022,7 +1028,8 @@ impl Driver {
     fn publish_projected(&mut self, projected: Vec<Projected>, by: Option<&SubscriptionId>) {
         for Projected { origin, event } in projected {
             match event {
-                SessionEvent::RunEnded { .. } => {
+                SessionEvent::RunEnded { ref outcome, .. } => {
+                    let went_well = went_well(outcome);
                     let withdrawn = self.router.withdraw_thread(origin.as_ref());
                     let root = origin.is_none();
                     // Work already handed over keeps what may join its run.
@@ -1032,6 +1039,7 @@ impl Driver {
                     }
                     if root {
                         self.tell_wakes();
+                        self.announce_plan(went_well);
                     }
                     self.log.publish(origin, by.cloned(), event);
                     self.publish_resolved(withdrawn, AskResolver::Withdrawn);
@@ -1039,6 +1047,7 @@ impl Driver {
                         self.settle_unlanded();
                         self.dispatch();
                         self.offer_steering();
+                        self.read_plan_after_run(went_well);
                         self.end_if_drained();
                     }
                 }
@@ -1178,6 +1187,7 @@ impl Driver {
             stop_reason: None,
         };
         self.log.publish(None, None, usage);
+        self.withdraw_plan();
         if emptied {
             self.recorder.delete_emptied();
         }
@@ -1658,7 +1668,7 @@ impl Driver {
         Ok(ack)
     }
 
-    /// `None` when [`Moves`], [`Rules`] or [`Windows`] say later how it went.
+    /// `None` when [`Moves`], [`Rules`], [`Plan`] or [`Windows`] say later how it went.
     fn take(
         &mut self,
         by: SubscriptionId,
@@ -1678,6 +1688,11 @@ impl Driver {
             let ask = |call: &ToolCallId| lua.move_call(chat, call);
             let view = &self.log.view;
             self.moves.start(view, key.clone(), by, call.clone(), ask)?;
+            return Ok(None);
+        }
+        if let Command::Plan { act } = &command
+            && self.reads_plan_for(act, key, &by)
+        {
             return Ok(None);
         }
         let command = match (command, &mut self.ui) {
@@ -1738,6 +1753,7 @@ impl Driver {
                 let path = named.map(|_| looked_up(path)).transpose()?;
                 self.set_plan_file(path, shown, by)
             }
+            Command::Plan { act } => self.act_on_plan(&act, by),
             Command::Rewind { to } => self.rewind(&to, by),
             Command::DrawCall { call, child, click } => {
                 let asked = rows::Asked { call, child, click };

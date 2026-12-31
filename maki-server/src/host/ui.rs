@@ -784,12 +784,12 @@ mod tests {
     use maki_agent::pick::{PickKey, PickList, PickPatch, PickRow, RowId, RowSplice};
     use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
     use maki_config::PluginsConfig;
-    use maki_lua::session_snapshot::{STATUS_IDLE, STATUS_WORKING};
+    use maki_lua::session_snapshot::{STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING};
     use maki_lua::{EventHandle, Interaction};
     use maki_protocol::{
-        AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, ExcludedTools,
-        ListFilter, OpenPick, OpenSession, Policy, PromptInput, QuestionMode, SessionApi,
-        SessionId, StartConfig, Subscriber, feature,
+        AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, ConfigChange,
+        ExcludedTools, ListFilter, Mode, OpenPick, OpenSession, PlanAct, Policy, PromptInput,
+        QuestionMode, SessionApi, SessionId, StartConfig, Subscriber, feature,
     };
     use maki_providers::test_support::isolated_home;
     use maki_storage::StateDir;
@@ -941,10 +941,10 @@ end)
 maki.keymap.set("i", "<CR>", park)
 -- Told one by one, a flash would push out the last.
 local heard = {}
-for _, event in ipairs({ "SessionStatusChanged", "TaskFocusChanged", "SessionTitleChanged" }) do
+for _, event in ipairs({ "SessionStatusChanged", "TaskFocusChanged", "SessionTitleChanged", "PlanReady" }) do
   maki.api.create_autocmd(event, {
     callback = function(ev)
-      heard[#heard + 1] = ev.data.status or ev.data.id or ev.data.title
+      heard[#heard + 1] = ev.data.status or ev.data.id or ev.data.title or ev.data.path
     end,
   })
 end
@@ -1087,6 +1087,21 @@ maki.api.register_command({
                 }
             };
             time::timeout(HANG_GUARD, asking).await.expect(HUNG);
+        }
+
+        /// Goes to plan mode, and returns the file the host picked.
+        async fn plan(&self, watch: &mut Watch) -> PathBuf {
+            let mode = Mode::Plan { path: None };
+            let change = ConfigChange::Mode { mode };
+            let sent = self.send(&watch.id, CommandKey(mint()), Command::Config { change });
+            sent.await.unwrap();
+            watch.ready();
+            watch.view.plan_file.clone().unwrap().path
+        }
+
+        async fn act(&self, watch: &Watch, act: PlanAct) {
+            let sent = self.send(&watch.id, CommandKey(mint()), Command::Plan { act });
+            assert_eq!(sent.await, Ok(CommandAck::Accepted));
         }
 
         /// Opens a list as the plugin of `to` would.
@@ -1704,6 +1719,51 @@ maki.api.register_command({
             .expect(HUNG);
         let all = format!("{MAIN_TASK_ID},{NOTE},{STATUS_WORKING},{STATUS_IDLE}");
         rig.hears(&mut watch, &all).await;
+    }
+
+    /// Of each new text, also in the same file. The session is not done before the user was
+    /// asked.
+    #[tokio::test]
+    async fn plugins_hear_of_each_plan_the_user_is_asked_about() {
+        let turns = [REPLY; 3].map(Turn::Text);
+        let rig = Rig::new(turns.into(), true).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        let title = NOTE.to_owned();
+        let named = rig.send(&me, CommandKey(mint()), Command::SetTitle { title });
+        named.await.unwrap();
+        let path = rig.plan(&mut watch).await;
+        let ready = format!("{STATUS_WORKING},{},{STATUS_NEEDS_INPUT}", path.display());
+        let left = format!("{STATUS_WORKING},{STATUS_IDLE}");
+        let mut heard = NOTE.to_owned();
+        for (text, told) in [(SENT, &ready), (SENT, &left), (EDITED, &ready)] {
+            fs::write(&path, text).unwrap();
+            rig.send(&me, CommandKey(mint()), prompt()).await.unwrap();
+            heard = format!("{heard},{told}");
+            rig.hears(&mut watch, &heard).await;
+            if *told == ready {
+                rig.act(&watch, PlanAct::Dismiss).await;
+                heard = format!("{heard},{STATUS_IDLE}");
+                rig.hears(&mut watch, &heard).await;
+            }
+        }
+    }
+
+    /// The way a plugin has a file edited.
+    #[test_case(true, Some(SENT) ; "elsewhere_as_a_copy")]
+    #[test_case(false, None ; "in_this_process_as_it_is")]
+    #[tokio::test]
+    async fn a_client_edits_the_plan(has_folder: bool, text: Option<&str>) {
+        let rig = Rig::with(Vec::new(), true, has_folder, Keep::Headless).await;
+        let mut watch = rig.drawing().await;
+        let path = rig.plan(&mut watch).await;
+        fs::write(&path, SENT).unwrap();
+        rig.act(&watch, PlanAct::Edit).await;
+        until(&mut watch, |watch| !watch.view.ui_calls.is_empty()).await;
+        let asked = &watch.view.ui_calls[0];
+        assert_eq!(asked.to, watch.id);
+        let text = text.map(str::to_owned);
+        assert_eq!(asked.ask, UiAsk::Edit { path, text });
     }
 
     /// The panel of the real plugin, which lists what the model wrote.

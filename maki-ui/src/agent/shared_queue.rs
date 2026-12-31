@@ -17,7 +17,7 @@ use maki_agent::{ImageSource, SessionControl};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
-    DropReason, Image, PermissionAnswer, PermissionRule, PlanFile, PromptInput,
+    DropReason, Image, PermissionAnswer, PermissionRule, PlanAct, PlanFile, PromptInput,
     QueueItem as HostItem, QueueItemId, QueuedWork, RunCause, RunId, RunRecord, SessionConfig,
     SessionId, SessionView, ShellId, SubscriptionId, ToolCallId, UiInput,
 };
@@ -146,6 +146,8 @@ pub(crate) enum Asked {
     /// What the user stopped or took back. A host refuses that only for what is over, so
     /// nothing but a lost link leaves it going.
     Stop,
+    /// What the user does about the plan, which the tab shows only once the host says so.
+    Plan(PlanAct),
     /// A call the tab asked another host to move to the background.
     Move(oneshot::Sender<MoveOutcome>),
     /// What the user typed for a plugin of the host, by its command's key. The host answers
@@ -923,6 +925,12 @@ impl TabQueue {
     pub(crate) fn is_switching(&self) -> bool {
         let settings = self.shared.settings();
         settings.is_some_and(|settings| settings.is_switching())
+    }
+
+    /// Has the host act on the plan, see [`super::HostUpdate::PlanTaken`].
+    pub(crate) fn act_on_plan(&self, act: PlanAct) {
+        let asked = Asked::Plan(act.clone());
+        self.ask(mint_key(), Command::Plan { act }, asked);
     }
 
     /// A side question for the host, whose answer comes as updates under

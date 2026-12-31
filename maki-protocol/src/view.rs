@@ -13,9 +13,9 @@ use crate::ask::Ask;
 use crate::command::{DraftWriters, Mode};
 use crate::event::{
     AttachedClient, BackgroundTask, ChunkKind, CommandInfo, CommittedMessage, CompactionStage,
-    Location, McpServer, ModelInfo, Origin, PermissionRules, ProviderQuota, QueueItem, RunCause,
-    RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SubagentEnd,
-    SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, splice_lines,
+    Location, McpServer, ModelInfo, Origin, PermissionRules, PlanOffer, ProviderQuota, QueueItem,
+    RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate,
+    SubagentEnd, SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, splice_lines,
 };
 use crate::ids::{
     AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId, UiCallId, WinId,
@@ -58,6 +58,8 @@ pub struct SessionView {
     pub forgotten: BTreeSet<(ToolCallId, Option<String>)>,
     /// In plan mode always the file `config` names.
     pub plan_file: Option<PlanFile>,
+    /// Of the plan in `plan_file`.
+    pub plan_offer: PlanOffer,
     pub config: Option<SessionConfig>,
     pub commands: Vec<CommandInfo>,
     pub title: Option<String>,
@@ -466,6 +468,7 @@ impl SessionView {
             }
             SessionEvent::SessionEnded { totals, .. } => {
                 self.root.totals.clone_from(totals);
+                self.plan_offer = PlanOffer::Closed;
                 self.ui.clear();
                 self.picks.clear();
                 self.ui_calls.clear();
@@ -511,12 +514,16 @@ impl SessionView {
                 self.wakes = *wakes;
             }
             SessionEvent::PlanFile { path, shown } => {
+                if self.plan_file.as_ref().map(|plan| &plan.path) != path.as_ref() {
+                    self.plan_offer = PlanOffer::Closed;
+                }
                 self.plan_file = path.clone().map(|path| PlanFile {
                     path,
                     shown: *shown,
                 });
                 self.follow_plan_mode();
             }
+            SessionEvent::PlanOffer { offer } => self.plan_offer.clone_from(offer),
             SessionEvent::Config { config } => {
                 self.config = Some(config.clone());
                 self.follow_plan_mode();
@@ -557,6 +564,7 @@ impl SessionView {
         }) = &self.config
             && self.plan_file.as_ref().map(|plan| &plan.path) != Some(path)
         {
+            self.plan_offer = PlanOffer::Closed;
             self.plan_file = Some(PlanFile {
                 path: path.clone(),
                 shown: false,
@@ -1497,6 +1505,24 @@ mod tests {
             shown,
         });
         assert_eq!(fold(&events).plan_file, expected);
+    }
+
+    #[test_case(vec![plan_file(Some(PLAN), false)], true ; "the_same_file")]
+    #[test_case(vec![planning(PLAN)], true ; "planning_on_in_it")]
+    #[test_case(vec![planning(OTHER_PLAN)], false ; "planning_in_another_file")]
+    #[test_case(vec![plan_file(Some(OTHER_PLAN), true)], false ; "another_file")]
+    #[test_case(vec![plan_file(None, false)], false ; "implemented")]
+    fn an_offer_goes_with_its_file(then: Vec<SessionEvent>, stands: bool) {
+        let offer = PlanOffer::Open { text: PLAN.into() };
+        let told = offer.clone();
+        let mut events = vec![
+            plan_file(Some(PLAN), true),
+            SessionEvent::PlanOffer { offer: told },
+        ];
+        events.extend(then);
+        let events: Vec<_> = events.into_iter().map(|event| at(None, event)).collect();
+        let left = if stands { offer } else { PlanOffer::Closed };
+        assert_eq!(fold(&events).plan_offer, left);
     }
 
     /// No run holds it, so what ends a run's calls leaves it.

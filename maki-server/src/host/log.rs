@@ -20,8 +20,9 @@ use std::vec;
 use futures::Stream;
 use maki_protocol::{
     AttachedClient, CallBody, CommittedMessage, ContextFill, EndReason, LogEpoch, Origin, PlanFile,
-    ResumePoint, Seq, Sequenced, SessionEvent, SessionTotals, SessionView, ShellRun, ShellUpdate,
-    Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch, UiEvent, UiLists,
+    PlanOffer, ResumePoint, Seq, Sequenced, SessionEvent, SessionTotals, SessionView, ShellRun,
+    ShellUpdate, Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch, UiEvent,
+    UiLists,
 };
 use serde::Serialize;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
@@ -518,6 +519,10 @@ fn prefix_in(piece_bytes: usize, view: &SessionView, seq: Seq) -> Vec<Sequenced>
                 shown: *shown,
             },
         );
+    }
+    if view.plan_offer != PlanOffer::Closed {
+        let offer = view.plan_offer.clone();
+        prefix.push(None, SessionEvent::PlanOffer { offer });
     }
     for (call, part) in &view.forgotten {
         prefix.push(
@@ -1231,6 +1236,7 @@ mod tests {
     #[test_case(checked_out() ; "location")]
     #[test_case(SessionEvent::Draft { text: TITLE.into(), writers: Some(DraftWriters::Agent) } ; "draft")]
     #[test_case(SessionEvent::PlanFile { path: Some(TITLE.into()), shown: true } ; "plan_file")]
+    #[test_case(SessionEvent::PlanOffer { offer: PlanOffer::Open { text: TITLE.into() } } ; "plan_offer")]
     #[test_case(SessionEvent::Mcp { servers: vec![mcp_server()], error: None } ; "mcp_servers")]
     #[test_case(SessionEvent::Mcp { servers: Vec::new(), error: Some(TITLE.into()) } ; "mcp_error_alone")]
     #[test_case(SessionEvent::Quota { providers: vec![ProviderQuota { provider: TITLE.into(), provider_name: None, state: QuotaState::Loading }] } ; "quota")]
