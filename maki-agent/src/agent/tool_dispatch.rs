@@ -36,9 +36,7 @@ use maki_config::ToolKey;
 use maki_storage::id::SessionRef;
 
 const DOOM_LOOP_THRESHOLD: usize = 3;
-/// Recent calls, including the one being checked, that the repeat count covers.
-const DOOM_LOOP_WINDOW: usize = 5;
-pub(super) const DOOM_LOOP_MESSAGE: &str = "You have called this tool with the same (or nearly identical) input 3 times within the last 5 tool calls. You are stuck in a loop. Break out and try a different approach.";
+pub(super) const DOOM_LOOP_MESSAGE: &str = "You have called this tool with the same (or nearly identical) input 3 times in a row. You are stuck in a loop. Break out and try a different approach.";
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
 const INVALID_ARGUMENTS_PREFIX: &str = "invalid tool input: the arguments were not valid JSON";
 /// A frame never drops a tool, so a server that went away, or stopped
@@ -104,27 +102,29 @@ impl RecentCalls {
         h.finish()
     }
 
-    /// Counts the call being checked, so the threshold includes it. A repeat
-    /// with other calls in between still counts, but a normal A, B, A does not.
+    /// The call being checked counts toward the threshold, so the two before it
+    /// must be the same tool with the same input. A blocked call extends the
+    /// run of consecutive blocks; any call that is not blocked breaks it.
     fn is_doom_loop(&mut self, name: &str, input: &Value) -> bool {
         let hash = Self::hash_input(input);
-        let repeats = self
-            .entries
-            .iter()
-            .rev()
-            .take(DOOM_LOOP_WINDOW - 1)
-            .filter(|(n, h)| n == name && *h == hash)
-            .count();
-        let blocked = repeats >= DOOM_LOOP_THRESHOLD - 1;
+        let blocked = self.entries.len() >= DOOM_LOOP_THRESHOLD - 1
+            && self
+                .entries
+                .iter()
+                .rev()
+                .take(DOOM_LOOP_THRESHOLD - 1)
+                .all(|(n, h)| n == name && *h == hash);
         if blocked {
             self.blocks += 1;
+        } else {
+            self.blocks = 0;
         }
         blocked
     }
 
     fn record(&mut self, name: String, input: &Value) {
         self.entries.push_back((name, Self::hash_input(input)));
-        if self.entries.len() >= DOOM_LOOP_WINDOW {
+        if self.entries.len() > DOOM_LOOP_THRESHOLD {
             self.entries.pop_front();
         }
     }
@@ -1677,12 +1677,10 @@ mod tests {
 
     #[test_case("read", &[("read", "/a"), ("read", "/a")], true  ; "triggers_at_threshold")]
     #[test_case("read", &[("read", "/a")],                 false ; "below_threshold")]
-    #[test_case("read", &[("read", "/a"), ("read", "/b")], false ; "normal_ab_a_not_blocked")]
+    #[test_case("read", &[("read", "/a"), ("read", "/b")], false ; "different_input_breaks_chain")]
     #[test_case("grep", &[("glob", "/a"), ("glob", "/a")], false ; "different_tool_name")]
-    #[test_case("bash", &[("bash", "/a"), ("bash", "/b"), ("bash", "/a")], true ; "repeat_after_interleaved_call")]
+    #[test_case("bash", &[("bash", "/a"), ("bash", "/b"), ("bash", "/a")], false ; "interrupted_chain")]
     #[test_case("bash", &[("bash", "/a"), ("bash", "/a ")], true  ; "near_duplicate_whitespace_triggers")]
-    #[test_case("read", &[("read", "/a"), ("read", "/b"), ("read", "/a"), ("read", "/b")], true ; "interleaved_repeats")]
-    #[test_case("read", &[("read", "/a"), ("read", "/b"), ("read", "/c"), ("read", "/a"), ("read", "/b")], false ; "repeats_outside_window")]
     fn doom_loop_detection(name: &str, history: &[(&str, &str)], expected: bool) {
         let entries: Vec<_> = history
             .iter()
@@ -1693,7 +1691,7 @@ mod tests {
     }
 
     #[test]
-    fn doom_loop_blocks_accumulate_until_reset() {
+    fn doom_loop_blocks_count_consecutive_blocks_only() {
         let mut calls = RecentCalls::new();
         let input = json!({"path": "/a"});
         for _ in 0..DOOM_LOOP_THRESHOLD {
@@ -1702,6 +1700,12 @@ mod tests {
         assert!(calls.is_doom_loop("read", &input));
         assert!(calls.is_doom_loop("read", &input));
         assert_eq!(calls.blocks(), 2);
+
+        assert!(!calls.is_doom_loop("read", &json!({"path": "/b"})));
+        assert_eq!(calls.blocks(), 0);
+
+        assert!(calls.is_doom_loop("read", &input));
+        assert_eq!(calls.blocks(), 1);
         calls.reset_blocks();
         assert_eq!(calls.blocks(), 0);
     }

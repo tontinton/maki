@@ -58,6 +58,7 @@ const MAX_NUDGES: u32 = 20;
 /// A blocked call still costs a turn, and a model that ignores the warning
 /// keeps paying for them, so the run ends after this many blocks.
 const MAX_DOOM_LOOP_BLOCKS: u32 = 3;
+const DOOM_LOOP_NOTICE: &str = "Maki ended the turn because the model kept repeating blocked tool calls. Try rephrasing the request or switching models.";
 const REFUSAL_NOTICE: &str = "The model declined to answer. It will likely decline again while that message is in the conversation: rewind to before it (Esc Esc) or switch models.";
 /// Counted over non-padding messages.
 const RECENT_TOOL_WINDOW: usize = 5;
@@ -852,6 +853,9 @@ impl<'h> Agent<'h> {
                     blocks = self.recent_calls.blocks(),
                     "doom loop persisted after repeated blocks, ending the turn"
                 );
+                self.event_tx.send(AgentEvent::Notice {
+                    text: DOOM_LOOP_NOTICE.into(),
+                })?;
                 return Ok(TurnOutcome::Done(DoneReason::EndTurn));
             }
         } else {
@@ -5227,6 +5231,21 @@ mod tests {
                 ))
                 .count(),
             MAX_DOOM_LOOP_BLOCKS as usize
+        );
+
+        let notice_at = events
+            .iter()
+            .position(
+                |e| matches!(&e.event, AgentEvent::Notice { text } if text == DOOM_LOOP_NOTICE),
+            )
+            .expect("doom-loop notice");
+        let done_at = events
+            .iter()
+            .position(|e| matches!(e.event, AgentEvent::Done { .. }))
+            .expect("done event");
+        assert!(
+            notice_at < done_at,
+            "the notice must be emitted before Done"
         );
     }
 
