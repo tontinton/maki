@@ -1,9 +1,14 @@
-use std::collections::HashSet;
+mod filter;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the pickers of plugins come with `maki.ui.pick`")
+)]
+pub mod own_keys;
+mod row;
 
-use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config, Matcher};
-
-use crate::animation::{animation_elapsed_ms, spinner_str};
+use self::filter::{Filter, Query};
+use self::own_keys::{Asks, PickKey, RowId};
+use self::row::Look;
 use crate::components::Overlay;
 use crate::components::keybindings::key;
 use crate::components::modal::{BORDER, Modal};
@@ -14,15 +19,15 @@ use crate::text_buffer::TextBuffer;
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent};
+use maki_agent::SnapshotSpan;
+use maki_lua::Key;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 const NO_MATCHES: &str = "No matches";
-/// As wide as the spinner that takes its place.
-const NO_MARKER: &str = "  ";
 const ERROR_LABEL: &str = "Error: ";
 const MIN_WIDTH_PERCENT: u16 = 65;
 /// Fits a long model id next to its tier and price columns.
@@ -65,6 +70,40 @@ pub trait PickerItem {
     fn is_hidden(&self) -> bool {
         false
     }
+    /// The cursor and a question stay on a row with an id when the rows are
+    /// replaced. A list with keys of its own needs one on each row.
+    fn row_id(&self) -> Option<&RowId> {
+        None
+    }
+    /// In front of the label, with spinners as in the windows of plugins.
+    fn icon(&self) -> &[SnapshotSpan] {
+        &[]
+    }
+    /// A detail in more than one color, drawn instead of [`Self::detail`].
+    /// Unlike that one it gives way to the label.
+    fn detail_parts(&self) -> &[SnapshotSpan] {
+        &[]
+    }
+    /// Which of the parts a narrow row cuts, so the ones after it stay whole.
+    fn elastic_part(&self) -> Option<usize> {
+        None
+    }
+    /// At the end of the section header, read from the first row under it.
+    fn section_detail(&self) -> &[SnapshotSpan] {
+        &[]
+    }
+    /// The row belongs to the last one above it with a smaller depth.
+    fn depth(&self) -> u8 {
+        0
+    }
+    /// Why the row cannot be picked.
+    fn locked(&self) -> Option<&str> {
+        None
+    }
+    /// What the row asks before {key} acts on it.
+    fn confirm(&self, _key: Key) -> Option<&str> {
+        None
+    }
 }
 
 impl PickerItem for String {
@@ -87,6 +126,8 @@ pub struct ListPicker<T> {
     max_visible: Option<u16>,
     footer: Hints,
     error_text: Option<String>,
+    filter: Filter,
+    keys: Vec<PickKey>,
 }
 
 struct State<T> {
@@ -98,12 +139,14 @@ struct State<T> {
     viewport_height: usize,
     inner_area: Rect,
     enabled: Option<Vec<bool>>,
-    matcher: Matcher,
+    query: Query,
     notice: Option<&'static str>,
+    /// Always about the selected row, so it ends when the cursor leaves it.
+    asks: Option<Asks>,
 }
 
 impl<T: PickerItem> State<T> {
-    fn new(items: Vec<T>) -> Self {
+    fn new(items: Vec<T>, filter: Filter) -> Self {
         let mut state = Self {
             items,
             filtered: Vec::new(),
@@ -113,51 +156,42 @@ impl<T: PickerItem> State<T> {
             viewport_height: 20,
             inner_area: Rect::default(),
             enabled: None,
-            matcher: Matcher::new(Config::DEFAULT),
+            query: Query::new(filter),
             notice: None,
+            asks: None,
         };
         state.rebuild_filter();
         state
     }
 
     fn replace_items(&mut self, items: Vec<T>) {
+        let selected = self.selected_item_index();
+        let id = selected.and_then(|idx| self.items[idx].row_id()).cloned();
         self.items = items;
         self.rebuild_filter();
+        let is_same_row = id.is_some_and(|id| self.follow(&id));
+        if !is_same_row {
+            self.asks = None;
+        }
         self.clamp_selection();
     }
 
-    fn rebuild_filter(&mut self) {
-        let query = self.search.value();
-        if query.is_empty() {
-            self.filtered = (0..self.items.len())
-                .filter(|&idx| !self.items[idx].is_hidden())
-                .collect();
-        } else {
-            let pattern = Pattern::new(
-                query,
-                CaseMatching::Smart,
-                Normalization::Smart,
-                AtomKind::Fuzzy,
-            );
-            // Create labels with their original indices
-            let labeled: Vec<(usize, &str)> = self
-                .items
-                .iter()
-                .enumerate()
-                .map(|(idx, item)| (idx, item.label()))
-                .collect();
-            let matches: HashSet<&str> = pattern
-                .match_list(labeled.iter().map(|(_, label)| *label), &mut self.matcher)
-                .into_iter()
-                .map(|(matched_str, _score)| matched_str)
-                .collect();
-            // Find back all indices that have matching labels
-            self.filtered = labeled
-                .into_iter()
-                .filter(|(_, label)| matches.contains(label))
-                .map(|(idx, _)| idx)
-                .collect();
+    /// Puts the cursor on the row {id}, or on another one with its key, and
+    /// answers whether it is the very same row.
+    fn follow(&mut self, id: &RowId) -> bool {
+        let position = |is_it: &dyn Fn(&RowId) -> bool| {
+            let mut rows = self.filtered.iter();
+            rows.position(|&idx| self.items[idx].row_id().is_some_and(is_it))
+        };
+        let same = position(&|other| other == id);
+        if let Some(at) = same.or_else(|| position(&|other| other.key == id.key)) {
+            self.selected = at;
         }
+        same.is_some()
+    }
+
+    fn rebuild_filter(&mut self) {
+        self.filtered = self.query.apply(self.search.value(), &self.items);
     }
 
     fn clamp_selection(&mut self) {
@@ -172,7 +206,33 @@ impl<T: PickerItem> State<T> {
 
     fn update_search_and_clamp(&mut self) {
         self.rebuild_filter();
+        self.asks = None;
+        if let Some(first) = self.query.first_hit(&self.items, &self.filtered) {
+            self.selected = first;
+        }
         self.clamp_selection();
+    }
+
+    fn select(&mut self, selected: usize) {
+        if self.selected != selected {
+            self.selected = selected;
+            self.asks = None;
+        }
+    }
+
+    /// Moves the cursor if {key} is one that does, and answers whether it is.
+    fn navigate(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            _ if key::SCROLL_HALF_UP.matches(key) => self.page_up(),
+            _ if key::SCROLL_HALF_DOWN.matches(key) => self.page_down(),
+            _ if is_ctrl(&key) => return false,
+            KeyCode::Up => self.move_up(),
+            KeyCode::Down => self.move_down(),
+            KeyCode::PageUp => self.page_up(),
+            KeyCode::PageDown => self.page_down(),
+            _ => return false,
+        }
+        true
     }
 
     fn move_up(&mut self) {
@@ -261,6 +321,8 @@ impl<T: PickerItem> ListPicker<T> {
             max_visible: None,
             footer: &[],
             error_text: None,
+            filter: Filter::Fuzzy,
+            keys: Vec::new(),
         }
     }
 
@@ -281,19 +343,19 @@ impl<T: PickerItem> ListPicker<T> {
             "items and enabled must have same length"
         );
         self.title = title.into();
-        let mut state = State::new(items);
+        let mut state = State::new(items, self.filter);
         state.enabled = Some(enabled);
         self.state = Some(state);
     }
 
     pub fn open(&mut self, items: Vec<T>, title: impl Into<String>) {
         self.title = title.into();
-        self.state = Some(State::new(items));
+        self.state = Some(State::new(items, self.filter));
     }
 
     pub fn select(&mut self, index: usize) {
         if let Some(s) = self.state.as_mut() {
-            s.selected = index.min(s.filtered.len().saturating_sub(1));
+            s.select(index.min(s.filtered.len().saturating_sub(1)));
             s.ensure_visible();
         }
     }
@@ -309,7 +371,7 @@ impl<T: PickerItem> ListPicker<T> {
         else {
             return false;
         };
-        s.selected = selected;
+        s.select(selected);
         s.ensure_visible();
         true
     }
@@ -356,7 +418,7 @@ impl<T: PickerItem> ListPicker<T> {
         Cadence::when(
             self.state
                 .as_ref()
-                .is_some_and(|s| s.items.iter().any(PickerItem::is_spinning)),
+                .is_some_and(|s| s.items.iter().any(row::is_spinning)),
             Cadence::SPINNER,
         )
     }
@@ -393,34 +455,10 @@ impl<T: PickerItem> ListPicker<T> {
             s.update_search_and_clamp();
             return PickerAction::Consumed;
         }
-        if key::SCROLL_HALF_UP.matches(key) {
-            s.page_up();
-            return PickerAction::Consumed;
-        }
-        if key::SCROLL_HALF_DOWN.matches(key) {
-            s.page_down();
-            return PickerAction::Consumed;
-        }
-        if is_ctrl(&key) {
+        if s.navigate(key) || is_ctrl(&key) {
             return PickerAction::Consumed;
         }
         match key.code {
-            KeyCode::Up => {
-                s.move_up();
-                PickerAction::Consumed
-            }
-            KeyCode::Down => {
-                s.move_down();
-                PickerAction::Consumed
-            }
-            KeyCode::PageUp => {
-                s.page_up();
-                PickerAction::Consumed
-            }
-            KeyCode::PageDown => {
-                s.page_down();
-                PickerAction::Consumed
-            }
             KeyCode::Enter => {
                 let idx = s.selected_item_index();
                 if let (Some(enabled), Some(idx)) = (&mut s.enabled, idx) {
@@ -497,6 +535,10 @@ impl<T: PickerItem> ListPicker<T> {
         let Some(s) = self.state.as_mut() else {
             return;
         };
+        if let Some(Asks::Text(prompt)) = &mut s.asks {
+            prompt.text.insert_text(text);
+            return;
+        }
         s.search.insert_text(text);
         s.update_search_and_clamp();
     }
@@ -525,7 +567,9 @@ impl<T: PickerItem> ListPicker<T> {
             return;
         };
         let len = s.filtered.len();
-        if len == 0 {
+        // The cursor would move with the view, and typed text is lost with
+        // the row it is about.
+        if len == 0 || matches!(s.asks, Some(Asks::Text(_))) {
             return;
         }
         let rows = |start, end| visual_rows_in_range(&s.filtered, &s.items, start, end);
@@ -547,7 +591,7 @@ impl<T: PickerItem> ListPicker<T> {
             .take_while(|&idx| rows(scroll_offset, idx + 1) <= s.viewport_height)
             .last()
             .unwrap_or(scroll_offset);
-        s.selected = s.selected.clamp(scroll_offset, last);
+        s.select(s.selected.clamp(scroll_offset, last));
         s.scroll_offset = scroll_offset;
     }
 
@@ -662,17 +706,14 @@ fn render_ready<T: PickerItem>(
 
     let search_area = areas[area_idx];
 
-    render_list(
-        frame,
-        list_area,
-        &s.filtered,
-        &s.items,
-        s.selected,
-        s.scroll_offset,
-        s.viewport_height,
-        s.enabled.as_deref(),
-    );
-    let caret = render_search(frame, search_area, &s.search);
+    render_list(frame, list_area, s);
+    let caret = match &s.asks {
+        Some(Asks::Text(prompt)) => {
+            let label = Span::styled(prompt.label.clone(), theme::current().tool_dim);
+            render_search(frame, search_area, label, &prompt.text)
+        }
+        _ => render_search(frame, search_area, chevron_span(), &s.search),
+    };
 
     let total_visual = visual_rows_in_range(&s.filtered, &s.items, 0, s.filtered.len());
     if total_visual as u16 > viewport_h {
@@ -748,33 +789,12 @@ pub(crate) fn truncate_label(label: &str, max_width: usize) -> String {
     if label.width() <= max_width {
         return label.to_string();
     }
-    let target = max_width.saturating_sub(1);
-    let mut width = 0;
-    let mut result = String::with_capacity(label.len());
-    for ch in label.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if width + cw > target {
-            break;
-        }
-        width += cw;
-        result.push(ch);
-    }
-    result.push('\u{2026}');
-    result
+    let (end, _) = row::fitting(label, max_width.saturating_sub(1));
+    format!("{}{}", &label[..end], row::ELLIPSIS)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_list<T: PickerItem>(
-    frame: &mut Frame,
-    area: Rect,
-    filtered: &[usize],
-    items: &[T],
-    selected: usize,
-    scroll_offset: usize,
-    viewport_height: usize,
-    enabled: Option<&[bool]>,
-) {
-    if filtered.is_empty() {
+fn render_list<T: PickerItem>(frame: &mut Frame, area: Rect, s: &mut State<T>) {
+    if s.filtered.is_empty() {
         let line = Line::from(Span::styled(
             format!("  {NO_MATCHES}"),
             theme::current().item_desc,
@@ -783,26 +803,30 @@ fn render_list<T: PickerItem>(
         return;
     }
 
+    let width = usize::from(area.width);
+    let viewport_height = s.viewport_height;
+    let question = match &s.asks {
+        Some(Asks::Again(question)) => Some(question.text.as_str()),
+        _ => None,
+    };
     let mut lines: Vec<Line> = Vec::new();
-    let mut i = scroll_offset;
     let mut last_section: Option<&str> = None;
 
-    while lines.len() < viewport_height && i < filtered.len() {
-        let item_idx = filtered[i];
-        let item = &items[item_idx];
+    for (i, &item_idx) in s.filtered.iter().enumerate().skip(s.scroll_offset) {
+        if lines.len() >= viewport_height {
+            break;
+        }
+        let item = &s.items[item_idx];
 
         if let Some(sec) = item.section()
             && last_section.is_none_or(|prev| prev != sec)
         {
             if !item.is_section_row() {
-                if !lines.is_empty() && lines.len() < viewport_height {
+                if !lines.is_empty() {
                     lines.push(Line::raw(""));
                 }
                 if lines.len() < viewport_height {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {sec}"),
-                        theme::current().keybind_section,
-                    )));
+                    lines.push(row::header(sec, item.section_detail(), width));
                 }
             }
             last_section = Some(sec);
@@ -812,92 +836,31 @@ fn render_list<T: PickerItem>(
             break;
         }
 
-        let highlighted = item.is_highlighted();
-        let t = theme::current();
-        let (style, detail_style) = match (i == selected, highlighted) {
-            (true, true) => {
-                let s = t.item_selected.fg(t.accent.fg.unwrap_or_default());
-                (s, theme::dim_style(s, 0.4))
-            }
-            (true, false) => (t.item_selected, t.item_selected),
-            (false, true) => (t.accent, theme::dim_style(t.accent, 0.4)),
-            (false, false) if item.is_section_row() => {
-                (t.keybind_section, theme::dim_style(t.keybind_section, 0.4))
-            }
-            (false, false) if item.is_placeholder() => (t.item_desc, t.item_desc),
-            (false, false) => (t.item, t.item_desc),
+        let is_selected = i == s.selected;
+        let look = Look {
+            is_selected,
+            enabled: s.enabled.as_ref().map(|enabled| enabled[item_idx]),
+            question: question.filter(|_| is_selected),
+            hits: s.query.hits(item.label()),
         };
-        let checkbox = enabled.map(|en| {
-            let sym = if en[item_idx] { "✓ " } else { "✗ " };
-            let sty = if i == selected {
-                style
-            } else if en[item_idx] {
-                theme::current().item
-            } else {
-                theme::current().item_desc
-            };
-            Span::styled(sym, sty)
-        });
-        let marker = match item.is_spinning() {
-            true => spinner_str(animation_elapsed_ms()),
-            false => NO_MARKER,
-        };
-        let label = format!("{marker}{}", item.label());
-        let suffix = item.suffix();
-        let detail = item.detail();
-        let suffix_gap = 2usize;
-        let suffix_w = suffix.map(|s| s.width()).unwrap_or(0);
-        let trailing_gap = suffix_w + if suffix_w > 0 { suffix_gap } else { 0 };
-        let line = match detail {
-            Some(detail) => {
-                let max_label = area.width.saturating_sub(
-                    detail.width() as u16 + trailing_gap as u16 + 1 + DETAIL_RIGHT_PAD,
-                ) as usize;
-                let label = truncate_label(&label, max_label);
-                let pad = (area.width as usize).saturating_sub(
-                    label.width() + trailing_gap + detail.width() + DETAIL_RIGHT_PAD as usize + 1,
-                );
-                let mut spans = Vec::with_capacity(7);
-                if let Some(cb) = checkbox {
-                    spans.push(cb);
-                }
-                spans.push(Span::styled(label, style));
-                if let Some(s) = suffix {
-                    spans.push(Span::styled(" ".repeat(suffix_gap), style));
-                    spans.push(Span::styled(s.to_string(), theme::dim_style(style, 0.4)));
-                }
-                spans.push(Span::styled(" ".repeat(pad), style));
-                spans.push(Span::styled(detail.to_string(), detail_style));
-                spans.push(Span::styled(" ".repeat(DETAIL_RIGHT_PAD as usize), style));
-                Line::from(spans)
-            }
-            None => {
-                let mut spans: Vec<Span> = Vec::with_capacity(4);
-                if let Some(cb) = checkbox {
-                    spans.push(cb);
-                }
-                spans.push(Span::styled(label, style));
-                if let Some(s) = suffix {
-                    spans.push(Span::styled(" ".repeat(suffix_gap), style));
-                    spans.push(Span::styled(s.to_string(), theme::dim_style(style, 0.4)));
-                }
-                Line::from(spans)
-            }
-        };
-        lines.push(line);
-        i += 1;
+        lines.push(row::line(item, look, width));
     }
 
     frame.render_widget(Paragraph::new(lines), area);
 }
 
-fn render_search(frame: &mut Frame, area: Rect, search: &TextBuffer) -> Option<Position> {
+fn render_search(
+    frame: &mut Frame,
+    area: Rect,
+    prefix: Span<'static>,
+    text: &TextBuffer,
+) -> Option<Position> {
     render_field(
         frame,
         area,
-        vec![chevron_span()],
-        search.value(),
-        search.cursor_byte(),
+        vec![prefix],
+        text.value(),
+        text.cursor_byte(),
         theme::current().cursor,
     )
 }
@@ -908,6 +871,8 @@ mod tests {
     use crate::components::key;
     use crate::components::keybindings::key as kb;
     use crossterm::event::KeyCode;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use test_case::test_case;
 
     fn ready_state<T>(p: &ListPicker<T>) -> &State<T> {
@@ -1138,6 +1103,42 @@ mod tests {
 
         p.handle_key(kb::DELETE_WORD.to_key_event());
         assert_eq!(ready_state(&p).search.value(), "");
+    }
+
+    /// They are for the lists of plugins, see `own_keys`.
+    #[test]
+    fn a_native_list_ignores_the_keys_of_a_text_line() {
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
+        p.open(entries(&["A", "B"]), " Test ");
+        p.handle_paste("one two");
+        for bind in [kb::LINE_START, kb::KILL_LINE] {
+            p.handle_key(bind.to_key_event());
+        }
+        p.handle_key(key(KeyCode::Char('!')));
+        assert_eq!(ready_state(&p).search.value(), "one two!");
+    }
+
+    #[test]
+    fn typed_letters_are_highlighted_where_they_match() {
+        const AREA: Rect = Rect::new(0, 0, 80, 10);
+        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
+        p.open(entries(&["other", "x\u{4e16}yz"]), " Test ");
+        p.handle_paste("y");
+
+        let mut terminal = Terminal::new(TestBackend::new(AREA.width, AREA.height)).unwrap();
+        terminal.draw(|f| _ = p.view(f, AREA)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let row = ready_state(&p).inner_area;
+        let t = theme::current();
+        let symbols_in = |fg| -> String {
+            (row.left()..row.right())
+                .filter_map(|x| buffer.cell((x, row.y)))
+                .filter(|cell| Some(cell.fg) == fg && !cell.symbol().trim().is_empty())
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+        assert_eq!(symbols_in(t.item_match_selected.fg), "y");
     }
 
     struct SectionEntry {

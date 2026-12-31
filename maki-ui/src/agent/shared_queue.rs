@@ -40,7 +40,7 @@ const COMPACT_LABEL: &str = "/compact";
 /// A prompt as the user typed it. Its clones share the pictures, where each [`PromptInput`]
 /// has its own.
 #[derive(Clone)]
-pub(crate) struct QueuedMessage {
+pub struct QueuedMessage {
     pub(crate) text: String,
     pub(crate) images: Vec<ImageSource>,
 }

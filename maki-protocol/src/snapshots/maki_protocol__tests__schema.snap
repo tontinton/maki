@@ -1095,6 +1095,236 @@ expression: catalog()
       ]
     }
   ],
+  "PickDid": [
+    {
+      "key": {
+        "key": "<C-n>",
+        "query": "hello",
+        "row": {
+          "key": "<C-n>",
+          "nth": 1
+        },
+        "text": "hello"
+      }
+    },
+    {
+      "key": {
+        "key": "<C-n>",
+        "query": ""
+      }
+    },
+    {
+      "moved": {
+        "row": {
+          "key": "<C-n>",
+          "nth": 1
+        }
+      }
+    }
+  ],
+  "PickKey": [
+    {
+      "confirm": "hello",
+      "key": "<C-n>",
+      "prompt": "hello",
+      "then": "stay"
+    },
+    {
+      "key": "<C-n>",
+      "then": "stay"
+    }
+  ],
+  "PickList": [
+    {
+      "cursor": {
+        "key": "<C-n>",
+        "nth": 1
+      },
+      "footer": [
+        [
+          "<C-n>",
+          "hello"
+        ]
+      ],
+      "keys": [
+        {
+          "confirm": "hello",
+          "key": "<C-n>",
+          "prompt": "hello",
+          "then": "stay"
+        }
+      ],
+      "notice": "hello",
+      "query": "hello",
+      "rows": [
+        {
+          "confirm": [
+            [
+              "<C-n>",
+              "hello"
+            ]
+          ],
+          "depth": 1,
+          "detail": [
+            {
+              "style": {
+                "Named": "keyword"
+              },
+              "text": "hello"
+            }
+          ],
+          "elastic": 0,
+          "icon": [
+            {
+              "style": {
+                "Named": "keyword"
+              },
+              "text": "hello"
+            }
+          ],
+          "id": {
+            "key": "<C-n>",
+            "nth": 1
+          },
+          "label": "hello",
+          "locked": "hello",
+          "section": "hello",
+          "section_detail": [
+            {
+              "style": {
+                "Named": "keyword"
+              },
+              "text": "hello"
+            }
+          ]
+        }
+      ],
+      "says_moves": true,
+      "title": "hello"
+    },
+    {
+      "footer": [],
+      "keys": [],
+      "notice": "",
+      "query": "",
+      "rows": [],
+      "says_moves": false,
+      "title": ""
+    }
+  ],
+  "PickPatch": [
+    {
+      "cursor": {
+        "key": "<C-n>",
+        "nth": 1
+      },
+      "footer": [
+        [
+          "<C-n>",
+          "hello"
+        ]
+      ],
+      "notice": "hello",
+      "rows": {
+        "end": 2,
+        "rows": [
+          {
+            "confirm": [
+              [
+                "<C-n>",
+                "hello"
+              ]
+            ],
+            "depth": 1,
+            "detail": [
+              {
+                "style": {
+                  "Named": "keyword"
+                },
+                "text": "hello"
+              }
+            ],
+            "elastic": 0,
+            "icon": [
+              {
+                "style": {
+                  "Named": "keyword"
+                },
+                "text": "hello"
+              }
+            ],
+            "id": {
+              "key": "<C-n>",
+              "nth": 1
+            },
+            "label": "hello",
+            "locked": "hello",
+            "section": "hello",
+            "section_detail": [
+              {
+                "style": {
+                  "Named": "keyword"
+                },
+                "text": "hello"
+              }
+            ]
+          }
+        ],
+        "start": 1
+      },
+      "title": "hello"
+    },
+    {}
+  ],
+  "PickRow": [
+    {
+      "confirm": [
+        [
+          "<C-n>",
+          "hello"
+        ]
+      ],
+      "depth": 1,
+      "detail": [
+        {
+          "style": {
+            "Named": "keyword"
+          },
+          "text": "hello"
+        }
+      ],
+      "elastic": 0,
+      "icon": [
+        {
+          "style": {
+            "Named": "keyword"
+          },
+          "text": "hello"
+        }
+      ],
+      "id": {
+        "key": "<C-n>",
+        "nth": 1
+      },
+      "label": "hello",
+      "locked": "hello",
+      "section": "hello",
+      "section_detail": [
+        {
+          "style": {
+            "Named": "keyword"
+          },
+          "text": "hello"
+        }
+      ]
+    },
+    {
+      "id": {
+        "key": "<C-n>"
+      },
+      "label": "hello"
+    }
+  ],
   "Policy": [
     {
       "background": {
@@ -1335,6 +1565,64 @@ expression: catalog()
     {
       "epoch": "e-1",
       "seq": 7
+    }
+  ],
+  "RowId": [
+    {
+      "key": "<C-n>",
+      "nth": 1
+    },
+    {
+      "key": "<C-n>"
+    }
+  ],
+  "RowSplice": [
+    {
+      "end": 2,
+      "rows": [
+        {
+          "confirm": [
+            [
+              "<C-n>",
+              "hello"
+            ]
+          ],
+          "depth": 1,
+          "detail": [
+            {
+              "style": {
+                "Named": "keyword"
+              },
+              "text": "hello"
+            }
+          ],
+          "elastic": 0,
+          "icon": [
+            {
+              "style": {
+                "Named": "keyword"
+              },
+              "text": "hello"
+            }
+          ],
+          "id": {
+            "key": "<C-n>",
+            "nth": 1
+          },
+          "label": "hello",
+          "locked": "hello",
+          "section": "hello",
+          "section_detail": [
+            {
+              "style": {
+                "Named": "keyword"
+              },
+              "text": "hello"
+            }
+          ]
+        }
+      ],
+      "start": 1
     }
   ],
   "RuleEffect": [
@@ -2275,6 +2563,11 @@ expression: catalog()
       "text": "hello"
     }
   ],
+  "Then": [
+    "stay",
+    "close",
+    "pick"
+  ],
   "TitlePos": [
     "Left",
     "Center",
@@ -2590,6 +2883,58 @@ expression: catalog()
     "cancelled",
     "lost"
   ],
+  "UiAnswer": [
+    "done",
+    {
+      "edited": {
+        "code": 0,
+        "text": "hello"
+      }
+    },
+    {
+      "edited": {
+        "code": 1
+      }
+    },
+    {
+      "refused": {
+        "why": "hello"
+      }
+    }
+  ],
+  "UiAsk": [
+    {
+      "open_session": {
+        "session": "3n1JkqdKt4wRBXkNUyC5Ev"
+      }
+    },
+    {
+      "show_task": {
+        "task": "toolu_01"
+      }
+    },
+    {
+      "edit": {
+        "path": "/work/src/main.rs",
+        "text": "hello"
+      }
+    },
+    {
+      "edit": {
+        "path": "/work/src/main.rs"
+      }
+    }
+  ],
+  "UiBinding": [
+    {
+      "desc": "hello",
+      "key": "<C-n>",
+      "normal": true
+    }
+  ],
+  "UiCallId": [
+    "c-1"
+  ],
   "UiEvent": [
     {
       "open": {
@@ -2742,6 +3087,198 @@ expression: catalog()
       }
     },
     {
+      "pick": {
+        "list": {
+          "cursor": {
+            "key": "<C-n>",
+            "nth": 1
+          },
+          "footer": [
+            [
+              "<C-n>",
+              "hello"
+            ]
+          ],
+          "keys": [
+            {
+              "confirm": "hello",
+              "key": "<C-n>",
+              "prompt": "hello",
+              "then": "stay"
+            }
+          ],
+          "notice": "hello",
+          "query": "hello",
+          "rows": [
+            {
+              "confirm": [
+                [
+                  "<C-n>",
+                  "hello"
+                ]
+              ],
+              "depth": 1,
+              "detail": [
+                {
+                  "style": {
+                    "Named": "keyword"
+                  },
+                  "text": "hello"
+                }
+              ],
+              "elastic": 0,
+              "icon": [
+                {
+                  "style": {
+                    "Named": "keyword"
+                  },
+                  "text": "hello"
+                }
+              ],
+              "id": {
+                "key": "<C-n>",
+                "nth": 1
+              },
+              "label": "hello",
+              "locked": "hello",
+              "section": "hello",
+              "section_detail": [
+                {
+                  "style": {
+                    "Named": "keyword"
+                  },
+                  "text": "hello"
+                }
+              ]
+            }
+          ],
+          "says_moves": true,
+          "title": "hello"
+        },
+        "to": "s-1",
+        "win": "w-1"
+      }
+    },
+    {
+      "pick": {
+        "list": {
+          "footer": [],
+          "keys": [],
+          "notice": "",
+          "query": "",
+          "rows": [],
+          "says_moves": false,
+          "title": ""
+        },
+        "win": "w-1"
+      }
+    },
+    {
+      "pick_change": {
+        "patch": {
+          "cursor": {
+            "key": "<C-n>",
+            "nth": 1
+          },
+          "footer": [
+            [
+              "<C-n>",
+              "hello"
+            ]
+          ],
+          "notice": "hello",
+          "rows": {
+            "end": 2,
+            "rows": [
+              {
+                "confirm": [
+                  [
+                    "<C-n>",
+                    "hello"
+                  ]
+                ],
+                "depth": 1,
+                "detail": [
+                  {
+                    "style": {
+                      "Named": "keyword"
+                    },
+                    "text": "hello"
+                  }
+                ],
+                "elastic": 0,
+                "icon": [
+                  {
+                    "style": {
+                      "Named": "keyword"
+                    },
+                    "text": "hello"
+                  }
+                ],
+                "id": {
+                  "key": "<C-n>",
+                  "nth": 1
+                },
+                "label": "hello",
+                "locked": "hello",
+                "section": "hello",
+                "section_detail": [
+                  {
+                    "style": {
+                      "Named": "keyword"
+                    },
+                    "text": "hello"
+                  }
+                ]
+              }
+            ],
+            "start": 1
+          },
+          "title": "hello"
+        },
+        "win": "w-1"
+      }
+    },
+    {
+      "call": {
+        "ask": {
+          "show_task": {
+            "task": "toolu_01"
+          }
+        },
+        "call": "c-1",
+        "to": "s-1"
+      }
+    },
+    {
+      "call_over": {
+        "call": "c-1"
+      }
+    },
+    {
+      "lists": {
+        "hints": [
+          [
+            "hello",
+            "keyword"
+          ]
+        ],
+        "keys": [
+          {
+            "desc": "hello",
+            "key": "<C-n>",
+            "normal": true
+          }
+        ],
+        "segments": [
+          [
+            "hello",
+            "keyword"
+          ]
+        ]
+      }
+    },
+    {
       "flash": {
         "text": "hello",
         "to": "s-1"
@@ -2761,6 +3298,14 @@ expression: catalog()
       }
     },
     {
+      "focus": {
+        "task": "toolu_01"
+      }
+    },
+    {
+      "focus": {}
+    },
+    {
       "keys": {
         "keys": [
           {
@@ -2771,6 +3316,15 @@ expression: catalog()
           }
         ],
         "win": "w-1"
+      }
+    },
+    {
+      "keys": {
+        "keys": [
+          {
+            "key": "<C-n>"
+          }
+        ]
       }
     },
     {
@@ -2786,6 +3340,28 @@ expression: catalog()
       }
     },
     {
+      "pick": {
+        "did": {
+          "key": {
+            "key": "<C-n>",
+            "query": "hello",
+            "row": {
+              "key": "<C-n>",
+              "nth": 1
+            },
+            "text": "hello"
+          }
+        },
+        "win": "w-1"
+      }
+    },
+    {
+      "reply": {
+        "answer": "done",
+        "call": "c-1"
+      }
+    },
+    {
       "run": {
         "line": "hello"
       }
@@ -2797,6 +3373,29 @@ expression: catalog()
     },
     {
       "paste": "hello"
+    }
+  ],
+  "UiLists": [
+    {
+      "hints": [
+        [
+          "hello",
+          "keyword"
+        ]
+      ],
+      "keys": [
+        {
+          "desc": "hello",
+          "key": "<C-n>",
+          "normal": true
+        }
+      ],
+      "segments": [
+        [
+          "hello",
+          "keyword"
+        ]
+      ]
     }
   ],
   "WinId": [

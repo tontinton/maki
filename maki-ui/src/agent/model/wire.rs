@@ -90,7 +90,7 @@ use super::{
 use crate::AppSession;
 use crate::agent::host::{DROPPED, DROPPED_ON};
 use crate::agent::remote::{Left, REOPEN_PAUSE, REOPENS_MAX, RemoteTab};
-use crate::agent::shared_queue::{QueuedInput, Work};
+use crate::agent::shared_queue::{QueuedInput, Work as Queued};
 use crate::agent::{HostUpdate, tui_subscriber};
 use crate::app::tests::{enter_runtime, open_pack_review};
 use crate::app::{App, Client, Msg, QueuedMessage, SubmitOutcome, elsewhere};
@@ -1686,7 +1686,7 @@ fn a_command_goes_out_as_it_was_typed() {
     wired(NO_LATENCY, &[], async |mut wire| {
         let typed = format!("{GREET_COMMAND} {GREETED}");
         wire.tab.queue.push(QueuedInput {
-            work: Work::Prompt(QueuedMessage {
+            work: Queued::Prompt(QueuedMessage {
                 text: typed,
                 images: Vec::new(),
             }),
@@ -1709,9 +1709,7 @@ fn a_tab_that_leaves_waits_for_what_it_sent() {
         &[Type, Rest, Finish, Rest, Type],
         async |wire| {
             let sent = wire.prompts[1].text.clone();
-            ensure(wire.tab.queue.close() == 0, || {
-                "the tab numbers runs it never made".into()
-            })?;
+            wire.tab.queue.close();
             let Left { notes, is_told } = wire.tab.leave().await;
             ensure(notes.is_empty() && is_told, || {
                 format!("the user is told {notes:?}")

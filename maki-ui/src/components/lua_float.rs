@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crossterm::event::KeyEvent;
 use maki_agent::channel::try_recv;
-use maki_agent::{BufWatch, SharedBuf, SnapshotLine, SpanStyle};
+use maki_agent::{BufWatch, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
 use maki_lua::{
     Anchor, Axis, Border, Documents, FloatConfig, Key, Split, TitlePos, WinCommand, WinEvent,
 };
@@ -1063,28 +1063,31 @@ fn adjust_scroll(
     offset
 }
 
+fn snapshot_to_line(sline: &SnapshotLine) -> Line<'_> {
+    Line::from(sline.spans.iter().map(bake_span).collect::<Vec<_>>())
+}
+
 /// Same convention as tool snapshots: spinner-named spans bake to the live
 /// animation frame, so plugins animate without redrawing (floats already
 /// repaint every tick while open). `"spinner:<style>"` takes `<style>`, so
 /// rows can keep the glyph on e.g. their selection background.
-fn snapshot_to_line(sline: &SnapshotLine) -> Line<'_> {
-    Line::from(
-        sline
-            .spans
-            .iter()
-            .map(|span| match &span.style {
-                SpanStyle::Named(n)
-                    if n == SPINNER_STYLE_NAME || n.starts_with(SPINNER_STYLE_PREFIX) =>
-                {
-                    Span::styled(
-                        spinner_str(animation_elapsed_ms()),
-                        theme::style_by_name(n.strip_prefix(SPINNER_STYLE_PREFIX).unwrap_or(n)),
-                    )
-                }
-                style => Span::styled(span.text.clone(), resolve_span_style(style)),
-            })
-            .collect::<Vec<_>>(),
-    )
+pub(crate) fn bake_span(span: &SnapshotSpan) -> Span<'_> {
+    match spins_in(&span.style) {
+        Some(name) => {
+            let frame = spinner_str(animation_elapsed_ms());
+            Span::styled(frame, theme::style_by_name(name))
+        }
+        None => Span::styled(span.text.as_str(), resolve_span_style(&span.style)),
+    }
+}
+
+/// The name of the style a span spins in, `None` for one that stands still.
+pub(crate) fn spins_in(style: &SpanStyle) -> Option<&str> {
+    match style {
+        SpanStyle::Named(name) if name == SPINNER_STYLE_NAME => Some(name.as_str()),
+        SpanStyle::Named(name) => name.strip_prefix(SPINNER_STYLE_PREFIX),
+        SpanStyle::Default | SpanStyle::Inline(_) => None,
+    }
 }
 
 /// Where a caret span should land: its {caret} on {row} of {area}.
