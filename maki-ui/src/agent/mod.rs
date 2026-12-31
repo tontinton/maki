@@ -2224,7 +2224,7 @@ maki.api.register_tool({
         let mut heard = Vec::new();
         while heard.last().is_none_or(|event| event != last) {
             let action = wait_next(&mut world.ui, LONG_TIMEOUT).expect(NOT_HEARD);
-            let UiAction::Flash(flash) = action else {
+            let UiAction::FlashFor { text: flash, .. } = action else {
                 continue;
             };
             let (session, event) = flash.split_once(' ').expect(NOT_HEARD);

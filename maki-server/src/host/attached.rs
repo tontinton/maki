@@ -34,6 +34,7 @@ use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, StoredThinking};
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -54,6 +55,7 @@ use crate::lua::{LuaHost, LuaSession, PluginFeed};
 use crate::persist::{Keep, Recorder, Recording, StorageWriter, WeakRecorder};
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
+use crate::services::models::ModelCatalog;
 use crate::services::quota::{self, Quotas};
 
 const TWO_RECORDERS: &str = "a session has two open recorders";
@@ -125,6 +127,8 @@ pub struct Attached {
 pub struct AttachingHost {
     host: LocalHost,
     stack: AttachedStack,
+    /// What the sessions tell and plugins read, as [`Self::fetch_models`] finds it.
+    models: watch::Sender<ModelCatalog>,
     /// The recorder of each session attached here, by its id.
     recorders: Mutex<Vec<(MakiId, WeakRecorder)>>,
     /// See [`Self::overhear`].
@@ -144,7 +148,9 @@ impl Drop for AbortOnDrop {
 
 impl AttachingHost {
     /// Spawns the host's tasks, so it needs a runtime.
-    pub fn new(params: HostParams, stack: AttachedStack) -> Self {
+    pub fn new(mut params: HostParams, stack: AttachedStack) -> Self {
+        let (models, known) = watch::channel(ModelCatalog::default());
+        params.models = known;
         let mcp_logins = stack
             .mcp
             .clone()
@@ -155,6 +161,7 @@ impl AttachingHost {
         Self {
             host,
             stack,
+            models,
             recorders: Mutex::default(),
             #[cfg(any(test, feature = "testing"))]
             observer: Mutex::default(),
@@ -234,7 +241,8 @@ impl AttachingHost {
             (QUESTION_TOOL_NAME.to_owned(), tool)
         });
         let local_tools: LocalTools = Arc::new(question.into_iter().collect());
-        let ui = host.windows(LuaHost::shared(plugins.clone()), id);
+        let shared = LuaHost::shared(plugins.clone());
+        let ui = host.windows(shared.clone(), id);
         let lua = LuaSession::of_a_frontend(plugins, session_ref.clone());
         let prompt_slots = lua.prompt_slots();
         let plugins = PluginFeed::to(Some(lua));
@@ -281,6 +289,9 @@ impl AttachingHost {
             writer: host.writer_slot().clone(),
         });
         self.note_recorder(id, &saved);
+        if host.registry.blanks().remove(&id) {
+            saved.delete_emptied();
+        }
         let queued_end = |call: &str| runtime.mailbox().queued_end(call);
         let earlier = saved.session().map_or_else(Vec::new, |opened| {
             earlier::told_whole(&opened, &prefix, queued_end)
@@ -313,7 +324,7 @@ impl AttachingHost {
             carried: None,
             project_answers,
             settings: host.params.settings.clone(),
-            lua: None,
+            lua: Some(shared),
             ui,
             wakes: true,
             recorder: saved.clone(),
@@ -424,8 +435,13 @@ impl AttachingHost {
     /// The catalog a model picker lists, under the host's model policy: the
     /// cached one first, then each time a provider answers, with a warning
     /// for one that could not list its models.
-    pub async fn fetch_models(&self, on_update: impl FnMut(ModelList, Option<String>)) {
-        fetch_all_models_cached(&self.stack.model_policy, on_update).await;
+    pub async fn fetch_models(&self, mut on_update: impl FnMut(ModelList, Option<String>)) {
+        let tell = |list: ModelList, warning| {
+            self.models
+                .send_replace(ModelCatalog::new(list.specs.clone()));
+            on_update(list, warning);
+        };
+        fetch_all_models_cached(&self.stack.model_policy, tell).await;
     }
 
     /// See [`AttachedStack::commands`].

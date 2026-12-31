@@ -7,11 +7,13 @@ use maki_agent::{SharedBuf, UiWaker};
 use maki_config::Permission;
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{AppDataRefMut, Lua, RegistryKey, Result as LuaResult, Table, Value};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use strum::{EnumString, IntoStaticStr};
+use tokio::sync::watch;
 
 use crate::api::action::ActionInfo;
 use crate::api::ui::buf::BufHandle;
+use crate::api::util::command::CommandCaller;
 use crate::api::util::convert::TableExt;
 use crate::api::util::pair::{Pair, pair};
 use crate::key::Key;
@@ -143,7 +145,7 @@ fn scope_ptr(scope: &Scope) -> Option<*const SharedBuf> {
 }
 
 /// The chat input, as `maki.ui.input` reports it.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct InputSnapshot {
     pub session_id: String,
     pub text: String,
@@ -175,6 +177,7 @@ pub struct KeybindTicket {
     key: Key,
     input: Option<InputSnapshot>,
     text: Option<String>,
+    caller: Option<CommandCaller>,
 }
 
 impl KeybindTicket {
@@ -191,6 +194,7 @@ impl KeybindTicket {
             key,
             input: None,
             text: None,
+            caller: None,
         })
     }
 
@@ -212,6 +216,21 @@ impl KeybindTicket {
 
     pub fn take_input(&mut self) -> Option<InputSnapshot> {
         self.input.take()
+    }
+
+    /// Pressed by a client of a session host. The host hears of the end as
+    /// [`UiAction::CommandDone`], and the session is `ev.session_id`.
+    ///
+    /// [`UiAction::CommandDone`]: crate::UiAction::CommandDone
+    pub fn for_client(self, caller: CommandCaller) -> Self {
+        Self {
+            caller: Some(caller),
+            ..self
+        }
+    }
+
+    pub(crate) fn caller(&self) -> Option<&CommandCaller> {
+        self.caller.as_ref()
     }
 
     /// The pasted text of a `<Paste>`, handed to the handler as `ev.text` if
@@ -296,6 +315,7 @@ pub struct KeymapReader {
     snapshot: Arc<ArcSwap<KeymapSnapshot>>,
     pub(crate) mode: Arc<ModeState>,
     actions: Arc<ArcSwap<Vec<ActionInfo>>>,
+    changes: watch::Receiver<()>,
 }
 
 impl KeymapReader {
@@ -305,6 +325,12 @@ impl KeymapReader {
 
     pub fn load(&self) -> arc_swap::Guard<Arc<KeymapSnapshot>> {
         self.snapshot.load()
+    }
+
+    /// Hears of each change of the bindings, the hints and the segments, for a session
+    /// host, which has no key turn and no frame to look in.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changes.clone()
     }
 
     /// The plugin actions, sorted by name.
@@ -366,6 +392,8 @@ pub(crate) struct KeymapWriter {
     store: Arc<ArcSwap<KeymapSnapshot>>,
     pub(crate) mode: Arc<ModeState>,
     actions: Arc<ArcSwap<Vec<ActionInfo>>>,
+    /// See [`KeymapReader::changes`].
+    pub(crate) changed: watch::Sender<()>,
 }
 
 impl KeymapWriter {
@@ -373,16 +401,19 @@ impl KeymapWriter {
         let inner = Arc::new(ArcSwap::from_pointee(KeymapSnapshot::default()));
         let mode = Arc::<ModeState>::default();
         let actions = Arc::new(ArcSwap::from_pointee(Vec::new()));
+        let (changed, changes) = watch::channel(());
         (
             Self {
                 store: Arc::clone(&inner),
                 mode: Arc::clone(&mode),
                 actions: Arc::clone(&actions),
+                changed,
             },
             KeymapReader {
                 snapshot: inner,
                 mode,
                 actions,
+                changes,
             },
         )
     }
@@ -393,6 +424,7 @@ impl KeymapWriter {
 
     pub fn publish(&self, entries: Vec<KeymapEntry>) {
         self.store.store(Arc::new(KeymapSnapshot { entries }));
+        self.changed.send_replace(());
     }
 }
 

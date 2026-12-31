@@ -5536,7 +5536,9 @@ fn command_handler_receives_args_and_fargs(args: &str, expected_flash: &str) {
         .run_command(Arc::from("p"), Arc::from("/echo"), args.into(), 0);
 
     let action = wait_next(&mut rx, Duration::from_secs(5)).expect("command handler did not run");
-    assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == expected_flash));
+    assert!(
+        matches!(action, maki_lua::UiAction::FlashFor { text: msg, .. } if msg == expected_flash)
+    );
 }
 
 const RUN_COMMAND_NO_ACTION: &str = "run_command did not reach the UI";
@@ -5590,7 +5592,9 @@ fn run_command_round_trips_through_ui(reply: Result<(), String>, expected_flash:
     reply_tx.send(reply).unwrap();
 
     let action = wait_next(&mut rx, Duration::from_secs(5)).expect(RUN_COMMAND_NO_ACTION);
-    assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == expected_flash));
+    assert!(
+        matches!(action, maki_lua::UiAction::FlashFor { text: msg, .. } if msg == expected_flash)
+    );
 }
 #[test_case::test_case(
     r#"maki.api.register_command({ name = "", handler = function() end })"#,
@@ -8252,7 +8256,7 @@ fn async_run_from_parked_command_handler_runs_promptly() {
 
     let action = wait_next(&mut rx, Duration::from_secs(5))
         .expect("async.run task starved while its command handler was parked");
-    assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == "task-ran"));
+    assert!(matches!(action, maki_lua::UiAction::FlashFor { text: msg, .. } if msg == "task-ran"));
 }
 
 /// Job callbacks must fire while a detached command handler is parked
@@ -8283,7 +8287,7 @@ fn job_callbacks_fire_while_command_handler_parked() {
 
     let action = wait_next(&mut rx, Duration::from_secs(5))
         .expect("job callbacks starved while command handler was parked");
-    assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == "job:hi"));
+    assert!(matches!(action, maki_lua::UiAction::FlashFor { text: msg, .. } if msg == "job:hi"));
 }
 
 /// The read tool requires offset and limit, so that the model states where

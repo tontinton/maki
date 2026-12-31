@@ -1065,13 +1065,11 @@ impl PluginHost {
         self.inner.input_rules_reader.clone()
     }
 
-    /// The one receiver of what plugins ask of the UI, for the event loop to
-    /// own. `None` once taken. The loop closes it when it stops draining, before
-    /// teardown runs `SessionEnd`, so a handler is turned away at the send
-    /// instead of parking on a reply that never comes.
+    /// The one receiver of what plugins show and ask, for the session host to
+    /// own. `None` once taken.
     ///
     /// From here on a load waits for running `maki.defer_fn` callbacks, since
-    /// now there is an event loop to answer what they ask.
+    /// now there is somebody to answer what they ask.
     pub fn take_ui_action_rx(&mut self) -> Option<UnboundedReceiver<UiAction>> {
         self.inner.ui_claimed.store(true, Ordering::Relaxed);
         self.inner.ui_action_rx.take()
@@ -1839,7 +1837,8 @@ mod tests {
             })
         };
         let mut flashed_mode = || {
-            let Some(UiAction::Flash(mode)) = wait_next(&mut ui, KEYBIND_TIMEOUT) else {
+            let Some(UiAction::FlashFor { text: mode, .. }) = wait_next(&mut ui, KEYBIND_TIMEOUT)
+            else {
                 panic!("{KEYBIND_NEVER_RAN}");
             };
             let Some(UiAction::KeybindDone(_)) = wait_next(&mut ui, KEYBIND_TIMEOUT) else {
@@ -1992,7 +1991,7 @@ mod tests {
         parked.send(Ok(serde_json::Value::Null)).unwrap();
         while !matches!(
             wait_next(&mut ui, KEYBIND_TIMEOUT).expect(PARKED_NEVER_DONE),
-            UiAction::Flash(said) if said == PARKED_DONE
+            UiAction::FlashFor { text: said, .. } if said == PARKED_DONE
         ) {}
 
         assert_eq!(reader.sync_mode(true), InputMode::Insert);
@@ -2106,18 +2105,86 @@ mod tests {
 
         let paste = press(PASTE);
         assert!(matches!(next(), UiAction::KeybindFallback(id) if id == paste));
-        let UiAction::Flash(said) = next() else {
+        let UiAction::FlashFor { text: said, .. } = next() else {
             panic!("{KEYBIND_NEVER_RAN}");
         };
         assert_eq!(said, format!("{PASTED}|true|{FALLBACK_SPENT_ERR}"));
         assert!(matches!(next(), UiAction::KeybindDone(id) if id == paste));
 
         let tab = press(Key::parse("<Tab>").unwrap());
-        let UiAction::Flash(said) = next() else {
+        let UiAction::FlashFor { text: said, .. } = next() else {
             panic!("a late fallback must not reach the UI");
         };
         assert_eq!(said, FALLBACK_SPENT_ERR);
         assert!(matches!(next(), UiAction::KeybindDone(id) if id == tab));
+    }
+
+    /// A session host hears of the command of its client, and the box is the one of the UI
+    /// here, which can show another session.
+    #[test_case(true, "typed" ; "its_session_in_the_box")]
+    #[test_case(false, "nil" ; "another_one_in_the_box")]
+    fn a_key_of_a_client_ends_as_its_command(is_shown: bool, input: &str) {
+        const RUN: &str = "k-1";
+        const CLIENT: &str = "c-1";
+        let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        host.load_source(
+            "of_a_client",
+            r#"
+            maki.keymap.set("i", "<C-g>", function(ev)
+                ev.fallback()
+                maki.ui.flash(ev.session_id .. " " .. (ev.input and ev.input.text or "nil"))
+            end)
+            "#,
+        )
+        .unwrap();
+        let mut ui = host.take_ui_action_rx().unwrap();
+        let caller = CommandCaller {
+            session: MakiId::generate(),
+            client: Arc::from(CLIENT),
+            run: Arc::from(RUN),
+        };
+        let session = caller.session;
+        let key = Key::parse("<C-g>").unwrap();
+        let (keys, handle) = (host.keymap_reader(), host.event_handle());
+        assert!(keys.dispatch(key, InputMode::Insert, None, |ticket| {
+            handle.run_keybind_callback(ticket.for_client(caller))
+        }));
+        let mut next = || wait_next(&mut ui, KEYBIND_TIMEOUT).expect(KEYBIND_NEVER_RAN);
+
+        let UiAction::Input { reply_tx, .. } = next() else {
+            panic!("{KEYBIND_NEVER_RAN}");
+        };
+        let shown = if is_shown {
+            session
+        } else {
+            MakiId::generate()
+        };
+        let read = InputSnapshot {
+            session_id: shown.to_string(),
+            text: "typed".into(),
+            cursor: 0,
+            anchor: None,
+            version: 0,
+        };
+        reply_tx
+            .send(serde_json::to_value(read).map_err(|e| e.to_string()))
+            .unwrap();
+        let is_over = |action: UiAction, taken: bool| {
+            matches!(action, UiAction::CommandDone { session: of, client, run, took }
+                if of == session && &*client == CLIENT && &*run == RUN && took == taken)
+        };
+        assert!(is_over(next(), false));
+        let UiAction::FlashFor {
+            session: of,
+            client,
+            text,
+        } = next()
+        else {
+            panic!("{KEYBIND_NEVER_RAN}");
+        };
+        assert_eq!((of, client.as_deref()), (Some(session), Some(CLIENT)));
+        assert_eq!(text, format!("{session} {input}"));
+        assert!(is_over(next(), true));
     }
 
     fn grants(names: &[&str]) -> PluginPermissions {
@@ -2174,7 +2241,7 @@ mod tests {
                     handle.run_keybind_callback(t)
                 })
         );
-        let Some(UiAction::Flash(said)) =
+        let Some(UiAction::FlashFor { text: said, .. }) =
             wait_next(&mut host.take_ui_action_rx().unwrap(), KEYBIND_TIMEOUT)
         else {
             panic!("{KEYBIND_NEVER_RAN}");
@@ -2222,7 +2289,7 @@ mod tests {
                 handle.run_keybind_callback(t)
             }
         ));
-        let Some(UiAction::Flash(said)) =
+        let Some(UiAction::FlashFor { text: said, .. }) =
             wait_next(&mut host.take_ui_action_rx().unwrap(), KEYBIND_TIMEOUT)
         else {
             panic!("{KEYBIND_NEVER_RAN}");
@@ -3135,7 +3202,7 @@ mod tests {
 
     fn next_ui_call(ui: &mut UnboundedReceiver<UiAction>) -> UiAction {
         loop {
-            if let action @ (UiAction::Flash(_) | UiAction::Builtin { .. }) =
+            if let action @ (UiAction::FlashFor { .. } | UiAction::Builtin { .. }) =
                 wait_next(ui, KEYBIND_TIMEOUT).expect(UI_NEVER_HEARD)
             {
                 return action;
@@ -3153,7 +3220,9 @@ mod tests {
             panic!("{HELP_NEVER_ASKED}");
         };
         reply_tx.send(true).unwrap();
-        assert!(matches!(next_ui_call(ui), UiAction::Flash(msg) if msg == HELP_ANSWERED));
+        assert!(
+            matches!(next_ui_call(ui), UiAction::FlashFor { text: msg, .. } if msg == HELP_ANSWERED)
+        );
     }
 
     /// The UI answers only after every plugin loaded, and startup waits for
@@ -3167,7 +3236,9 @@ mod tests {
 
         let refused = format!("nil {PLUGIN_LOADING_ERR}");
         for _ in 0..2 {
-            assert!(matches!(next_ui_call(&mut ui), UiAction::Flash(msg) if msg == refused));
+            assert!(
+                matches!(next_ui_call(&mut ui), UiAction::FlashFor { text: msg, .. } if msg == refused)
+            );
         }
         answer_help(&mut ui);
     }

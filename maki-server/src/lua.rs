@@ -20,7 +20,9 @@ use maki_agent::{AgentEvent, SessionEvents};
 use maki_agent::{AgentMode, Envelope, EventSender, RunOrigin, SessionEndReason};
 use maki_lua::agent_autocmd::{self, HostEvent};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
-use maki_lua::{CommandCaller, EventHandle, LuaCommandInfo, MoveOutcome, RestoreItem};
+use maki_lua::{
+    CommandCaller, EventHandle, KeybindTicket, LuaCommandInfo, MoveOutcome, RestoreItem,
+};
 use maki_protocol::{Ask, AskId, SessionId, SubscriptionId, ToolCallId};
 use maki_providers::provider::BoxFuture;
 use maki_storage::id::{MakiId, SessionRef};
@@ -120,6 +122,16 @@ impl LuaHost {
         let (plugin, name) = (Arc::clone(&command.plugin), Arc::clone(&command.name));
         self.handle
             .run_command_for(caller, plugin, name, args.to_owned());
+    }
+
+    /// `false` when the plugins are gone, and nobody runs the handler.
+    pub(crate) fn press(&self, ticket: KeybindTicket) -> bool {
+        self.handle.run_keybind_callback(ticket)
+    }
+
+    /// A queued request, so its handlers may run after those of a key pressed later.
+    pub(crate) fn fire(&self, chat: MakiId, event: HostEvent<'_>) {
+        self.handle.fire(Some(&chat), event);
     }
 
     /// What plugins read as the size of the terminal, `None` once `client` is gone.

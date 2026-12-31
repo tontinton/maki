@@ -63,6 +63,12 @@ impl Rows {
         }
     }
 
+    /// The plugin that registered `tool`, or the tool itself if none did.
+    pub(super) fn owner_of(&self, tool: &str) -> String {
+        let known = self.registry.get(tool);
+        known.map_or_else(|| tool.to_owned(), |it| it.source.plugin.to_string())
+    }
+
     /// Never waits for a plugin. A row nobody draws stays as it is.
     pub(super) fn ask(
         &mut self,

@@ -341,7 +341,7 @@ mod tests {
 
     fn flashed(rx: &mut UnboundedReceiver<UiAction>) -> String {
         match rx.try_recv().expect("a flash") {
-            UiAction::Flash(msg) => msg,
+            UiAction::FlashFor { text: msg, .. } => msg,
             _ => panic!("expected Flash"),
         }
     }

@@ -15,15 +15,13 @@ use maki_protocol::{
     ApiError, Command, CommandAck, CommandKey, PermissionRule, RuleLayer, SessionEvent,
     SubscriptionId,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle, spawn_blocking};
 
 use super::acks::Acks;
 use super::internal;
 use super::log::EventLog;
 use crate::services::rules::{SavedRules, read_again, remove_own, told, unreadable};
-
-type Reply = oneshot::Sender<Result<CommandAck, ApiError>>;
 
 pub(super) struct Rules {
     session: Arc<PermissionManager>,
@@ -50,8 +48,6 @@ struct Job {
 struct Sent {
     by: SubscriptionId,
     key: CommandKey,
-    /// More than one once the command was sent again.
-    replies: Vec<Reply>,
 }
 
 /// What a disk has to be asked for.
@@ -120,32 +116,9 @@ impl Rules {
         rules
     }
 
-    /// Whether `key` waits here already. Its command does nothing again and gets
-    /// the ack of the first.
-    pub(super) fn has(&self, key: &CommandKey) -> bool {
-        let mut waiting = self.jobs.iter().filter_map(|job| job.sent.as_ref());
-        waiting.any(|sent| sent.key == *key)
-    }
-
     pub(super) fn start(&mut self, work: Work, key: CommandKey, by: SubscriptionId) {
         self.asked |= matches!(work, Work::List);
-        let sent = Sent {
-            by,
-            key,
-            replies: Vec::new(),
-        };
-        self.push(work, Some(sent));
-    }
-
-    /// Answers `reply` with the ack of `key`, once there is one. Hands it back if
-    /// no job has the key.
-    pub(super) fn wait(&mut self, key: &CommandKey, reply: Reply) -> Option<Reply> {
-        let mut waiting = self.jobs.iter_mut().filter_map(|job| job.sent.as_mut());
-        match waiting.find(|sent| sent.key == *key) {
-            Some(sent) => sent.replies.push(reply),
-            None => return Some(reply),
-        }
-        None
+        self.push(work, Some(Sent { by, key }));
     }
 
     /// Removes a rule of the session's own, which is on no disk.
@@ -228,13 +201,7 @@ impl Rules {
         };
         self.tell(sent.as_ref().map(|sent| &sent.by), log);
         if let Some(sent) = sent {
-            let acked = outcome.map(|()| CommandAck::Accepted);
-            if let Ok(ack) = &acked {
-                acks.keep(sent.key, ack.clone());
-            }
-            for reply in sent.replies {
-                let _ = reply.send(acked.clone());
-            }
+            acks.done(sent.key, outcome.map(|()| CommandAck::Accepted));
         }
         self.run_next();
     }

@@ -62,7 +62,9 @@ use crate::api::autocmd::AutocmdStore;
 use crate::api::card::owed_paints;
 use crate::api::fs::publish_walks;
 use crate::api::keymap::KeymapReader;
-use crate::api::keymap::{KeybindTicket, KeymapStore, KeymapWriter, release_cursor, release_mode};
+use crate::api::keymap::{
+    InputSnapshot, KeybindTicket, KeymapStore, KeymapWriter, release_cursor, release_mode,
+};
 use crate::api::options::{PluginOptionSpecs, PluginOpts, collect_plugin_options};
 use crate::api::plan::{
     PlanRowHandlers, RowHandler, RowOwners, clear_plugin_rows, clear_session_rows,
@@ -87,8 +89,8 @@ use crate::api::util::command::{
     CommandCaller, CommandHandlerMap, HintWriter, publish_command_snapshot,
 };
 use crate::api::util::command::{
-    LuaCommandReader, LuaCommandWriter, PlanActionOutcome, PlanFormRow, PlanMenu, UiAction,
-    as_plugin_load, ui_send,
+    InputRequest, LuaCommandReader, LuaCommandWriter, PlanActionOutcome, PlanFormRow, PlanMenu,
+    UiAction, as_plugin_load, ui_roundtrip, ui_send,
 };
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json_within};
 use crate::api::util::ctx::{DeadlineExpire, LuaCtx, RestoreCtx};
@@ -912,6 +914,15 @@ pub(crate) struct Lineage {
 }
 
 impl Lineage {
+    /// Of a command or a key, {command_depth} hops from what the user did.
+    fn of_command(command_depth: u8, caller: Option<&CommandCaller>) -> Self {
+        Self {
+            command_depth,
+            session: caller.map(|caller| caller.session),
+            client: caller.map(|caller| Arc::clone(&caller.client)),
+        }
+    }
+
     pub(crate) fn current(lua: &Lua) -> Self {
         lua.app_data_ref::<TaskHandle>()
             .map(|handle| lock_cell(&handle).lineage.clone())
@@ -2419,7 +2430,13 @@ pub(crate) fn any_plugin_loaded(lua: &Lua, mut test: impl FnMut(&str) -> bool) -
 struct HostUi(Option<UnboundedSender<UiAction>>);
 
 fn host_flash(lua: &Lua, msg: String) {
-    host_ui_send(lua, UiAction::Flash(msg));
+    // For whoever looks: the watchdog may hold the task that knows whom it serves.
+    let flash = UiAction::FlashFor {
+        session: None,
+        client: None,
+        text: msg,
+    };
+    host_ui_send(lua, flash);
 }
 
 fn host_ui_send(lua: &Lua, action: UiAction) {
@@ -2775,17 +2792,14 @@ async fn run_abandonable<F: Future>(
     until_abandoned(run_scoped(lua, scope, fut), &handle).await
 }
 
+#[cfg(test)]
+pub(crate) async fn run_command_scoped<F: Future>(lua: &Lua, depth: u8, fut: F) -> F::Output {
+    run_command_under(lua, Lineage::of_command(depth, None), fut).await
+}
+
 /// [`run_detached`] for a slash-command handler or a keybind callback, seeding
 /// the hop count that `maki.api.run_command` checks before extending the chain.
 /// Depth 0 means the user acted directly, see [`TaskCell::user_action`].
-pub(crate) async fn run_command_scoped<F: Future>(lua: &Lua, depth: u8, fut: F) -> F::Output {
-    let lineage = Lineage {
-        command_depth: depth,
-        ..Lineage::default()
-    };
-    run_command_under(lua, lineage, fut).await
-}
-
 async fn run_command_under<F: Future>(lua: &Lua, lineage: Lineage, fut: F) -> F::Output {
     let scope = TaskScope::detached(lua);
     {
@@ -2797,8 +2811,17 @@ async fn run_command_under<F: Future>(lua: &Lua, lineage: Lineage, fut: F) -> F:
 }
 
 fn report_command_done(lua: &Lua, caller: Option<CommandCaller>) {
-    if let Some(CommandCaller { session, run, .. }) = caller {
-        host_ui_send(lua, UiAction::CommandDone { session, run });
+    if let Some(caller) = caller {
+        host_ui_send(lua, command_over(&caller, true));
+    }
+}
+
+fn command_over(caller: &CommandCaller, took: bool) -> UiAction {
+    UiAction::CommandDone {
+        session: caller.session,
+        client: Arc::clone(&caller.client),
+        run: Arc::clone(&caller.run),
+        took,
     }
 }
 
@@ -3840,10 +3863,11 @@ fn spawn_deferred_callback(
 /// also why a command handler takes no guard at all.
 fn spawn_keybind_callback(lua: &Lua, gate: &Rc<InflightGate>, mut ticket: KeybindTicket) {
     let (id, key) = (ticket.id(), ticket.key());
+    let caller = ticket.caller().cloned();
     let plugin = Arc::clone(ticket.plugin());
     if !ticket.plugin_live() {
         tracing::warn!(key = %key.notation(), ticket = id, plugin = %plugin, "keybind key dropped: plugin unloaded");
-        report_keybind_done(lua, id);
+        report_keybind_done(lua, id, caller);
         return;
     }
     let spent = Arc::new(AtomicBool::new(false));
@@ -3854,7 +3878,7 @@ fn spawn_keybind_callback(lua: &Lua, gate: &Rc<InflightGate>, mut ticket: Keybin
         Ok(call) => call,
         Err(e) => {
             tracing::warn!(key = %key.notation(), ticket = id, plugin = %plugin, error = %e, "keybind key dropped: callback unreachable");
-            report_keybind_done(lua, id);
+            report_keybind_done(lua, id, caller);
             return;
         }
     };
@@ -3865,11 +3889,13 @@ fn spawn_keybind_callback(lua: &Lua, gate: &Rc<InflightGate>, mut ticket: Keybin
     let handler_plugin = Arc::clone(&plugin);
     spawn_local(async move {
         let _done = done_tx;
-        if let Err(e) = run_command_scoped(&handler_lua, 0, func.call_async::<LuaValue>(ev)).await {
+        let lineage = Lineage::of_command(0, caller.as_ref());
+        let run = func.call_async::<LuaValue>(ev);
+        if let Err(e) = run_command_under(&handler_lua, lineage, run).await {
             tracing::warn!(key = %key.notation(), ticket = id, plugin = %handler_plugin, error = %strip_traceback(&e), "keybind callback failed, key spent");
         }
         spent.store(true, Ordering::Release);
-        report_keybind_done(&handler_lua, id);
+        report_keybind_done(&handler_lua, id, caller);
     });
     let gate = Rc::clone(gate);
     spawn_local(async move {
@@ -3878,6 +3904,23 @@ fn spawn_keybind_callback(lua: &Lua, gate: &Rc<InflightGate>, mut ticket: Keybin
             tracing::warn!(key = %key.notation(), ticket = id, plugin = %plugin, "keybind handler outlived its drain-barrier slot");
         }
     });
+}
+
+/// A key that came by a session host brings no chat input, so it is read from the UI of
+/// this process as the handler starts. One that is not here, or that shows another session,
+/// leaves `ev.input` nil.
+async fn with_input_of_this_process(lua: &Lua, ticket: KeybindTicket) -> KeybindTicket {
+    let session = ticket.caller().map(|caller| caller.session.to_string());
+    let read = ui_roundtrip(host_ui(lua).as_ref(), |reply_tx| UiAction::Input {
+        req: InputRequest::Read,
+        reply_tx,
+    });
+    let input = read.await.ok().and_then(Result::ok);
+    let input = input.and_then(|input| serde_json::from_value::<InputSnapshot>(input).ok());
+    match input.filter(|input| Some(&input.session_id) == session.as_ref()) {
+        Some(input) => ticket.with_input(input),
+        None => ticket,
+    }
 }
 
 /// The `ev` a keybind handler is called with.
@@ -3897,7 +3940,10 @@ fn keybind_event(
     let ev = lua.create_table()?;
     ev.set("key", ticket.key().notation())?;
     let input = ticket.take_input();
-    if let Some(input) = &input {
+    let caller = ticket.caller().cloned();
+    if let Some(caller) = &caller {
+        ev.set("session_id", caller.session.to_string())?;
+    } else if let Some(input) = &input {
         ev.set("session_id", input.session_id.as_str())?;
     }
     let reads_session = ticket.grants().now(lua).is_allowed(Permission::SessionRead);
@@ -3922,19 +3968,27 @@ fn keybind_event(
         if spent.swap(true, Ordering::AcqRel) {
             return Ok(err_pair(FALLBACK_SPENT_ERR));
         }
-        host_ui_send(lua, UiAction::KeybindFallback(id));
+        let fallback = match &caller {
+            Some(caller) => command_over(caller, false),
+            None => UiAction::KeybindFallback(id),
+        };
+        host_ui_send(lua, fallback);
         Ok((Some(true), None))
     })?;
     ev.set("fallback", fallback)?;
     Ok(ev)
 }
 
-/// The UI lets the keys typed after {ticket} go once this arrives, so it has
+/// Whoever handed over {ticket}, the UI or the client of a session host that
+/// {caller} names, lets the keys typed after it go once this arrives, so it has
 /// to come after everything the handler did. It does for free: it shares the
 /// channel with every `maki.ui.*` call, `input_edit` waits for its answer,
 /// and `set_mode` is in place the moment it returns.
-fn report_keybind_done(lua: &Lua, ticket: u64) {
-    host_ui_send(lua, UiAction::KeybindDone(ticket));
+fn report_keybind_done(lua: &Lua, ticket: u64, caller: Option<CommandCaller>) {
+    match caller {
+        Some(_) => report_command_done(lua, caller),
+        None => host_ui_send(lua, UiAction::KeybindDone(ticket)),
+    }
 }
 
 fn spawn_async_task(lua: &Lua, gate: &Rc<InflightGate>, task: PendingAsyncTask) {
@@ -6239,18 +6293,14 @@ pub fn spawn(
     let shutdown_thread = Arc::clone(&shutdown);
     let (init_tx, init_rx) = sync_channel::<Result<(), PluginError>>(1);
     let (ui_action_tx, ui_action_rx) = unbounded_channel::<UiAction>();
-    let ui_claimed = Arc::new(AtomicBool::new(interaction != Interaction::Tty));
+    let ui_claimed = Arc::new(AtomicBool::new(interaction == Interaction::None));
     let ui_claimed_thread = Arc::clone(&ui_claimed);
-    // On a session host nobody answers, so only what [`host_ui`] gives out for
-    // windows and flashes leads anywhere, and all else fails as without a UI.
-    let shown_tx = (interaction != Interaction::None).then_some(ui_action_tx);
-    let is_tty = interaction == Interaction::Tty;
-    let ui_action_tx = shown_tx.clone().filter(|_| is_tty);
+    let ui_action_tx = (interaction != Interaction::None).then_some(ui_action_tx);
     let ui_waker = UiWaker::default();
     let ui_waker_thread = ui_waker.clone();
     let (command_writer, command_reader) = LuaCommandWriter::new();
     let (keymap_writer, keymap_reader) = KeymapWriter::new();
-    let (hint_writer, hint_reader) = HintWriter::new();
+    let (hint_writer, hint_reader) = HintWriter::new(keymap_writer.changed.clone());
     let (input_rule_store, input_rules_reader) = InputRuleStore::new();
     let key_lint = KeyLint::default();
     let key_lint_thread = key_lint.clone();
@@ -6281,7 +6331,6 @@ pub fn spawn(
                 layered_thread,
             ) {
                 Ok(r) => {
-                    r.lua.set_app_data(HostUi(shown_tx));
                     r.lua.set_app_data(ClientScreens::default());
                     r.lua.set_app_data(key_lint_thread);
                     r.lua.set_app_data(background_thread);
@@ -6598,13 +6647,7 @@ pub fn spawn(
                                         opts.set("args", args)?;
                                         func.call_async::<()>(opts).await
                                     };
-                                    let lineage = Lineage {
-                                        command_depth: depth,
-                                        session: caller.as_ref().map(|caller| caller.session),
-                                        client: caller
-                                            .as_ref()
-                                            .map(|caller| Arc::clone(&caller.client)),
-                                    };
+                                    let lineage = Lineage::of_command(depth, caller.as_ref());
                                     if let Err(e) = run_command_under(&lua, lineage, run).await {
                                         tracing::warn!(plugin = %plugin, command = %command, error = %e, "command handler failed");
                                     }
@@ -6805,6 +6848,13 @@ pub fn spawn(
                                 covered(slot, run_tool_start(&lua, func, &tool, input, live, ctx))
                                     .await;
                                 let _ = reply.send(());
+                            });
+                        }
+                        Request::RunKeybindCallback { ticket } if ticket.caller().is_some() => {
+                            let (lua, gate) = (rt.lua.clone(), Rc::clone(&gate));
+                            spawn_local(async move {
+                                let ticket = with_input_of_this_process(&lua, ticket).await;
+                                spawn_keybind_callback(&lua, &gate, ticket);
                             });
                         }
                         Request::RunKeybindCallback { ticket } => {
@@ -7225,7 +7275,7 @@ mod tests {
             LuaOwned::UnreadKey => {
                 let (events, event_rx) = unbounded_channel();
                 let (cmd_tx, _commands) = unbounded_channel();
-                let (taken, mut receipt) = oneshot::channel();
+                let (taken, mut receipt) = unbounded_channel();
                 let event = Box::new(WinEvent::Close);
                 events.send(WinEvent::Typed { event, taken }).unwrap();
                 let sender = WinSender::new(cmd_tx, None);
@@ -7233,8 +7283,8 @@ mod tests {
                 drop_in_collector(&lua, WinHandle::new(event_rx, sender, 0, 0, true));
 
                 assert_eq!(
-                    receipt.try_recv(),
-                    Err(TryRecvError::Closed),
+                    receipt.recv().now_or_never(),
+                    Some(None),
                     "the host must hear that nobody reads the key"
                 );
             }
@@ -8125,7 +8175,7 @@ mod tests {
         assert!(token.is_cancelled(), "its trigger must leave SpawnedTasks");
         let flashes: Vec<String> = iter::from_fn(|| ui_rx.try_recv().ok())
             .filter_map(|action| match action {
-                UiAction::Flash(msg) => Some(msg),
+                UiAction::FlashFor { text: msg, .. } => Some(msg),
                 _ => None,
             })
             .collect();
@@ -8379,7 +8429,7 @@ mod tests {
         let expected = stuck_message(STUCK_PLUGIN);
         assert!(err.to_string().contains(&expected), "got: {err}");
         assert!(
-            matches!(ui_rx.try_recv(), Ok(UiAction::Flash(msg)) if msg == expected),
+            matches!(ui_rx.try_recv(), Ok(UiAction::FlashFor { text: msg, .. }) if msg == expected),
             "the user must be told"
         );
     }
@@ -9336,7 +9386,7 @@ mod tests {
     fn flashes(rx: &mut UnboundedReceiver<UiAction>) -> Vec<String> {
         iter::from_fn(|| rx.try_recv().ok())
             .filter_map(|action| match action {
-                UiAction::Flash(msg) => Some(msg),
+                UiAction::FlashFor { text: msg, .. } => Some(msg),
                 _ => None,
             })
             .collect()

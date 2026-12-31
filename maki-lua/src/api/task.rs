@@ -18,7 +18,7 @@ use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::background::BackgroundTasks;
 use crate::plugin_permissions::PluginPermissions;
-use crate::runtime::{CANCEL_ABANDON_AFTER, is_user_action};
+use crate::runtime::{CANCEL_ABANDON_AFTER, Lineage, is_user_action};
 
 const USER_ACTION_ERR: &str = "stopping a task requires a user command or keybind";
 const TASK_ID_ERR: &str = "stop(ctx, id): id must be a string";
@@ -32,7 +32,12 @@ async fn roundtrip(
     tx: Option<UnboundedSender<UiAction>>,
     req: TaskRequest,
 ) -> LuaResult<Pair<Value>> {
+    let Lineage {
+        session, client, ..
+    } = Lineage::current(&lua);
     ui_json_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::Task {
+        session,
+        client,
         req,
         reply_tx,
     })
@@ -339,7 +344,7 @@ mod tests {
     /// request parks the thread forever.
     fn spawn_host(mut rx: UnboundedReceiver<UiAction>, reply: UiReply) -> JoinHandle<TaskRequest> {
         std::thread::spawn(move || {
-            let Some(UiAction::Task { req, reply_tx }) = rx.blocking_recv() else {
+            let Some(UiAction::Task { req, reply_tx, .. }) = rx.blocking_recv() else {
                 panic!("{NO_REQUEST_ERR}");
             };
             reply_tx.send(reply).unwrap();
@@ -418,6 +423,7 @@ mod tests {
             let Some(UiAction::Task {
                 req: TaskRequest::Focus { id },
                 reply_tx,
+                ..
             }) = rx.blocking_recv()
             else {
                 panic!("expected focus request");

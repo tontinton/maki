@@ -24,8 +24,6 @@ const AWAITS_PERMISSION: &str = "the call waits for a permission answer";
 const NOT_FOR_THE_BACKGROUND: &str = "the call cannot run in the background";
 const ENDED_FIRST: &str = "the call ended before it moved";
 
-pub(super) type Reply = oneshot::Sender<Result<CommandAck, ApiError>>;
-
 /// The moves without an ack, oldest first.
 #[derive(Default)]
 pub(super) struct Moves(Vec<Move>);
@@ -38,8 +36,6 @@ struct Move {
     /// hold one id in several threads.
     child: Option<SessionId>,
     state: State,
-    /// More than one once the command was sent again.
-    replies: Vec<Reply>,
 }
 
 enum State {
@@ -50,12 +46,6 @@ enum State {
 }
 
 impl Moves {
-    /// Whether `key` waits here already. Its command moves nothing again and gets
-    /// the ack of the first.
-    pub(super) fn has(&self, key: &CommandKey) -> bool {
-        self.0.iter().any(|asked| asked.key == *key)
-    }
-
     /// `ask` puts it to the plugin, unless the fold rules the move out.
     pub(super) fn start(
         &mut self,
@@ -75,16 +65,8 @@ impl Moves {
             by,
             call,
             child,
-            replies: Vec::new(),
         });
         Ok(())
-    }
-
-    /// Answers `reply` with the ack of `key`, once there is one.
-    pub(super) fn wait(&mut self, key: &CommandKey, reply: Reply) {
-        if let Some(waiting) = self.0.iter_mut().find(|asked| asked.key == *key) {
-            waiting.replies.push(reply);
-        }
     }
 
     /// Resolves once a plugin answered.
@@ -118,15 +100,9 @@ impl Moves {
     /// (decision 15), and each that will not happen.
     pub(super) fn settle(&mut self, view: &SessionView, acks: &mut Acks) {
         for asked in mem::take(&mut self.0) {
-            let Some(acked) = asked.acked(view) else {
-                self.0.push(asked);
-                continue;
-            };
-            if let Ok(ack) = &acked {
-                acks.keep(asked.key, ack.clone());
-            }
-            for reply in asked.replies {
-                let _ = reply.send(acked.clone());
+            match asked.acked(view) {
+                Some(acked) => acks.done(asked.key, acked),
+                None => self.0.push(asked),
             }
         }
     }
@@ -733,7 +709,8 @@ maki.api.register_tool({
             .start(&view, key.clone(), by, call.clone(), |_| answer)
             .unwrap();
         let (reply, mut acked) = oneshot::channel();
-        moves.wait(&key, reply);
+        acks.begin(key.clone());
+        assert!(acks.wait(&key, reply).is_none());
 
         outcome.send(MoveOutcome::Moved).unwrap();
         moves.answered().await;

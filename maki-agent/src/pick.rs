@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::SnapshotSpan;
 
+const ENTER: &str = "<CR>";
+
 /// A list as it opens, and as every [`PickPatch`] since left it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PickList {
@@ -25,6 +27,17 @@ pub struct PickList {
     /// Whether the plugin wants to hear which row the cursor rests on.
     pub says_moves: bool,
     pub rows: Vec<PickRow>,
+}
+
+impl PickList {
+    /// What becomes of the list once `pressed` acted.
+    pub fn then(&self, pressed: &str) -> Then {
+        match self.keys.iter().find(|bound| bound.key == pressed) {
+            Some(bound) => bound.then,
+            None if pressed == ENTER => Then::Pick,
+            None => Then::Stay,
+        }
+    }
 }
 
 /// Names a row for as long as its list is open, whatever rows come and go around it. A press
@@ -139,4 +152,31 @@ pub enum PickDid {
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const DELETE: &str = "<C-d>";
+
+    #[test_case(&[], ENTER => Then::Pick ; "enter_picks_unbound")]
+    #[test_case(&[(ENTER, Then::Stay)], ENTER => Then::Stay ; "enter_as_it_is_bound")]
+    #[test_case(&[(DELETE, Then::Close)], DELETE => Then::Close ; "a_key_as_it_is_bound")]
+    #[test_case(&[], DELETE => Then::Stay ; "a_key_nobody_bound")]
+    fn what_becomes_of_a_list(bound: &[(&str, Then)], pressed: &str) -> Then {
+        let keys = bound.iter().map(|&(key, then)| PickKey {
+            key: key.into(),
+            then,
+            confirm: None,
+            prompt: None,
+        });
+        let list = PickList {
+            keys: keys.collect(),
+            ..PickList::default()
+        };
+        list.then(pressed)
+    }
 }

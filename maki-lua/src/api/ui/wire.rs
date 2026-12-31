@@ -2,18 +2,17 @@
 
 use std::ops::Range;
 
-use maki_agent::SnapshotLine;
-
-/// The lines of {old} that make way for lines of {new}, and those lines. Both
+/// The lines of {old} that make way for lines of {new}, and those lines. The same
+/// goes for the rows of a list. Both
 /// start at the first line that differs, and are empty when none does. The
 /// caller knows the first {same} lines to be equal, so they are not compared.
-pub fn changed_lines(
-    old: &[SnapshotLine],
-    new: &[SnapshotLine],
+pub fn changed_lines<L: PartialEq>(
+    old: &[L],
+    new: &[L],
     same: usize,
 ) -> (Range<usize>, Range<usize>) {
     let same = same.min(old.len()).min(new.len());
-    let equal = |(a, b): &(&SnapshotLine, &SnapshotLine)| a == b;
+    let equal = |(a, b): &(&L, &L)| a == b;
     let start = same
         + old[same..]
             .iter()
@@ -31,6 +30,7 @@ pub fn changed_lines(
 
 #[cfg(test)]
 mod tests {
+    use maki_agent::SnapshotLine;
     use test_case::test_case;
 
     use super::*;

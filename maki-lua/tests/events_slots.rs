@@ -133,8 +133,8 @@ fn flashes_until_sentinel(ui: &mut UnboundedReceiver<UiAction>) -> Vec<String> {
     let mut out = Vec::new();
     loop {
         match wait_next(ui, DISPATCH_TIMEOUT) {
-            Some(UiAction::Flash(msg)) if msg == SENTINEL_FLASH => return out,
-            Some(UiAction::Flash(msg)) => out.push(msg),
+            Some(UiAction::FlashFor { text: msg, .. }) if msg == SENTINEL_FLASH => return out,
+            Some(UiAction::FlashFor { text: msg, .. }) => out.push(msg),
             Some(_) => {}
             None => panic!("sentinel never flashed, got {out:?}"),
         }
@@ -296,7 +296,7 @@ maki.api.create_autocmd("TurnComplete", {{
 fn next_flash(ui: &mut UnboundedReceiver<UiAction>) -> String {
     loop {
         match wait_next(ui, DISPATCH_TIMEOUT) {
-            Some(UiAction::Flash(msg)) => return msg,
+            Some(UiAction::FlashFor { text: msg, .. }) => return msg,
             Some(_) => {}
             None => panic!("no flash arrived"),
         }
@@ -1113,7 +1113,7 @@ fn a_skipped_layer_warns_once_per_gap() {
 fn flashes(ui: &mut UnboundedReceiver<UiAction>) -> Vec<String> {
     iter::from_fn(|| ui.try_recv().ok())
         .filter_map(|action| match action {
-            UiAction::Flash(msg) => Some(msg),
+            UiAction::FlashFor { text: msg, .. } => Some(msg),
             _ => None,
         })
         .collect()

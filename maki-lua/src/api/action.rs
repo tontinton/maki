@@ -8,7 +8,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::keymap::KeymapWriter;
 use crate::api::slot::parse_capability;
-use crate::api::util::command::{BuiltinAction, UiAction, ui_send};
+use crate::api::ui::send_flash;
+use crate::api::util::command::{BuiltinAction, UiAction};
 use crate::api::util::pair::{Pair, err_pair, pair};
 use crate::plugin_permissions::PluginReach;
 use crate::runtime::{ConfigScope, Narrowed, any_plugin_loaded, plugin_loaded, strip_traceback};
@@ -149,7 +150,7 @@ pub(crate) async fn run_plugin_action(
     if let Some(missing) = caller.now(lua).first_missing(&price) {
         let refusal = missing.refusal(name);
         tracing::warn!(action = name, caller = plugin, "{refusal}");
-        let _ = ui_send(tx, UiAction::Flash(refusal.clone()));
+        let _ = send_flash(lua, tx, refusal.clone());
         return Ok(err_pair(refusal));
     }
     let call = callback.call_async::<bool>(());

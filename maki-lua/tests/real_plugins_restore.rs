@@ -761,6 +761,7 @@ fn todo_write_toggle_action_hides_a_shown_panel() {
             if let UiAction::Session {
                 req: SessionRequest::Current,
                 reply_tx,
+                ..
             } = action
             {
                 let _ = reply_tx.send(Ok(json!(sid)));

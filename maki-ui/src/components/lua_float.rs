@@ -461,6 +461,8 @@ impl FloatManager {
                         }
                         win.visible = v;
                     }
+                    // Only a list hears of one, and no float is one.
+                    Ok(WinCommand::Pick(_)) => {}
                     Ok(WinCommand::Close) | Err(TryRecvError::Disconnected) => {
                         closed_ids.push(win.id);
                         break;

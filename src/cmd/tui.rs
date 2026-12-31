@@ -13,9 +13,10 @@ use maki_agent::command::{self, CustomCommand};
 use maki_agent::mcp;
 use maki_agent::permissions::PermissionManager;
 use maki_server::persist::Pen;
-use maki_server::{AttachedStack, AttachingHost, HostParams};
+use maki_server::{AttachedStack, AttachingHost, HostParams, PluginUi};
 use maki_storage::eprintln;
 use maki_ui::{OpenSession, RunOutcome};
+use tokio::sync::mpsc::unbounded_channel;
 
 use crate::FAILURE_EXIT_CODE;
 #[cfg(unix)]
@@ -181,8 +182,13 @@ async fn run_ui(
         // the models, the MCP servers and the commands typed with `!`. A
         // reload builds the next one from the rebuilt stack.
         let (mcp, mcp_config_errors) = mcp::start(&launch.cwd, trust.project_config.clone()).await;
+        let mut params = HostParams::attached(launch.storage.clone());
+        // It answers plugins too, but for what is about the input box and the terminal.
+        let (direct, ui_action_rx) = unbounded_channel();
+        params.settings.has_plugin_ui = true;
+        params.ui = PluginUi::of(&mut stack.plugin_host, Some(direct));
         let host = Arc::new(AttachingHost::new(
-            HostParams::attached(launch.storage.clone()),
+            params,
             AttachedStack {
                 config: stack.config.agent.clone(),
                 tool_output_lines: stack.config.ui.tool_output_lines,
@@ -235,10 +241,7 @@ async fn run_ui(
                 keymap_reader: stack.plugin_host.keymap_reader(),
                 hint_reader: stack.plugin_host.hint_reader(),
                 input_rules_reader: stack.plugin_host.input_rules_reader(),
-                ui_action_rx: stack
-                    .plugin_host
-                    .take_ui_action_rx()
-                    .expect("the UI takes the plugin action queue once"),
+                ui_action_rx,
                 ui_waker: stack.plugin_host.ui_waker(),
                 lua_event_handle: stack.plugin_host.event_handle(),
                 trust: trust.state.clone(),

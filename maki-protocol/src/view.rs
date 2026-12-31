@@ -644,7 +644,9 @@ impl SessionView {
                 to: to.clone(),
                 ask: ask.clone(),
             }),
-            UiEvent::CallOver { call } => self.ui_calls.retain(|asked| asked.call != *call),
+            UiEvent::CallOver { call, .. } => {
+                self.ui_calls.retain(|asked| asked.call != *call);
+            }
             UiEvent::Lists(lists) => self.ui_lists.clone_from(lists),
             UiEvent::Flash { .. } => {}
         }
@@ -2063,7 +2065,10 @@ mod tests {
 
     #[test]
     fn a_call_waits_until_it_is_over() {
-        let over = UiEvent::CallOver { call: asked().call };
+        let over = UiEvent::CallOver {
+            call: asked().call,
+            failed: None,
+        };
         let view = fold(&told_ui([call_asked()]));
         assert_eq!(view.ui_calls, [asked()]);
         let view = fold(&told_ui([call_asked(), over]));

@@ -198,6 +198,25 @@ impl Key {
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
     }
 
+    /// Whether the chat input changes on this key, or moves its cursor. A session host
+    /// asks no plugin about one, or each would wait for the way there and back.
+    pub fn edits_text(&self) -> bool {
+        let is_edit = matches!(
+            self.code,
+            KeyCode::Enter
+                | KeyCode::Tab
+                | KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Home
+                | KeyCode::End
+        );
+        is_edit || self.types_text()
+    }
+
     fn new(code: KeyCode, modifiers: KeyModifiers) -> Self {
         let (code, modifiers) = normalize(code, modifiers);
         Self { code, modifiers }
@@ -588,6 +607,17 @@ mod tests {
     #[test_case("<Left>" => false ; "arrow")]
     fn types_text_cases(lhs: &str) -> bool {
         Key::parse(lhs).unwrap().types_text()
+    }
+
+    #[test_case("a" => true ; "letter")]
+    #[test_case("<CR>" => true ; "enter")]
+    #[test_case("<M-BS>" => true ; "deletes_a_word")]
+    #[test_case("<C-Left>" => true ; "moves_by_a_word")]
+    #[test_case("<C-p>" => false ; "ctrl_chord")]
+    #[test_case("<S-Tab>" => false ; "shift_tab")]
+    #[test_case("<PageUp>" => false ; "page_up")]
+    fn edits_text_cases(lhs: &str) -> bool {
+        Key::parse(lhs).unwrap().edits_text()
     }
 
     /// A reserved key no terminal can deliver would quietly reserve nothing.

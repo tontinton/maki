@@ -309,7 +309,7 @@ pub enum CommandAck {
         item: QueueItemId,
     },
     /// How many of `UiInput::Keys` the window took, from the first on, or whether
-    /// a handler took the one for no window.
+    /// a handler took the key of `UiInput::Press`.
     Took {
         count: u32,
     },

@@ -1110,7 +1110,7 @@ fn picked() -> UiInput {
 
 /// The host has it, and whether its plugin is done with it is no reason to wait.
 #[test_case(UiInput::Run { line: PROMPT.into() } ; "a_command")]
-#[test_case(UiInput::Keys { win: Some(WinId(OPENING.into())), keys: vec![UiKey::Paste(PROMPT.into())] } ; "keys")]
+#[test_case(UiInput::Keys { win: WinId(OPENING.into()), keys: vec![UiKey::Paste(PROMPT.into())] } ; "keys")]
 #[test_case(picked() ; "a_pick")]
 #[tokio::test(start_paused = true)]
 async fn nobody_who_leaves_waits_for_a_plugin(input: UiInput) {

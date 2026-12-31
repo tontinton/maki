@@ -9326,7 +9326,7 @@ fn serve_handler(
                 actions.extend(made);
                 let _ = reply_tx.send(handled);
             }
-            UiAction::Flash(msg) => asked.push(msg),
+            UiAction::FlashFor { text: msg, .. } => asked.push(msg),
             UiAction::KeybindDone(ticket) => {
                 app.keybind_done(ticket);
                 return (asked, actions);

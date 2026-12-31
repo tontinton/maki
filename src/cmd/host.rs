@@ -38,7 +38,7 @@ pub async fn run(cli: Cli, socket: PathBuf, folder: PathBuf) -> Result<()> {
     params.models = models::discover(params.factory.model_policy());
     params.settings.folder = Some(folder);
     params.settings.has_plugin_ui = true;
-    params.ui = PluginUi::of(&mut stack.plugin_host);
+    params.ui = PluginUi::of(&mut stack.plugin_host, None);
     let host = Arc::new(LocalHost::new(params));
     listening.serve(host, IDLE_LIMIT, interrupt.stop()).await;
     teardown.finish(stack.plugin_host);

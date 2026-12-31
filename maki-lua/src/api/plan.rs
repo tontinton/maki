@@ -16,6 +16,7 @@ use crate::api::util::command::{
 use crate::api::util::convert::TableExt;
 use crate::api::util::pair::Pair;
 use crate::plugin_permissions::PluginPermissions;
+use crate::runtime::Lineage;
 
 const ID_KEY: &str = "id";
 const LABEL_KEY: &str = "label";
@@ -400,7 +401,9 @@ async fn read(
     opts: Option<Table>,
 ) -> LuaResult<Pair<Value>> {
     let session = opts.as_ref().opt("session")?;
+    let asker = Lineage::current(&lua).session;
     ui_json_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::Plan {
+        session: asker,
         req: PlanRequest::Read { session },
         reply_tx,
     })
@@ -796,7 +799,7 @@ mod tests {
         let table = create_plan_table(&lua, Some(tx), &PluginPermissions::trusted()).unwrap();
         lua.globals().set("plan", table).unwrap();
         let served = std::thread::spawn(move || {
-            let Some(UiAction::Plan { req, reply_tx }) = rx.blocking_recv() else {
+            let Some(UiAction::Plan { req, reply_tx, .. }) = rx.blocking_recv() else {
                 panic!("expected a Plan UiAction");
             };
             reply_tx.send(Ok(serde_json::json!(true))).unwrap();

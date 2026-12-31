@@ -14,6 +14,7 @@ use crate::api::util::command::{ModelRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::TableExt;
 use crate::api::util::pair::{Pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
+use crate::runtime::Lineage;
 
 const SET_ARG_ERR: &str = "expected a model spec string or an options table";
 const CONTEXT_WINDOW_ARG_ERR: &str =
@@ -30,7 +31,12 @@ async fn roundtrip(
     tx: Option<UnboundedSender<UiAction>>,
     req: ModelRequest,
 ) -> LuaResult<Pair<Value>> {
+    let Lineage {
+        session, client, ..
+    } = Lineage::current(&lua);
     ui_json_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::Model {
+        session,
+        client,
         req,
         reply_tx,
     })
@@ -364,7 +370,7 @@ mod tests {
     fn stub_ui(answer: fn(ModelRequest) -> Option<UiReply>) -> Lua {
         let (tx, mut rx) = unbounded_channel::<UiAction>();
         std::thread::spawn(move || {
-            while let Some(UiAction::Model { req, reply_tx }) = rx.blocking_recv() {
+            while let Some(UiAction::Model { req, reply_tx, .. }) = rx.blocking_recv() {
                 if let Some(reply) = answer(req) {
                     let _ = reply_tx.send(reply);
                 }

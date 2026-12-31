@@ -1,52 +1,50 @@
 //! What plugins show at the clients of a session, and what the users do there.
 //!
-//! [`route`] hands each window and flash to the session it is for, whose driver has the
-//! windows. The end of a command takes the same way, so its ack comes behind what the
-//! handler opened. What the clients were told is in the log's view and is kept nowhere else.
+//! [`route`] hands each window, list and flash to the session it is for, whose driver has
+//! them. The end of a command or a key takes the same way, so its ack comes behind what the
+//! handler did. What the clients were told is in the log's view and is kept nowhere else.
+//!
+//! [`route`]: super::asked::route
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::future::poll_fn;
 use std::mem;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures::FutureExt;
 use maki_agent::channel::try_recv;
 use maki_agent::command::COMMAND_PREFIX;
 use maki_agent::float::FloatConfig;
+use maki_agent::pick::{PickDid, Then};
 use maki_agent::{BufWatch, SnapshotLine, UiWaker};
+use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
-    CommandCaller, Key, LuaCommandInfo, LuaCommandReader, PluginHost, UiAction, WinCommand,
-    WinEvent, changed_lines,
+    CommandCaller, HintReader, InputMode, Key, KeybindTicket, KeymapReader, LuaCommandInfo,
+    LuaCommandReader, PluginHost, UiAction, WinCommand, WinEvent, changed_lines,
 };
 use maki_protocol::{
     ApiError, CommandAck, CommandInfo, CommandKey, OpenWindow, RejectCode, SessionEvent,
-    SubscriptionId, ToolBodyPatch, UiEvent, UiInput, UiKey, WinId, feature,
+    SubscriptionId, ToolBodyPatch, UiAnswer, UiAsk, UiBinding, UiCallId, UiEvent, UiInput, UiKey,
+    UiLists, WinId,
 };
 use maki_storage::id::MakiId;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, sleep_until};
-use tracing::{info, warn};
 
 use super::acks::Acks;
-use super::log::{EventLog, wire_bytes};
-use super::moves::Reply;
-use super::{Registry, Request, mint, rejected, unsupported};
+use super::log::EventLog;
+use super::{mint, rejected};
 use crate::lua::LuaHost;
 use crate::projection::saturate;
 use crate::services::commands::split;
 
-/// How long the windows of a session stay as they were told. Whatever changes meanwhile is
-/// told once after that, as it is by then. Flashes keep the same pace.
+/// From the first change until all of them are told, as they are by then.
 const PACE: Duration = Duration::from_millis(50);
-/// How many changes wait for nothing once the plugin read a batch or opened a window. It sets
-/// the config, the lines and the cursor one after the other, and each may be told alone.
-const AT_ONCE: u8 = 3;
-const MAX_WINDOWS: usize = 32;
-/// What the lines of one window may take on the wire.
-const MAX_BYTES: usize = 1024 * 1024;
+/// The same for an answer to the user. A plugin sets the lines, the config and the cursor one
+/// after the other, and this is enough to tell them together.
+const SETTLE: Duration = Duration::from_millis(3);
 const NO_SUCH_COMMAND: &str = "no plugin has a command that runs as typed";
 
 /// The plugins of a host whose clients draw their windows, see [`HostParams::ui`].
@@ -54,119 +52,104 @@ const NO_SUCH_COMMAND: &str = "no plugin has a command that runs as typed";
 /// [`HostParams::ui`]: super::HostParams::ui
 pub struct PluginUi {
     pub(super) shown: UnboundedReceiver<UiAction>,
-    pub(super) commands: LuaCommandReader,
+    pub(super) direct: Option<UnboundedSender<UiAction>>,
+    pub(super) readers: Readers,
 }
 
 impl PluginUi {
-    /// `None` when somebody else took it.
-    pub fn of(plugins: &mut PluginHost) -> Option<Self> {
+    /// `direct` hears what is about the input box and the terminal of this process, `None`
+    /// if it has no UI of its own. `None` when somebody else took what plugins show.
+    pub fn of(plugins: &mut PluginHost, direct: Option<UnboundedSender<UiAction>>) -> Option<Self> {
         Some(Self {
             shown: plugins.take_ui_action_rx()?,
-            commands: plugins.command_reader(),
+            direct,
+            readers: Readers {
+                commands: plugins.command_reader(),
+                keys: plugins.keymap_reader(),
+                hints: plugins.hint_reader(),
+            },
         })
     }
 }
 
-/// A window that is for no session here is dropped, and so it reads as closed.
-pub(super) async fn route(mut shown: UnboundedReceiver<UiAction>, registry: Weak<Registry>) {
-    while let Some(action) = shown.recv().await {
-        let session = match &action {
-            UiAction::OpenWin { session, .. } | UiAction::FlashFor { session, .. } => *session,
-            UiAction::CommandDone { session, .. } => Some(*session),
-            _ => None,
-        };
-        let requests = session.and_then(|session| registry.upgrade()?.requests_of(session));
-        if let Some(requests) = requests {
-            let _ = requests.send(Request::Shown(Box::new(action)));
-        } else if let UiAction::FlashFor { text, .. } = action {
-            info!("{text}");
-        }
-    }
+/// What plugins publish for whoever has the keyboard and the status bar.
+#[derive(Clone)]
+pub(super) struct Readers {
+    commands: LuaCommandReader,
+    keys: KeymapReader,
+    hints: HintReader,
 }
 
-/// A command whose ack comes later than those of the commands behind it.
-struct Late {
+/// A command that is acked once a handler of its client is over, or once the client is shown
+/// the next thing to act on. Then it hears where its next keys go.
+struct Held {
     key: CommandKey,
-    /// More than one once the command was sent again.
-    replies: Vec<Reply>,
-}
-
-impl Late {
-    fn new(key: CommandKey) -> Self {
-        Self {
-            key,
-            replies: Vec::new(),
-        }
-    }
-
-    fn answer(self, acks: &mut Acks, ack: CommandAck) {
-        for reply in self.replies {
-            let _ = reply.send(Ok(ack.clone()));
-        }
-        acks.keep(self.key, ack);
-    }
-}
-
-/// A command of a plugin whose handler runs.
-struct Run {
-    late: Late,
     by: SubscriptionId,
+    ack: CommandAck,
 }
 
-/// The keys of one command.
-struct Batch {
-    late: Late,
-    unread: VecDeque<WinEvent>,
-    count: u32,
+/// What a plugin waits for a client to do.
+struct Call {
+    call: UiCallId,
+    to: SubscriptionId,
+    /// An edited text goes back to the file, which says how the call ends.
+    writes: bool,
+    reply: oneshot::Sender<(UiCallId, UiAnswer)>,
 }
 
-impl Batch {
-    fn answer(self, acks: &mut Acks) {
-        let ack = CommandAck::Took { count: self.count };
-        self.late.answer(acks, ack);
-    }
-}
-
-/// The windows of one session.
+/// The windows of one session, and all else plugins show there.
 pub(super) struct Windows {
     lua: LuaHost,
-    commands: LuaCommandReader,
+    readers: Readers,
+    /// Plugins changed their keys or hints.
+    published: watch::Receiver<()>,
     chat: MakiId,
-    /// Who told the size of its terminal.
+    /// Who told the size of its terminal, and so draws what plugins show.
     screens: HashSet<SubscriptionId>,
+    /// Who looks at which task of the session.
+    looks: Vec<(SubscriptionId, String)>,
+    /// See [`Registry::looked_at`].
+    ///
+    /// [`Registry::looked_at`]: super::Registry
+    looked_at: Arc<Mutex<Option<MakiId>>>,
     open: Vec<Window>,
-    /// The newest for each receiver that is not told yet.
-    flashes: Vec<(Option<SubscriptionId>, String)>,
-    runs: Vec<Run>,
-    /// Apart from the session's own, or keys would push out the ack of a prompt.
-    acks: Acks,
+    calls: Vec<Call>,
+    held: Vec<Held>,
     /// Rings when the lines of a window change.
     waker: UiWaker,
-    quiet_until: Instant,
-    /// Of [`AT_ONCE`], what is left.
-    at_once: u8,
+    /// When to tell what changed. `None` while nothing did.
+    due: Option<Instant>,
+    /// A user did something, and nothing was told since.
+    is_awaited: bool,
 }
 
 impl Windows {
-    pub(super) fn new(lua: LuaHost, commands: LuaCommandReader, chat: MakiId) -> Self {
+    pub(super) fn new(
+        lua: LuaHost,
+        readers: Readers,
+        chat: MakiId,
+        looked_at: Arc<Mutex<Option<MakiId>>>,
+    ) -> Self {
         Self {
             lua,
-            commands,
+            published: readers.keys.changes(),
+            readers,
             chat,
             screens: HashSet::new(),
+            looks: Vec::new(),
+            looked_at,
             open: Vec::new(),
-            flashes: Vec::new(),
-            runs: Vec::new(),
-            acks: Acks::default(),
+            calls: Vec::new(),
+            held: Vec::new(),
             waker: UiWaker::default(),
-            quiet_until: Instant::now(),
-            at_once: 0,
+            due: None,
+            is_awaited: false,
         }
     }
 
     /// `offered` with the commands of plugins, but for those whose name it has already.
     pub(super) fn beside(&self, mut offered: Vec<CommandInfo>) -> Vec<CommandInfo> {
-        let mut commands = self.commands.load().commands.clone();
+        let mut commands = self.readers.commands.load().commands.clone();
         commands.sort_by(|a, b| a.name.cmp(&b.name));
         for command in &commands {
             let name = bare_name(command);
@@ -184,84 +167,92 @@ impl Windows {
         offered
     }
 
-    /// `None` leaves the ack to [`Self::wait`]. A command sent again does nothing more.
+    /// `None` leaves the ack to [`Acks::done`].
     pub(super) fn command(
         &mut self,
-        by: SubscriptionId,
-        key: CommandKey,
+        by: &SubscriptionId,
+        key: &CommandKey,
         input: UiInput,
         log: &mut EventLog,
+        acks: &mut Acks,
     ) -> Result<Option<CommandAck>, ApiError> {
-        if let Some(resent) = self.acks.resend(&key) {
-            return Ok(Some(resent));
-        }
-        if self.late().any(|late| late.key == key) {
-            return Ok(None);
-        }
-        let mut ack = CommandAck::Accepted;
+        self.is_awaited = true;
+        self.due = self.due.map(|_| Instant::now());
         match input {
             UiInput::Screen { cols, rows } => {
-                self.lua.set_screen(&by, Some((cols, rows)));
-                self.screens.insert(by);
+                self.lua.set_screen(by, Some((cols, rows)));
+                self.screens.insert(by.clone());
             }
-            UiInput::Keys {
-                win: Some(win),
-                keys,
-            } => {
-                let unread: VecDeque<_> =
-                    keys.into_iter().map(key_event).collect::<Result<_, _>>()?;
-                if let Some(window) = self.shown_to(&by, &win)
-                    && !unread.is_empty()
-                {
-                    window.typed.push_back(Batch {
-                        late: Late::new(key),
-                        unread,
-                        count: 0,
-                    });
-                    window.feed();
-                    return Ok(None);
+            UiInput::Focus { task } => self.look(by, task),
+            UiInput::Keys { win, keys } => {
+                let keys: Vec<_> = keys.into_iter().map(key_event).collect::<Result<_, _>>()?;
+                let window = self.shown_to(by, &win);
+                let Some(window) = window.filter(|it| it.float.is_some() && !keys.is_empty())
+                else {
+                    return Ok(Some(CommandAck::Took { count: 0 }));
+                };
+                let batch = Batch::hand(key.clone(), keys, &window.events);
+                window.typed.push(batch);
+                return Ok(None);
+            }
+            UiInput::Press { key: lhs, normal } => {
+                let mode = if normal {
+                    InputMode::Normal
+                } else {
+                    InputMode::Insert
+                };
+                let caller = self.caller(by, key);
+                let press = |ticket: KeybindTicket| self.lua.press(ticket.for_client(caller));
+                if !self.readers.keys.dispatch(parsed(&lhs)?, mode, None, press) {
+                    return Ok(Some(CommandAck::Took { count: 0 }));
                 }
-                ack = CommandAck::Took { count: 0 };
+                return Ok(self.hold(by, key, CommandAck::Took { count: 1 }));
             }
             UiInput::Resize { win, width, height } => {
-                if let Some(window) = self.shown_to(&by, &win) {
+                if let Some(window) = self.shown_to(by, &win) {
                     let _ = window.events.send(WinEvent::Resize { width, height });
                 }
             }
             UiInput::Close { win } => {
-                if let Some(window) = self.shown_to(&by, &win) {
+                if let Some(window) = self.shown_to(by, &win) {
                     window.is_over = true;
+                    self.take_in(log, acks);
                 }
-                self.settle(log);
+            }
+            UiInput::Pick { win, did } => {
+                let told = log.view.picks.iter().find(|pick| pick.win == win);
+                let closes = match (&did, told) {
+                    (PickDid::Key { key, .. }, Some(told)) => told.list.then(key) != Then::Stay,
+                    _ => false,
+                };
+                if let Some(list) = self.shown_to(by, &win) {
+                    let _ = list.events.send(WinEvent::Pick(did));
+                    list.is_over |= closes;
+                    // No command is behind a list for all.
+                    let waits = closes && list.to.is_some();
+                    self.take_in(log, acks);
+                    if waits {
+                        return Ok(self.hold(by, key, CommandAck::Accepted));
+                    }
+                }
+            }
+            UiInput::Reply { call, answer } => {
+                let is_it = |asked: &Call| asked.call == call && asked.to == *by;
+                if let Some(at) = self.calls.iter().position(is_it) {
+                    let Call { writes, reply, .. } = self.calls.remove(at);
+                    let has_text = matches!(answer, UiAnswer::Edited { text: Some(_), .. });
+                    if !(writes && has_text) {
+                        call_over(call.clone(), log);
+                    }
+                    let _ = reply.send((call, answer));
+                }
             }
             UiInput::Run { line } => {
                 self.run(by, key, &line)?;
-                return Ok(None);
+                return Ok(self.hold(by, key, CommandAck::Accepted));
             }
-            // Nothing here opens a list, asks a client or tells of keys yet.
-            UiInput::Keys { win: None, .. }
-            | UiInput::Focus { .. }
-            | UiInput::Pick { .. }
-            | UiInput::Reply { .. } => return Err(unsupported(feature::UI)),
         }
-        self.acks.keep(key, ack.clone());
-        Ok(Some(ack))
-    }
-
-    /// Answers `reply` with the ack of `key`, once there is one. Hands it back when `key`
-    /// does not wait here.
-    pub(super) fn wait(&mut self, key: &CommandKey, reply: Reply) -> Option<Reply> {
-        match self.late().find(|late| late.key == *key) {
-            Some(late) => late.replies.push(reply),
-            None => return Some(reply),
-        }
-        None
-    }
-
-    fn late(&mut self) -> impl Iterator<Item = &mut Late> {
-        let batches = self.open.iter_mut().flat_map(|window| &mut window.typed);
-        let runs = self.runs.iter_mut().map(|run| &mut run.late);
-        batches.map(|batch| &mut batch.late).chain(runs)
+        Ok(Some(CommandAck::Accepted))
     }
 
     fn shown_to(&mut self, client: &SubscriptionId, win: &WinId) -> Option<&mut Window> {
@@ -269,8 +260,8 @@ impl Windows {
         open.find(|window| window.win == *win && window.to.as_ref().is_none_or(|to| to == client))
     }
 
-    fn run(&mut self, by: SubscriptionId, key: CommandKey, line: &str) -> Result<(), ApiError> {
-        let known = self.commands.load();
+    fn run(&self, by: &SubscriptionId, key: &CommandKey, line: &str) -> Result<(), ApiError> {
+        let known = self.readers.commands.load();
         let typed = split(line).and_then(|(name, args)| {
             let is_named = |known: &&LuaCommandInfo| bare_name(known).eq_ignore_ascii_case(name);
             let command = known.commands.iter().find(is_named)?;
@@ -278,24 +269,108 @@ impl Windows {
         });
         let (command, args) =
             typed.ok_or_else(|| rejected(RejectCode::CommandUsage, NO_SUCH_COMMAND))?;
-        let caller = CommandCaller {
-            session: self.chat,
-            client: Arc::from(by.0.as_str()),
-            run: Arc::from(key.0.as_str()),
-        };
-        self.lua.run_command(caller, command, args);
-        let late = Late::new(key);
-        self.runs.push(Run { late, by });
+        self.lua.run_command(self.caller(by, key), command, args);
         Ok(())
     }
 
-    fn end_runs(&mut self, is_over: impl Fn(&Run) -> bool) {
-        for run in self.runs.extract_if(.., |run| is_over(run)) {
-            run.late.answer(&mut self.acks, CommandAck::Accepted);
+    fn caller(&self, by: &SubscriptionId, key: &CommandKey) -> CommandCaller {
+        CommandCaller {
+            session: self.chat,
+            client: Arc::from(by.0.as_str()),
+            run: Arc::from(key.0.as_str()),
         }
     }
 
-    pub(super) fn show(&mut self, action: UiAction, log: &mut EventLog) {
+    fn hold(
+        &mut self,
+        by: &SubscriptionId,
+        key: &CommandKey,
+        ack: CommandAck,
+    ) -> Option<CommandAck> {
+        self.held.push(Held {
+            key: key.clone(),
+            by: by.clone(),
+            ack,
+        });
+        None
+    }
+
+    fn let_go(&mut self, client: &SubscriptionId, acks: &mut Acks) {
+        for Held { key, ack, .. } in self.held.extract_if(.., |held| held.by == *client) {
+            acks.done(key, Ok(ack));
+        }
+    }
+
+    fn look(&mut self, by: &SubscriptionId, task: Option<String>) {
+        self.looks.retain(|(client, _)| client != by);
+        let Some(task) = task else {
+            return;
+        };
+        let previous = self
+            .looked_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(self.chat);
+        if previous != Some(self.chat) {
+            let previous_session_id = previous.map(|session| session.to_string());
+            self.fire(HostEvent::SessionFocusChanged {
+                previous_session_id,
+            });
+        }
+        self.fire(HostEvent::TaskFocusChanged { id: &task });
+        self.looks.push((by.clone(), task));
+    }
+
+    pub(super) fn is_looked_at(&self) -> bool {
+        !self.looks.is_empty()
+    }
+
+    /// The task on the screen of `client`, or of whoever looked last.
+    pub(super) fn task_shown_to(&self, client: Option<&str>) -> Option<&str> {
+        let is_it = |look: &&(SubscriptionId, String)| Some(look.0.0.as_str()) == client;
+        let own = self.looks.iter().find(is_it);
+        let (_, task) = own.or(self.looks.last())?;
+        Some(task)
+    }
+
+    pub(super) fn fire(&self, event: HostEvent<'_>) {
+        self.lua.fire(self.chat, event);
+    }
+
+    /// The keys and hints plugins have by now, if the clients know others.
+    pub(super) fn tell_lists(&self, log: &mut EventLog) {
+        let mut keys: Vec<UiBinding> = Vec::new();
+        for bound in &self.readers.keys.load().entries {
+            if !bound.is_global() || bound.key.edits_text() {
+                continue;
+            }
+            let key = bound.key.notation();
+            let normal = bound.mode == InputMode::Normal;
+            // The newest comes first, and a key finds that one.
+            if !keys.iter().any(|it| it.key == key && it.normal == normal) {
+                let desc = bound.desc.clone();
+                keys.push(UiBinding { key, normal, desc });
+            }
+        }
+        let published = self.readers.hints.load_full();
+        let hints = published.visible_in(self.chat);
+        let segments = published.visible_segments(self.chat);
+        let lists = UiLists {
+            keys,
+            hints: hints.flat_map(|hint| hint.spans.clone()).collect(),
+            segments: segments
+                .map(|segment| (segment.text.clone(), segment.style.clone()))
+                .collect(),
+        };
+        if lists != log.view.ui_lists {
+            tell(log, UiEvent::Lists(lists));
+        }
+    }
+
+    /// Whatever the plugin did before `action` is told first, so also ahead of the acks that
+    /// `action` lets go.
+    pub(super) fn show(&mut self, action: UiAction, log: &mut EventLog, acks: &mut Acks) {
+        self.take_in(log, acks);
         match action {
             UiAction::OpenWin {
                 client,
@@ -312,304 +387,355 @@ impl Windows {
                 let mut buf = BufWatch::new(buf);
                 let written = buf.changed();
                 let lines = written.map_or_else(Vec::new, |written| written.lines.to_vec());
-                let to = client.map(subscription);
-                if !self.has_room(to.as_ref(), focus) || !fits(&lines) {
-                    let _ = event_tx.send(WinEvent::Close);
-                    return;
-                }
-                let win = WinId(mint());
+                let float = Float {
+                    buf,
+                    config: config.clone(),
+                    cursor: None,
+                };
+                let window = Window::new(client, Some(float), event_tx, cmd_rx);
                 let opened = UiEvent::Open {
-                    win: win.clone(),
-                    to: to.clone(),
+                    win: window.win.clone(),
+                    to: window.to.clone(),
                     focus,
                     keys: keys.iter().map(Key::notation).collect(),
-                    config: config.clone(),
+                    config,
                     lines,
                     cursor: None,
                 };
-                tell(log, opened);
-                if focus && let Some(opener) = &to {
-                    self.end_runs(|run| run.by == *opener);
-                }
-                self.open.push(Window {
-                    win,
-                    to,
-                    config,
-                    cursor: None,
-                    buf,
-                    commands: cmd_rx,
-                    has_read: false,
-                    has_news: false,
-                    is_over: false,
-                    events: event_tx,
-                    typed: VecDeque::new(),
-                    receipt: None,
-                });
-                self.hurry();
+                self.open(window, focus, opened, log, acks);
+            }
+            UiAction::OpenPick {
+                client,
+                list,
+                event_tx,
+                cmd_rx,
+                ..
+            } => {
+                let window = Window::new(client, None, event_tx, cmd_rx);
+                let opened = UiEvent::Pick {
+                    win: window.win.clone(),
+                    to: window.to.clone(),
+                    list,
+                };
+                self.open(window, true, opened, log, acks);
             }
             UiAction::FlashFor { client, text, .. } => {
                 let to = client.map(subscription);
-                self.flashes.retain(|(other, _)| *other != to);
-                self.flashes.push((to, text));
+                tell(log, UiEvent::Flash { to, text });
             }
-            UiAction::CommandDone { run: done, .. } => {
-                self.end_runs(|run| run.late.key.0 == *done);
+            UiAction::CommandDone {
+                client, took: true, ..
+            } => self.let_go(&subscription(client), acks),
+            // It lets go of its key and may go on.
+            UiAction::CommandDone { run, .. } => {
+                for held in self.held.extract_if(.., |held| *held.key.0 == *run) {
+                    acks.done(held.key, Ok(CommandAck::Took { count: 0 }));
+                }
             }
+            // The host answers all else.
             _ => {}
         }
     }
 
-    /// Whether one more window for `to` may open. One with `focus` waits for keys, so there
-    /// has to be somebody who can type them.
-    fn has_room(&self, to: Option<&SubscriptionId>, focus: bool) -> bool {
-        let is_drawn = match to {
+    /// One that `takes_keys` waits for them, so there has to be somebody who can type.
+    fn open(
+        &mut self,
+        window: Window,
+        takes_keys: bool,
+        opened: UiEvent,
+        log: &mut EventLog,
+        acks: &mut Acks,
+    ) {
+        let is_drawn = match &window.to {
             Some(client) => self.screens.contains(client),
-            None => !focus || !self.screens.is_empty(),
+            None => !takes_keys || !self.screens.is_empty(),
         };
-        let has_room = self.open.len() < MAX_WINDOWS;
-        if is_drawn && !has_room {
-            warn!(
-                limit = MAX_WINDOWS,
-                "too many plugin windows, closed the new one"
-            );
-        }
-        is_drawn && has_room
-    }
-
-    /// What comes next is what the user waits for.
-    fn hurry(&mut self) {
-        self.quiet_until = Instant::now();
-        self.at_once = AT_ONCE;
-    }
-
-    /// Resolves once there is something to [`Self::hear`]. A plugin that never stops writing
-    /// is heard once per [`PACE`], so it keeps the session from nothing.
-    pub(super) async fn heard(&mut self) {
-        let Self {
-            open,
-            flashes,
-            waker,
-            quiet_until,
-            ..
-        } = self;
-        let is_quiet = Instant::now() < *quiet_until;
-        if !is_quiet && !flashes.is_empty() {
+        if !is_drawn {
+            let _ = window.events.send(WinEvent::Close);
             return;
         }
-        let news = poll_fn(|cx| {
-            let has_news = open.iter_mut().any(|window| window.poll(cx, is_quiet));
-            if has_news {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
+        if window.float.is_none() {
+            // Each client has one list, and the newest wins.
+            let to = &window.to;
+            for list in self.open.iter_mut().filter(|open| open.float.is_none()) {
+                list.is_over |= to.is_none() || list.to.is_none() || list.to == *to;
             }
+            self.take_in(log, acks);
+        }
+        tell(log, opened);
+        if let Some(opener) = window.to.as_ref().filter(|_| takes_keys) {
+            self.let_go(opener, acks);
+        }
+        self.open.push(window);
+    }
+
+    /// Without an answer nobody does it.
+    pub(super) fn ask(
+        &mut self,
+        to: Option<SubscriptionId>,
+        ask: UiAsk,
+        reply: oneshot::Sender<(UiCallId, UiAnswer)>,
+        log: &mut EventLog,
+        acks: &mut Acks,
+    ) {
+        self.take_in(log, acks);
+        // A session that opens behind takes nobody anywhere, so a plugin that runs for no
+        // client can have it too.
+        let is_behind = matches!(ask, UiAsk::OpenSession { focus: false, .. });
+        let anybody = || self.screens.iter().next().filter(|_| is_behind).cloned();
+        let to = to.filter(|to| self.screens.contains(to)).or_else(anybody);
+        let Some(to) = to else {
+            return;
+        };
+        let call = UiCallId(mint());
+        let writes = matches!(ask, UiAsk::Edit { text: Some(_), .. });
+        let asked = UiEvent::Call {
+            call: call.clone(),
+            to: to.clone(),
+            ask,
+        };
+        tell(log, asked);
+        self.let_go(&to, acks);
+        self.calls.push(Call {
+            call,
+            to,
+            writes,
+            reply,
+        });
+    }
+
+    /// Resolves once there is something to [`Self::take_in`]. A plugin that never stops
+    /// writing is heard once per [`PACE`], so it keeps the session from nothing.
+    pub(super) async fn heard(&mut self) {
+        let due = match self.due {
+            Some(due) => due,
+            None => {
+                self.news().await;
+                let wait = if self.is_awaited { SETTLE } else { PACE };
+                *self.due.insert(Instant::now() + wait)
+            }
+        };
+        sleep_until(due).await;
+    }
+
+    async fn news(&mut self) {
+        let open = &mut self.open;
+        let acted = poll_fn(|cx| match open.iter_mut().any(|window| window.poll(cx)) {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
         });
         tokio::select! {
-            () = news => {}
-            () = sleep_until(*quiet_until), if is_quiet => {}
-            () = waker.woken(), if !is_quiet => {}
+            () = acted => {}
+            () = self.waker.woken() => {}
+            Ok(()) = self.published.changed() => {}
         }
     }
 
-    pub(super) fn hear(&mut self, log: &mut EventLog) {
-        let mut open = self.open.iter_mut();
-        if open.any(|window| mem::take(&mut window.has_read)) {
-            self.hurry();
-        }
-        if Instant::now() >= self.quiet_until {
-            let mut has_news = !self.flashes.is_empty();
-            for (to, text) in self.flashes.drain(..) {
-                tell(log, UiEvent::Flash { to, text });
-            }
-            for window in &mut self.open {
-                has_news |= window.look(log);
-            }
-            if has_news {
-                self.at_once = self.at_once.saturating_sub(1);
-            }
-            if has_news && self.at_once == 0 {
-                self.quiet_until = Instant::now() + PACE;
-            }
-        }
-        self.settle(log);
-    }
-
-    /// Closes the windows that are over and hands on what was typed into the others.
-    fn settle(&mut self, log: &mut EventLog) {
-        for window in self.open.extract_if(.., |window| window.is_over) {
-            window.close(log, &mut self.acks);
-        }
+    /// Tells all that plugins did until now, and closes what is over.
+    pub(super) fn take_in(&mut self, log: &mut EventLog, acks: &mut Acks) {
+        self.due = None;
         for window in &mut self.open {
-            if let Some(read) = window.read_batch() {
-                read.answer(&mut self.acks);
+            if window.look(log) {
+                self.is_awaited = false;
             }
-            window.feed();
+            for read in window.typed.extract_if(.., |batch| batch.is_read()) {
+                read.done(acks);
+            }
         }
+        for window in self.open.extract_if(.., |window| window.is_over) {
+            window.close(log, acks);
+        }
+        self.tell_lists(log);
     }
 
-    /// `client` is gone for good, and its windows go with it.
-    pub(super) fn left(&mut self, client: &SubscriptionId, log: &mut EventLog) {
+    /// `client` is gone for good, and what it was shown and asked goes with it.
+    pub(super) fn left(&mut self, client: &SubscriptionId, log: &mut EventLog, acks: &mut Acks) {
         if self.screens.remove(client) {
             self.lua.set_screen(client, None);
+        }
+        self.looks.retain(|(other, _)| other != client);
+        self.let_go(client, acks);
+        for Call { call, .. } in self.calls.extract_if(.., |call| call.to == *client) {
+            call_over(call, log);
         }
         for window in &mut self.open {
             window.is_over |= window.to.as_ref() == Some(client);
         }
-        self.settle(log);
+        self.take_in(log, acks);
     }
 
-    /// The session is over.
-    pub(super) fn end(&mut self, log: &mut EventLog) {
+    /// The session is over, and with it the calls.
+    pub(super) fn end(&mut self, log: &mut EventLog, acks: &mut Acks) {
         for client in mem::take(&mut self.screens) {
             self.lua.set_screen(&client, None);
         }
         for window in &mut self.open {
             window.is_over = true;
         }
-        self.settle(log);
+        self.take_in(log, acks);
     }
 }
 
 struct Window {
     win: WinId,
     to: Option<SubscriptionId>,
-    config: FloatConfig,
-    /// Where the plugin put it since the last look.
-    cursor: Option<u32>,
-    buf: BufWatch,
+    /// `None` for a list, which the client runs by itself.
+    float: Option<Float>,
     commands: UnboundedReceiver<WinCommand>,
-    /// The plugin read the last key of a batch since the last look.
-    has_read: bool,
-    has_news: bool,
-    is_over: bool,
+    /// Of `commands`, the one that said that there are any.
+    first: Option<WinCommand>,
     events: UnboundedSender<WinEvent>,
-    typed: VecDeque<Batch>,
-    /// Goes off once the plugin read the key it was handed last.
-    receipt: Option<oneshot::Receiver<()>>,
+    typed: Vec<Batch>,
+    is_over: bool,
 }
 
 impl Window {
-    fn poll(&mut self, cx: &mut Context<'_>, is_quiet: bool) -> bool {
-        if let Some(receipt) = &mut self.receipt
-            && let Poll::Ready(read) = receipt.poll_unpin(cx)
-        {
-            self.receipt = None;
-            self.count(read.is_ok());
-            // Each key of a long paste told on its own would be more than a client can follow.
-            let batch = self.typed.front();
-            self.has_read |= batch.is_none_or(|batch| batch.unread.is_empty());
+    fn new(
+        client: Option<Arc<str>>,
+        float: Option<Float>,
+        events: UnboundedSender<WinEvent>,
+        commands: UnboundedReceiver<WinCommand>,
+    ) -> Self {
+        Self {
+            win: WinId(mint()),
+            to: client.map(subscription),
+            float,
+            commands,
+            first: None,
+            events,
+            typed: Vec::new(),
+            is_over: false,
+        }
+    }
+
+    /// Whether the plugin did something, or read the last key of a batch.
+    fn poll(&mut self, cx: &mut Context<'_>) -> bool {
+        if let Poll::Ready(command) = self.commands.poll_recv(cx) {
+            // Nobody has the window any more once nobody can send.
+            self.first = Some(command.unwrap_or(WinCommand::Close));
             return true;
         }
-        if is_quiet {
-            return false;
-        }
-        let Poll::Ready(command) = self.commands.poll_recv(cx) else {
-            return false;
-        };
-        self.obey(command);
-        true
+        self.typed.iter_mut().any(|batch| batch.poll(cx))
     }
 
-    fn obey(&mut self, command: Option<WinCommand>) {
-        self.has_news = true;
-        match command {
-            Some(WinCommand::SetConfig(patch)) => self.config.apply_patch(patch),
-            Some(WinCommand::SetVisible(visible)) => self.config.visible = visible,
-            Some(WinCommand::SetCursor(line)) => self.cursor = Some(saturate(line)),
-            Some(WinCommand::Close) | None => self.is_over = true,
-        }
-    }
-
-    /// Tells what changed since the last look, and answers whether the plugin did anything.
-    /// Its commands come first: it writes lines before it puts the cursor on one of them, so
-    /// the lines are never older than the cursor.
+    /// Tells what the plugin changed since the last look, and answers whether that was
+    /// anything. Its commands come first: it writes lines before it puts the cursor on one of
+    /// them, so the lines are never older than the cursor.
     fn look(&mut self, log: &mut EventLog) -> bool {
-        while let Ok(command) = try_recv(&mut self.commands) {
-            self.obey(Some(command));
+        let mut has_told = false;
+        while let Some(command) = self.next_command() {
+            match (command, &mut self.float) {
+                (WinCommand::Close, _) => self.is_over = true,
+                (WinCommand::Pick(patch), None) => {
+                    let win = self.win.clone();
+                    tell(log, UiEvent::PickChange { win, patch });
+                    has_told = true;
+                }
+                (WinCommand::SetConfig(patch), Some(float)) => float.config.apply_patch(patch),
+                (WinCommand::SetVisible(visible), Some(float)) => float.config.visible = visible,
+                (WinCommand::SetCursor(line), Some(float)) => float.cursor = Some(saturate(line)),
+                // One that the other kind has.
+                _ => {}
+            }
         }
-        let lines = self.buf.changed().map(|written| written.lines);
-        self.is_over |= lines.as_ref().is_some_and(|lines| !fits(lines));
-        let has_news = mem::take(&mut self.has_news) || lines.is_some();
-        if has_news
-            && !self.is_over
-            && let Some(change) = self.change(lines, &log.view.ui)
-        {
+        let float = self.float.as_mut().filter(|_| !self.is_over);
+        if let Some(change) = float.and_then(|float| float.change(&self.win, &log.view.ui)) {
             tell(log, change);
+            has_told = true;
         }
-        has_news
+        has_told
     }
 
-    fn change(
-        &mut self,
-        lines: Option<Arc<Vec<SnapshotLine>>>,
-        told: &[OpenWindow],
-    ) -> Option<UiEvent> {
-        let told = told.iter().find(|told| told.win == self.win)?;
+    fn next_command(&mut self) -> Option<WinCommand> {
+        let first = self.first.take();
+        first.or_else(|| try_recv(&mut self.commands).ok())
+    }
+
+    fn close(self, log: &mut EventLog, acks: &mut Acks) {
+        let _ = self.events.send(WinEvent::Close);
+        tell(log, UiEvent::Close { win: self.win });
+        for batch in self.typed {
+            batch.done(acks);
+        }
+    }
+}
+
+struct Float {
+    buf: BufWatch,
+    config: FloatConfig,
+    /// Where the plugin put it since the last look.
+    cursor: Option<u32>,
+}
+
+impl Float {
+    fn change(&mut self, win: &WinId, told: &[OpenWindow]) -> Option<UiEvent> {
+        let told = told.iter().find(|told| told.win == *win)?;
         let config = (self.config != told.config).then(|| self.config.clone());
-        let body = lines.and_then(|lines| splice(&told.lines, &lines));
+        let written = self.buf.changed();
+        let body = written.and_then(|written| splice(&told.lines, &written.lines));
         let cursor = self.cursor.take();
         let has_moved = cursor.is_some() && cursor != told.cursor;
         (config.is_some() || body.is_some() || has_moved).then(|| UiEvent::Change {
-            win: self.win.clone(),
+            win: win.clone(),
             config,
             body,
             cursor,
         })
     }
+}
 
-    /// Hands the plugin the next key once it read the last. So when the window closes there
-    /// is one at most to take back.
-    fn feed(&mut self) {
-        if self.receipt.is_some() {
-            return;
+/// The keys of one command. The plugin has all of them and says of each that it read it.
+struct Batch {
+    key: CommandKey,
+    total: u32,
+    count: u32,
+    read: UnboundedReceiver<()>,
+}
+
+impl Batch {
+    fn hand(key: CommandKey, keys: Vec<WinEvent>, events: &UnboundedSender<WinEvent>) -> Self {
+        let (taken, read) = unbounded_channel();
+        let total = saturate(keys.len());
+        for event in keys {
+            let (event, taken) = (Box::new(event), taken.clone());
+            let _ = events.send(WinEvent::Typed { event, taken });
         }
-        let Some(event) = self
-            .typed
-            .front_mut()
-            .and_then(|batch| batch.unread.pop_front())
-        else {
-            return;
-        };
-        let (taken, receipt) = oneshot::channel();
-        let event = Box::new(event);
-        let _ = self.events.send(WinEvent::Typed { event, taken });
-        self.receipt = Some(receipt);
-    }
-
-    /// A key that comes back unread says that the plugin let go of the window.
-    fn count(&mut self, is_read: bool) {
-        match self.typed.front_mut() {
-            Some(batch) if is_read => batch.count += 1,
-            _ => self.is_over = true,
-        }
-    }
-
-    /// The oldest batch, once the plugin read all of it.
-    fn read_batch(&mut self) -> Option<Batch> {
-        let is_read = self.receipt.is_none() && self.typed.front()?.unread.is_empty();
-        if is_read {
-            self.typed.pop_front()
-        } else {
-            None
+        Self {
+            key,
+            total,
+            count: 0,
+            read,
         }
     }
 
-    fn close(mut self, log: &mut EventLog, acks: &mut Acks) {
-        if let Some(mut receipt) = self.receipt.take() {
-            // From here on the plugin does not get the key, unless it read it before.
-            receipt.close();
-            self.count(receipt.try_recv().is_ok());
+    fn poll(&mut self, cx: &mut Context<'_>) -> bool {
+        while let Poll::Ready(Some(())) = self.read.poll_recv(cx) {
+            self.count += 1;
         }
-        let _ = self.events.send(WinEvent::Close);
-        tell(log, UiEvent::Close { win: self.win });
-        for batch in self.typed {
-            batch.answer(acks);
+        self.is_read()
+    }
+
+    fn is_read(&self) -> bool {
+        self.count == self.total
+    }
+
+    fn done(mut self, acks: &mut Acks) {
+        // From here on the plugin gets none of those it did not read.
+        self.read.close();
+        while try_recv(&mut self.read).is_ok() {
+            self.count += 1;
         }
+        acks.done(self.key, Ok(CommandAck::Took { count: self.count }));
     }
 }
 
 fn tell(log: &mut EventLog, event: UiEvent) {
     log.publish(None, None, SessionEvent::Ui(event));
+}
+
+fn call_over(call: UiCallId, log: &mut EventLog) {
+    let failed = None;
+    tell(log, UiEvent::CallOver { call, failed });
 }
 
 fn subscription(client: Arc<str>) -> SubscriptionId {
@@ -623,24 +749,13 @@ fn bare_name(command: &LuaCommandInfo) -> &str {
 
 fn key_event(key: UiKey) -> Result<WinEvent, ApiError> {
     match key {
-        UiKey::Key(lhs) => Key::parse(&lhs)
-            .map(|key| WinEvent::Key { key })
-            .map_err(|why| rejected(RejectCode::InvalidValue, &why)),
+        UiKey::Key(lhs) => parsed(&lhs).map(|key| WinEvent::Key { key }),
         UiKey::Paste(text) => Ok(WinEvent::Paste { text }),
     }
 }
 
-fn fits(lines: &[SnapshotLine]) -> bool {
-    let bytes = wire_bytes(&lines);
-    let fits = bytes <= MAX_BYTES;
-    if !fits {
-        warn!(
-            bytes,
-            limit = MAX_BYTES,
-            "a plugin window has too much text, closed it"
-        );
-    }
-    fits
+fn parsed(lhs: &str) -> Result<Key, ApiError> {
+    Key::parse(lhs).map_err(|why| rejected(RejectCode::InvalidValue, &why))
 }
 
 /// What makes `new` of `old`, `None` when they are the same.
@@ -660,31 +775,34 @@ fn splice(old: &[SnapshotLine], new: &[SnapshotLine]) -> Option<ToolBodyPatch> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::iter;
-    use std::pin::pin;
+    use std::path::PathBuf;
+    use std::{fs, iter};
 
-    use futures::StreamExt;
     use futures::future::join;
+    use futures::{FutureExt, StreamExt};
     use maki_agent::SharedBuf;
-    use maki_agent::tools::ToolRegistry;
+    use maki_agent::pick::{PickKey, PickList, PickPatch, PickRow, RowId, RowSplice};
+    use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
     use maki_config::PluginsConfig;
-    use maki_lua::{EventHandle, Interaction, NO_EDITOR_MSG, NO_UI_ERR};
+    use maki_lua::session_snapshot::{STATUS_IDLE, STATUS_WORKING};
+    use maki_lua::{EventHandle, Interaction};
     use maki_protocol::{
         AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, ExcludedTools,
-        OpenSession, Policy, PromptInput, QuestionMode, SessionApi, SessionId, StartConfig,
-        Subscriber, UiAnswer, UiCallId,
+        ListFilter, OpenPick, OpenSession, Policy, PromptInput, QuestionMode, SessionApi,
+        SessionId, StartConfig, Subscriber, feature,
     };
     use maki_providers::test_support::isolated_home;
     use maki_storage::StateDir;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
-    use tokio::sync::mpsc::unbounded_channel;
     use tokio::task::yield_now;
     use tokio::time;
 
     use super::*;
-    use crate::host::{HostParams, HostSettings, LocalHost};
+    use crate::host::asked::{CHANGED_SINCE, DELETES_FOCUSED};
+    use crate::host::{HostParams, HostSettings, LocalHost, unsupported};
+    use crate::persist::Keep;
     use crate::testing::{ScriptedProvider, ScriptedStack, Turn, Watch};
 
     const PLUGIN: &str = "asks";
@@ -700,20 +818,41 @@ mod tests {
     const HANGS: &str = "/hangs";
     const LISTS: &str = "/lists";
     const EDITS: &str = "/edits";
+    const GOES: &str = "/goes";
+    const MAKES: &str = "/makes";
+    const STARTS: &str = "/starts";
+    const DELETES: &str = "/deletes";
+    const HEARD: &str = "/heard";
+    const TODO: &str = "todo_write";
+    const TODO_KEY: &str = "<C-t>";
+    /// Told of its session, bound to nothing, and one whose handler lets go of it.
+    const TELLS: &str = "<C-g>";
+    const UNBOUND: &str = "<C-y>";
+    const LETS_GO: &str = "<M-g>";
+    const TELLS_WHAT: &str = "tells";
+    const PRESSED_HERE: &str = "pressed here without a box";
+    const ANSWERED: &str = "answered: ";
+    const NO_CALL: &str = "the plugin asks a client";
+    const NOTE: &str = "note.txt";
+    const SENT: &str = "as it was";
+    const EDITED: &str = "as it is to be";
+    const MEANWHILE: &str = "as somebody else left it";
+    const WHY: &str = "no such tab";
     const PARKED: &str = "parked";
     const ENTERED_AB: &str = "entered ab";
     const CLOSED_UNREAD: &str = "closed after ";
     const ON_SCREEN: &str = "on 100x30";
     const SCREEN: (u16, u16) = (100, 30);
-    /// More than the few that go out at once.
-    const MANY: usize = 10;
     const REPLY: &str = "done";
     const CLIENT: &str = "ui-tests";
     const HANG_GUARD: Duration = Duration::from_secs(60);
+    /// The clock of tokio goes by it.
+    const TICK: Duration = Duration::from_millis(1);
     const HUNG: &str = "the test hung: what it waited for never came";
     const CLOSED_ONCE: &str = "each window closes once";
     const NO_WINDOW: &str = "the plugin has a window open";
     const HELD_UP: &str = "a command waited for the handler of another";
+    const ACK_FIRST: &str = "the ack came ahead of what the handler did";
 
     /// `/ask` shows what is typed until Enter or a close. `/parks` stops reading behind the
     /// first key, and `/hangs` opens nothing and never ends.
@@ -758,31 +897,88 @@ maki.api.register_command({
   name = "/lists",
   nargs = 1,
   handler = function()
-    local _, err = maki.session.list()
-    maki.ui.flash(err)
+    local stored, err = maki.session.list()
+    local live = maki.session.live()
+    local tasks = maki.task.list()
+    maki.ui.flash(err or (#stored .. " " .. live[1].status .. " " .. tasks[1].id))
   end,
 })
-maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_editor("a") end })
+local function answered(done, err)
+  maki.ui.flash("answered: " .. tostring(err or done))
+end
+maki.api.register_command({
+  name = "/goes",
+  nargs = 1,
+  handler = function(opts) answered(maki.session.focus(opts.args)) end,
+})
+maki.api.register_command({
+  name = "/deletes",
+  nargs = 1,
+  handler = function(opts) answered(maki.session.delete(opts.args)) end,
+})
+maki.api.register_command({
+  name = "/makes",
+  handler = function() answered(maki.session.new({ focus = true })) end,
+})
+maki.api.register_command({
+  name = "/starts",
+  handler = function() answered(maki.session.new({ prompt = "go" })) end,
+})
+maki.api.register_command({
+  name = "/edits",
+  nargs = 1,
+  handler = function(opts) answered(maki.ui.open_editor(opts.args)) end,
+})
+maki.keymap.set("i", "<C-g>", function(ev)
+  local where = ev.session_id == maki.session.current() and "here" or "elsewhere"
+  maki.ui.flash("pressed " .. where .. (ev.input and "" or " without a box"))
+end, { desc = "tells" })
+maki.keymap.set("i", "<M-g>", function(ev)
+  ev.fallback()
+  park()
+end)
+maki.keymap.set("i", "<CR>", park)
+-- Told one by one, a flash would push out the last.
+local heard = {}
+for _, event in ipairs({ "SessionStatusChanged", "TaskFocusChanged", "SessionTitleChanged" }) do
+  maki.api.create_autocmd(event, {
+    callback = function(ev)
+      heard[#heard + 1] = ev.data.status or ev.data.id or ev.data.title
+    end,
+  })
+end
+maki.api.register_command({
+  name = "/heard",
+  handler = function() maki.ui.flash(table.concat(heard, ",")) end,
+})
 "#;
 
     struct Rig {
         host: LocalHost,
         plugins: PluginHost,
         session: SessionId,
-        _cwd: TempDir,
+        /// Asks the host as a plugin does.
+        shown: UnboundedSender<UiAction>,
+        cwd: TempDir,
         _state: TempDir,
     }
 
     impl Rig {
-        /// Without a wire and a folder of its own, as nothing here may depend on one.
+        /// Without a wire and a folder of its own, as for the tabs of this process.
         async fn new(turns: Vec<Turn>, has_plugin_ui: bool) -> Self {
+            Self::with(turns, has_plugin_ui, false, Keep::Headless).await
+        }
+
+        /// `has_folder` as a host of clients elsewhere, and `Keep::Tab` as one that opens no
+        /// session by itself.
+        async fn with(turns: Vec<Turn>, has_plugin_ui: bool, has_folder: bool, keep: Keep) -> Self {
             let (cwd, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
             let registry = Arc::new(ToolRegistry::new());
             let mut plugins =
                 PluginHost::start(Arc::clone(&registry), Interaction::Clients, true).unwrap();
             let memory = PluginsConfig {
                 enabled: true,
-                names: vec![MEMORY.into()],
+                names: vec![MEMORY.into(), TODO.into()],
                 packages: Vec::new(),
                 opts: HashMap::new(),
             };
@@ -790,19 +986,31 @@ maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_e
             plugins.load_source(PLUGIN, ASKS).unwrap();
             let stack = ScriptedStack::with_registry(ScriptedProvider::new(turns), registry);
             let storage = StateDir::from_path(state.path().to_path_buf());
+            let folder = cwd.path().canonicalize().unwrap();
+            let (shown, to_host) = unbounded_channel();
+            let mut ui = PluginUi::of(&mut plugins, None).unwrap();
+            let mut asked = mem::replace(&mut ui.shown, to_host);
+            let feed = shown.clone();
+            tokio::spawn(async move {
+                while let Some(action) = asked.recv().await {
+                    let _ = feed.send(action);
+                }
+            });
             let host = LocalHost::new(HostParams {
                 lua: Some(LuaHost::shared(plugins.event_handle())),
-                ui: PluginUi::of(&mut plugins),
+                ui: Some(ui),
                 settings: HostSettings {
+                    folder: has_folder.then(|| folder.clone()),
                     has_plugin_ui,
                     rebind_grace: Duration::ZERO,
                     ..HostSettings::default()
                 },
+                keep,
                 ..HostParams::new(Arc::new(stack), storage)
             });
             let open = OpenSession::New {
                 id: None,
-                cwd: cwd.path().to_path_buf(),
+                cwd: folder,
                 policy: Policy {
                     background: BackgroundMode::Detached,
                     questions: QuestionMode::Excluded,
@@ -816,7 +1024,8 @@ maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_e
                 host,
                 plugins,
                 session,
-                _cwd: cwd,
+                shown,
+                cwd,
                 _state: state,
             }
         }
@@ -854,6 +1063,123 @@ maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_e
             watch.ready();
             focused(watch).expect(NO_WINDOW).win.clone()
         }
+
+        /// Runs `line`, which asks its client something by its ack.
+        async fn call(&self, watch: &mut Watch, line: &str) -> (UiCallId, UiAsk) {
+            let acked = self.ui(&watch.id, run(line)).await;
+            assert_eq!(acked, Ok(CommandAck::Accepted));
+            watch.ready();
+            let asked = watch.view.ui_calls.first().expect(NO_CALL);
+            assert_eq!(asked.to, watch.id);
+            (asked.call.clone(), asked.ask.clone())
+        }
+
+        /// Until plugins heard all of `events`, which come to them by another way than a
+        /// command.
+        async fn hears(&self, watch: &mut Watch, events: &str) {
+            let me = watch.id.clone();
+            let asking = async {
+                while !flashed(watch, &me, events) {
+                    self.ui(&me, run(HEARD)).await.unwrap();
+                    watch.ready();
+                    yield_now().await;
+                }
+            };
+            time::timeout(HANG_GUARD, asking).await.expect(HUNG);
+        }
+
+        /// Opens a list as the plugin of `to` would.
+        async fn list(&self, watch: &mut Watch, to: &SubscriptionId, title: &str) -> PickEnds {
+            let session = self.session.0.parse().ok();
+            let (opened, ends) = opened_list(session, Some(to), listed(title));
+            assert!(self.shown.send(opened).is_ok());
+            until(watch, |watch| list_of(watch, title).is_some()).await;
+            ends
+        }
+    }
+
+    type PickEnds = (UnboundedSender<WinCommand>, UnboundedReceiver<WinEvent>);
+
+    fn opened_list(
+        session: Option<MakiId>,
+        to: Option<&SubscriptionId>,
+        list: PickList,
+    ) -> (UiAction, PickEnds) {
+        let (event_tx, events) = unbounded_channel();
+        let (commands, cmd_rx) = unbounded_channel();
+        let opened = UiAction::OpenPick {
+            session,
+            client: to.map(|to| Arc::from(to.0.as_str())),
+            list,
+            event_tx,
+            cmd_rx,
+        };
+        (opened, (commands, events))
+    }
+
+    fn row(label: &str) -> PickRow {
+        PickRow {
+            id: row_id(label),
+            label: label.into(),
+            icon: Vec::new(),
+            detail: Vec::new(),
+            elastic: None,
+            section: None,
+            section_detail: Vec::new(),
+            depth: 0,
+            locked: None,
+            confirm: Vec::new(),
+        }
+    }
+
+    fn row_id(label: &str) -> RowId {
+        let key = label.into();
+        RowId { key, nth: 0 }
+    }
+
+    /// `<C-d>` leaves it open.
+    fn listed(title: &str) -> PickList {
+        PickList {
+            title: title.into(),
+            keys: vec![PickKey {
+                key: CTRL_D.into(),
+                then: Then::Stay,
+                confirm: None,
+                prompt: None,
+            }],
+            rows: [ALPHA, BETA].map(row).into(),
+            ..PickList::default()
+        }
+    }
+
+    fn list_of<'a>(watch: &'a Watch, title: &str) -> Option<&'a OpenPick> {
+        let mut picks = watch.view.picks.iter();
+        picks.find(|pick| pick.list.title == title)
+    }
+
+    fn picked(key: &str) -> PickDid {
+        PickDid::Key {
+            key: key.into(),
+            row: Some(row_id(BETA)),
+            query: String::new(),
+            text: None,
+        }
+    }
+
+    fn pressed(key: &str) -> UiInput {
+        UiInput::Press {
+            key: key.into(),
+            normal: false,
+        }
+    }
+
+    fn looks_at(task: Option<&str>) -> UiInput {
+        let task = task.map(str::to_owned);
+        UiInput::Focus { task }
+    }
+
+    fn answered(watch: &Watch, to: &SubscriptionId, what: &str) -> bool {
+        flashed(watch, to, &format!("{ANSWERED}{what}"))
     }
 
     fn subscriber() -> Subscriber {
@@ -873,7 +1199,7 @@ maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_e
 
     fn keys(win: &WinId, keys: &[&str]) -> UiInput {
         let keys = keys.iter().map(|&key| UiKey::Key(key.into())).collect();
-        let win = Some(win.clone());
+        let win = win.clone();
         UiInput::Keys { win, keys }
     }
 
@@ -1140,18 +1466,342 @@ maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_e
         );
     }
 
-    /// Nobody answers for the sessions or has an editor yet, so the plugin must not wait, and
-    /// who asked hears why nothing happens.
-    #[test_case(LISTS, NO_UI_ERR ; "sessions")]
-    #[test_case(EDITS, NO_EDITOR_MSG ; "an_editor")]
+    /// Without a word from any client.
     #[tokio::test]
-    async fn what_no_client_answers_fails_with_a_word(line: &str, told: &str) {
+    async fn the_host_answers_what_it_knows() {
         let rig = Rig::new(Vec::new(), true).await;
         let mut watch = rig.drawing().await;
         let me = watch.id.clone();
-        let ran = rig.ui(&me, run(line)).await;
+        let ran = rig.ui(&me, run(LISTS)).await;
         assert_eq!(ran, Ok(CommandAck::Accepted));
-        until(&mut watch, |watch| flashed(watch, &me, told)).await;
+        let known = format!("0 {STATUS_IDLE} {MAIN_TASK_ID}");
+        until(&mut watch, |watch| flashed(watch, &me, &known)).await;
+        assert!(told(&watch).all(|event| !matches!(event, UiEvent::Call { .. })));
+    }
+
+    #[test_case(UiAnswer::Done, "true" ; "it_went")]
+    #[test_case(UiAnswer::Refused { why: WHY.into() }, WHY ; "it_could_not")]
+    #[tokio::test]
+    async fn a_call_is_answered_by_the_client_it_is_for(answer: UiAnswer, heard: &str) {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.drawing().await;
+        let other = rig.drawing().await;
+        let me = watch.id.clone();
+        let line = format!("{GOES} {}", rig.session);
+        let (call, ask) = rig.call(&mut watch, &line).await;
+        let session = rig.session.clone();
+        let focus = true;
+        assert_eq!(ask, UiAsk::OpenSession { session, focus });
+
+        let reply = |answer: UiAnswer| UiInput::Reply {
+            call: call.clone(),
+            answer,
+        };
+        let accepted = Ok(CommandAck::Accepted);
+        assert_eq!(rig.ui(&other.id, reply(UiAnswer::Done)).await, accepted);
+        watch.ready();
+        assert_eq!(watch.view.ui_calls.len(), 1);
+
+        assert_eq!(rig.ui(&me, reply(answer.clone())).await, accepted);
+        until(&mut watch, |watch| answered(watch, &me, heard)).await;
+        assert_eq!(rig.ui(&me, reply(answer)).await, accepted);
+        let over = UiEvent::CallOver {
+            call: call.clone(),
+            failed: None,
+        };
+        assert_eq!(told(&watch).filter(|event| **event == over).count(), 1);
+        assert!(watch.view.ui_calls.is_empty());
+    }
+
+    #[test_case(true ; "that_its_client_shows")]
+    #[test_case(false ; "that_its_client_refuses")]
+    #[tokio::test]
+    async fn a_new_session_is_there_before_a_client_goes_to_it(is_shown: bool) {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        let (call, ask) = rig.call(&mut watch, MAKES).await;
+        let UiAsk::OpenSession { session, .. } = ask else {
+            panic!("{NO_CALL}");
+        };
+        let is_live = async || {
+            let filter = ListFilter {
+                live_only: true,
+                ..ListFilter::default()
+            };
+            let live = rig.host.list(filter).await.unwrap();
+            live.iter().any(|listed| listed.id == session)
+        };
+        assert!(is_live().await);
+
+        let (answer, heard) = match is_shown {
+            true => (UiAnswer::Done, session.to_string()),
+            false => (UiAnswer::Refused { why: WHY.into() }, WHY.into()),
+        };
+        rig.ui(&me, UiInput::Reply { call, answer }).await.unwrap();
+        until(&mut watch, |watch| answered(watch, &me, &heard)).await;
+        assert_eq!(is_live().await, is_shown);
+    }
+
+    /// Plugins do it on their own, while the user types.
+    #[test_case(Keep::Tab, 1 ; "that_only_a_client_can_open")]
+    #[test_case(Keep::Headless, 0 ; "that_the_host_opens")]
+    #[tokio::test]
+    async fn a_new_session_with_a_prompt_moves_nobody(keep: Keep, calls: usize) {
+        let rig = Rig::with(vec![Turn::Text(REPLY)], true, false, keep).await;
+        let mut watch = rig.drawing().await;
+        let ran = rig.ui(&watch.id, run(STARTS)).await;
+        assert_eq!(ran, Ok(CommandAck::Accepted));
+        watch.ready();
+        let asked = &watch.view.ui_calls;
+        assert_eq!(asked.len(), calls);
+        let stays = |ask: &UiAsk| matches!(ask, UiAsk::OpenSession { focus: false, .. });
+        assert!(asked.iter().all(|asked| stays(&asked.ask)));
+    }
+
+    /// Nobody answers it any more, so nothing may wait for that.
+    #[test_case(Over::Detached ; "as_its_client_detaches")]
+    #[test_case(Over::GraceEnded ; "as_the_grace_of_its_client_ends")]
+    #[tokio::test]
+    async fn a_call_and_a_list_end_with_their_client(over: Over) {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.drawing().await;
+        let mut other = rig.drawing().await;
+        let me = watch.id.clone();
+        rig.call(&mut watch, &format!("{GOES} {}", rig.session))
+            .await;
+        let (_commands, mut events) = rig.list(&mut other, &me, ALPHA).await;
+        match over {
+            Over::Detached => rig.host.detach(&me).await.unwrap(),
+            _ => drop(watch),
+        }
+        until(&mut other, |other| {
+            other.view.ui_calls.is_empty() && other.view.picks.is_empty()
+        })
+        .await;
+        assert!(matches!(events.recv().await, Some(WinEvent::Close)));
+    }
+
+    #[test_case(false ; "as_it_was")]
+    #[test_case(true ; "that_changed_meanwhile")]
+    #[tokio::test]
+    async fn an_edit_is_written_only_to_a_file(has_changed: bool) {
+        let rig = Rig::with(Vec::new(), true, true, Keep::Headless).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        let path = rig.cwd.path().canonicalize().unwrap().join(NOTE);
+        fs::write(&path, SENT).unwrap();
+        let line = format!("{EDITS} {}", path.display());
+        let (call, ask) = rig.call(&mut watch, &line).await;
+        let text = Some(SENT.to_owned());
+        assert_eq!(
+            ask,
+            UiAsk::Edit {
+                path: path.clone(),
+                text
+            }
+        );
+
+        if has_changed {
+            fs::write(&path, MEANWHILE).unwrap();
+        }
+        let reply = Command::Ui(UiInput::Reply {
+            call: call.clone(),
+            answer: UiAnswer::Edited {
+                code: 0,
+                text: Some(EDITED.into()),
+            },
+        });
+        let (left, heard, failed) = match has_changed {
+            true => (MEANWHILE, "-1", Some(CHANGED_SINCE.to_owned())),
+            false => (EDITED, "0", None),
+        };
+        let key = CommandKey(mint());
+        for _ in 0..2 {
+            let replied = rig.send(&me, key.clone(), reply.clone()).await;
+            assert_eq!(replied, Ok(CommandAck::Accepted));
+        }
+        until(&mut watch, |watch| answered(watch, &me, heard)).await;
+        assert_eq!(fs::read_to_string(&path).unwrap(), left);
+        let over = UiEvent::CallOver { call, failed };
+        assert_eq!(told(&watch).filter(|event| **event == over).count(), 1);
+        assert!(watch.view.ui_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_edit_by_a_tab_of_this_process_opens_the_file_itself() {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.drawing().await;
+        let (_, ask) = rig.call(&mut watch, &format!("{EDITS} {NOTE}")).await;
+        let path = PathBuf::from(NOTE);
+        assert_eq!(ask, UiAsk::Edit { path, text: None });
+    }
+
+    #[test_case(TELLS, 1 ; "bound")]
+    #[test_case(UNBOUND, 0 ; "to_nothing")]
+    #[test_case(LETS_GO, 0 ; "whose_handler_lets_go_and_hangs")]
+    #[tokio::test]
+    async fn a_key_without_a_window_is_taken_once(key: &str, count: u32) {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        assert_eq!(rig.ui(&me, pressed(key)).await, took(count));
+        if key == TELLS {
+            until(&mut watch, |watch| flashed(watch, &me, PRESSED_HERE)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_hear_of_the_keys_that_type_nothing() {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.watch().await;
+        let bound = |watch: &Watch, key: &str| {
+            let mut keys = watch.view.ui_lists.keys.iter();
+            keys.find(|bound| bound.key == key).cloned()
+        };
+        assert_eq!(
+            bound(&watch, TELLS),
+            Some(UiBinding {
+                key: TELLS.into(),
+                normal: false,
+                desc: TELLS_WHAT.into()
+            })
+        );
+        assert_eq!(bound(&watch, ENTER), None);
+        rig.plugins.unload(PLUGIN).unwrap();
+        until(&mut watch, |watch| bound(watch, TELLS).is_none()).await;
+    }
+
+    #[tokio::test]
+    async fn plugins_hear_of_what_a_client_looks_at_and_how_the_session_does() {
+        let rig = Rig::new(vec![Turn::Text(REPLY)], true).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        let looked = rig.ui(&me, looks_at(Some(MAIN_TASK_ID))).await;
+        assert_eq!(looked, Ok(CommandAck::Accepted));
+        rig.hears(&mut watch, MAIN_TASK_ID).await;
+        let title = Command::SetTitle {
+            title: NOTE.to_owned(),
+        };
+        rig.send(&me, CommandKey(mint()), title).await.unwrap();
+        let named = format!("{MAIN_TASK_ID},{NOTE}");
+        rig.hears(&mut watch, &named).await;
+        rig.send(&me, CommandKey(mint()), prompt()).await.unwrap();
+        time::timeout(HANG_GUARD, watch.run_ended())
+            .await
+            .expect(HUNG);
+        let all = format!("{MAIN_TASK_ID},{NOTE},{STATUS_WORKING},{STATUS_IDLE}");
+        rig.hears(&mut watch, &all).await;
+    }
+
+    /// The panel of the real plugin, which lists what the model wrote.
+    #[tokio::test]
+    async fn a_key_hides_the_todo_panel_of_the_session() {
+        let _home = isolated_home();
+        let todos = json!({ "todos": [{ "content": NOTE, "status": "in_progress" }] });
+        let turns = vec![Turn::tool("toolu_todo", TODO, todos), Turn::Text(REPLY)];
+        let rig = Rig::new(turns, true).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        rig.ui(&me, looks_at(Some(MAIN_TASK_ID))).await.unwrap();
+        rig.send(&me, CommandKey(mint()), prompt()).await.unwrap();
+        let shows = |watch: &Watch, visible: bool| {
+            let mut open = watch.view.ui.iter();
+            open.any(|panel| text(panel).contains(NOTE) && panel.config.visible == visible)
+        };
+        until(&mut watch, |watch| shows(watch, true)).await;
+        assert_eq!(watch.view.ui[0].to, None);
+        assert_eq!(rig.ui(&me, pressed(TODO_KEY)).await, took(1));
+        watch.ready();
+        assert!(shows(&watch, false), "{ACK_FIRST}");
+    }
+
+    #[tokio::test]
+    async fn each_client_has_one_list_and_the_newest_wins() {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.drawing().await;
+        let other = rig.drawing().await;
+        let me = watch.id.clone();
+        let (_first, mut first) = rig.list(&mut watch, &me, ALPHA).await;
+        let (_theirs, mut theirs) = rig.list(&mut watch, &other.id, BETA).await;
+        let win = list_of(&watch, BETA).unwrap().win.clone();
+        let esc = rig.ui(&me, UiInput::Close { win }).await;
+        assert_eq!(esc, Ok(CommandAck::Accepted));
+
+        let (_newest, _events) = rig.list(&mut watch, &me, NOTE).await;
+        assert!(matches!(first.recv().await, Some(WinEvent::Close)));
+        assert!(theirs.try_recv().is_err());
+        let open = watch.view.picks.iter();
+        let titles: Vec<_> = open.map(|pick| pick.list.title.as_str()).collect();
+        assert_eq!(titles, [BETA, NOTE]);
+    }
+
+    /// The handler that has the list open hangs once a key closed it, so what is typed waits
+    /// until there is something new to type into.
+    #[tokio::test]
+    async fn a_key_that_closes_a_list_is_acked_with_what_comes_next() {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        let mut opening = Box::pin(rig.ui(&me, run(HANGS)));
+        assert!(opening.as_mut().now_or_never().is_none());
+        let (_commands, mut events) = rig.list(&mut watch, &me, ALPHA).await;
+        assert_eq!(opening.await, Ok(CommandAck::Accepted));
+
+        let win = list_of(&watch, ALPHA).unwrap().win.clone();
+        let press = |key: &str| {
+            let (win, did) = (win.clone(), picked(key));
+            UiInput::Pick { win, did }
+        };
+        let stays = rig.ui(&me, press(CTRL_D)).await;
+        assert_eq!(stays, Ok(CommandAck::Accepted));
+        watch.ready();
+        assert!(list_of(&watch, ALPHA).is_some());
+
+        let mut closing = Box::pin(rig.ui(&me, press(ENTER)));
+        assert!(closing.as_mut().now_or_never().is_none());
+        until(&mut watch, |watch| watch.view.picks.is_empty()).await;
+        for key in [CTRL_D, ENTER] {
+            let did = picked(key);
+            assert!(matches!(events.recv().await, Some(WinEvent::Pick(it)) if it == did));
+        }
+        assert!(closing.as_mut().now_or_never().is_none());
+        let _next = rig.list(&mut watch, &me, BETA).await;
+        assert_eq!(closing.await, Ok(CommandAck::Accepted));
+        assert_eq!(rig.ui(&me, press(ENTER)).await, Ok(CommandAck::Accepted));
+    }
+
+    #[tokio::test]
+    async fn a_list_closes_as_its_plugin_goes() {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        drop(rig.list(&mut watch, &me, ALPHA).await);
+        until(&mut watch, |watch| watch.view.picks.is_empty()).await;
+    }
+
+    #[tokio::test]
+    async fn only_a_session_nobody_looks_at_is_deleted_from_its_own_list() {
+        let rig = Rig::new(vec![Turn::Text(REPLY)], true).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        rig.send(&me, CommandKey(mint()), prompt()).await.unwrap();
+        time::timeout(HANG_GUARD, watch.run_ended())
+            .await
+            .expect(HUNG);
+        rig.ui(&me, looks_at(Some(MAIN_TASK_ID))).await.unwrap();
+        let delete = || rig.ui(&me, run(&format!("{DELETES} {}", rig.session)));
+        assert_eq!(delete().await, Ok(CommandAck::Accepted));
+        until(&mut watch, |watch| answered(watch, &me, DELETES_FOCUSED)).await;
+
+        rig.ui(&me, looks_at(None)).await.unwrap();
+        let session = rig.session.clone();
+        assert_eq!(delete().await, Err(ApiError::Ended { session }));
+        until(&mut watch, |watch| {
+            let mut seen = watch.seen.iter();
+            seen.any(|told| matches!(told.event, SessionEvent::SessionEnded { .. }))
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -1163,29 +1813,11 @@ maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_e
         assert_eq!(refused, Err(unsupported(feature::UI)));
     }
 
-    fn answered() -> UiInput {
-        UiInput::Reply {
-            call: UiCallId(mint()),
-            answer: UiAnswer::Done,
-        }
-    }
-
-    /// A client that took silence for an answer would wait for the plugin.
-    #[test_case(UiInput::Keys { win: None, keys: vec![UiKey::Key(CTRL_D.into())] } ; "a_key_for_no_window")]
-    #[test_case(UiInput::Focus { task: None } ; "what_is_on_screen")]
-    #[test_case(answered() ; "an_answer")]
-    #[tokio::test]
-    async fn what_the_host_has_no_use_for_yet_is_refused(input: UiInput) {
-        let rig = Rig::new(Vec::new(), true).await;
-        let watch = rig.drawing().await;
-        let refused = rig.ui(&watch.id, input).await;
-        assert_eq!(refused, Err(unsupported(feature::UI)));
-    }
-
     /// One window without a plugin behind it, so the clock and each step are the test's.
     struct Bare {
         windows: Windows,
         log: EventLog,
+        acks: Acks,
         buf: Arc<SharedBuf>,
         _commands: UnboundedSender<WinCommand>,
         events: UnboundedReceiver<WinEvent>,
@@ -1194,38 +1826,47 @@ maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_e
     impl Bare {
         fn new() -> Self {
             let lua = LuaHost::shared(EventHandle::disconnected_for_test());
-            let commands = LuaCommandReader::empty();
-            let mut windows = Windows::new(lua, commands, MakiId::generate());
+            let readers = Readers {
+                commands: LuaCommandReader::empty(),
+                keys: KeymapReader::empty(),
+                hints: HintReader::empty(),
+            };
+            let mut windows = Windows::new(lua, readers, MakiId::generate(), Arc::default());
             let mut log = EventLog::new(&HostSettings::default(), unbounded_channel().0);
-            let (buf, commands, events) = open_bare(&mut windows, &mut log);
+            let mut acks = Acks::default();
+            let buf = Arc::new(SharedBuf::new());
+            let (event_tx, events) = unbounded_channel();
+            let (commands, cmd_rx) = unbounded_channel();
+            let opened = UiAction::OpenWin {
+                session: None,
+                client: None,
+                buf: Arc::clone(&buf),
+                config: FloatConfig::default(),
+                keys: Vec::new(),
+                focus: false,
+                event_tx,
+                cmd_rx,
+            };
+            windows.show(opened, &mut log, &mut acks);
             Self {
                 windows,
                 log,
+                acks,
                 buf,
                 _commands: commands,
                 events,
             }
         }
 
-        fn write(&mut self, text: String) {
-            self.buf.set_lines(vec![SnapshotLine::plain(text)]);
+        fn write(&mut self, text: &str) {
+            self.buf.set_lines(vec![SnapshotLine::plain(text.into())]);
             self.hear();
         }
 
         fn hear(&mut self) {
             while self.windows.heard().now_or_never().is_some() {
-                self.windows.hear(&mut self.log);
+                self.windows.take_in(&mut self.log, &mut self.acks);
             }
-        }
-
-        fn flash(&mut self, text: String) {
-            let flash = UiAction::FlashFor {
-                session: None,
-                client: None,
-                text,
-            };
-            self.windows.show(flash, &mut self.log);
-            self.hear();
         }
 
         fn shown(&self) -> String {
@@ -1234,111 +1875,40 @@ maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_e
 
         fn input(&mut self, input: UiInput) -> Option<CommandAck> {
             let (by, key) = (SubscriptionId(CLIENT.into()), CommandKey(mint()));
-            let acked = self.windows.command(by, key, input, &mut self.log);
+            let (log, acks) = (&mut self.log, &mut self.acks);
+            let acked = self.windows.command(&by, &key, input, log, acks);
             acked.unwrap()
         }
 
         /// Types a key, and hands out what the plugin would tell as it reads it.
-        fn typed(&mut self) -> oneshot::Sender<()> {
+        fn typed(&mut self) -> UnboundedSender<()> {
             let win = self.log.view.ui[0].win.clone();
             assert_eq!(self.input(keys(&win, &["a"])), None);
-            self.handed()
-        }
-
-        fn handed(&mut self) -> oneshot::Sender<()> {
-            match self.events.try_recv() {
-                Ok(WinEvent::Typed { taken, .. }) => taken,
+            match self.events.recv().now_or_never() {
+                Some(Some(WinEvent::Typed { taken, .. })) => taken,
                 _ => panic!("{HUNG}"),
             }
         }
     }
 
-    type Ends = (
-        Arc<SharedBuf>,
-        UnboundedSender<WinCommand>,
-        UnboundedReceiver<WinEvent>,
-    );
-
-    fn open_bare(windows: &mut Windows, log: &mut EventLog) -> Ends {
-        let buf = Arc::new(SharedBuf::new());
-        let (event_tx, events) = unbounded_channel();
-        let (commands, cmd_rx) = unbounded_channel();
-        let opened = UiAction::OpenWin {
-            session: None,
-            client: None,
-            buf: Arc::clone(&buf),
-            config: FloatConfig::default(),
-            keys: Vec::new(),
-            focus: false,
-            event_tx,
-            cmd_rx,
-        };
-        windows.show(opened, log);
-        (buf, commands, events)
-    }
-
+    #[test_case(false, PACE ; "by_itself")]
+    #[test_case(true, SETTLE ; "after_a_key")]
     #[tokio::test(start_paused = true)]
-    async fn changes_keep_a_pace_but_the_answer_to_a_key_does_not() {
+    async fn what_a_plugin_changes_is_told_together(is_answer: bool, wait: Duration) {
         let mut bare = Bare::new();
-        for nth in 1..=AT_ONCE {
-            bare.write(nth.to_string());
-        }
-        bare.write(ALPHA.into());
-        assert_eq!(bare.shown(), AT_ONCE.to_string());
-
-        bare.typed().send(()).unwrap();
-        bare.write(BETA.into());
+        let _taken = is_answer.then(|| bare.typed());
+        bare.write(ALPHA);
+        bare.write(BETA);
+        assert_eq!(bare.shown(), "");
+        time::advance(wait + TICK).await;
+        bare.hear();
         assert_eq!(bare.shown(), BETA);
 
-        for nth in 0..=AT_ONCE {
-            bare.write(nth.to_string());
-        }
-        bare.write(ALPHA.into());
-        assert_ne!(bare.shown(), ALPHA);
-        time::advance(PACE).await;
-        bare.write(REPLY.into());
-        assert_eq!(bare.shown(), REPLY);
-    }
-
-    /// One change for each would drop every client that is not as fast.
-    #[tokio::test(start_paused = true)]
-    async fn the_keys_of_a_long_batch_are_not_told_one_by_one() {
-        let mut bare = Bare::new();
-        let win = bare.log.view.ui[0].win.clone();
-        assert_eq!(bare.input(keys(&win, &["a"; MANY])), None);
-        let mut shown = Vec::new();
-        for nth in 1..=MANY {
-            bare.handed().send(()).unwrap();
-            bare.write(nth.to_string());
-            shown.push(bare.shown());
-            yield_now().await;
-        }
-        shown.dedup();
-        assert_eq!(shown.len(), usize::from(AT_ONCE) + 1, "{shown:?}");
-        assert_eq!(shown.last(), Some(&MANY.to_string()));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn flashes_keep_the_pace_and_the_newest_is_told() {
-        let mut bare = Bare::new();
-        let mut client = bare.log.attach(subscriber(), None, None);
-        for nth in 1..=MANY {
-            bare.flash(nth.to_string());
-            yield_now().await;
-        }
-        time::advance(PACE).await;
+        // That was the answer, and what comes now is not.
+        bare.write(ALPHA);
+        time::advance(SETTLE + TICK).await;
         bare.hear();
-
-        let told = iter::from_fn(|| client.events.next().now_or_never().flatten());
-        let flashes: Vec<String> = told
-            .filter_map(|told| match told.event {
-                SessionEvent::Ui(UiEvent::Flash { text, .. }) => Some(text),
-                _ => None,
-            })
-            .collect();
-        let first = (1..=usize::from(AT_ONCE)).map(|nth| nth.to_string());
-        let expected: Vec<String> = first.chain([MANY.to_string()]).collect();
-        assert_eq!(flashes, expected);
+        assert_eq!(bare.shown(), BETA);
     }
 
     /// The client gives the key to somebody else, so no plugin may get it as well.
@@ -1348,26 +1918,45 @@ maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_e
         let taken = bare.typed();
         let win = bare.log.view.ui[0].win.clone();
         bare.input(UiInput::Close { win });
-        assert_eq!(taken.send(()), Err(()));
-        assert!(matches!(bare.events.try_recv(), Ok(WinEvent::Close)));
+        assert!(taken.send(()).is_err());
+        let next = bare.events.recv().now_or_never();
+        assert!(matches!(next, Some(Some(WinEvent::Close))));
     }
 
-    #[tokio::test]
-    async fn a_window_with_too_much_text_closes() {
+    /// Each builds on the one before it.
+    #[tokio::test(start_paused = true)]
+    async fn the_changes_of_a_list_are_told_as_they_are() {
         let mut bare = Bare::new();
-        bare.write(REPLY.repeat(MAX_BYTES / REPLY.len()));
-        assert!(bare.log.view.ui.is_empty());
-        assert!(matches!(bare.events.try_recv(), Ok(WinEvent::Close)));
-    }
+        let (cols, rows) = SCREEN;
+        bare.input(UiInput::Screen { cols, rows });
+        let (opened, (commands, _events)) = opened_list(None, None, listed(ALPHA));
+        bare.windows.show(opened, &mut bare.log, &mut bare.acks);
+        let mut client = bare.log.attach(subscriber(), None, None);
+        let added = |at: u32, label: &str| PickPatch {
+            rows: Some(RowSplice {
+                start: at,
+                end: at,
+                rows: vec![row(label)],
+            }),
+            ..PickPatch::default()
+        };
+        let patches = [added(1, NOTE), added(2, SENT)];
+        for patch in patches.clone() {
+            assert!(commands.send(WinCommand::Pick(patch)).is_ok());
+        }
+        bare.hear();
+        time::advance(PACE + TICK).await;
+        bare.hear();
 
-    #[tokio::test]
-    async fn one_window_too_many_opens_closed() {
-        let mut bare = Bare::new();
-        let mut opened: Vec<_> = (0..MAX_WINDOWS)
-            .map(|_| open_bare(&mut bare.windows, &mut bare.log))
+        let rows = [ALPHA, NOTE, SENT, BETA].map(row);
+        assert_eq!(bare.log.view.picks[0].list.rows, rows);
+        let told = iter::from_fn(|| client.events.next().now_or_never().flatten());
+        let told: Vec<PickPatch> = told
+            .filter_map(|told| match told.event {
+                SessionEvent::Ui(UiEvent::PickChange { patch, .. }) => Some(patch),
+                _ => None,
+            })
             .collect();
-        assert_eq!(bare.log.view.ui.len(), MAX_WINDOWS);
-        let (_, _, events) = opened.last_mut().unwrap();
-        assert!(matches!(events.try_recv(), Ok(WinEvent::Close)));
+        assert_eq!(told, patches);
     }
 }

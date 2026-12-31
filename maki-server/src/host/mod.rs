@@ -7,6 +7,7 @@
 //! drops keeps its subscription for [`HostSettings::rebind_grace`].
 
 mod acks;
+mod asked;
 mod attached;
 mod busy;
 #[cfg(test)]
@@ -19,6 +20,7 @@ mod inboxes;
 mod lists;
 mod log;
 mod moves;
+mod news;
 mod paths;
 #[cfg(test)]
 mod restored;
@@ -34,6 +36,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::io::{self, Write as _};
 use std::mem;
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -49,13 +52,13 @@ use maki_agent::{
     owe_cut_answers,
 };
 use maki_config::{ModelPolicy, UnattendedAsks};
-use maki_lua::{LuaCommandReader, UiAction, sanitize_message};
+use maki_lua::{UiAction, sanitize_message};
 use maki_protocol::{
     ApiError, BackgroundMode, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
     EndReason, FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig, Mode,
     OpenSession, Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo,
     SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId,
+    SubscriptionId, UiAnswer, UiAsk, UiCallId,
 };
 use maki_providers::model::Model;
 use maki_providers::{Message, RequestOptions, ThinkingConfig};
@@ -70,6 +73,7 @@ use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel}
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot, watch};
 use tokio::task;
 
+use self::asked::route;
 pub use self::attached::{AttachRequest, Attached, AttachedStack, AttachingHost};
 use self::driver::{Carried, Driver, Opening, PendingCost};
 pub use self::driver::{WRITER_DRAIN, stored_title};
@@ -81,7 +85,7 @@ use self::paths::{Found, Plans, named_plan};
 use self::rows::Rows;
 use self::shell::Shells;
 pub use self::ui::PluginUi;
-use self::ui::{Windows, route};
+use self::ui::{Readers, Windows};
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
 use crate::persist::{
@@ -373,8 +377,8 @@ pub struct HostSettings {
     /// Otherwise it goes on with a notice, and a switch connects it. One to the model it is
     /// on does too, after a login.
     pub ends_without_model: bool,
-    /// Whether the clients draw the windows of plugins and run their commands. Any other
-    /// host refuses `Command::Ui`.
+    /// Whether the clients draw what plugins show, run their commands and press their keys.
+    /// Any other host refuses `Command::Ui`.
     pub has_plugin_ui: bool,
 }
 
@@ -396,8 +400,20 @@ impl Default for HostSettings {
     }
 }
 
-/// The host a process runs its own sessions on. Dropping it ends them.
-pub struct LocalHost {
+/// The host a process runs its own sessions on. Dropping it ends them, but for as long as
+/// it takes to answer a plugin that just asked it something, see [`route`].
+pub struct LocalHost(Arc<Hosting>);
+
+impl Deref for LocalHost {
+    type Target = Hosting;
+
+    fn deref(&self) -> &Hosting {
+        &self.0
+    }
+}
+
+/// What a [`LocalHost`] is made of.
+pub struct Hosting {
     params: HostParams,
     registry: Arc<Registry>,
     /// Each command on its way to its session holds a permit.
@@ -409,7 +425,7 @@ pub struct LocalHost {
     writer: Mutex<Weak<StorageWriter>>,
     warn_tx: UnboundedSender<String>,
     /// `None` for a host without [`HostSettings::has_plugin_ui`].
-    plugin_commands: Option<LuaCommandReader>,
+    plugins: Option<Readers>,
 }
 
 /// Which sessions and subscriptions a host serves. Each driver removes its
@@ -419,6 +435,11 @@ struct Registry {
     sessions: Mutex<HashMap<SessionId, Hosted>>,
     subscriptions: Mutex<HashMap<SubscriptionId, SessionId>>,
     rules: Arc<SavedRules>,
+    /// The session a client looked at last. A plugin that names none means this one.
+    looked_at: Arc<Mutex<Option<MakiId>>>,
+    /// Sessions without a message that a plugin made. The file is only there for whoever
+    /// opens it, or the listings would offer a dead entry.
+    blanks: Mutex<HashSet<MakiId>>,
 }
 
 impl Registry {
@@ -438,11 +459,28 @@ impl Registry {
         ids.collect()
     }
 
-    fn requests_of(&self, id: MakiId) -> Option<UnboundedSender<Request>> {
+    /// The live session of this id, under the name its clients know it by.
+    fn find(&self, id: MakiId) -> Option<(SessionId, Hosted)> {
         let sessions = self.sessions();
         let is_it = |session: &SessionId| session_ref(session).is_ok_and(|it| it.id() == id);
-        let (_, hosted) = sessions.iter().find(|(session, _)| is_it(session))?;
-        Some(hosted.requests.clone())
+        let (session, hosted) = sessions.iter().find(|(session, _)| is_it(session))?;
+        Some((session.clone(), hosted.clone()))
+    }
+
+    fn name_of(&self, id: MakiId) -> SessionId {
+        let live = self.find(id).map(|(session, _)| session);
+        live.unwrap_or_else(|| SessionId(id.to_string()))
+    }
+
+    fn looked_at(&self) -> Option<MakiId> {
+        *self
+            .looked_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn blanks(&self) -> MutexGuard<'_, HashSet<MakiId>> {
+        self.blanks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -527,6 +565,35 @@ impl Hosted {
     fn live(&self) -> bool {
         !self.requests.is_closed()
     }
+
+    /// Hands `command` to the session with what it names looked up, and answers where its
+    /// ack comes, see [`LocalHost::send`].
+    async fn take(
+        &self,
+        session: &SessionId,
+        by: SubscriptionId,
+        key: CommandKey,
+        command: Command,
+    ) -> Result<oneshot::Receiver<Result<CommandAck, ApiError>>, ApiError> {
+        // Looked up while it waits its turn, so the paths of many clients hold
+        // up a command behind them no longer than one does.
+        let (_in_order, path) = join(self.sends.lock(), self.plans.look_up(&command)).await;
+        let model = match &command {
+            Command::Config {
+                change: ConfigChange::Model { model },
+            } => Some(resolve_model(model, &self.model_policy).await?),
+            _ => None,
+        };
+        post(&self.requests, session, |reply| Request::Command {
+            by,
+            key,
+            command,
+            model: model.map(Box::new),
+            path,
+            is_frontends: false,
+            reply,
+        })
+    }
 }
 
 enum Request {
@@ -554,6 +621,19 @@ enum Request {
     Together(Vec<Request>),
     /// What a plugin shows in the session, see [`route`].
     Shown(Box<UiAction>),
+    /// What a plugin reads of the session.
+    Look(Box<dyn FnOnce(&Driver) + Send>),
+    /// What a plugin wants of a client. Without an answer nobody does it.
+    Ask {
+        to: Option<SubscriptionId>,
+        ask: UiAsk,
+        reply: oneshot::Sender<(UiCallId, UiAnswer)>,
+    },
+    /// The text a client edited is in its file, or why it is not.
+    CallOver {
+        call: UiCallId,
+        failed: Option<String>,
+    },
     Detach {
         subscription: SubscriptionId,
         reply: oneshot::Sender<Result<(), ApiError>>,
@@ -658,33 +738,33 @@ fn carried(stored: &StoredSession, unpriced: Unpriced) -> Carried {
 impl LocalHost {
     /// Spawns the reporter of failed writes, so it needs a runtime.
     pub fn new(mut params: HostParams) -> Self {
-        let registry: Arc<Registry> = Arc::default();
         let has_ui = params.settings.has_plugin_ui;
         let ui = params.ui.take().filter(|_| has_ui);
-        let plugin_commands = ui.map(|PluginUi { shown, commands }| {
-            tokio::spawn(route(shown, Arc::downgrade(&registry)));
-            commands
-        });
         let (warn_tx, mut warnings) = unbounded_channel();
         tokio::spawn(async move {
             while let Some(warning) = warnings.recv().await {
                 let _ = writeln!(io::stderr(), "{WRITE_WARNING_PREFIX}{warning}");
             }
         });
-        Self {
+        let host = Self(Arc::new(Hosting {
             commands: Semaphore::new(COMMANDS_MAX as usize),
             params,
-            registry,
+            registry: Arc::default(),
             writer: Mutex::default(),
             warn_tx,
-            plugin_commands,
+            plugins: ui.as_ref().map(|ui| ui.readers.clone()),
+        }));
+        if let Some(PluginUi { shown, direct, .. }) = ui {
+            tokio::spawn(route(shown, Arc::downgrade(&host.0), direct));
         }
+        host
     }
 
     /// The windows of the session `chat`, whose plugins `lua` runs.
     fn windows(&self, lua: LuaHost, chat: MakiId) -> Option<Windows> {
-        let commands = self.plugin_commands.clone()?;
-        Some(Windows::new(lua, commands, chat))
+        let readers = self.plugins.clone()?;
+        let looked_at = Arc::clone(&self.registry.looked_at);
+        Some(Windows::new(lua, readers, chat, looked_at))
     }
 
     fn writer_slot(&self) -> MutexGuard<'_, Weak<StorageWriter>> {
@@ -967,6 +1047,9 @@ impl LocalHost {
             spend: runtime.spend().clone(),
             writer: Arc::downgrade(&writer),
         });
+        if self.registry.blanks().remove(&chat) {
+            recorder.delete_emptied();
+        }
         recorder.pick_thinking(picked.is_some());
         let settled = recorder.session().filter(|_| is_stored);
         let earlier = match &settled {
@@ -1216,26 +1299,9 @@ impl SessionApi for LocalHost {
         let on_its_way = self.commands.acquire().await;
         let session = self.subscription(sub)?;
         let hosted = self.hosted(&session).await?;
-        // Looked up while it waits its turn, so the paths of many clients hold
-        // up a command behind them no longer than one does.
-        let (in_order, path) = join(hosted.sends.lock(), hosted.plans.look_up(&cmd)).await;
-        let model = match &cmd {
-            Command::Config {
-                change: ConfigChange::Model { model },
-            } => Some(resolve_model(model, &hosted.model_policy).await?),
-            _ => None,
-        };
-        let acked = post(&hosted.requests, &session, |reply| Request::Command {
-            by: sub.clone(),
-            key,
-            command: cmd,
-            model: model.map(Box::new),
-            path,
-            is_frontends: false,
-            reply,
-        })?;
+        let acked = hosted.take(&session, sub.clone(), key, cmd).await?;
         // An ack can wait for a plugin or a disk, and a cancel sent after it must not.
-        drop((in_order, on_its_way));
+        drop(on_its_way);
         answered(&hosted.requests, acked, &session).await?
     }
 

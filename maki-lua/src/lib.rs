@@ -42,9 +42,9 @@ pub use api::ui::wire::changed_lines;
 pub use api::util::command::{
     BuiltinAction, ChatItem, ChatItemStatus, CommandCaller, HintEntry, HintReader, HintSnapshot,
     InputDecorate, InputEdit, InputMarks, InputRequest, InputSubmit, LuaCommandInfo,
-    LuaCommandReader, LuaCommandSnapshot, ModelRequest, NO_EDITOR_MSG, NO_UI_ERR,
-    PlanActionOutcome, PlanFormRow, PlanMenu, PlanRequest, PlanRowAction, SegmentEntry,
-    SessionRequest, TaskRequest, TextEdit, UiAction, UiReply, WinCommand, WinEvent, WinView,
+    LuaCommandReader, LuaCommandSnapshot, ModelRequest, NO_UI_ERR, PlanActionOutcome, PlanFormRow,
+    PlanMenu, PlanRequest, PlanRowAction, SegmentEntry, SessionRequest, TaskRequest, TextEdit,
+    UiAction, UiReply, WinCommand, WinEvent, WinView,
 };
 pub use docs::{DocKind, FnDoc, ModuleDoc, ParamDoc, api_docs};
 pub use error::PluginError;
@@ -211,7 +211,7 @@ pub mod test_support {
     }
 
     pub fn hint_writer_pair() -> (HintWriterHandle, HintReader) {
-        let (writer, reader) = HintWriter::new();
+        let (writer, reader) = HintWriter::new(Default::default());
         (HintWriterHandle(writer), reader)
     }
 

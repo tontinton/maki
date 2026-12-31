@@ -212,7 +212,12 @@ async fn roundtrip(
     tx: Option<UnboundedSender<UiAction>>,
     req: SessionRequest,
 ) -> LuaResult<Pair<Value>> {
+    let Lineage {
+        session, client, ..
+    } = Lineage::current(&lua);
     ui_json_roundtrip(&lua, tx.as_ref(), |reply_tx| UiAction::Session {
+        session,
+        client,
         req,
         reply_tx,
     })
@@ -314,7 +319,14 @@ async fn read(
     let reply = match hosted_snapshot(&lua, session) {
         Some(reply) => reply,
         None => {
+            let Lineage {
+                session: asker,
+                client,
+                ..
+            } = Lineage::current(&lua);
             let asked = ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::Session {
+                session: asker,
+                client,
                 req: SessionRequest::Read {
                     id: session.map(|session| session.to_string()),
                 },
@@ -341,7 +353,12 @@ async fn focused_session(
     let snapshot = match hosted_snapshot(lua, None) {
         Some(snapshot) => snapshot?,
         None => {
+            let Lineage {
+                session, client, ..
+            } = Lineage::current(lua);
             ui_roundtrip(tx, |reply_tx| UiAction::Session {
+                session,
+                client,
                 req: SessionRequest::Current,
                 reply_tx,
             })
@@ -1543,6 +1560,7 @@ mod tests {
             let Some(UiAction::Session {
                 req: SessionRequest::Focus { id },
                 reply_tx,
+                ..
             }) = rx.blocking_recv()
             else {
                 panic!("expected focus request");
@@ -1569,6 +1587,7 @@ mod tests {
             let Some(UiAction::Session {
                 req: SessionRequest::Prompt { id, text },
                 reply_tx,
+                ..
             }) = rx.blocking_recv()
             else {
                 panic!("expected prompt request");
@@ -1601,6 +1620,7 @@ mod tests {
             let Some(UiAction::Session {
                 req: SessionRequest::SetMode { id, mode },
                 reply_tx,
+                ..
             }) = rx.blocking_recv()
             else {
                 panic!("expected set_mode request");
@@ -1944,6 +1964,7 @@ mod tests {
             let Some(UiAction::Session {
                 req: SessionRequest::Current,
                 reply_tx,
+                ..
             }) = rx.blocking_recv()
             else {
                 panic!("expected current request");
@@ -2803,6 +2824,7 @@ mod tests {
                         focus,
                     },
                 reply_tx,
+                ..
             }) = rx.blocking_recv()
             else {
                 panic!("expected new request");

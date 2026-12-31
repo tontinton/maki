@@ -1410,6 +1410,7 @@ mod tests {
             },
             UiEvent::CallOver {
                 call: UiCallId(PART.into()),
+                failed: None,
             },
             hinted(TOOL),
         ]

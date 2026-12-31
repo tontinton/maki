@@ -1837,7 +1837,7 @@ impl<'t> EventLoop<'t> {
 
     fn handle_ui_action(&mut self, action: UiAction) {
         match action {
-            UiAction::Flash(msg) | UiAction::FlashFor { text: msg, .. } => {
+            UiAction::FlashFor { text: msg, .. } => {
                 self.focused_app().flash(msg);
             }
             UiAction::SetWindowTitle(title) => {
@@ -1845,7 +1845,7 @@ impl<'t> EventLoop<'t> {
                     warn!(%error, "failed to set window title");
                 }
             }
-            UiAction::OpenEditor { path, reply_tx } => {
+            UiAction::OpenEditor { path, reply_tx, .. } => {
                 let code = self.open_editor(self.focused, &path);
                 let _ = reply_tx.send(code);
             }
@@ -1869,7 +1869,7 @@ impl<'t> EventLoop<'t> {
                     .float_mgr
                     .open_claiming(buf, config, keys, focus, event_tx, cmd_rx);
             }
-            UiAction::Session { req, reply_tx } => {
+            UiAction::Session { req, reply_tx, .. } => {
                 self.handle_session_request(req, reply_tx);
             }
             UiAction::ExportSession { id, reply_tx } => match self.position(id) {
@@ -1879,7 +1879,7 @@ impl<'t> EventLoop<'t> {
                 None => self
                     .answer_from_disk(id, reply_tx, |session| Ok(SessionExport::stored(session))),
             },
-            UiAction::Model { req, reply_tx } => self.handle_model_request(req, reply_tx),
+            UiAction::Model { req, reply_tx, .. } => self.handle_model_request(req, reply_tx),
             UiAction::ProviderUsage { slug, reply_tx } => {
                 let Some(host) = self.ctx.here().cloned() else {
                     return;
@@ -1893,10 +1893,10 @@ impl<'t> EventLoop<'t> {
                 let _ = reply_tx.send(reply);
                 self.dispatch(self.focused, actions);
             }
-            UiAction::Task { req, reply_tx } => {
+            UiAction::Task { req, reply_tx, .. } => {
                 let _ = reply_tx.send(self.handle_task_request(req));
             }
-            UiAction::Plan { req, reply_tx } => {
+            UiAction::Plan { req, reply_tx, .. } => {
                 let _ = reply_tx.send(self.handle_plan_request(req));
             }
             UiAction::WinSaveView { reply_tx } => {
@@ -1959,8 +1959,8 @@ impl<'t> EventLoop<'t> {
             }
             // The end of the call comes on the session's stream.
             UiAction::PluginTaskEvent { .. } => {}
-            // Only a session host hears of one.
-            UiAction::CommandDone { .. } => {}
+            // Only a session host hears of these.
+            UiAction::CommandDone { .. } | UiAction::OpenPick { .. } => {}
         }
     }
 

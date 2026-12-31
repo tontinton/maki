@@ -31,7 +31,8 @@ use maki_protocol::{
     DropReason, EndReason, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers, PromptInput,
     QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord,
     SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, ShellId, SteerKind,
-    Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo, ToolStatus, feature,
+    Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo, ToolStatus, UiEvent,
+    feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, Role};
@@ -45,11 +46,13 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use self::wake::due;
 use super::acks::Acks;
+use super::asked::PLUGINS;
 use super::earlier::committed;
 use super::inboxes::Inboxes;
 use super::lists::Lists;
 use super::log::{EventLog, Gone};
 use super::moves::Moves;
+use super::news::News;
 use super::paths::Found;
 use super::rows::{self, Rows};
 use super::rules::{Rules, Work};
@@ -73,6 +76,7 @@ use crate::services::quota::{Asked, Quotas};
 use crate::testing::sessions::Gate;
 
 mod live;
+mod plugins;
 mod wake;
 
 const ITEM_NOT_QUEUED: &str = "the item already left the queue";
@@ -139,7 +143,7 @@ pub(super) struct Opening {
     /// Trust is fixed for the frame (decision 10), so this is too.
     pub(super) project_answers: ProjectAnswers,
     pub(super) settings: HostSettings,
-    /// Hears of asks nobody attends.
+    /// Hears of asks nobody attends, and stops and moves the calls of plugins.
     pub(super) lua: Option<LuaHost>,
     /// `None` when no client draws what plugins show.
     pub(super) ui: Option<Windows>,
@@ -264,6 +268,7 @@ pub(super) struct Driver {
     lua: Option<LuaHost>,
     /// See [`Opening::ui`].
     ui: Option<Windows>,
+    news: News,
     projection: Projection<fn() -> String>,
     rows: Rows,
     lifecycle: Lifecycle,
@@ -306,9 +311,9 @@ pub(super) struct Driver {
     requests_ended: bool,
     registration: Registration,
     acks: Acks,
-    /// The acks of drafts and of rows to draw, which come with every keystroke and would push
-    /// out those of prompts. Kept, as a draft that acts twice undoes what was typed
-    /// since on another client.
+    /// The acks of drafts, of rows to draw and of what is typed for a plugin, which come with
+    /// every keystroke and would push out those of prompts. Kept, as a draft that acts twice
+    /// undoes what was typed since on another client.
     draft_acks: Acks,
     dispatched: Option<Dispatch>,
     /// Who asked for each rewind the agent has yet to take, oldest first,
@@ -484,6 +489,7 @@ impl Driver {
             gone,
             lua,
             ui,
+            news: News::default(),
             projection: Projection::new(mint as fn() -> String, settled.clone()),
             rows,
             router: AskRouter::new(runtime.answer_tx().clone(), settings.unattended_asks),
@@ -532,6 +538,13 @@ impl Driver {
         // A result can wait from before, as over a reload. The first catch-up says so, or
         // a client would take the session for idle until the next event.
         driver.tell_wakes();
+        if let Some(ui) = &driver.ui {
+            ui.tell_lists(&mut driver.log);
+            // As it opens the session is no news for plugins.
+            let mut news = News::default();
+            news.tell(&driver, |_| {});
+            driver.news = news;
+        }
         driver.recorder.opened(&driver.log.view);
         driver.log.opened();
         driver
@@ -627,7 +640,7 @@ impl Driver {
                 }
                 () = plugins_heard(self.ui.as_mut()), if self.ui.is_some() => {
                     if let Some(ui) = &mut self.ui {
-                        ui.hear(&mut self.log);
+                        ui.take_in(&mut self.log, &mut self.draft_acks);
                     }
                     continue;
                 }
@@ -656,6 +669,7 @@ impl Driver {
             if let Some(title) = self.recorder.untold_title(&self.log.view) {
                 self.log.publish(None, None, SessionEvent::Title { title });
             }
+            self.tell_plugins();
             // Every command ends before the session does.
             let is_over = self.events_ended && self.shells.is_idle();
             if is_over && matches!(self.lifecycle, Lifecycle::Finished) {
@@ -701,7 +715,7 @@ impl Driver {
         self.steering.release();
         self.drop_queue(DropReason::SessionEnded, None);
         if let Some(ui) = &mut self.ui {
-            ui.end(&mut self.log);
+            ui.end(&mut self.log, &mut self.draft_acks);
         }
         let mut totals = self.settled;
         projection::add(&mut totals, &projection::spent(self.spend.totals()));
@@ -1425,7 +1439,7 @@ impl Driver {
                 reply,
             } => {
                 let sent_as = key.clone();
-                let acked = if self.log.client(&by).is_none() {
+                let acked = if self.log.client(&by).is_none() && by.0 != PLUGINS {
                     Err(not_subscribed(&by))
                 } else {
                     let model = model.map(|model| *model);
@@ -1437,14 +1451,8 @@ impl Driver {
                         let _ = reply.send(acked);
                     }
                     None => {
-                        let reply = match &mut self.ui {
-                            Some(ui) => ui.wait(&sent_as, reply),
-                            None => Some(reply),
-                        };
-                        if let Some(reply) = reply
-                            && let Some(reply) = self.rules.wait(&sent_as, reply)
-                        {
-                            self.moves.wait(&sent_as, reply);
+                        if let Some(reply) = self.acks.wait(&sent_as, reply) {
+                            self.draft_acks.wait(&sent_as, reply);
                         }
                     }
                 }
@@ -1456,8 +1464,18 @@ impl Driver {
             }
             Request::Shown(action) => {
                 if let Some(ui) = &mut self.ui {
-                    ui.show(*action, &mut self.log);
+                    ui.show(*action, &mut self.log, &mut self.draft_acks);
                 }
+            }
+            Request::Look(look) => look(self),
+            Request::Ask { to, ask, reply } => {
+                if let Some(ui) = &mut self.ui {
+                    ui.ask(to, ask, reply, &mut self.log, &mut self.draft_acks);
+                }
+            }
+            Request::CallOver { call, failed } => {
+                let over = SessionEvent::Ui(UiEvent::CallOver { call, failed });
+                self.log.publish(None, None, over);
             }
             Request::Detach {
                 subscription,
@@ -1540,7 +1558,7 @@ impl Driver {
     fn unsubscribed(&mut self, subscription: &SubscriptionId) {
         self.registration.unsubscribed(subscription);
         if let Some(ui) = &mut self.ui {
-            ui.left(subscription, &mut self.log);
+            ui.left(subscription, &mut self.log, &mut self.draft_acks);
         }
     }
 
@@ -1594,7 +1612,7 @@ impl Driver {
     }
 
     /// A resend gets its first ack, whatever the disk says of its path by now.
-    /// `None` leaves the ack to [`Moves`], [`Rules`] or [`Windows`], see [`Moves::wait`].
+    /// `None` leaves the ack to [`Acks::done`].
     fn command(
         &mut self,
         by: SubscriptionId,
@@ -1608,21 +1626,41 @@ impl Driver {
         if matches!(command, Command::HoldWakes { .. }) {
             return self.act(&by, &key, command, found, is_frontends).map(Some);
         }
-        let command = match (command, &mut self.ui) {
-            (Command::Ui(input), Some(ui)) => return ui.command(by, key, input, &mut self.log),
-            (command, _) => command,
-        };
-        let is_frequent = matches!(command, Command::SetDraft { .. } | Command::DrawCall { .. });
         for acks in [&self.acks, &self.draft_acks] {
             if let Some(resent) = acks.resend(&key) {
                 return Ok(Some(resent));
             }
+            if acks.is_pending(&key) {
+                return Ok(None);
+            }
         }
-        if self.moves.has(&key) || self.rules.has(&key) {
-            return Ok(None);
+        let is_frequent = matches!(
+            command,
+            Command::SetDraft { .. } | Command::DrawCall { .. } | Command::Ui(_)
+        );
+        let ack = self.take(by, &key, command, found, is_frontends)?;
+        let acks = match is_frequent {
+            true => &mut self.draft_acks,
+            false => &mut self.acks,
+        };
+        match &ack {
+            Some(ack) => acks.keep(key, ack.clone()),
+            None => acks.begin(key),
         }
+        Ok(ack)
+    }
+
+    /// `None` when [`Moves`], [`Rules`] or [`Windows`] say later how it went.
+    fn take(
+        &mut self,
+        by: SubscriptionId,
+        key: &CommandKey,
+        command: Command,
+        found: Resolved,
+        is_frontends: bool,
+    ) -> Result<Option<CommandAck>, ApiError> {
         if let Some(work) = Work::of(&command) {
-            self.rules.start(work, key, by);
+            self.rules.start(work, key.clone(), by);
             return Ok(None);
         }
         if let Command::Background { call } = &command
@@ -1631,16 +1669,16 @@ impl Driver {
             let chat = session_ref(&self.session)?.id();
             let ask = |call: &ToolCallId| lua.move_call(chat, call);
             let view = &self.log.view;
-            self.moves.start(view, key, by, call.clone(), ask)?;
+            self.moves.start(view, key.clone(), by, call.clone(), ask)?;
             return Ok(None);
         }
-        let ack = self.act(&by, &key, command, found, is_frontends)?;
-        let acks = match is_frequent {
-            true => &mut self.draft_acks,
-            false => &mut self.acks,
+        let command = match (command, &mut self.ui) {
+            (Command::Ui(input), Some(ui)) => {
+                return ui.command(&by, key, input, &mut self.log, &mut self.draft_acks);
+            }
+            (command, _) => command,
         };
-        acks.keep(key, ack.clone());
-        Ok(Some(ack))
+        self.act(&by, key, command, found, is_frontends).map(Some)
     }
 
     fn act(

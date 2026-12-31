@@ -6,7 +6,7 @@ use std::time::Duration;
 use maki_agent::UiWaker;
 use maki_agent::float::{Anchor, Border, FloatConfigPatch, Split, TitlePos};
 use maki_lua_macro::{lua_class, lua_fn};
-use mlua::{AnyUserData, Lua, Result as LuaResult, Table};
+use mlua::{AnyUserData, Lua, LuaSerdeExt, Result as LuaResult, Table};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
@@ -117,6 +117,11 @@ fn event_table(lua: &Lua, event: WinEvent) -> LuaResult<Table> {
         WinEvent::Paste { text } => {
             let tbl = tagged(lua, "paste")?;
             tbl.set("text", text)?;
+            Ok(tbl)
+        }
+        WinEvent::Pick(did) => {
+            let tbl = tagged(lua, "pick")?;
+            tbl.set("did", lua.to_value(&did)?)?;
             Ok(tbl)
         }
         WinEvent::Close => tagged(lua, "close"),
@@ -397,8 +402,6 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
-    use tokio::sync::oneshot;
-    use tokio::sync::oneshot::error::TryRecvError;
     use tokio::task::{LocalSet, spawn_local, yield_now};
 
     use super::*;
@@ -515,7 +518,7 @@ mod tests {
         let lua = mlua::Lua::new();
         let (event_tx, _cmd_rx, handle) = make_channels();
         let type_key = |lhs: &str| {
-            let (taken, receipt) = oneshot::channel();
+            let (taken, receipt) = unbounded_channel();
             let key = Key::parse(lhs).unwrap();
             let event = Box::new(WinEvent::Key { key });
             event_tx.send(WinEvent::Typed { event, taken }).unwrap();
@@ -524,14 +527,14 @@ mod tests {
         drop(type_key("a"));
         let mut receipt = type_key("b");
         lua.globals().set("win", handle).unwrap();
-        assert_eq!(receipt.try_recv(), Err(TryRecvError::Empty));
+        assert!(receipt.is_empty());
         let read: String = lua
             .load("return win:recv().key")
             .eval_async()
             .await
             .unwrap();
         assert_eq!(read, "b");
-        assert_eq!(receipt.try_recv(), Ok(()));
+        assert_eq!(receipt.recv().await, Some(()));
     }
 
     #[tokio::test]

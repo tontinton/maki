@@ -20,8 +20,8 @@ use crate::api::keymap::{
 };
 use crate::api::util::command::{
     BuiltinAction, ChatItem, ChatItemStatus, HintEntries, HintEntry, HintWriter, InputDecorate,
-    InputEdit, InputMarks, InputRequest, InputSubmit, NO_EDITOR_MSG, SegmentEntry, TextEdit,
-    UiAction, WinCommand, WinEvent, ui_json_roundtrip, ui_roundtrip, ui_send,
+    InputEdit, InputMarks, InputRequest, InputSubmit, SegmentEntry, TextEdit, UiAction, WinCommand,
+    WinEvent, ui_json_roundtrip, ui_roundtrip, ui_send,
 };
 use crate::api::util::convert::{TableExt, reject_unknown_fields, required};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -35,7 +35,7 @@ pub(crate) mod syntax;
 pub(crate) mod win;
 pub(crate) mod wire;
 
-use crate::runtime::{Lineage, highlight_job, host_ui, plugin_loaded, with_task_bufs};
+use crate::runtime::{Lineage, highlight_job, plugin_loaded, with_task_bufs};
 use marks::{InputRule, InputRuleStore, PatternRule, parse_mark, parse_pushed_mark};
 use syntax::parse_syntax;
 
@@ -593,16 +593,12 @@ fn flash(
     Ok(())
 }
 
-/// Plugins of a session host have no {tx}, since only their windows and flashes
-/// find somebody there.
+/// Goes to whoever the running code serves, see [`Lineage`].
 pub(crate) fn send_flash(
     lua: &Lua,
     tx: Option<&UnboundedSender<UiAction>>,
     text: String,
 ) -> Result<(), &'static str> {
-    if tx.is_some() {
-        return ui_send(tx, UiAction::Flash(text));
-    }
     let Lineage {
         session, client, ..
     } = Lineage::current(lua);
@@ -611,7 +607,7 @@ pub(crate) fn send_flash(
         client,
         text,
     };
-    ui_send(host_ui(lua).as_ref(), flash)
+    ui_send(tx, flash)
 }
 
 /// Sets the terminal emulator's window title. Pass an empty string to
@@ -1364,12 +1360,13 @@ async fn open_editor(
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
     path: String,
 ) -> LuaResult<i32> {
-    // Only a session host has somebody to hear it then.
-    if tx.is_none() {
-        let _ = send_flash(&lua, None, NO_EDITOR_MSG.to_owned());
-    }
+    let Lineage {
+        session, client, ..
+    } = Lineage::current(&lua);
     let path = PathBuf::from(path);
     Ok(ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::OpenEditor {
+        session,
+        client,
         path,
         reply_tx,
     })
@@ -1491,7 +1488,7 @@ fn open_win(
     let cmd_tx = WinSender::new(cmd_tx, waker);
 
     let _ = ui_send(
-        tx.or_else(|| host_ui(lua)).as_ref(),
+        tx.as_ref(),
         UiAction::OpenWin {
             session,
             client,

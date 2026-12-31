@@ -9,13 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arc_swap::ArcSwap;
 use maki_agent::agent::SessionExport;
 use maki_agent::float::{FloatConfig, FloatConfigPatch};
+use maki_agent::pick::{PickDid, PickList, PickPatch};
 use maki_agent::{Envelope, SharedBuf, Transcript};
 use maki_storage::id::MakiId;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use strum::{EnumString, IntoStaticStr, VariantNames};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::api::ui::marks::Mark;
 use crate::api::util::convert::json_to_lua;
@@ -24,7 +25,6 @@ use crate::key::Key;
 use crate::plugin_permissions::{Permission, PluginReach};
 
 pub const NO_UI_ERR: &str = "no interactive UI attached";
-pub const NO_EDITOR_MSG: &str = "The editor does not work on a remote session yet";
 pub(crate) const UI_DROPPED_ERR: &str = "ui event loop dropped the request";
 pub(crate) const PLUGIN_LOADING_ERR: &str =
     "not available while a plugin loads: call it from a callback";
@@ -185,14 +185,19 @@ impl HintReader {
 /// Publishing end of a plugin's status hints, owned by the Lua thread.
 pub(crate) struct HintWriter {
     store: Arc<ArcSwap<HintSnapshot>>,
+    /// See [`KeymapReader::changes`].
+    ///
+    /// [`KeymapReader::changes`]: crate::KeymapReader::changes
+    changed: watch::Sender<()>,
 }
 
 impl HintWriter {
-    pub fn new() -> (Self, HintReader) {
+    pub fn new(changed: watch::Sender<()>) -> (Self, HintReader) {
         let inner = Arc::new(ArcSwap::from_pointee(HintSnapshot::default()));
         (
             Self {
                 store: Arc::clone(&inner),
+                changed,
             },
             HintReader(inner),
         )
@@ -201,6 +206,7 @@ impl HintWriter {
     pub fn publish(&self, entries: HintEntries, segments: Vec<SegmentEntry>) {
         self.store
             .store(Arc::new(HintSnapshot { entries, segments }));
+        self.changed.send_replace(());
     }
 }
 
@@ -246,14 +252,16 @@ pub enum WinEvent {
     /// nobody waits for that any more `recv` leaves the event out.
     Typed {
         event: Box<WinEvent>,
-        taken: oneshot::Sender<()>,
+        taken: UnboundedSender<()>,
     },
+    Pick(PickDid),
 }
 
 pub enum WinCommand {
     SetConfig(FloatConfigPatch),
     SetCursor(usize),
     SetVisible(bool),
+    Pick(PickPatch),
     Close,
 }
 
@@ -542,7 +550,8 @@ impl BuiltinAction {
     }
 }
 
-/// Who ran a command of a plugin on a session host.
+/// Who ran a command of a plugin on a session host, or pressed a key a plugin bound.
+#[derive(Clone)]
 pub struct CommandCaller {
     pub session: MakiId,
     /// The client, by an id only the host reads.
@@ -570,26 +579,43 @@ pub enum UiAction {
         event_tx: UnboundedSender<WinEvent>,
         cmd_rx: UnboundedReceiver<WinCommand>,
     },
-    Flash(String),
-    /// [`Self::Flash`] on a session host, for whom an [`Self::OpenWin`] would be.
+    /// A list the client draws and filters by itself. It is for whom an
+    /// [`Self::OpenWin`] would be.
+    OpenPick {
+        session: Option<MakiId>,
+        client: Option<Arc<str>>,
+        list: PickList,
+        event_tx: UnboundedSender<WinEvent>,
+        cmd_rx: UnboundedReceiver<WinCommand>,
+    },
+    /// For whom an [`Self::OpenWin`] would be.
     FlashFor {
         session: Option<MakiId>,
         client: Option<Arc<str>>,
         text: String,
     },
-    /// The handler of the command a client of a session host ran is over. Like
-    /// [`Self::KeybindDone`] it comes after everything the handler asked of the
-    /// UI.
+    /// The handler of the command or the key of a client of a session host is
+    /// over. Like [`Self::KeybindDone`] it comes after everything the handler
+    /// asked of the UI. Without `took` the handler of a key called
+    /// `ev.fallback()` and may still run.
     CommandDone {
         session: MakiId,
+        client: Arc<str>,
         run: Arc<str>,
+        took: bool,
     },
     SetWindowTitle(String),
     OpenEditor {
+        session: Option<MakiId>,
+        client: Option<Arc<str>>,
         path: PathBuf,
         reply_tx: oneshot::Sender<i32>,
     },
+    /// `session` and `client` of this and of the other requests are those the code
+    /// that asks runs for, as in [`Self::OpenWin`].
     Session {
+        session: Option<MakiId>,
+        client: Option<Arc<str>>,
         req: SessionRequest,
         reply_tx: oneshot::Sender<UiReply>,
     },
@@ -602,6 +628,8 @@ pub enum UiAction {
         reply_tx: oneshot::Sender<Result<SessionExport, String>>,
     },
     Model {
+        session: Option<MakiId>,
+        client: Option<Arc<str>>,
         req: ModelRequest,
         reply_tx: oneshot::Sender<UiReply>,
     },
@@ -612,6 +640,7 @@ pub enum UiAction {
         reply_tx: oneshot::Sender<UiReply>,
     },
     Plan {
+        session: Option<MakiId>,
         req: PlanRequest,
         reply_tx: oneshot::Sender<UiReply>,
     },
@@ -620,6 +649,8 @@ pub enum UiAction {
         reply_tx: oneshot::Sender<UiReply>,
     },
     Task {
+        session: Option<MakiId>,
+        client: Option<Arc<str>>,
         req: TaskRequest,
         reply_tx: oneshot::Sender<UiReply>,
     },
@@ -877,7 +908,7 @@ mod tests {
 
     #[test]
     fn hint_snapshot_publish_and_read() {
-        let (writer, reader) = HintWriter::new();
+        let (writer, reader) = HintWriter::new(watch::Sender::default());
         assert!(reader.load_full().entries.is_empty());
 
         writer.publish(

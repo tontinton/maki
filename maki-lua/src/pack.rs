@@ -196,12 +196,14 @@ pub fn granted(
 /// flashes and answer nothing else. `None` is `maki -p`, the sdk and ACP.
 ///
 /// An install runs downloaded code, so it is a trust decision. With nobody to
-/// ask we refuse it rather than assume consent. Lua also gets no UI sender
-/// then, so a UI call fails right away instead of waiting forever for a reply.
+/// ask we refuse it rather than assume consent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Interaction {
     Tty,
+    /// Those of a session host see what plugins show, but nobody sits at this terminal.
     Clients,
+    /// Lua gets no UI sender, so a UI call fails right away instead of waiting
+    /// forever for a reply.
     None,
 }
 

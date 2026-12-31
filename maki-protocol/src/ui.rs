@@ -13,12 +13,12 @@
 //! has no `to` or its own `SubscriptionId` there. A client that cannot draw
 //! windows shows none of it.
 //!
-//! **Acks that wait for a plugin.** Those of `Run`, of `Keys` without a window
-//! and of a `Pick` that closes its list come once the handler they started, or
-//! that waited for them, ended. Or already once it showed the sender the next
-//! thing to act on: a window with `focus`, a list, or a call. Whatever came of it
-//! until then is told ahead of the ack. So the sender holds back what is typed
-//! until the ack, and knows from then on where it belongs.
+//! **Acks that wait for a plugin.** Those of `Run`, of `Press` and of a `Pick` that
+//! closes a list of the sender come once a handler that runs for the sender ended.
+//! Or already once a plugin showed it the next thing to act on: a window with
+//! `focus`, a list, or a call. Whatever came of it until then is told ahead of the
+//! ack. So the sender holds back what is typed until the ack, and knows from then
+//! on where it belongs.
 
 use std::path::PathBuf;
 
@@ -96,7 +96,7 @@ pub enum UiEvent {
         /// All rows, also those that no filter leaves.
         list: PickList,
     },
-    /// The plugin changed an open list.
+    /// The plugin changed an open list. Each patch builds on the one before it.
     PickChange { win: WinId, patch: PickPatch },
     /// A plugin wants something that only the client in `to` can do, and waits
     /// for its `UiInput::Reply`. There is no deadline, as an editor can be open
@@ -107,10 +107,16 @@ pub enum UiEvent {
         to: SubscriptionId,
         ask: UiAsk,
     },
-    /// The host waits for the call no more. Sent once, after the `Reply`, or
-    /// because the plugin is gone or gave up. The end of the subscription in `to`
-    /// ends it too, as it does a window.
-    CallOver { call: UiCallId },
+    /// The call is over. Sent once, as the `Reply` comes in or as the subscription
+    /// in `to` ends. For an edited file it waits until the text is written.
+    CallOver {
+        call: UiCallId,
+        /// Why the host did not write the text of a `UiAnswer::Edited`. The client
+        /// keeps its copy until it hears of the end, and tells the user where it is
+        /// if this is set, or if a new fold has the call no more.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed: Option<String>,
+    },
     /// Everything of it, replacing the last one. Sent as the session opens if
     /// there is any, and whenever a plugin changes it.
     Lists(UiLists),
@@ -130,8 +136,14 @@ pub enum UiEvent {
 pub enum UiAsk {
     /// Go to this session of the host, in a tab that has it or a new one. The
     /// host made it already if it is new. The answer goes out on the session that
-    /// asked, ahead of leaving it.
-    OpenSession { session: SessionId },
+    /// asked, behind the `UiInput::Focus` that leaves it.
+    OpenSession {
+        session: SessionId,
+        /// Without it the session opens in a tab behind the others, and the user
+        /// stays where he is. Only a host in the client's own process asks for
+        /// that, as it cannot open a session by itself.
+        focus: bool,
+    },
     /// Show the transcript of this task of the session, by its `Task::id`, or
     /// `main` for the chat itself.
     ShowTask { task: String },
@@ -160,9 +172,8 @@ pub enum UiAnswer {
         /// Its exit code.
         code: i32,
         /// What the copy has now, if that is not what the host sent. The host
-        /// writes it only if the file still is as it was then, and refuses this
-        /// `Reply` otherwise with `RejectCode::InvalidValue`. The client keeps the
-        /// copy until the ack, and tells the user where it is if it is refused.
+        /// writes it only if the file still is as it was then, and says in
+        /// `UiEvent::CallOver` if it did not.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
@@ -181,7 +192,7 @@ pub struct UiLists {
     pub segments: Vec<(String, String)>,
 }
 
-/// A key that a plugin bound for no window, sent as `UiInput::Keys` without one.
+/// A key that a plugin bound for no window, sent as `UiInput::Press`.
 /// The host leaves out what types or edits text, like letters, `<CR>`, `<Tab>`,
 /// `<BS>` and the arrows, since each would wait for the way to the host. A client
 /// ignores one it needs itself, like `<Esc>` while a run goes on.
@@ -211,9 +222,10 @@ pub enum UiInput {
     /// that never said it, a plugin opens no window. It reads as closed at once.
     Screen { cols: u16, rows: u16 },
     /// Which task of the session the user looks at, by its `Task::id` or `main`.
-    /// `None` while the client shows another session. Sent behind each `Screen`
-    /// that follows a subscribe, and when it changes. A client that never said it
-    /// looks at nothing.
+    /// `None` while the client shows another session, and ahead of the `Reply` to
+    /// a `UiAsk::OpenSession` that leaves this one, so the plugin can delete the
+    /// session. Sent behind each `Screen` that follows a subscribe, and only when it
+    /// changes. A client that never said it looks at nothing.
     Focus {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<String>,
@@ -226,16 +238,13 @@ pub enum UiInput {
     /// window and gathers what is typed meanwhile. What the window did not take
     /// goes to whatever has the keyboard by then, ahead of what was gathered.
     /// So nothing typed is lost, and no two parts of it change places.
-    ///
-    /// Without a window it is one key of `UiLists::keys`, alone. `Took` then
-    /// waits as the module says. It has a count of 0 if nobody binds the key any
-    /// more, or as soon as the handler calls `ev.fallback()`, and the client does
-    /// with the key what it would without plugins.
-    Keys {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        win: Option<WinId>,
-        keys: Vec<UiKey>,
-    },
+    Keys { win: WinId, keys: Vec<UiKey> },
+    /// A key of `UiLists::keys`, as `UiBinding` names it. The ack is
+    /// `CommandAck::Took` and waits as the module says. It has a count of 0 if
+    /// nobody binds the key any more, or as soon as the handler calls
+    /// `ev.fallback()`, and the client does with the key what it would without
+    /// plugins.
+    Press { key: String, normal: bool },
     /// The size of the inside of the window, as the sender drew it. Sent once
     /// it drew the window first, and when that changed.
     Resize { win: WinId, width: u16, height: u16 },
@@ -248,12 +257,12 @@ pub enum UiInput {
     /// it.
     ///
     /// A key whose `PickKey::then` is not `Then::Stay` closes the list, at the
-    /// client before it sends this, and its ack waits as the module says. Any
-    /// other ack comes at once. Of `PickDid::Moved` a client has one on its way,
+    /// client before it sends this, and its ack waits as the module says, unless
+    /// the list is for all clients. Any other ack comes at once. Of `PickDid::Moved` a client has one on its way,
     /// and sends only the newest after that. `Accepted` for a list that is gone.
     Pick { win: WinId, did: PickDid },
-    /// The answer to a `UiEvent::Call` for the sender. The ack comes at once, for
-    /// an edited file once it is written. `Accepted` for a call that is over.
+    /// The answer to a `UiEvent::Call` for the sender. `Accepted` for a call that
+    /// is over too.
     Reply { call: UiCallId, answer: UiAnswer },
     /// A slash command of a plugin (`CommandInfo::plugin`) as it was typed,
     /// with its slash and arguments. It runs beside a run of the agent and
@@ -270,7 +279,7 @@ impl UiInput {
     pub fn is_for_a_plugin(&self) -> bool {
         matches!(
             self,
-            Self::Keys { .. } | Self::Pick { .. } | Self::Run { .. }
+            Self::Keys { .. } | Self::Press { .. } | Self::Pick { .. } | Self::Run { .. }
         )
     }
 }
