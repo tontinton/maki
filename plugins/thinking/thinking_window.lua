@@ -21,6 +21,9 @@ local CHROME = 2
 
 local M = {}
 
+-- The newest open wins and closes the window before it, so a client that went
+-- away never blocks the next one. A focused window gets every key itself, so
+-- pressing the shortcut again in the same tab never comes here.
 local open_win = nil
 
 local function title_for(id, width)
@@ -54,9 +57,6 @@ function M.step(delta)
 end
 
 function M.open()
-  if open_win then
-    return
-  end
   local model, err = maki.model.get()
   if err then
     maki.ui.flash(err)
@@ -72,6 +72,9 @@ function M.open()
   local state = Picker.new(model)
   local width = math.min(WIDTH, maki.ui.terminal_size().cols - MARGIN)
   local buf = maki.ui.buf({ scratch = true })
+  if open_win then
+    open_win:close()
+  end
   local win = maki.ui.open_win(buf, {
     title = title_for(model.id, width),
     width = width,
@@ -97,7 +100,8 @@ function M.open()
     draw()
     while true do
       local ev = win:recv()
-      if not ev or ev.type == "close" then
+      -- A key can still be on its way to a window that was just replaced.
+      if open_win ~= win or not ev or ev.type == "close" then
         return nil
       elseif ev.type == "key" then
         local action = Picker.handle_key(state, ev.key)
@@ -113,11 +117,13 @@ function M.open()
     end
   end
 
-  -- However the loop ends, an error included, the window closes and the guard
-  -- clears before anything is sent.
+  -- However the loop ends, an error included, the window closes before anything
+  -- is sent.
   local ok, value = pcall(loop)
   win:close()
-  open_win = nil
+  if open_win == win then
+    open_win = nil
+  end
   if not ok then
     error(value)
   end

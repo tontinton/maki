@@ -439,7 +439,7 @@ local function run(events, opts)
     end,
   }
 
-  local entry = Window.open
+  local entry = opts.entry or Window.open
   if opts.step then
     entry = Window.step
   elseif opts.direct then
@@ -527,6 +527,94 @@ case("a_step_on_a_model_without_thinking_gets_the_flash", function()
   local result = run({}, { step = LESS, options = {} })
   eq(result.sets, "")
   eq(result.flashes, UNSUPPORTED)
+end)
+
+--- The newest open wins -------------------------------------------------------
+
+-- Every wait is a yield, so a test holds several pickers open at once and
+-- answers each wait by hand: an event for `recv`, a reply for a held request.
+local function step(co, ...)
+  local ok, err = coroutine.resume(co, ...)
+  if not ok then
+    error(err, 0)
+  end
+end
+
+local function start(fn)
+  local co = coroutine.create(fn)
+  step(co)
+  return co
+end
+
+-- Runs {body} with windows that stay open until the test sends them an event.
+local function with_parked_windows(body)
+  local wins = {}
+  local result = run({}, {
+    entry = function()
+      maki.ui.open_win = function()
+        local win = { closed = false, set_cursor = function() end }
+        function win:recv()
+          if self.closed then
+            return nil
+          end
+          return coroutine.yield()
+        end
+        function win:close()
+          self.closed = true
+        end
+        wins[#wins + 1] = win
+        return win
+      end
+      body(wins)
+    end,
+  })
+  eq(result.err, nil)
+  return result
+end
+
+case("a_second_open_replaces_the_picker_that_is_up", function()
+  local result = with_parked_windows(function(wins)
+    local older, newer = start(Window.open), start(Window.open)
+    eq(#wins, 2)
+    eq(wins[1].closed, true)
+
+    step(older, CLOSE)
+    eq(coroutine.status(older), "dead")
+    eq(wins[2].closed, false, "the end of the older one leaves the newer one up")
+
+    local newest = start(Window.open)
+    eq(wins[2].closed, true, "the newer one still counted as open")
+    step(newer, CLOSE)
+    step(newest, key("<CR>"))
+    eq(wins[3].closed, true)
+  end)
+  eq(result.sets, MEDIUM, "only the picker that was up sends its value")
+end)
+
+case("a_key_on_its_way_to_a_replaced_picker_sends_nothing", function()
+  local result = with_parked_windows(function(wins)
+    local older = start(Window.open)
+    start(Window.open)
+    step(older, key("<CR>"))
+    eq(coroutine.status(older), "dead")
+    eq(wins[2].closed, false)
+  end)
+  eq(result.sets, "")
+end)
+
+-- Both are past the start of `open` before either has a window.
+case("two_opens_that_wait_for_the_model_leave_one_window", function()
+  with_parked_windows(function(wins)
+    maki.model.get = function()
+      return coroutine.yield()
+    end
+    local first, second = start(Window.open), start(Window.open)
+    step(first, model_with(MEDIUM))
+    step(second, model_with(MEDIUM))
+    eq(#wins, 2)
+    eq(wins[1].closed, true)
+    eq(wins[2].closed, false)
+  end)
 end)
 
 th.report()

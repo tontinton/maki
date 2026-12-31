@@ -48,6 +48,9 @@ local ICONS = {
 }
 local MAIN = { MAIN_ICON, "accent" }
 
+-- The newest open wins: it closes the picker before it and puts its own board
+-- here. So whoever waited for the host checks that the board is still its own
+-- before it goes on.
 local board = nil
 
 local function dispw(s)
@@ -56,18 +59,25 @@ end
 
 -- The input area advertises the picker key while subagents are still working,
 -- and drops the hint once the last one finishes. maki.task.list() suspends and
--- autocmd callbacks cannot, so the round-trip runs off to the side.
+-- autocmd callbacks cannot, so the round-trip runs off to the side. The event
+-- can be about a session in another tab, so the list says whose hint it is.
 local function refresh_hint()
   maki.async.run(function()
-    local n = Rows.working(maki.task.list() or {})
+    local tasks = maki.task.list()
+    local main = tasks and tasks[1]
+    if not main then
+      return
+    end
+    local opts = { session = main.session }
+    local n = Rows.working(tasks)
     if n == 0 then
-      maki.ui.set_status_hint(nil)
+      maki.ui.set_status_hint(nil, opts)
     else
       maki.ui.set_status_hint({
         { string.format(" %d %s ", n, n == 1 and "task" or "tasks"), "foreground" },
         { HINT_KEY, "keybind_key" },
         { " ", "" },
-      })
+      }, opts)
     end
   end)
 end
@@ -191,8 +201,9 @@ local function render()
   board.win:set_cursor(cursor_line)
 end
 
--- The host round-trips. `list()` suspends this coroutine and the picker can
--- close while it waits, so bail out unless this board is still the current one.
+-- The host round-trips. `list()` and `current()` suspend this coroutine and the
+-- picker can close while it waits, so bail out unless this board is still the
+-- current one.
 local function refresh()
   local this_board = board
   local tasks, err = maki.task.list()
@@ -207,14 +218,14 @@ local function refresh()
   -- listed here too, so a monitor shows up and can be stopped from this list.
   local jobs
   local session, session_err = maki.session.current()
+  if board ~= this_board then
+    return
+  end
   if session_err then
     maki.ui.flash(session_err)
   else
     board.session = session
     local listed, jobs_err = maki.fn.joblist(session)
-    if board ~= this_board then
-      return
-    end
     if jobs_err then
       maki.ui.flash(jobs_err)
     else
@@ -281,12 +292,15 @@ local function open_selected()
     maki.ui.flash("a job has no transcript to open")
     return
   end
+  local this_board = board
   local _, err = maki.task.focus(board.sel_id)
   if err then
     maki.ui.flash(err)
     return
   end
-  finish(true)
+  if board == this_board then
+    finish(true)
+  end
 end
 
 -- A key that asks first goes ahead on its second press on the same row.
@@ -423,8 +437,9 @@ local function handle_key(key)
 end
 
 local function browse()
+  local this_board = board
   refresh()
-  if not board then
+  if board ~= this_board then
     return
   end
   for _, task in ipairs(board.tasks) do
@@ -434,8 +449,12 @@ local function browse()
   end
   render()
 
-  while board do
+  while board == this_board do
     local ev = board.win:recv(TICK_MS)
+    -- A key can still be on its way to a picker that was just replaced.
+    if board ~= this_board then
+      return
+    end
     if not ev or ev.type == "close" then
       -- The window is already gone, so there is nothing to restore into.
       finish(true)
@@ -464,8 +483,9 @@ local function browse()
 end
 
 local function open()
+  -- No restore: the preview on screen may be in another tab by now.
   if board then
-    return
+    finish(true)
   end
   local buf = maki.ui.buf()
   local win = maki.ui.open_win(buf, {
@@ -491,10 +511,9 @@ local function open()
     jobs = {},
     rows = {},
   }
-  -- Without this an error leaves a frozen float behind, and `/tasks` refuses
-  -- to open again until a restart. By the time the error lands our board may
-  -- be closed already, or replaced by a newer `/tasks`, so we only close our
-  -- own.
+  -- Without this an error leaves a frozen float behind. By the time the error
+  -- lands our board may be closed already, or replaced by a newer `/tasks`, so
+  -- we only close our own.
   local this_board = board
   local ok, err = pcall(browse)
   if not ok then

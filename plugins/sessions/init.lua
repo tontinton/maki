@@ -41,10 +41,10 @@ local RENAME_KEYS = {
   { "Esc", "cancel" },
 }
 
+-- The newest open wins: it closes the picker before it and puts its own board
+-- here. So whoever waited for the host checks that the board is still its own
+-- before it goes on.
 local board = nil
--- Filter text staged when the picker deletes the session hosting its own
--- window; open() relaunches right away with it.
-local reopen_filter = nil
 
 local function icon_of(s)
   if s.status == "needs_input" then
@@ -266,9 +266,11 @@ local function refresh()
   render()
 end
 
-local function close()
-  if board then
-    board.win:close()
+-- Takes the board because the caller may have waited for the host, and `board`
+-- can be a newer picker by then.
+local function close(closing)
+  closing.win:close()
+  if board == closing then
     board = nil
   end
 end
@@ -308,6 +310,7 @@ local function open_selected()
   if not s then
     return
   end
+  local this_board = board
   if not s.focused then
     local _, err = maki.session.focus(s.id)
     if err then
@@ -315,16 +318,17 @@ local function open_selected()
       return
     end
   end
-  close()
+  close(this_board)
 end
 
 local function open_blank()
+  local this_board = board
   local _, err = maki.session.new({ focus = true })
   if err then
     maki.ui.flash(err)
     return
   end
-  close()
+  close(this_board)
 end
 
 -- The picker window belongs to the focused session's App, so deleting the
@@ -333,8 +337,8 @@ end
 -- refusal to delete the focused one, delete the old one, and let open()
 -- relaunch the picker with the same filter.
 local function delete_current(s)
-  reopen_filter = board.input:value()
-  close()
+  board.reopen_filter = board.input:value()
+  close(board)
   local _, err = maki.session.new({ focus = true })
   if err then
     maki.ui.flash(err)
@@ -361,9 +365,13 @@ local function delete_selected()
     delete_current(s)
     return
   end
+  local this_board = board
   local _, err = maki.session.delete(s.id)
   if err then
     maki.ui.flash(err)
+    return
+  end
+  if board ~= this_board then
     return
   end
   board.deleted[s.id] = true
@@ -400,10 +408,15 @@ local function commit_rename()
   if title == "" then
     return
   end
+  local this_board = board
   local _, err = maki.session.set_title({ id = id, title = title })
   if err then
     maki.ui.flash(err)
-  else
+  end
+  if board ~= this_board then
+    return
+  end
+  if not err then
     local si = find_stored(id)
     if si then
       board.stored[si].title = title
@@ -426,7 +439,7 @@ end
 
 local function handle_key(key)
   if key == "<C-c>" then
-    close()
+    close(board)
   elseif board.rename then
     handle_rename_key(key)
   elseif key == "<Esc>" then
@@ -438,7 +451,7 @@ local function handle_key(key)
       filter_changed()
       render()
     else
-      close()
+      close(board)
     end
   elseif key == "<CR>" then
     open_selected()
@@ -461,9 +474,10 @@ local function handle_key(key)
   end
 end
 
+-- Returns the filter to relaunch with after a delete of the current session.
 local function open_picker(filter, on_latest)
   if board then
-    return
+    close(board)
   end
   local buf = maki.ui.buf()
   local win = maki.ui.open_win(buf, {
@@ -491,6 +505,7 @@ local function open_picker(filter, on_latest)
     frame = 0,
     loading = true,
   }
+  local this_board = board
   if filter then
     board.input:insert_text(filter)
   end
@@ -498,7 +513,6 @@ local function open_picker(filter, on_latest)
   -- right away; the stored scan can be slow, so a background task merges it
   -- in once it lands.
   refresh()
-  local this_board = board
   maki.async.run(function()
     local stored, err = maki.session.list()
     if board ~= this_board then
@@ -523,8 +537,12 @@ local function open_picker(filter, on_latest)
       skip_blank()
     end
   end)
-  while board do
+  while board == this_board do
     local ev = board.win:recv(TICK_MS)
+    -- A key can still be on its way to a picker that was just replaced.
+    if board ~= this_board then
+      break
+    end
     if not ev or ev.type == "close" then
       board = nil
     elseif ev.type == "timeout" then
@@ -552,19 +570,20 @@ local function open_picker(filter, on_latest)
       render()
     end
   end
+  return this_board.reopen_filter
 end
 
 -- Deleting the current session destroys this window, so relaunch with the
--- staged filter instead of making the user reopen the picker by hand.
+-- staged filter instead of making the user reopen the picker by hand, unless a
+-- newer picker is up by then.
 local function open(opts)
   local filter = nil
   -- Only on the first round. After a delete, the next Ctrl+D must not land on
   -- a session the user never picked.
   local on_latest = opts and opts.args == ON_LATEST
   repeat
-    open_picker(filter, on_latest)
-    filter, reopen_filter, on_latest = reopen_filter, nil, false
-  until filter == nil
+    filter, on_latest = open_picker(filter, on_latest), false
+  until filter == nil or board
 end
 
 -- A background agent flipping state deserves a heads-up even with the picker

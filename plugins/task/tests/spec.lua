@@ -399,4 +399,231 @@ case("a_task_without_live_paints_nothing", function()
   eq(prompts[1], false, "no options, so the host draws no card")
 end)
 
+--- The picker window --------------------------------------------------------
+
+local SESSION = "8C2kCzsB2fJy9MiZos1mS"
+local OTHER_SESSION = "9D3mDatC3gKz1NjApt2nT"
+local CLOSE = { type = "close" }
+local TIMEOUT = { type = "timeout" }
+
+local callbacks = {}
+local open_tasks
+
+-- picker.lua registers itself when it loads, so the stubs catch its handlers.
+do
+  local real_api, real_keymap = maki.api, maki.keymap
+  maki.api = {
+    create_autocmd = function(events, opts)
+      for _, event in ipairs(type(events) == "table" and events or { events }) do
+        callbacks[event] = callbacks[event] or {}
+        table.insert(callbacks[event], opts.callback)
+      end
+    end,
+    register_command = function(opts)
+      open_tasks = opts.handler
+    end,
+  }
+  maki.keymap = { set = function() end }
+  require("picker")
+  maki.api, maki.keymap = real_api, real_keymap
+end
+
+local function fire(event)
+  for _, callback in ipairs(callbacks[event]) do
+    callback({ data = { session_id = OTHER_SESSION } })
+  end
+end
+
+local function key(name)
+  return { type = "key", key = name }
+end
+
+-- Every wait is a yield, so a test holds several pickers open at once and
+-- answers each wait by hand: an event for `recv`, a reply for a held request.
+local function step(co, ...)
+  local ok, err = coroutine.resume(co, ...)
+  if not ok then
+    error(err, 0)
+  end
+end
+
+local function start(fn)
+  local co = coroutine.create(fn)
+  step(co)
+  return co
+end
+
+local function parked_win()
+  local win = { width = 80, height = 20, closed = false, set_config = function() end, set_cursor = function() end }
+  function win:recv()
+    if self.closed then
+      return nil
+    end
+    return coroutine.yield()
+  end
+  function win:close()
+    self.closed = true
+  end
+  return win
+end
+
+-- Runs {body} against a fake host. A request named in `host.held` waits for the
+-- test, every other one is answered at once. `host.calls` counts them all.
+local function with_host(body)
+  local host = { wins = {}, calls = {}, hints = {}, tasks = { MAIN, RESEARCH, BUILD } }
+  local function request(name, answer)
+    return function()
+      host.calls[name] = (host.calls[name] or 0) + 1
+      if host.held == name then
+        host.held = nil
+        coroutine.yield()
+      end
+      return answer(host)
+    end
+  end
+  local function done()
+    return true
+  end
+  local stubs = {
+    task = {
+      list = request("list", function()
+        return host.tasks
+      end),
+      focus = request("focus", done),
+      remove = request("remove", done),
+      stop = request("stop", done),
+    },
+    session = {
+      current = request("current", function()
+        return SESSION
+      end),
+    },
+    fn = {
+      joblist = function()
+        return {}
+      end,
+    },
+    async = {
+      run = function(fn)
+        fn()
+      end,
+    },
+    ui = {
+      buf = function()
+        return { set_lines = function() end }
+      end,
+      open_win = function()
+        host.wins[#host.wins + 1] = parked_win()
+        return host.wins[#host.wins]
+      end,
+      display_width = function(s)
+        return utf8.len(s) or #s
+      end,
+      flash = function(msg)
+        error("unexpected flash: " .. msg)
+      end,
+      set_status_hint = function(spans, opts)
+        host.hints[#host.hints + 1] = { spans = spans, session = opts and opts.session }
+      end,
+    },
+  }
+  local real = {}
+  for name, stub in pairs(stubs) do
+    real[name], maki[name] = maki[name], stub
+  end
+  local ok, err = pcall(body, host)
+  for name, module in pairs(real) do
+    maki[name] = module
+  end
+  if not ok then
+    error(err, 0)
+  end
+end
+
+-- Esc closes the picker of {co}, which only works while it is the one that is up.
+local function dismiss(co, win)
+  eq(win.closed, false)
+  step(co, key("<Esc>"))
+  eq(win.closed, true)
+  eq(coroutine.status(co), "dead")
+end
+
+case("a_second_open_takes_the_picker_over", function()
+  with_host(function(host)
+    local older, newer = start(open_tasks), start(open_tasks)
+    eq(#host.wins, 2)
+    eq(host.wins[1].closed, true)
+
+    step(older, CLOSE)
+    eq(coroutine.status(older), "dead")
+    eq(host.calls.focus, nil, "the older one leaves the transcript on screen alone")
+
+    local listed = host.calls.list
+    fire("JobStart")
+    step(newer, TIMEOUT)
+    eq(host.calls.list, listed + 1, "events still reach the newer one")
+    dismiss(newer, host.wins[2])
+  end)
+end)
+
+-- The older picker already asked "are you sure", and the second press comes in
+-- after it was replaced.
+case("a_key_on_its_way_to_a_replaced_picker_deletes_nothing", function()
+  with_host(function(host)
+    local older = start(open_tasks)
+    for _, name in ipairs({ "<Down>", "<Down>", "<C-d>" }) do
+      step(older, key(name))
+    end
+    local newer = start(open_tasks)
+    step(older, key("<C-d>"))
+    eq(coroutine.status(older), "dead")
+    eq(host.calls.remove, nil)
+    dismiss(newer, host.wins[2])
+  end)
+end)
+
+-- {held} is the request the older picker waits for when it is replaced, and
+-- {keys} is how it gets there. No keys means it is still opening.
+for held, keys in pairs({
+  list = {},
+  current = {},
+  focus = { "<CR>" },
+  stop = { "<Down>", "<C-s>" },
+  remove = { "<Down>", "<Down>", "<C-d>", "<C-d>" },
+}) do
+  case("a_picker_replaced_while_it_waits_for_" .. held .. "_leaves_the_newer_one_alone", function()
+    with_host(function(host)
+      host.held = #keys == 0 and held or nil
+      local older = start(open_tasks)
+      for i, name in ipairs(keys) do
+        host.held = i == #keys and held or nil
+        step(older, key(name))
+      end
+      eq(host.calls[held] ~= nil, true, "the older one is waiting")
+
+      local newer = start(open_tasks)
+      eq(host.wins[1].closed, true)
+      step(older)
+      eq(coroutine.status(older), "dead")
+      dismiss(newer, host.wins[2])
+    end)
+  end)
+end
+
+-- The event is about a task in another tab, but the list is always the one of
+-- the tab on screen.
+case("the_hint_goes_to_the_session_the_list_is_of", function()
+  with_host(function(host)
+    host.tasks = { { id = MAIN.id, name = MAIN.name, session = SESSION, focused = true }, RESEARCH }
+    fire("TaskStatusChanged")
+    eq(host.hints[1].session, SESSION)
+    th.has(host.hints[1].spans[1][1], "1 task")
+
+    host.tasks[2] = RESEARCH_DONE
+    fire("TaskStatusChanged")
+    eq(host.hints[2].session, SESSION, "it is cleared where it was set")
+    eq(host.hints[2].spans, nil)
+  end)
+end)
+
 th.report()
