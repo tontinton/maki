@@ -8,17 +8,24 @@ use std::env::current_dir;
 use std::iter;
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{AgentEvent, BufferSnapshot, EventSender, SpanStyle};
 use maki_config::ToolOutputLines;
 use maki_highlight::highlight_code;
-use maki_lua::test_support::{BundledLoad, fire_autocmd, load_source_as_bundled, runtime};
-use maki_lua::{Documents, PluginHost, RestoreReason, Split, UiAction, WinCommand};
+use maki_lua::test_support::{
+    BundledLoad, fire_autocmd, load_source_as_bundled, runtime, wait_next,
+};
+use maki_lua::{
+    Documents, InputMode, InputSnapshot, Key, PluginHost, RestoreReason, SessionRequest, Split,
+    UiAction, WinCommand,
+};
 use maki_storage::id::{MakiId, SessionRef};
 use serde_json::{Value, json};
 use test_case::test_case;
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 const BASH_SRC: &str = include_str!("../../plugins/bash/init.lua");
 const FILE_TOOL_NOTE: &str = "[Use dedicated tools for files, not bash: the read tool instead of cat. The command still ran.]";
@@ -53,6 +60,9 @@ const INDEX_VIEW_CAP: usize = 2;
 const READ_VIEW_CAP: usize = 5;
 const TODO_TOOL: &str = "todo_write";
 const TODO_ITEM: &str = "wire the panel";
+const TODO_KEY: &str = "<C-t>";
+const KEY_TIMEOUT: Duration = Duration::from_secs(10);
+const KEY_NEVER_DONE: &str = "the handler of the key never returned";
 /// What a user's `init.lua` does with the action while a panel is shown: call
 /// it by name, and expect the `true` that says the key was consumed, with no
 /// error and no permission prompt.
@@ -725,16 +735,88 @@ fn todo_write_toggle_action_hides_a_shown_panel() {
         }
     };
 
+    // An action hears of no key, so it asks which session is on screen.
+    thread::spawn(move || {
+        while let Some(action) = ui.blocking_recv() {
+            if let UiAction::Session {
+                req: SessionRequest::Current,
+                reply_tx,
+            } = action
+            {
+                let _ = reply_tx.send(Ok(json!(sid)));
+            }
+        }
+    });
     host.load_source("global/init.lua", TODO_TOGGLE_CALLER_SHOWN)
         .unwrap();
 
-    let last_visible = iter::from_fn(|| cmd_rx.try_recv().ok())
-        .filter(|cmd| matches!(cmd, WinCommand::SetVisible(_)))
-        .last();
-    assert!(
-        matches!(last_visible, Some(WinCommand::SetVisible(false))),
-        "panel was left shown",
+    assert_eq!(
+        last_visible(&mut cmd_rx),
+        Some(false),
+        "panel was left shown"
     );
+}
+
+fn last_visible(commands: &mut UnboundedReceiver<WinCommand>) -> Option<bool> {
+    iter::from_fn(|| commands.try_recv().ok())
+        .filter_map(|command| match command {
+            WinCommand::SetVisible(visible) => Some(visible),
+            _ => None,
+        })
+        .last()
+}
+
+/// A host serves the sessions of several clients, so the one that took focus last need not
+/// be the one a key was pressed in.
+#[test]
+fn todo_key_hides_the_panel_of_the_session_it_was_pressed_in() {
+    let reg = Arc::new(ToolRegistry::new());
+    let mut host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    load_source_as_bundled(&host, TODO_TOOL, TODO_SRC, BundledLoad::default()).unwrap();
+    let input = json!({ "todos": [{ "content": TODO_ITEM, "status": "in_progress" }] });
+    let tool = &reg.get(TODO_TOOL).unwrap().tool;
+    let sessions = [MakiId::generate(), MakiId::generate()];
+    let handle = host.event_handle();
+    for session in sessions {
+        let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+        ctx.session_id = Some(SessionRef::from_id(session));
+        runtime().block_on(tool.parse(&input).unwrap().execute(&ctx));
+        fire_autocmd(
+            &handle,
+            "TaskFocusChanged",
+            json!({ "session_id": session.to_string(), "id": maki_agent::tools::MAIN_TASK_ID }),
+        );
+    }
+    runtime().block_on(handle.dispatched());
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let mut panels: Vec<_> = iter::from_fn(|| ui.try_recv().ok())
+        .filter_map(|action| match action {
+            UiAction::OpenWin { config, cmd_rx, .. } if config.split == Split::Panel => {
+                Some(cmd_rx)
+            }
+            _ => None,
+        })
+        .collect();
+
+    let key = Key::parse(TODO_KEY).unwrap();
+    let keys = host.keymap_reader();
+    let taken = keys.dispatch(key, InputMode::Insert, None, |ticket| {
+        handle.run_keybind_callback(ticket.with_input(InputSnapshot {
+            session_id: sessions[0].to_string(),
+            text: String::new(),
+            cursor: 0,
+            anchor: None,
+            version: 0,
+        }))
+    });
+    assert!(taken);
+    while !matches!(
+        wait_next(&mut ui, KEY_TIMEOUT).expect(KEY_NEVER_DONE),
+        UiAction::KeybindDone(_)
+    ) {}
+
+    let shown: Vec<_> = panels.iter_mut().map(last_visible).collect();
+    assert_eq!(shown, [Some(false), Some(true)]);
 }
 
 /// A turn ending does not retire the list by itself. The list is cleared only

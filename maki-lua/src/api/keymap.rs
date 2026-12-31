@@ -201,7 +201,8 @@ impl KeybindTicket {
     }
 
     /// The chat input as it stood when the key was pressed, handed to the
-    /// handler as `ev.input` if it may read the session.
+    /// handler as `ev.input` if it may read the session. Its session is
+    /// `ev.session_id` for every handler.
     pub fn with_input(self, input: InputSnapshot) -> Self {
         Self {
             input: Some(input),
@@ -791,6 +792,7 @@ fn parse_buffer(opts: Option<&Table>) -> LuaResult<Scope> {
 /// @param lhs string Key in Vim notation, e.g. `"<C-t>"`, `"a"`, or `"<Paste>"` for bracketed paste.
 /// @param rhs function Called with an event table `ev`. The return value is ignored. `ev` has:
 ///   `key` (string) the key, in canonical notation.
+///   `session_id` (string) the session the key was pressed in. Use it rather than the focused session, which can change before the handler runs.
 ///   `input` (table?) the chat input at the press, as `maki.ui.input` returns it. Pass its `version` and `session_id` to `maki.ui.input_edit`. Only with `session_read`, else nil.
 ///   `text` (string?) `<Paste>` only: the pasted text, with `\n` line endings. maki does not insert it. It is cleaned the way `maki.ui.input_edit` cleans text, so `#ev.text` is what inserting it adds. Only with `session_read`, else nil.
 ///   `fallback` (function) runs maki's own handling of the key, as if no plugin had bound it (see [Key resolution](/docs/lua-api/#key-resolution)). Call it once, before the handler returns.

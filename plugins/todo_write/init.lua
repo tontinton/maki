@@ -12,9 +12,6 @@ local BODY_VIEW = { max_lines = 0, keep = "head" }
 --   hidden          Ctrl+T hid the panel, until toggled again
 --   buf, win        the session's own panel, which lives in its tab
 local sessions = {}
--- The session on screen, the one Ctrl+T acts on. It stays nil until the
--- first TaskFocusChanged.
-local focused_session
 
 local STATUS_MARKERS = {
   completed = { "[✓]", "todo_completed" },
@@ -233,14 +230,16 @@ maki.api.register_tool({
 })
 
 -- Answers whether there was a panel to toggle, so a key that tries several
--- actions can fall through to the next one.
-local function toggle()
-  local s = sessions[focused_session]
+-- actions can fall through to the next one. A key says which session it was
+-- pressed in. An action gets no event, so it acts on the session on screen.
+local function toggle(ev)
+  local sid = ev and ev.session_id or maki.session.current()
+  local s = sessions[sid]
   if not s or #shown_items(s) == 0 then
     return false
   end
   s.hidden = not s.hidden
-  sync(focused_session)
+  sync(sid)
   return true
 end
 
@@ -280,12 +279,11 @@ maki.api.create_autocmd("SessionEnd", {
   end,
 })
 
--- Also fires on a tab switch, which is how Ctrl+T learns the tab on screen.
 -- Each tab has its own panel, so all we track per tab is whose chat it shows.
 maki.api.create_autocmd("TaskFocusChanged", {
   callback = function(ev)
-    focused_session = ev.data.session_id
-    state_of(focused_session).task = ev.data.id
-    sync(focused_session)
+    local sid = ev.data.session_id
+    state_of(sid).task = ev.data.id
+    sync(sid)
   end,
 })

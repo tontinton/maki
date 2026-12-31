@@ -2157,18 +2157,21 @@ mod tests {
     }
 
     /// `ev.input` and `ev.text` carry the draft, so only a plugin that may
-    /// read the session gets them, even on a key that types nothing.
-    #[test_case(&["session_read"] => "true|pasted" ; "with_session_read")]
-    #[test_case(&[] => "false|nil" ; "without_session_read")]
+    /// read the session gets them, even on a key that types nothing. Which
+    /// session it is, every plugin may know.
+    #[test_case(&["session_read"] => "true|pasted|s1" ; "with_session_read")]
+    #[test_case(&[] => "false|nil|s1" ; "without_session_read")]
     fn a_key_handler_sees_the_draft_only_with_session_read(granted: &[&str]) -> String {
         const PASTED: &str = "pasted";
+        const SESSION: &str = "s1";
         const SHORTCUT: &str = "<C-g>";
         let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
         host.load_source_with_permissions(
             "peek",
             r#"
             maki.keymap.set("n", "<C-g>", function(ev)
-                maki.ui.flash(tostring(ev.input ~= nil) .. "|" .. tostring(ev.text))
+                local seen = { tostring(ev.input ~= nil), tostring(ev.text), tostring(ev.session_id) }
+                maki.ui.flash(table.concat(seen, "|"))
             end)
             "#,
             grants(granted),
@@ -2183,7 +2186,7 @@ mod tests {
             |t| {
                 let t = t
                     .with_input(InputSnapshot {
-                        session_id: String::new(),
+                        session_id: SESSION.into(),
                         text: PASTED.into(),
                         cursor: 0,
                         anchor: None,

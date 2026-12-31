@@ -3868,8 +3868,12 @@ fn keybind_event(
 ) -> mlua::Result<Table> {
     let ev = lua.create_table()?;
     ev.set("key", ticket.key().notation())?;
+    let input = ticket.take_input();
+    if let Some(input) = &input {
+        ev.set("session_id", input.session_id.as_str())?;
+    }
     let reads_session = ticket.grants().now(lua).is_allowed(Permission::SessionRead);
-    if reads_session && let Some(input) = ticket.take_input() {
+    if reads_session && let Some(input) = input {
         let read_input = lua.create_function(move |lua, (ev, key): (Table, LuaValue)| {
             if !key.as_string().is_some_and(|key| key == EV_INPUT) {
                 return Ok(LuaValue::Nil);
