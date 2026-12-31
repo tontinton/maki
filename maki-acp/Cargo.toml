@@ -25,10 +25,10 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 color-eyre = { workspace = true }
 thiserror = { workspace = true }
+shell-words = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
-shell-words = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }

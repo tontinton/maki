@@ -4,12 +4,12 @@
 //! headless modes and `--remote` do through their host ([`open`]).
 
 use std::fmt::Display;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Report, eyre};
-use maki_acp::router::plain_text;
+use maki_acp::router::plain_line;
 use maki_agent::session::StoredSession;
 use maki_otel::emit::{START_CONTINUE, START_FRESH, START_RESUME};
 use maki_protocol::{
@@ -424,9 +424,7 @@ async fn command_there(
     let stored = host.list(ListFilter::default()).await.ok()?;
     let is_it = |other: &SessionId| other.0.parse::<MakiId>().is_ok_and(|other| other == id);
     let found = stored.into_iter().find(|stored| is_it(&stored.id))?;
-    // The host names it, so it is cleaned ahead of the quotes.
-    let folder = PathBuf::from(plain_text(&found.cwd.to_string_lossy()));
-    (folder != cwd).then(|| target.resume_command(&id.to_string(), &folder))
+    (found.cwd != cwd).then(|| target.resume_command(&id.to_string(), &found.cwd))
 }
 
 /// The newest session `host` keeps for `cwd`, live or stored.
@@ -476,7 +474,10 @@ fn refused(
             };
             eyre!("{ID_IN_USE}: {id}\n{hint}")
         }
-        ApiError::AlreadyOpen { .. } => eyre!(ways_out(&error, there.as_deref())),
+        ApiError::AlreadyOpen { .. } => {
+            let error = plain_line(&error.to_string());
+            eyre!(ways_out(&error, there.as_deref()))
+        }
         // The message names the value, which the user passed.
         ApiError::Rejected {
             code: RejectCode::InvalidValue | RejectCode::UnknownModel,
@@ -1034,6 +1035,7 @@ mod tests {
     /// The id goes in as the user spelled it, and the command has it as every list does.
     #[test_case(Some("box"), "/srv/my lib", Some("'box:/srv/my lib'") ; "in_the_host_of_another_folder")]
     #[test_case(Some("local"), "/srv/lib", Some("local:/srv/lib") ; "in_another_host_of_this_machine")]
+    #[test_case(Some("box"), "/srv/a\n  reboot", Some("'box:/srv/a   reboot'") ; "in_a_folder_of_two_lines")]
     #[test_case(Some("box"), RESUME_CWD, None ; "in_a_plain_maki_of_this_folder")]
     #[test_case(None, "/srv/lib", None ; "a_script_reaches_no_host")]
     #[tokio::test]

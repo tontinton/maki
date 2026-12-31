@@ -6,30 +6,53 @@
 //! mode and before the input reader starts, or the reader eats the replies.
 
 #[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
+use std::io::{IsTerminal, stdin};
+#[cfg(unix)]
+use std::os::fd::{AsFd, OwnedFd};
+#[cfg(unix)]
 use std::time::Duration;
+
+#[cfg(unix)]
+use rustix::termios::{QueueSelector, tcflush};
 
 #[cfg(unix)]
 const TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(unix)]
 const DA1: &[u8] = b"\x1b[c";
 
+#[cfg(unix)]
+fn tty() -> Option<OwnedFd> {
+    match stdin().is_terminal() {
+        true => stdin().as_fd().try_clone_to_owned().ok(),
+        false => File::open("/dev/tty").ok().map(OwnedFd::from),
+    }
+}
+
+/// Drops what was typed on the plain terminal and nobody read. Another machine may have asked
+/// for it there, as for a password, and in the input it would go to that machine.
+#[cfg(unix)]
+pub(crate) fn forget_typed() {
+    if let Some(tty) = tty() {
+        let _ = tcflush(tty, QueueSelector::IFlush);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn forget_typed() {}
+
 /// Returns what the terminal sent back, up to its DA1 reply. `None` when
 /// there is no tty to ask.
 #[cfg(unix)]
 pub(crate) fn query(query: &[u8]) -> Option<Vec<u8>> {
-    use std::fs::File;
-    use std::io::{IsTerminal, Write, stdin, stdout};
-    use std::os::fd::{AsFd, OwnedFd};
+    use std::io::{Write, stdout};
     use std::time::Instant;
 
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::read;
 
-    let tty: OwnedFd = if stdin().is_terminal() {
-        stdin().as_fd().try_clone_to_owned().ok()?
-    } else {
-        File::open("/dev/tty").ok()?.into()
-    };
+    let tty = tty()?;
     let fd = tty.as_fd();
     let mut out = stdout().lock();
     out.write_all(&[query, DA1].concat()).ok()?;

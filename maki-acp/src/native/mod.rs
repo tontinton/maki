@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::connection::{INVALID_PARAMS, METHOD_NOT_FOUND, RpcError};
+use crate::router::plain_line;
 
 /// The capability `_meta` key a maki peer selects the wire with, asked in
 /// `initialize` and answered by a host that serves it. Each side names its
@@ -30,7 +31,7 @@ const CAPABILITY: &str = "sh.maki/session_api";
 /// What this build speaks: the hash of all that crosses between two makis, so
 /// nobody can forget to raise it. Two builds of one wire understand each other,
 /// and no others try. `the_wire_is_the_hash_of_its_schema` says what to set.
-pub(crate) const WIRE: u64 = 0x3075_0946_8d4c_60b6;
+pub(crate) const WIRE: u64 = 0x8822_62ec_efbf_36ee;
 /// The ACP version a maki peer's `initialize` names, so a host that only
 /// speaks ACP still answers it, and says which version it picked.
 const ACP_VERSION: u64 = 2;
@@ -172,7 +173,9 @@ pub(crate) fn check_initialized(
         .or_else(|| answer.get(AGENT_INFO_FIELD))
         .and_then(|info| info.get(VERSION_FIELD))
         .and_then(Value::as_str)
-        .map_or_else(String::new, |version| format!(" (maki {version})"));
+        .map_or_else(String::new, |version| {
+            format!(" (maki {})", plain_line(version))
+        });
     let message = match wire(answer) {
         Some(WIRE) => return Ok(()),
         Some(_) => format!("{peer}{theirs} {ANOTHER_WIRE} {VERSION}. {ways_out}"),
@@ -343,6 +346,16 @@ mod tests {
         for named in [HOST_VERSION, VERSION, ways_out] {
             assert!(message.contains(named), "{message}");
         }
+    }
+
+    /// It stands on the plain terminal, ahead of the commands of this side.
+    #[test]
+    fn a_refused_host_adds_no_line_by_its_version() {
+        let mut answer = initialize_at(BEFORE_THE_HASH);
+        answer[INFO_FIELD] = json!({ VERSION_FIELD: format!("{HOST_VERSION}\n  reboot\n") });
+        let message = refusal(&answer);
+        assert!(message.contains(HOST_VERSION), "{message}");
+        assert!(!message.contains('\n'), "{message}");
     }
 
     /// Each side only reads what the other says, and no build has to know which of the two

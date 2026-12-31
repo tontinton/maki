@@ -39,7 +39,6 @@ tempfile = { workspace = true }
 reqwest = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
-shell-words = { workspace = true }
 unicode-width = { workspace = true }
 jiff = { workspace = true }
 
@@ -57,6 +56,7 @@ tokio-rustls = { workspace = true }
 insta = { workspace = true }
 maki-server = { workspace = true, features = ["testing"] }
 regex = { workspace = true }
+shell-words = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

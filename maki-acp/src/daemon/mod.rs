@@ -13,7 +13,7 @@ mod tests;
 pub use agent::use_lent_agent;
 pub use host::{IDLE_LIMIT, Listening};
 pub use socket::{Holder, Place, SocketError};
-pub use start::{HOST_COMMAND, Launcher, SOCKET_FLAG, StartError, canonical, quoted, say_started};
+pub use start::{HOST_COMMAND, Launcher, SOCKET_FLAG, StartError, canonical, say_started};
 
 use std::io;
 use std::path::PathBuf;
@@ -37,7 +37,7 @@ use tracing::{debug, warn};
 use crate::connection::{Connection, Handler};
 use crate::native::{ANOTHER_WIRE, LIST, Listed};
 use crate::remote_host::{DialedReader, DialedWriter, Dialer};
-use crate::router::SHUTDOWN_GRACE;
+use crate::router::{SHUTDOWN_GRACE, quoted};
 
 /// What a host says of itself. The `SessionApi` has no word for work in the background, and
 /// only makis ask. A maki of any wire asks one of any other, so neither this nor what is in

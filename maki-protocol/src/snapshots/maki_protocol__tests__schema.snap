@@ -326,6 +326,10 @@ expression: catalog()
       "type": "set_plan_file"
     },
     {
+      "act": "take",
+      "type": "plan"
+    },
+    {
       "to": {
         "message": "m-1",
         "side": "before"
@@ -787,6 +791,15 @@ expression: catalog()
     "idle",
     "running",
     "requires_action"
+  ],
+  "Location": [
+    {
+      "branch": "hello",
+      "folder": "/work"
+    },
+    {
+      "folder": "/work"
+    }
   ],
   "LogEpoch": [
     "e-1"
@@ -1323,6 +1336,21 @@ expression: catalog()
         "key": "<C-n>"
       },
       "label": "hello"
+    }
+  ],
+  "PlanAct": [
+    "offer",
+    "dismiss",
+    "take",
+    "edit"
+  ],
+  "PlanOffer": [
+    "closed",
+    "reading",
+    {
+      "open": {
+        "text": "hello"
+      }
     }
   ],
   "Policy": [
@@ -2004,6 +2032,10 @@ expression: catalog()
       "type": "plan_file"
     },
     {
+      "offer": "closed",
+      "type": "plan_offer"
+    },
+    {
       "config": {
         "context_window": 100000,
         "fast": false,
@@ -2041,6 +2073,11 @@ expression: catalog()
     {
       "cwd": "/work",
       "type": "cwd"
+    },
+    {
+      "branch": "hello",
+      "folder": "/work",
+      "type": "location"
     },
     {
       "text": "hello",

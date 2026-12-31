@@ -911,9 +911,12 @@ the wire at once. `ListFilter` defaults every field, so `{}` lists all.
   command's events reach the client before its ack (decision 15). It reads them outside
   tokio's coop budget, which would otherwise report a full stream as empty. A
   subscribe's answer goes out before its stream's first event.
-- **Long lines.** Dec 30. A line is as long as its message. Both ends are the user's own, and a
-  limit cost him the message. Only a catch-up comes in pieces, so one message or output is the
-  longest line there is. Nothing else crosses in its direction meanwhile. The probe of the link
+- **Long lines.** Dec 30. A line is as long as its message, since a limit of 32 MiB cost the user
+  real ones. Dec 31. At 512 MiB the reader hangs up all the same, or a hostile box could fill the
+  memory of its client with a line that never ends. No real message comes near that. The client
+  then gives the host up, as with a line it cannot read. Only a catch-up comes in pieces, so one
+  message or output is the longest line there is. Nothing else crosses in its direction meanwhile.
+  The probe of the link
   allows for that both ways (decision 28), so it does not take it for a dead link.
 - **Noise.** A peer may say 1 MiB ahead of its first message, like the greeting of a shell behind
   ssh. If no message is in it, the connection ends and says so. That bounds what another program
@@ -1069,6 +1072,8 @@ listener in front of the same bridge.
   Whoever logs in with a password types it three times, once per folder. The folder is one
   quoted word for the shell of the host, behind `--`. The card drops what was typed before it
   was drawn, as one `y` runs code. For `local` the client asks by itself before it dials.
+  While it asks, the other machine has the terminal and nothing filters what it draws. That is what
+  a plain `ssh box` or `docker exec -it` gives it too. A port never asks (decision 44).
 - **No redial asks.** It has no terminal and never sends `--ask`. A host that has to start
   then goes on without an answer (decision 10), and so does one for `maki acp --attach`.
 - **Finding maki.** ssh runs no login shell, so its `PATH` often lacks `~/.local/bin`, where
@@ -1081,9 +1086,10 @@ listener in front of the same bridge.
 - **ssh.** The first ssh keeps the terminal, so a password, second factor or key touch
   reaches the user. Its dial gets a handshake deadline of its own, 10 minutes, long
   enough for that and for a host that installs its plugins. `local` gets 2 minutes. ssh runs with
-  `-a -x -o ClearAllForwardings=yes`, so no agent, X11 or port forwarding reaches the
-  host, and `-o ConnectTimeout=30`, so an unreachable host
-  fails a redial in seconds. Its keepalives end a dead link after 60s, but they only see
+  `-x -o ClearAllForwardings=yes`, so no X11 or port forwarding reaches the host. Whether the
+  agent does is for `~/.ssh/config` to say, and with `ForwardAgent yes` the host can log in with
+  its keys while a client is there. `-o ConnectTimeout=30` has an unreachable host
+  fail a redial in seconds. Its keepalives end a dead link after 60s, but they only see
   the network, and an ssh that goes through a `ControlMaster` of the user sends none. So a
   stalled ssh or a host side that stopped answering leaves the link open and silent. The client
   sends `maki/info` every 10s over ssh, and gives up a link that leaves one unanswered while no
@@ -1092,9 +1098,14 @@ listener in front of the same bridge.
   ssh takes 2 MiB of that before the network carried any. So a write proves nothing, and the
   probe gets 1s more for each 10 kB sent since the last one that was answered. A dead link shows
   within 20s, and after an upload once ssh notices or that time is over. An upload over a slower
-  link starts over for ever. ssh's stderr, which
-  carries the host's, reaches the client terminal without escapes or control characters
-  other than newline and tab, so a hostile host cannot drive it.
+  link starts over for ever.
+- **Words of the host on the plain terminal.** The stderr of the command, which carries the host's,
+  reaches it without escapes, control characters and marks that reorder text, and with the name of
+  the host in front of each line. So it cannot drive the terminal or pass for maki or ssh. What it
+  names beside a command to copy, like a folder, is cleaned to one line, and one function quotes
+  each command, for sh, bash, zsh and fish. The host can still ask for a password, so what was
+  typed before the TUI starts is dropped and never becomes a draft. Only the trust question leaves
+  the terminal to the other machine.
 - **A redial over ssh** never asks, since a screen may be drawn by then. It runs with
   `BatchMode=yes`, in a session of its own and with no askpass, so neither it nor the ssh
   of a `ProxyJump` can prompt or read a key, and what it says goes to the log. The
@@ -2204,7 +2215,12 @@ up, and running the bridge again needs no second transport.
   project, not against him. A team gives each person an account.
 - **Revoking.** `maki serve secret --new` makes another key and token, and drops who is connected
   within 2 seconds. A redial then ends for good with words that say so. Hosts and what was started
-  in them go on.
+  in them go on, and the command says so. It also names the file it wrote, as the listener does at
+  its start, since another `XDG_STATE_HOME` or user has another file. Who copied the old key can
+  still pose as the box to a client that keeps the old secret.
+- **Strangers.** 16 may knock at once, for 10 seconds each. One more pushes out the oldest, so to
+  keep others out takes more speed than a handshake. The log gets a count of who was kept out every
+  2 seconds, and each one only at `debug`, or a stranger could push the rest out of it.
 - **A lost link** is dialed again with the same secret, so unlike ssh with a password it gets back
   in by itself. Probes, limits and `--redial` are those of decision 28. Five failed starts of a host
   in a row end it. On both ends keepalives notice a peer that is gone within a minute, and on Linux

@@ -16,7 +16,6 @@ use maki_storage::eprintln;
 use rustix::io::write;
 use rustix::process::setsid;
 use rustix::stdio::{dup2_stdout, stdout};
-use shell_words::quote;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::UnixStream;
@@ -28,6 +27,7 @@ use tracing::{debug, info, warn};
 use super::agent::{self, AGENT_VAR};
 use super::renew;
 use super::socket::{self, Place, SocketError};
+use crate::router::quoted;
 
 /// The hidden command a host runs as.
 pub const HOST_COMMAND: &str = "host";
@@ -349,13 +349,6 @@ pub fn canonical(folder: &Path) -> Result<PathBuf, StartError> {
             io::ErrorKind::NotADirectory.into(),
         )),
     }
-}
-
-/// One word for whatever shell reads it. A backslash stays outside of single quotes, where
-/// fish alone would read it.
-pub fn quoted(word: &str) -> String {
-    let parts: Vec<_> = word.split('\\').map(quote).collect();
-    parts.join(r"\\")
 }
 
 /// Tells the starter that the shell got here, if it still listens. Nobody reads the stdout

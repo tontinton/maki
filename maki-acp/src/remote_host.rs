@@ -4,6 +4,7 @@
 //! every stream, and its caller subscribes again from where it left off.
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::io;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -30,7 +31,9 @@ use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
-use crate::connection::{Connection, Handler, Notification, ResponseFuture, RpcError, lock};
+use crate::connection::{
+    Connection, Handler, Notification, PARSE_ERROR, ResponseFuture, RpcError, lock,
+};
 #[cfg(unix)]
 use crate::daemon::{STATUS, Status, Wants};
 use crate::front::INITIALIZE;
@@ -324,7 +327,7 @@ impl Shared {
     /// Gives the host up over a line this build cannot read, though both speak one wire.
     /// Skipping it would hide a gap, and a new stream or link would only bring it again.
     /// It is no `Incompatible`, as the host is no new process and goes on with its work.
-    fn unreadable(&self, error: &serde_json::Error) {
+    fn unreadable(&self, error: &impl Display) {
         warn!(%error, "unreadable line of the host");
         let why = format!("{PEER} {UNREADABLE_LINE}: {error}");
         self.set_link(Link::Gone(transport(&why)));
@@ -719,6 +722,14 @@ impl Handler for Demux {
             _ => debug!(method = %method, "unknown notification"),
         }
     }
+
+    fn closed(&self, error: &RpcError) {
+        if error.code == PARSE_ERROR
+            && let Some(shared) = self.shared.upgrade()
+        {
+            shared.unreadable(&error.message);
+        }
+    }
 }
 
 struct FeedStream {
@@ -821,6 +832,19 @@ mod tests {
 
         let ended = timeout(PROBE, peer.ended()).await;
         assert_eq!(ended, Ok(true), "{OUTLIVED}");
+    }
+
+    /// The next link would only bring the line again.
+    #[test]
+    fn a_host_that_sends_too_long_a_line_is_given_up_on() {
+        let shared = Shared::new();
+        let demux = Demux {
+            shared: Arc::downgrade(&shared),
+        };
+
+        demux.closed(&RpcError::new(PARSE_ERROR, TEXT));
+
+        assert!(matches!(*shared.state.borrow(), LinkState::Gone(_)));
     }
 
     /// The peer neither answers nor ends its output, as over a stalled ssh,

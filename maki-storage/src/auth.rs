@@ -318,14 +318,18 @@ pub fn delete_provider_credentials(dir: &StateDir, slug: &str) -> Result<bool, S
     delete_auth(&auth_path(dir, slug))
 }
 
+pub fn listen_auth_path(dir: &StateDir) -> PathBuf {
+    auth_path(dir, LISTEN_AUTH)
+}
+
 /// `None` before the first one was saved. A file that others can read is an error, since one of
 /// them may have what it holds, and so is a broken one.
 pub fn load_listen_auth(dir: &StateDir) -> Result<Option<ListenAuth>, StorageError> {
-    load_guarded(auth_path(dir, LISTEN_AUTH))
+    load_guarded(listen_auth_path(dir))
 }
 
 pub fn save_listen_auth(dir: &StateDir, auth: &ListenAuth) -> Result<(), StorageError> {
-    save_auth(&auth_path(dir, LISTEN_AUTH), auth)
+    save_auth(&listen_auth_path(dir), auth)
 }
 
 /// The secret of the `maki serve --listen` at `host` and `port`, as [`load_listen_auth`].

@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use crate::harness::{BASH_TOOL, HANG_GUARD, MODEL, Sandbox, assert_append_only};
-use crate::remote::{HOST, REMOTE_FLAG, Remote, SSH, poll, processes_under};
+use crate::remote::{BANNER, HOST, REMOTE_FLAG, Remote, SSH, poll, processes_under};
 use crate::scripted_provider::{ScriptedProvider, Turn, gate};
 
 const COLUMNS: usize = 120;
@@ -57,6 +57,9 @@ const ASKS: &str = "Permission Required";
 const RESUMES: &str = "maki --remote box:";
 const READY: &str = "[BUILD]";
 const PASSWORD: &str = "me@box's password:";
+const TYPED_AHEAD: &str = "hunter2";
+/// Says what colors there are, so nothing asks the terminal and reads what was typed.
+const COLORS: (&str, &str) = ("COLORTERM", "truecolor");
 /// The first answer, the call and its answer, and the last one.
 const MODEL_REQUESTS: usize = 4;
 const LOCAL: &str = "local";
@@ -657,6 +660,33 @@ fn a_quit_right_behind_the_first_prompt_says_how_to_come_back() {
     let (left, status) = far.exits();
     assert!(status.success(), "{status}: {left}");
     assert!(left.contains(RESUMES), "{left}");
+}
+
+/// A hostile host can ask for a password on the plain terminal, and would get it as a draft.
+#[test]
+fn what_was_typed_ahead_of_the_tui_goes_nowhere() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let gate = remote.waits_at_the_banner();
+    let mut command = remote.command(&sandbox, &provider);
+    command
+        .args([REMOTE_FLAG, HOST, "-m", MODEL])
+        .env(COLORS.0, COLORS.1);
+    let mut far = Tui::start(command);
+    far.shows(&format!("{HOST}: {BANNER}"));
+    far.types(TYPED_AHEAD);
+    // Its echo, so the terminal has it.
+    far.shows(TYPED_AHEAD);
+    fs::write(gate, "\n").expect(NO_TERMINAL);
+
+    far.shows(READY);
+    far.types(&format!("{FIRST}{ENTER}"));
+    far.shows(FIRST_ANSWER);
+
+    let asked = provider.requests()[0].to_string();
+    assert!(asked.contains(FIRST), "{asked}");
+    assert!(!asked.contains(TYPED_AHEAD), "{asked}");
 }
 
 #[test]

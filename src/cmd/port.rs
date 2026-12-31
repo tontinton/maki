@@ -16,9 +16,8 @@ use async_trait::async_trait;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 use maki_acp::Dialer;
-use maki_acp::daemon::quoted;
 use maki_acp::remote_host::{DialedReader, DialedWriter};
-use maki_acp::router::plain_text;
+use maki_acp::router::{plain_line, plain_text, quoted};
 use maki_storage::auth::{load_remote_auth, save_remote_auth};
 use maki_storage::{StateDir, StorageError, eprintln};
 use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
@@ -31,7 +30,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::{AlertDescription, Error as TlsError};
 use tracing::info;
 
-use super::attach::{HANDSHAKE_TIMEOUT, PROBE_INTERVAL, REDIAL_TIMEOUT, TTY};
+use super::attach::{HANDSHAKE_TIMEOUT, PROBE_INTERVAL, REDIAL_TIMEOUT, TTY, said_by, say};
 use super::knock::{
     ANSWER_MAX, Answer, Hello, KNOCK_LIMIT, Refusal, Secret, Sha256Sum, client_tls, connect,
     encode, keep_alive, read_line, write_line,
@@ -70,8 +69,8 @@ enum Unopened {
         "what answers there is no `maki serve --listen`, or one of another version. Update the older maki, and start the listener again"
     )]
     AnotherProtocol,
-    /// The secret was right.
-    #[error("the maki there said: {0}")]
+    /// The secret was right. In the words of the maki there.
+    #[error("{0}")]
     NotStarted(String),
 }
 
@@ -215,9 +214,7 @@ impl PortDialer {
         let (opened, warned) = timeout(HANDSHAKE_TIMEOUT, self.open(false))
             .await
             .map_err(io::Error::from)??;
-        if !warned.is_empty() {
-            eprintln!("{warned}");
-        }
+        say(&said_by(&self.address.host, &warned));
         Ok(opened)
     }
 
@@ -229,7 +226,14 @@ impl PortDialer {
             redial,
         };
         let stream = self.reach().await?;
-        greet(stream, self.secret.fingerprint, &hello).await
+        let greeted = greet(stream, self.secret.fingerprint, &hello).await;
+        greeted.map_err(|why| match why {
+            Unopened::NotStarted(words) => {
+                let named = said_by(&self.address.host, &words);
+                Unopened::NotStarted(named.trim_end().to_owned())
+            }
+            why => why,
+        })
     }
 
     /// The first address of the host that answers.
@@ -345,8 +349,10 @@ impl Dialer for PortDialer {
 
     fn ways_out(&self) -> String {
         let host = &self.address.host;
-        let folder = quoted(&self.folder);
-        let local = quoted(&format!("local:{}", self.folder));
+        // The host may have named it, for the last target.
+        let folder = plain_line(&self.folder);
+        let local = quoted(&format!("local:{folder}"));
+        let folder = quoted(&folder);
         format!(
             "Update the older one, there or here:\n  maki update\n\
              Or work with the maki that is there, in a shell on {host}:\n  \
@@ -388,6 +394,8 @@ mod tests {
     const GONE: &str = "the old secret went before a new one worked";
     const SHOWN: &str = "the secret was shown";
     const NO_TTY: &str = "/no/such/terminal";
+    const FORGED: &str = "no folder\nmaki: run this";
+    const FORGED_AND_NAMED: &str = "127.0.0.1: no folder\n127.0.0.1: maki: run this";
     const HOSTILE: &str = "no \x1b]0;x\x07\x1b[2J\u{9b}2Jfolder";
 
     /// A listener on loopback that starts nothing, and gives everybody with the token one answer.
@@ -497,6 +505,10 @@ mod tests {
         Answer::Failed(HOSTILE.to_owned())
     }
 
+    fn forges() -> Answer {
+        Answer::Failed(FORGED.to_owned())
+    }
+
     fn hello() -> Hello {
         Hello {
             token: encode(TOKEN),
@@ -526,7 +538,7 @@ mod tests {
         let hello = hello();
         let (greeted, heard) = tokio::join!(greet(near, sum(own.cert.der()), &hello), posing);
 
-        let refused = greeted.err().expect(NOT_REFUSED);
+        let refused = greeted.expect_err(NOT_REFUSED);
         assert!(matches!(refused, Unopened::AnotherKey), "{refused}");
         assert_eq!(heard, 0, "{TOLD}");
     }
@@ -649,6 +661,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_line_of_a_box_that_fails_has_its_name() {
+        let there = FakeBox::new(forges).await;
+
+        let refused = there.opened(Some(&there.secret.encode())).await.err();
+
+        assert_eq!(refused.expect(NOT_REFUSED).to_string(), FORGED_AND_NAMED);
+    }
+
+    #[tokio::test]
     async fn every_dial_after_the_first_is_a_redial() {
         let there = FakeBox::new(reached).await;
         let dialer = there.opened(Some(&there.secret.encode())).await.unwrap();
@@ -729,7 +750,7 @@ mod tests {
             port: 80,
         };
         let secret = Secret::decode(WHOLE).unwrap();
-        let dialer = PortDialer::new(&address, Path::new("/srv/my app"), secret);
+        let dialer = PortDialer::new(&address, Path::new("/srv/my\napp"), secret);
 
         let said = dialer.ways_out();
 

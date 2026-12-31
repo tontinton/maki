@@ -52,8 +52,13 @@ const NEWLINE: u8 = b'\n';
 const NOT_JSON: &str = "invalid JSON";
 /// How much a peer may say ahead of its first message, like the greeting of a shell behind
 /// ssh. One that never says any may be another program, which must not fill the memory.
-/// After that a line is as long as it is.
+/// After that [`LINE_BYTES_MAX`] counts.
 const NOISE_BYTES_MAX: usize = 1024 * 1024;
+/// So a line without an end does not fill the memory. No real message comes near it: a
+/// transcript crosses in pieces, a plugin reads 64 MiB of a file at most, and a prompt can
+/// have 18 images of the largest size the TUI takes, 20 MiB each and a third more in base64.
+const LINE_BYTES_MAX: u64 = 512 * 1024 * 1024;
+const LINE_TOO_LONG: &str = "sent a line that is too long for any message";
 const ONLY_NOISE: &str = "said a lot and no message, so another program may be there";
 const NO_BATCHES: &str = "batches are not supported";
 const METHOD_NOT_STRING: &str = "method is not a string";
@@ -108,7 +113,8 @@ pub trait Handler: Send + 'static {
     fn output_ended(&self) {}
 
     /// The peer went away. Runs before the pending requests fail with `error`,
-    /// so a caller that sees the failure also sees what the handler changed.
+    /// so a caller that sees the failure also sees what the handler changed. The code is
+    /// [`PARSE_ERROR`] if this side hung up on a line too long to read.
     fn closed(&self, _error: &RpcError) {}
 }
 
@@ -432,6 +438,17 @@ impl Connection {
         exit: impl Future<Output = String> + Send + 'static,
         handler: impl FnOnce(&Self) -> H,
     ) -> Self {
+        Self::with_line_max(name, reader, writer, exit, LINE_BYTES_MAX, handler)
+    }
+
+    fn with_line_max<H: Handler>(
+        name: impl Into<String>,
+        reader: impl AsyncRead + Send + Unpin + 'static,
+        writer: impl AsyncWrite + Send + Unpin + 'static,
+        exit: impl Future<Output = String> + Send + 'static,
+        line_max: u64,
+        handler: impl FnOnce(&Self) -> H,
+    ) -> Self {
         let (out, lines) = unbounded_channel();
         let backlog = Arc::new(Backlog::default());
         let last_heard = Arc::new(Mutex::new(Instant::now()));
@@ -463,7 +480,8 @@ impl Connection {
             conn.inner.closing.clone(),
             conn.inner.flushed.clone(),
         ));
-        tokio::spawn(read_lines(Arc::clone(&conn.inner), reader, handler, exit));
+        let inner = Arc::clone(&conn.inner);
+        tokio::spawn(read_lines(inner, reader, handler, exit, line_max));
         conn
     }
 
@@ -596,23 +614,35 @@ async fn read_lines(
     reader: impl AsyncRead + Unpin,
     handler: impl Handler,
     exit: impl Future<Output = String>,
+    line_max: u64,
 ) {
     let mut reader = BufReader::new(reader);
-    let mut noise_left = NOISE_BYTES_MAX as u64;
+    // `None` once a message came.
+    let mut noise_left = Some(NOISE_BYTES_MAX as u64);
+    let mut too_much = None;
     loop {
         let mut line = Vec::new();
-        let mut limited = (&mut reader).take(noise_left);
+        let mut limited = (&mut reader).take(noise_left.unwrap_or(line_max));
         let read = tokio::select! {
             read = limited.read_until(NEWLINE, &mut line) => read,
             () = inner.given_up.cancelled() => break,
         };
         match read {
+            Ok(_) if limited.limit() == 0 && line.last() != Some(&NEWLINE) => {
+                let (code, why) = match noise_left {
+                    Some(_) => (INTERNAL_ERROR, ONLY_NOISE),
+                    None => (PARSE_ERROR, LINE_TOO_LONG),
+                };
+                too_much = Some(RpcError::new(code, format!("{} {why}", inner.name)));
+                inner.closing.cancel();
+                break;
+            }
             Ok(0) => break,
             Ok(read) => {
-                noise_left = match dispatch(&inner, &handler, &line) {
-                    true => u64::MAX,
-                    false => noise_left - read as u64,
-                };
+                let is_message = dispatch(&inner, &handler, &line);
+                noise_left = noise_left
+                    .filter(|_| !is_message)
+                    .map(|left| left - read as u64);
             }
             Err(e) => {
                 warn!(peer = %inner.name, error = %e, "could not read from peer");
@@ -620,19 +650,11 @@ async fn read_lines(
             }
         }
     }
-    let is_only_noise = noise_left == 0;
-    if is_only_noise {
-        inner.closing.cancel();
-    }
     // A peer that still writes would else wait for this side before it exits.
     drop(reader);
     handler.output_ended();
     let exit = exit.await;
-    let reason = match is_only_noise {
-        true => ONLY_NOISE,
-        false => exit.as_str(),
-    };
-    let error = RpcError::internal(format!("{} {reason}", inner.name));
+    let error = too_much.unwrap_or_else(|| RpcError::internal(format!("{} {exit}", inner.name)));
     debug!(peer = %inner.name, reason = %error.message, "peer gone");
     handler.closed(&error);
     inner.shut(&error);
@@ -766,18 +788,19 @@ fn response(id: Value, result: Result<Value, RpcError>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
     use std::io::Cursor;
 
     use serde_json::{Value, json};
     use test_case::test_case;
-    use tokio::io::sink;
+    use tokio::io::{AsyncReadExt, repeat, sink};
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
     use tokio::sync::oneshot;
 
     use super::{
         CLOSED_OUTPUT, Connection, Handler, ID, INVALID_PARAMS, INVALID_REQUEST, JSONRPC,
-        JSONRPC_VERSION, MALFORMED_ERROR, METHOD, METHOD_NOT_FOUND, NOISE_BYTES_MAX, Notification,
-        ONLY_NOISE, PARAMS, PARSE_ERROR, REQUEST_CANCELLED, Request, RpcError,
+        JSONRPC_VERSION, LINE_TOO_LONG, MALFORMED_ERROR, METHOD, METHOD_NOT_FOUND, NOISE_BYTES_MAX,
+        Notification, ONLY_NOISE, PARAMS, PARSE_ERROR, REQUEST_CANCELLED, Request, RpcError,
     };
     use crate::testing::{PEER, RawPeer, cancel_request, connect, notification, request};
 
@@ -790,6 +813,7 @@ mod tests {
     const FOLLOW_UP_ID: i64 = 8;
     const UNKNOWN_ID: i64 = 99;
     const NOTIFICATION_COUNT: i64 = 5;
+    const SHORT_LINE: u64 = 1024;
     const NOT_A_REQUEST: &str = "the handler expected a request";
     const NOT_A_NOTIFICATION: &str = "the handler expected a notification";
     const STILL_WRITING: &str = "the output ends once every handle is gone";
@@ -982,6 +1006,23 @@ mod tests {
         let error = conn.request(ECHO, Value::Null).await.unwrap_err();
 
         assert!(error.message.contains(ONLY_NOISE), "{error}");
+    }
+
+    /// Else a hostile host fills the memory of its client.
+    #[tokio::test]
+    async fn a_line_without_an_end_is_given_up_on() {
+        let message = format!("{}\n", notification(PROGRESS, json!({})));
+        let said = Cursor::new(message.into_bytes()).chain(repeat(b'x'));
+        let (seen_tx, mut seen) = unbounded_channel();
+        let exit = ready(CLOSED_OUTPUT.to_owned());
+        let conn =
+            Connection::with_line_max(PEER, said, sink(), exit, SHORT_LINE, |_| Recorder(seen_tx));
+
+        let error = conn.request(ECHO, Value::Null).await.unwrap_err();
+
+        assert_eq!(error.code, PARSE_ERROR);
+        assert!(error.message.contains(LINE_TOO_LONG), "{error}");
+        assert!(matches!(seen.recv().await, Some(Seen::Notification(_))));
     }
 
     #[tokio::test]

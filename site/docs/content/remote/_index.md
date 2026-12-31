@@ -210,7 +210,17 @@ maki serve secret         # show the secret again
 maki serve secret --new   # make a new one, which revokes the old one
 ```
 
-After `--new` everybody who is connected is out within 2 seconds. Their hosts go on, and `maki serve stop` ends those. An open TUI says that the key is another one, and its next start asks for the new secret.
+After `--new` everybody who is connected is out within 2 seconds. Hosts and what runs in them go on, and `maki serve stop` ends those. An open TUI says that the key is another one, and its next start asks for the new secret. Replace the secret on every client at once, because somebody who copied the old key can still pose as this machine to a client that keeps the old secret.
+
+`--new` prints the file it wrote, and the listener prints the file it uses when it starts. If the two differ, the old secret stays valid. This happens under `sudo`, or when your shell sets `XDG_STATE_HOME` and the systemd unit of the listener does not.
+
+Whoever had the secret had a shell as you, so a new secret alone does not keep a hostile person out. If it got into the wrong hands, do this in order:
+
+1. End the listener.
+2. Run `maki serve stop`, which ends the hosts and what runs in them.
+3. Look for what was left behind, like processes, cron jobs, systemd units, lines in your shell profile and keys in `~/.ssh/authorized_keys`.
+4. Run `maki serve secret --new`, then start the listener again.
+5. Replace the logins and keys that your user can read on that machine.
 
 The port never asks about folder trust. A session starts without the project config, and the chat names the files that were left out. Run `maki trust add` in the folder on that machine to load them.
 
@@ -296,7 +306,8 @@ After `maki serve stop` or a crash the editor says that the thread is lost. Open
 - Commands in these docs like `ssh devbox maki serve status` need Maki on that `PATH`. Else write the full path, as in `ssh devbox .local/bin/maki serve status`.
 - Some systems end all processes of a user at logout (`KillUserProcesses=yes` of systemd). There a dropped link ends the host too. Run `loginctl enable-linger` once, or set `KillUserProcesses=no`.
 - `maki trust remove` stops the hosts of the project before it returns. `maki trust add` stops those without work, so the next client gets one that loads the project config. A host at work goes on as it is, and the trust counts from its next start.
-- What ssh and the host print on stderr reaches your terminal as plain text, without escape sequences or other control characters. During a redial it goes to the log.
+- What ssh, docker and the host print on stderr reaches your terminal as plain text, with the name of the host in front of each line. During a redial it goes to the log.
+- What you type on the plain terminal before the TUI shows is dropped, so it never reaches the host as a draft.
 - Hosts run on unix systems, like Linux and macOS.
 
 A host opens no network port. From another machine it is reached over ssh, or by a [listener](#a-port-preview) that you start. It refuses a connection from another user, and a client refuses a socket another user owns or can reach.

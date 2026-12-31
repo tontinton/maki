@@ -32,7 +32,9 @@ exits Maki. A project that ships no gated file gets no card, but it still starts
 untrusted.
 
 [`maki --remote`](/docs/remote/) draws the same card for a folder on another
-host, before the session starts there. The host keeps the answer.
+host, before the session starts there. The host keeps the answer. Over a
+[port](/docs/remote/#a-port-preview) it draws none, and the session starts
+untrusted. Run `maki trust add` in the folder on that machine.
 
 One answer covers one project root: the active Git checkout, or the working
 directory outside Git. Linked worktrees answer for themselves. Your home

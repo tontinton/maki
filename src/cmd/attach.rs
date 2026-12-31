@@ -18,9 +18,9 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, bail};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use maki_acp::daemon::{self, HostDialer, Launcher, Place, canonical, quoted};
+use maki_acp::daemon::{self, HostDialer, Launcher, Place, canonical};
 use maki_acp::remote_host::{DialedReader, DialedWriter};
-use maki_acp::router::plain_text;
+use maki_acp::router::{plain_line, plain_text, quoted};
 use maki_acp::{AttachParams, Dialer, RELAYED_ENV, RemoteHost};
 use maki_agent::CancelToken;
 use maki_agent::child_guard::sigkill_process_group;
@@ -599,7 +599,9 @@ fn last_target() -> Result<Target> {
     let Some(target) = last else {
         bail!(NO_LAST_TARGET);
     };
-    say(&plain_text(&format!("maki: opening {target}\n")));
+    // The host named the folder.
+    let opening = plain_line(&target.to_string());
+    say(&format!("{MAKI}: opening {opening}\n"));
     Ok(target)
 }
 
@@ -648,22 +650,29 @@ fn farewell(target: &Target, left: &LeftRemote) -> String {
     let mut said: String = left
         .unsent
         .iter()
-        .map(|unsent| format!("maki: {}\n", plain_text(unsent)))
+        .map(|unsent| said_by(MAKI, unsent))
         .collect();
     if !left.sessions.is_empty() {
         said += RESUME_WITH;
         for (session, folder) in &left.sessions {
-            // The host names it. Cleaned ahead of the quotes, or it could take one away.
-            let folder = PathBuf::from(plain_text(&folder.to_string_lossy()));
-            let command = target.resume_command(&session.to_string(), &folder);
+            let command = target.resume_command(&session.to_string(), folder);
             said += &format!("  {command}\n");
         }
     }
     said
 }
 
+/// The words of another machine for the plain terminal. Each line has the name of `who` in
+/// front, so none passes for one of maki, ssh or the shell here.
+pub(super) fn said_by(who: &str, words: &str) -> String {
+    plain_text(words)
+        .lines()
+        .map(|line| format!("{who}: {}\n", plain_line(line)))
+        .collect()
+}
+
 /// `eprint!` panics once the terminal is gone.
-fn say(text: &str) {
+pub(super) fn say(text: &str) {
     let _ = io::stderr().write_all(text.as_bytes());
 }
 
@@ -828,6 +837,7 @@ impl Dialer for CommandDialer {
             }
         }
         let words = Words {
+            host: self.way.host().to_owned(),
             terminal: (!redial).then(stderr),
             hushed: Arc::clone(&self.hushed),
             logged_in: false,
@@ -864,7 +874,8 @@ impl Dialer for CommandDialer {
     }
 
     fn ways_out(&self) -> String {
-        let folder = self.session.path.to_string_lossy();
+        // The host may have named it, for the last target.
+        let folder = plain_line(&self.session.path.to_string_lossy());
         let update = self.way.update();
         let local = format!("local:{folder}");
         let work_there = self.way.typed(true, &["--remote", &local]);
@@ -938,6 +949,7 @@ async fn hear_out(
 
 /// What one command says on stderr, its host's words included.
 struct Words<T> {
+    host: String,
     /// `None` for a redial, whose words go to the log.
     terminal: Option<T>,
     hushed: Arc<AtomicBool>,
@@ -948,7 +960,8 @@ struct Words<T> {
 
 impl<T: AsyncWrite + Unpin> Words<T> {
     /// Line by line, without the escapes and control characters a hostile
-    /// host could drive this terminal with.
+    /// host could drive this terminal with, and under its name: ssh asks for a password at
+    /// this moment too.
     async fn listen(&mut self, errors: impl AsyncRead + Unpin) {
         let mut errors = BufReader::new(errors);
         let mut line = Vec::new();
@@ -966,7 +979,8 @@ impl<T: AsyncWrite + Unpin> Words<T> {
             self.note(plain.trim_end());
             match &mut self.terminal {
                 Some(terminal) if !self.hushed.load(Ordering::Acquire) => {
-                    let _ = terminal.write_all(plain.as_bytes()).await;
+                    let named = said_by(&self.host, &plain);
+                    let _ = terminal.write_all(named.as_bytes()).await;
                 }
                 _ => info!(line = plain.trim_end(), "the command of the link"),
             }
@@ -1003,7 +1017,7 @@ fn is_refusal(line: &str) -> bool {
 
 struct Ended {
     command: Child,
-    /// Whether a byte came from the host, so the login worked.
+    /// Whether the maki there said anything, so the login worked.
     answered: bool,
 }
 
@@ -1015,6 +1029,12 @@ struct CommandOutput {
     command: Option<(Child, oneshot::Sender<Ended>)>,
 }
 
+/// Whether what came is of the bridge there, which begins with an empty line, or of a host,
+/// and not the words of docker, which says on stdout that it found no maki.
+fn is_of_maki(output: &[u8]) -> bool {
+    output.first() == Some(&b'\n') || output.contains(&b'{')
+}
+
 impl AsyncRead for CommandOutput {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -1023,7 +1043,7 @@ impl AsyncRead for CommandOutput {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.output).poll_read(cx, buf);
-        if !self.answered && buf.filled().len() > before {
+        if !self.answered && is_of_maki(&buf.filled()[before..]) {
             self.answered = true;
             LOGGING_IN.store(0, Ordering::Release);
         }
@@ -1132,6 +1152,8 @@ mod tests {
     const PARTED: &str = "Bytes per second: sent 1234.5, received 678.9";
     const CLOSED: &str = "Connection closed by 10.0.0.1 port 22";
     const NOT_FOUND: &str = "sh: 1: maki: not found";
+    /// What docker 29 says, on its stdout.
+    const EXEC_FAILED: &str = r#"OCI runtime exec failed: exec failed: unable to start container process: exec: "maki": executable file not found in $PATH"#;
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
     const LINK_LOST: &str = "Timeout, server box not responding.";
     const NOT_RUNNING: &str = "Error response from daemon: container 8f1c2d is not running";
@@ -1272,7 +1294,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
     #[test_case(&says(&[JUMP_CLOSED], SSH_FAILED) ; "hung_up_on")]
     #[test_case(&says(&[BANNER_KEYS, BANNER_DENIED, TIMED_OUT], SSH_FAILED) ; "lost_after_a_banner")]
     #[test_case(&says(&[LOGGED_IN_LINE, PROFILE_REFUSED, LINK_LOST], SSH_FAILED) ; "lost_after_the_login")]
-    #[test_case(&format!("echo hi; {}", says(&[PROFILE_REFUSED, LINK_LOST], SSH_FAILED)) ; "lost_after_the_host_spoke")]
+    #[test_case(&format!("echo; {}", says(&[PROFILE_REFUSED, LINK_LOST], SSH_FAILED)) ; "lost_after_the_host_spoke")]
     #[test_case(&says(&[NOT_RUNNABLE], 126) ; "the_host_cannot_run_maki")]
     #[test_case(&says(&[PROFILE_REFUSED], 127) ; "the_host_has_no_maki")]
     #[tokio::test]
@@ -1297,13 +1319,13 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
     async fn a_host_that_hangs_up_on_each_login_is_given_up_on(act: &str, reason: &str) {
         let fake = FakeSsh::new();
         let ssh = dialer();
-        fake.acts("echo hi");
+        fake.acts("echo");
         run_out(&ssh).await;
         fake.acts(act);
         for _ in 1..SHUT_OUT_MAX {
             run_out(&ssh).await;
         }
-        fake.acts("echo hi");
+        fake.acts("echo");
         run_out(&ssh).await;
         fake.acts(&says(&[TIMED_OUT], SSH_FAILED));
         run_out(&ssh).await;
@@ -1374,6 +1396,13 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
                 "maki: Not sent: hi\n{RESUME_WITH}  maki --remote '{HOST}:/srv/; reboot #' -r {SESSION}\n"
             )
         );
+    }
+
+    #[test_case("slow", "box: slow\n" ; "one_line")]
+    #[test_case("slow\r\nmaki: \u{202e}hi\n", "box: slow\nbox: maki: hi\n" ; "two_lines")]
+    #[test_case("", "" ; "nothing")]
+    fn each_line_of_a_host_has_its_name(words: &str, expected: &str) {
+        assert_eq!(said_by(HOST, words), expected);
     }
 
     /// The first dial has the terminal of its session for as long as a login
@@ -1536,11 +1565,12 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         assert!(matches!(all_gone, Ok(Ok(true))), "{OUTLIVED}");
     }
 
-    #[test_case(false, "no such identity\n" ; "while_it_dials")]
+    #[test_case(false, "box: no such identity\n" ; "while_it_dials")]
     #[test_case(true, "" ; "never_under_a_drawn_screen")]
     #[tokio::test]
     async fn the_first_ssh_speaks_on_the_terminal(hushed: bool, shown: &str) {
         let mut words = Words {
+            host: HOST.to_owned(),
             terminal: Some(Vec::new()),
             hushed: Arc::new(AtomicBool::new(hushed)),
             logged_in: false,
@@ -1644,7 +1674,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
     async fn a_container_is_dialed_for_as_long_as_it_is_away(act: &str) {
         let fake = FakeSsh::new();
         let dialer = dialer_by(into_container(Engine::Docker), FOLDER);
-        fake.acts("echo hi");
+        fake.acts("echo");
         run_out(&dialer).await;
         fake.acts(act);
         for _ in 0..SHUT_OUT_MAX {
@@ -1662,7 +1692,8 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
     #[tokio::test]
     async fn a_container_without_the_bridge_names_how_to_install_it(code: i32) {
         let fake = FakeSsh::new();
-        fake.acts(&says(&[NOT_FOUND], code));
+        let on_stdout = format!("printf '%s\\r\\n' '{EXEC_FAILED}'\n");
+        fake.acts(&(on_stdout + &says(&[], code)));
 
         let failed = connected_to(CONTAINER, true).await;
 

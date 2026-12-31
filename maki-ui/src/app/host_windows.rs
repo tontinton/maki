@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent};
-use maki_acp::router::plain_text;
+use maki_acp::router::plain_line;
 use maki_agent::SnapshotLine;
 use maki_lua::{Border, Dimension, FloatConfig, InputMode, Key, TitlePos};
 use maki_protocol::{
@@ -31,7 +31,7 @@ use crate::agent::NotTaken;
 use crate::agent::Told;
 use crate::components::keybindings::key;
 use crate::components::lua_float::{FloatEvent, FloatManager};
-use crate::components::question_form::one_line;
+use crate::highlight::TAB_SPACES;
 use crate::repaint::Dirty;
 
 /// The user notices by then, so he hears what he waits for. Also how long keys wait that
@@ -116,20 +116,10 @@ fn closes(pressed: Key) -> bool {
     event == KeyEvent::from(KeyCode::Esc) || key::QUIT.matches(event)
 }
 
-/// Characters that put the text around them in another order than it has.
-fn reorders(c: char) -> bool {
-    matches!(
-        c,
-        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
 /// What a host says, for one row. It can neither drive the terminal with it nor have it
 /// read as something else.
 pub(crate) fn clean(text: &str) -> String {
-    let mut text = one_line(&plain_text(text));
-    text.retain(|c| !reorders(c));
-    text
+    plain_line(&text.replace('\t', TAB_SPACES))
 }
 
 fn clean_lines(lines: &[SnapshotLine]) -> Vec<SnapshotLine> {

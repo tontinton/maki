@@ -6,8 +6,8 @@ use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use maki_acp::router::{plain_line, quoted};
 use maki_storage::paths::expand_tilde;
-use shell_words::quote;
 use thiserror::Error;
 
 use crate::cli::LISTEN_PORT;
@@ -162,10 +162,11 @@ impl Target {
 
     /// The command that opens `session` in the TUI again, which it prints as
     /// it exits. It names the `folder` of the session, or a shell in another
-    /// one would move it there.
+    /// one would move it there. The host names that folder, so it is cleaned, ahead of the
+    /// quotes or it could take one away.
     pub fn resume_command(&self, session: &str, folder: &Path) -> String {
-        let target = self.at(folder).to_string();
-        format!("maki --remote {} -r {session}", quote(&target))
+        let target = plain_line(&self.at(folder).to_string());
+        format!("maki --remote {} -r {session}", quoted(&target))
     }
 
     /// The host in the status bar, in front of the folder.
@@ -191,18 +192,18 @@ impl Target {
                 folder,
             } => {
                 let place = match folder {
-                    Some(folder) => format!("-w {} {name}", quote(&folder.to_string_lossy())),
+                    Some(folder) => format!("-w {} {name}", quoted(&folder.to_string_lossy())),
                     None => name.clone(),
                 };
                 return format!("{} exec -i {place} {MAKI} -p", engine.name());
             }
         };
         let script = match folder {
-            Some(folder) => format!("cd {} && {maki} -p", quote(&folder.to_string_lossy())),
+            Some(folder) => format!("cd {} && {maki} -p", quoted(&folder.to_string_lossy())),
             None => format!("{maki} -p"),
         };
         match host {
-            Some(host) => format!("ssh {} {}", quote(host), quote(&script)),
+            Some(host) => format!("ssh {} {}", quoted(host), quoted(&script)),
             None => script,
         }
     }
@@ -515,6 +516,8 @@ mod tests {
     #[test_case("docker://box", "/srv/app", "maki --remote docker://box/srv/app -r 01965087-4c71-7f00-8000-000000000000" ; "a_container")]
     #[test_case("podman://box/srv/app", "/srv/my app", "maki --remote 'podman://box/srv/my app' -r 01965087-4c71-7f00-8000-000000000000" ; "a_folder_in_a_container_that_the_shell_would_split")]
     #[test_case("maki://box:80", "/srv/app", "maki --remote maki://box:80/srv/app -r 01965087-4c71-7f00-8000-000000000000" ; "a_port")]
+    #[test_case("box", r"/srv/\'; reboot; #", r"maki --remote box:/srv/\\''\''; reboot; #' -r 01965087-4c71-7f00-8000-000000000000" ; "a_folder_that_fish_would_run")]
+    #[test_case("box", "/srv/a\n\n  reboot\n\u{202e}", "maki --remote 'box:/srv/a    reboot ' -r 01965087-4c71-7f00-8000-000000000000" ; "a_folder_of_many_lines")]
     #[test_case("local", "/srv/app", "maki --remote local:/srv/app -r 01965087-4c71-7f00-8000-000000000000" ; "this_machine")]
     fn a_session_is_opened_again_with(target: &str, folder: &str, expected: &str) {
         let target: Target = target.parse().unwrap();

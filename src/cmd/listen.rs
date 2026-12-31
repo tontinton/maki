@@ -6,8 +6,10 @@
 //! user, and gets a `maki attach --stdio` of its own. The listener only carries bytes for it, so
 //! it knows no wire and outlives updates.
 
+use std::collections::VecDeque;
 use std::env;
 use std::io::{self, IsTerminal as _};
+use std::mem;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -19,15 +21,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
-use maki_acp::daemon::quoted;
-use maki_acp::router::plain_text;
-use maki_storage::auth::{ListenAuth, load_listen_auth, save_listen_auth};
+use maki_acp::router::{plain_text, quoted};
+use maki_storage::auth::{ListenAuth, listen_auth_path, load_listen_auth, save_listen_auth};
 use maki_storage::{StateDir, eprintln, paths, println};
 use rcgen::CertifiedKey;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy, split};
 use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, interval, sleep, timeout};
 use tokio_rustls::TlsAcceptor;
@@ -48,7 +49,8 @@ pub const NO_ADDRESS: &str = "\
     maki serve --listen 100.64.0.5\n\
     Or every network of this machine:\n  \
     maki serve --listen 0.0.0.0";
-/// How many may knock at once. One more is closed unheard.
+/// How many may knock at once. One more takes the place of the oldest, so who holds them all
+/// has to be faster than a handshake to keep others out.
 const KNOCKS_MAX: usize = 16;
 /// How soon a new secret counts, and who came in with the old one is out.
 const LOOK_INTERVAL: Duration = Duration::from_secs(2);
@@ -78,6 +80,7 @@ const NO_ALPN: &str = "speaks another protocol";
 const NO_HELLO: &str = "no first line";
 const WRONG_TOKEN: &str = "wrong secret";
 const LATE: &str = "took too long";
+const PUSHED_OUT: &str = "too many knocked after it";
 
 const NO_AUTH: &str =
     "read the secret of this machine. To make a new one: `maki serve secret --new`";
@@ -86,6 +89,7 @@ const NOT_SAVED: &str = "save the new secret";
 const NO_KEY: &str = "make a key";
 const NO_RANDOM: &str = "the system gives no random bytes";
 const OLD_IS_VOID: &str = "The old secret lets nobody in any more, and who came in with it is out.";
+const HOSTS_GO_ON: &str = "Hosts and what runs in them go on. `maki serve stop` ends them.";
 const NO_STATE_DIR: &str = "resolve state directory";
 const NO_EXECUTABLE: &str = "find the maki executable";
 const NO_HOME: &str = "this user has no home directory";
@@ -113,16 +117,21 @@ pub async fn run(address: SocketAddr, no_jit: bool) -> Result<()> {
     setup::install_panic_log_hook();
     let interrupt = Interrupt::install();
     let stop = interrupt.stop();
-    info!(%address, "listening");
+    let file = port.file();
+    info!(%address, file = %file.display(), "listening");
     port.invite(address, &here)?;
     let mut look = interval(LOOK_INTERVAL);
     loop {
         tokio::select! {
             () = stop.cancelled() => break,
             _ = look.tick() => {
+                let KeptOut { all, wrong_secret } = port.kept_out();
+                if all > 0 {
+                    info!(all, wrong_secret, "kept out");
+                }
                 if port.look()? {
                     info!("another secret, everybody is out");
-                    println!("{OLD_IS_VOID}");
+                    println!("{OLD_IS_VOID} {HOSTS_GO_ON}");
                     port.invite(address, &here)?;
                 }
             }
@@ -143,13 +152,25 @@ pub async fn run(address: SocketAddr, no_jit: bool) -> Result<()> {
     Ok(())
 }
 
+/// How many knocks came to nothing. The log gets this and not each of them, or a stranger could
+/// push everything else out of it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct KeptOut {
+    all: u64,
+    wrong_secret: u64,
+}
+
 /// Who may come in, and who is in. Dropping it ends every connection.
 struct Port {
     state: StateDir,
     auth: ListenAuth,
     door: Arc<Door>,
-    places: Arc<Semaphore>,
-    connections: JoinSet<()>,
+    /// The places of those who knock, the oldest first. Dropping one ends its knock. Each is
+    /// closed once its knock is over.
+    places: VecDeque<oneshot::Sender<()>>,
+    /// The error is why one was kept out.
+    connections: JoinSet<Result<(), &'static str>>,
+    kept_out: KeptOut,
 }
 
 impl Port {
@@ -159,22 +180,45 @@ impl Port {
             state,
             door: Arc::new(Door::new(&auth, bridge)?),
             auth,
-            places: Arc::new(Semaphore::new(KNOCKS_MAX)),
+            places: VecDeque::new(),
             connections: JoinSet::new(),
+            kept_out: KeptOut::default(),
         })
+    }
+
+    fn file(&self) -> PathBuf {
+        listen_auth_path(&self.state)
     }
 
     fn knock<S>(&mut self, stream: S, peer: SocketAddr)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        while self.connections.try_join_next().is_some() {}
-        let Ok(place) = Arc::clone(&self.places).try_acquire_owned() else {
-            debug!(%peer, "too many knock at once");
-            return;
-        };
+        self.clear_ended();
+        self.places.retain(|place| !place.is_closed());
+        if self.places.len() >= KNOCKS_MAX {
+            self.places.pop_front();
+        }
+        let (place, pushed_out) = oneshot::channel();
+        self.places.push_back(place);
         let door = Arc::clone(&self.door);
-        self.connections.spawn(attend(door, stream, peer, place));
+        self.connections
+            .spawn(attend(door, stream, peer, pushed_out));
+    }
+
+    fn clear_ended(&mut self) {
+        while let Some(ended) = self.connections.try_join_next() {
+            if let Ok(Err(why)) = ended {
+                self.kept_out.all += 1;
+                self.kept_out.wrong_secret += u64::from(why == WRONG_TOKEN);
+            }
+        }
+    }
+
+    /// Since the last call.
+    fn kept_out(&mut self) -> KeptOut {
+        self.clear_ended();
+        mem::take(&mut self.kept_out)
     }
 
     /// Whether the file has another secret by now, which ends every connection. If the file is
@@ -196,13 +240,15 @@ impl Port {
             true => Some(secret_of(&self.auth)?.encode()),
             false => None,
         };
-        println!("{}", invitation(address, folder, secret.as_deref()));
+        let file = self.file();
+        println!("{}", invitation(address, folder, &file, secret.as_deref()));
         Ok(())
     }
 }
 
-/// What to do on the other machine.
-fn invitation(address: SocketAddr, folder: &Path, secret: Option<&str>) -> String {
+/// What to do on the other machine. It names the `file` with the secret, since a `maki serve
+/// secret` with another env has another one.
+fn invitation(address: SocketAddr, folder: &Path, file: &Path, secret: Option<&str>) -> String {
     let (who, host) = match address.ip() {
         ip if ip.is_unspecified() => (", on every network of this machine", ANY_ADDRESS.into()),
         ip => ("", ip.to_string()),
@@ -217,8 +263,9 @@ fn invitation(address: SocketAddr, folder: &Path, secret: Option<&str>) -> Strin
         Some(secret) => format!("It asks once for this secret:\n  {secret}"),
         None => "It asks once for the secret, which this shows here:\n  maki serve secret".into(),
     };
+    let file = file.display();
     format!(
-        "Listening on {address}{who}. On the other machine run\n  maki --remote {target}\n{asks}"
+        "Listening on {address}{who}, with the secret in {file}\nOn the other machine run\n  maki --remote {target}\n{asks}"
     )
 }
 
@@ -272,20 +319,22 @@ async fn say_last(stream: &mut (impl AsyncWrite + Unpin), answer: &Answer) {
     let _ = stream.shutdown().await;
 }
 
-/// One connection, from its first byte to its last. It gives up its `place` once it is in.
-async fn attend<S>(door: Arc<Door>, stream: S, peer: SocketAddr, place: OwnedSemaphorePermit)
+/// One connection, from its first byte to its last. Once it is in nobody can push it out, as
+/// `pushed_out` is gone by then. The error is why it was kept out.
+async fn attend<S>(
+    door: Arc<Door>,
+    stream: S,
+    peer: SocketAddr,
+    pushed_out: oneshot::Receiver<()>,
+) -> Result<(), &'static str>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let knocked = timeout(KNOCK_LIMIT, door.let_in(stream)).await;
-    let (mut stream, hello) = match knocked.unwrap_or(Err(LATE)) {
-        Ok(let_in) => let_in,
-        Err(why) => {
-            info!(%peer, why, "kept out");
-            return;
-        }
+    let knocked = tokio::select! {
+        knocked = timeout(KNOCK_LIMIT, door.let_in(stream)) => knocked.unwrap_or(Err(LATE)),
+        _ = pushed_out => Err(PUSHED_OUT),
     };
-    drop(place);
+    let (mut stream, hello) = knocked.inspect_err(|why| debug!(%peer, why, "kept out"))?;
     let begun = Instant::now();
     info!(%peer, folder = %hello.folder, redial = hello.redial, "let in");
     match door.bridge.open(&hello).await {
@@ -300,6 +349,7 @@ where
         }
     }
     info!(%peer, seconds = begun.elapsed().as_secs(), "gone");
+    Ok(())
 }
 
 /// How who is in reaches the host of a folder.
@@ -438,9 +488,17 @@ pub fn secret(state: &StateDir, new: bool) -> Result<()> {
     };
     println!("{}", secret_of(&auth)?.encode());
     if new {
-        eprintln!("{OLD_IS_VOID}");
+        eprintln!("{}", renewed_in(&listen_auth_path(state)));
     }
     Ok(())
+}
+
+/// This command cannot tell whether a listener reads `file`.
+fn renewed_in(file: &Path) -> String {
+    let (file, seconds) = (file.display(), LOOK_INTERVAL.as_secs());
+    format!(
+        "The new secret is in {file}\nA listener that named this file as it started takes only the new one from now on, and drops who is connected within {seconds} seconds. {HOSTS_GO_ON}"
+    )
 }
 
 /// What the file holds, made if there is none.
@@ -527,6 +585,9 @@ mod tests {
     const HALF_A_HANDSHAKE: [u8; 6] = [0x16, 3, 1, 2, 0, 1];
     const DRIP: Duration = Duration::from_secs(1);
     const SECRET: &str = "s3cret";
+    const FILE: &str = "/state/auth/maki-listen.json";
+    const STOPS_HOSTS: &str = "`maki serve stop`";
+    const PUSHED_OUT_LATER: &str = "a client that was in was pushed out";
 
     fn state() -> (TempDir, StateDir) {
         let dir = TempDir::new().unwrap();
@@ -546,6 +607,15 @@ mod tests {
         assert!(new.token != old.token, "{SAME}");
         let (new, old) = (secret_of(&new).unwrap(), secret_of(&old).unwrap());
         assert_ne!(new.fingerprint, old.fingerprint, "{SAME}");
+    }
+
+    /// Who made it for a listener with another file, or against somebody who left a run behind,
+    /// has to know.
+    #[test]
+    fn a_new_secret_says_where_it_is_and_what_goes_on() {
+        let said = renewed_in(Path::new(FILE));
+        assert!(said.contains(FILE), "{said}");
+        assert!(said.contains(STOPS_HOSTS), "{said}");
     }
 
     /// Else each start of the listener would lock everybody out.
@@ -808,20 +878,42 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn one_too_many_is_closed_unheard() {
+    async fn one_too_many_pushes_out_the_oldest_alone() {
         let mut listener = Listener::new(ECHO);
-        let waiting: Vec<_> = (0..KNOCKS_MAX).map(|_| listener.knocks()).collect();
+        let oldest = listener.knocks();
+        let others: Vec<_> = (1..KNOCKS_MAX).map(|_| listener.knocks()).collect();
         let begun = Instant::now();
 
-        rest_of(listener.knocks()).await;
+        let _heard = listener.shakes_hands().await;
+        rest_of(oldest).await;
         assert_eq!(begun.elapsed(), Duration::ZERO, "{NOT_IN_TIME}");
 
-        // Their places are free once their time is over.
-        for stream in waiting {
+        for stream in others {
             rest_of(stream).await;
+            assert!(begun.elapsed() >= KNOCK_LIMIT, "{NOT_IN_TIME}");
         }
-        rest_of(listener.knocks()).await;
-        assert!(begun.elapsed() >= KNOCK_LIMIT * 2, "{NOT_IN_TIME}");
+    }
+
+    #[tokio::test]
+    async fn knocks_that_were_kept_out_are_counted_once() {
+        let mut listener = Listener::new(ECHO);
+        let hello = Hello {
+            token: encode(Token::default()),
+            ..listener.hello()
+        };
+        let (refused, _) = listener.greets(&hello).await;
+        rest_of(refused).await;
+        let mut browser = listener.knocks();
+        browser.write_all(GET.as_bytes()).await.unwrap();
+        rest_of(browser).await;
+        let _in = listener.comes_in().await;
+
+        let counted = KeptOut {
+            all: 2,
+            wrong_secret: 1,
+        };
+        assert_eq!(listener.port.kept_out(), counted);
+        assert_eq!(listener.port.kept_out(), KeptOut::default());
     }
 
     #[tokio::test]
@@ -830,6 +922,13 @@ mod tests {
         let mut clients = Vec::new();
         for _ in 0..=KNOCKS_MAX {
             clients.push(listener.comes_in().await);
+        }
+        for mut client in clients {
+            client.write_all(PING.as_bytes()).await.unwrap();
+            client.flush().await.unwrap();
+            let mut said = String::new();
+            client.read_line(&mut said).await.unwrap();
+            assert_eq!(said, PING, "{PUSHED_OUT_LATER}");
         }
     }
 
@@ -934,12 +1033,13 @@ mod tests {
     #[test_case("[::1]:7777", "'maki://[::1]/srv/app'" ; "ipv6")]
     fn the_secret_is_shown_on_a_terminal_alone(address: &str, target: &str) {
         let address = address.parse().unwrap();
-        let folder = Path::new("/srv/app");
+        let (folder, file) = (Path::new("/srv/app"), Path::new(FILE));
 
-        let seen = invitation(address, folder, Some(SECRET));
-        let logged = invitation(address, folder, None);
+        let seen = invitation(address, folder, file, Some(SECRET));
+        let logged = invitation(address, folder, file, None);
 
         for said in [&seen, &logged] {
+            assert!(said.contains(FILE), "{said}");
             assert!(
                 said.contains(&format!("maki --remote {target}\n")),
                 "{said}"

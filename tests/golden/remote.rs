@@ -39,6 +39,7 @@ const INSTEAD_IN_A_CONTAINER: &str = "`docker exec -i -w /srv/app box maki -p`";
 const FAKE_SSH: &str = r#"#!/bin/sh
 set -eu
 echo "@BANNER@" >&2
+#GATE#
 terminal=
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -95,7 +96,10 @@ exec sleep 1000
 const ASKS_PLACEHOLDER: &str = "@ASKS@";
 const LINKS_PLACEHOLDER: &str = "@LINKS@";
 const BANNER_PLACEHOLDER: &str = "@BANNER@";
-const BANNER: &str = "Welcome to box";
+const GATE_PLACEHOLDER: &str = "#GATE#";
+const GATE_FILE: &str = "gate";
+const MKFIFO: &str = "mkfifo";
+pub const BANNER: &str = "Welcome to box";
 pub const SSH: &str = "ssh";
 const MAKI: &str = "maki";
 const BIN_DIR: &str = "bin";
@@ -220,6 +224,18 @@ impl Remote {
     pub fn asks_for_a_password(&self, asks: &str) {
         let ssh = self.dir.path().join(BIN_DIR).join(SSH);
         fs::write(ssh, ASKING_SSH.replace(ASKS_PLACEHOLDER, asks)).expect(SETUP_FAILED);
+    }
+
+    /// ssh goes no further than its banner until somebody writes a line to what this returns.
+    pub fn waits_at_the_banner(&self) -> PathBuf {
+        let gate = self.dir.path().join(GATE_FILE);
+        let made = Command::new(MKFIFO).arg(&gate).status();
+        assert!(made.expect(SETUP_FAILED).success(), "{SETUP_FAILED}");
+        let ssh = self.dir.path().join(BIN_DIR).join(SSH);
+        let script = fs::read_to_string(&ssh).expect(SETUP_FAILED);
+        let waits = format!("read -r _ <'{}'", gate.display());
+        fs::write(ssh, script.replace(GATE_PLACEHOLDER, &waits)).expect(SETUP_FAILED);
+        gate
     }
 
     /// The machine as a container, with no login that has the provider env.

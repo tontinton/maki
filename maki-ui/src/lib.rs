@@ -290,6 +290,8 @@ pub async fn run_remote(
         });
     };
     let (tab, view) = opened.map_err(|error| eyre!(error.describe(&params.host.info())))?;
+    // Not sooner, as the host decides how long the user looks at the plain terminal.
+    tty_probe::forget_typed();
     let (_guard, mut terminal) = match terminal::TerminalGuard::init(params.max_log_bytes) {
         Ok(entered) => entered,
         Err(error) => {

@@ -14,7 +14,8 @@ use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::{
-    LINE, PROMPT, Phony, REASON, There, draws, finished_call, running_call, said, type_text,
+    BASH, CALL, LINE, PROMPT, Phony, REASON, There, draws, finished_call, running_call, said,
+    type_text,
 };
 use crate::agent::host::{HostUpdate, TabHost};
 use crate::agent::{Resync, Told};
