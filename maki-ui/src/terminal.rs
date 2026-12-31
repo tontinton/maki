@@ -484,7 +484,9 @@ fn outer_image_protocol(get: impl Fn(&str) -> Option<String>) -> Option<Protocol
         _ => {}
     }
     match get("TERM").as_deref() {
-        Some("xterm-kitty" | "xterm-ghostty") => Some(ProtocolType::Kitty),
+        Some("xterm-kitty" | "xterm-ghostty" | "xterm-tililix-256color") => {
+            Some(ProtocolType::Kitty)
+        }
         _ => None,
     }
 }
