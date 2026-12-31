@@ -653,6 +653,7 @@ fn splice(old: &[SnapshotLine], new: &[SnapshotLine]) -> Option<ToolBodyPatch> {
 mod tests {
     use std::collections::HashMap;
     use std::iter;
+    use std::pin::pin;
 
     use futures::StreamExt;
     use futures::future::join;
@@ -1078,7 +1079,7 @@ maki.api.register_command({ name = "/edits", handler = function() maki.ui.open_e
         let mut watch = rig.drawing().await;
         let mut other = rig.drawing().await;
         let me = watch.id.clone();
-        let mut hanging = Box::pin(rig.ui(&me, run(HANGS)));
+        let mut hanging = pin!(rig.ui(&me, run(HANGS)));
         assert!(hanging.as_mut().now_or_never().is_none());
         until(&mut watch, |watch| flashed(watch, &me, PARKED)).await;
 

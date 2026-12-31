@@ -627,13 +627,17 @@ fn a_host_finds_the_agent_of_a_later_client(own: Option<&str>, is_lent: bool) {
     assert_eq!(is_named, is_lent, "{WRONG_AGENT}");
 }
 
-/// An agent that says `name` to whoever asks.
+/// An agent that says `name` to whoever asks, and stays until he goes, like a real one. On
+/// macOS nobody can tell whose a socket was once it hung up.
 fn agent(at: PathBuf, name: u8) -> AbortOnDropHandle<()> {
     let listener = UnixListener::bind(at).unwrap();
     AbortOnDropHandle::new(tokio::spawn(async move {
         loop {
             let (mut asks, _) = listener.accept().await.unwrap();
-            let _ = asks.write_u8(name).await;
+            tokio::spawn(async move {
+                let _ = asks.write_u8(name).await;
+                let _ = asks.read_u8().await;
+            });
         }
     }))
 }
