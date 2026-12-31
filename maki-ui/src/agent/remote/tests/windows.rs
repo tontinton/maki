@@ -624,6 +624,8 @@ fn an_offline_window_stays_until_the_user_closes_it(leaves: KeyEvent) {
 #[test]
 fn a_window_that_does_not_answer_says_so_and_can_be_closed() {
     let mut there = There::in_a_window();
+    // The first frame loads the theme, which can take longer than the user waits.
+    there.screen();
     type_text(&mut there.app, "a");
     there.sent();
     let waits = format!("waiting for {HOST}");
