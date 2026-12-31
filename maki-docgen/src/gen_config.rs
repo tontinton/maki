@@ -527,7 +527,7 @@ maki.setup({{
 | Config | `~/.config/maki/` | `%APPDATA%\\maki\\` | `init.lua`, `permissions.toml`, `mcp.toml`, `providers.toml`, `AGENTS.md`, `commands/`, `skills/`, `themes/`, `lua/` |
 | Data | `~/.local/share/maki/` | `%APPDATA%\\maki\\` | |
 | State | `~/.local/state/maki/` | `%APPDATA%\\maki\\` | Sessions, auth tokens, memories, plans, folder trust, model tiers |
-| Logs | `~/.local/logs/maki/` | `%APPDATA%\\maki\\` | |
+| Logs | `~/.local/state/maki/logs/` | `%APPDATA%\\maki\\logs\\` | |
 | Cache | `~/.cache/maki/` | `%LOCALAPPDATA%\\maki\\` | |
 
 ### Moving from ~/.maki/

@@ -63,9 +63,9 @@ fn is_unlinked(_meta: &Metadata) -> bool {
     false
 }
 
-/// Logs used to live in the state dir. Move any leftover `maki.*.log` files
-/// to the logs dir once. Never overwrites: on any conflict or rename failure
-/// the source file stays where it is.
+/// Move the log files an older version left in `old_dir` to the logs dir once.
+/// Never overwrites: on any conflict or rename failure the source file stays
+/// where it is.
 fn migrate_stale_logs(old_dir: &Path, new_dir: &Path) {
     if old_dir == new_dir {
         return;
@@ -82,7 +82,7 @@ fn migrate_stale_logs(old_dir: &Path, new_dir: &Path) {
             fs::remove_file(entry.path()).ok();
             continue;
         }
-        if rotated_index(name).is_none() {
+        if name != STDERR_LOG_FILE_NAME && rotated_index(name).is_none() {
             continue;
         }
         let dst = new_dir.join(name);
@@ -90,6 +90,13 @@ fn migrate_stale_logs(old_dir: &Path, new_dir: &Path) {
             fs::rename(entry.path(), &dst).ok();
         }
     }
+}
+
+/// `remove_dir` refuses a directory that still holds anything, so a file the
+/// migration left behind keeps it alive.
+fn retire_logs_dir(old_dir: &Path, new_dir: &Path) {
+    migrate_stale_logs(old_dir, new_dir);
+    fs::remove_dir(old_dir).ok();
 }
 
 /// Delete every rotated file from `first` upwards. Rotation used to remove the
@@ -157,6 +164,10 @@ pub struct RotatingFileWriter {
 impl RotatingFileWriter {
     pub fn new(max_bytes: u64, max_files: u32) -> io::Result<Self> {
         let logs = paths::logs_dir()?;
+        // Newest location first: on a name clash the first file moved wins.
+        if let Some(legacy) = paths::legacy_logs_dir() {
+            retire_logs_dir(&legacy, &logs);
+        }
         if let Ok(state) = paths::state_dir() {
             migrate_stale_logs(&state, &logs);
         }
@@ -403,6 +414,7 @@ mod tests {
         for name in [
             LOG_FILE_NAME,
             "maki.1.log",
+            STDERR_LOG_FILE_NAME,
             LOCK_FILE_NAME,
             "cwd_latest.json",
         ] {
@@ -413,6 +425,7 @@ mod tests {
 
         assert!(new.join(LOG_FILE_NAME).exists());
         assert!(new.join("maki.1.log").exists());
+        assert!(new.join(STDERR_LOG_FILE_NAME).exists());
         assert!(!old.join(LOG_FILE_NAME).exists());
         assert!(!old.join(LOCK_FILE_NAME).exists());
         assert!(old.join("cwd_latest.json").exists());
@@ -435,6 +448,27 @@ mod tests {
             "existing"
         );
         assert_eq!(fs::read_to_string(old.join(LOG_FILE_NAME)).unwrap(), "old");
+    }
+
+    #[test_case(false ; "emptied_dir_is_removed")]
+    #[test_case(true ; "dir_with_a_conflicting_log_stays")]
+    fn retired_logs_dir_survives_only_with_leftovers(conflict: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("old");
+        let new = tmp.path().join("new");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        for name in [LOG_FILE_NAME, STDERR_LOG_FILE_NAME, LOCK_FILE_NAME] {
+            fs::write(old.join(name), "").unwrap();
+        }
+        if conflict {
+            fs::write(new.join(LOG_FILE_NAME), "").unwrap();
+        }
+
+        retire_logs_dir(&old, &new);
+
+        assert_eq!(old.exists(), conflict);
+        assert_eq!(old.join(LOG_FILE_NAME).exists(), conflict);
     }
 
     #[test]

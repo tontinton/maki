@@ -32,7 +32,7 @@ fn config_dir(_lua: &Lua) -> mlua::Result<Option<String>> {
 }
 
 /// Return the directory where maki writes its log files (`maki.log`).
-/// Typically something like `~/.local/logs/maki`.
+/// Typically something like `~/.local/state/maki/logs`.
 ///
 /// @return (string?) Logs directory path, or nil if it cannot be determined.
 /// @example
