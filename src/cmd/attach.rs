@@ -1,5 +1,6 @@
-//! How the clients of a host reach it: on this machine, or by ssh, docker or podman, which
-//! run `maki attach --stdio` there. The host of a folder is started when none runs.
+//! How the clients of a host reach it: on this machine, by ssh, docker or podman, which run
+//! `maki attach --stdio` there, or on a port, whose listener does (`port.rs`). The host of a
+//! folder is started when none runs.
 
 use std::env;
 use std::fs::File;
@@ -38,9 +39,9 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::info;
 
-use super::knock;
 use super::serve::{self, ClientSettings};
 use super::tui::read_initial_prompt;
+use super::{knock, port};
 use crate::cli::Cli;
 use crate::interrupt::Interrupt;
 use crate::remote::{Engine, MAKI, MAKI_THERE, Target};
@@ -137,15 +138,15 @@ const SHUT_OUT: &str = "takes the login and hangs up at once";
 const STDERR_LINE_MAX: u64 = 64 * 1024;
 /// The first dial includes the login of ssh, which may wait on a password, a second
 /// factor or a key touch, and a host that installs its plugins.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Nobody is asked anything on a redial, so one that hangs is given up soon.
 /// The host of the folder goes on starting, for the next dial.
-const REDIAL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const REDIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// ssh's keepalives end a dead link after a minute, also during an upload. They only see
 /// the network, and an ssh that goes through a `ControlMaster` of the user sends none. A
 /// stalled ssh, a paused container, or a host side that stopped answering, keeps the link
 /// open and silent too. So the host is probed on the wire as well.
-const PROBE_INTERVAL: Duration = Duration::from_secs(10);
+pub(super) const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 /// Ends the options, so no host name or folder reads as one.
 const END_OF_OPTIONS: &str = "--";
 /// What maki does there: the bridge to the host of the folder, which it starts.
@@ -167,7 +168,7 @@ const USAGE_EXIT_CODE: i32 = 2;
 const INSTALLER: &str = "curl -fsSL https://maki.sh/install.sh |";
 /// Ctrl+C at the question, which ends a local maki the same way.
 const INTERRUPTED_EXIT_CODE: i32 = 130;
-const TTY: &str = "/dev/tty";
+pub(super) const TTY: &str = "/dev/tty";
 const OPEN_FAILED: &str = "open the session on";
 const RESUME_WITH: &str = "\
     The session goes on there. Results of its background tasks go on to the model and\n\
@@ -283,6 +284,14 @@ impl Client {
             }
             Target::Ssh { host, .. } => Way::Ssh(host.clone()),
             Target::Container { engine, name, .. } => Way::Exec(*engine, name.clone()),
+            // It asks no trust question, as it has no terminal there. The chat names the
+            // files that stay out.
+            Target::Port { address, .. } => {
+                let state = StateDir::resolve().context(NO_STATE_DIR)?;
+                let dialer = port::open(&state, address, folder).await;
+                let dialer = dialer.with_context(|| format!("{UNREACHABLE} {target}"))?;
+                return reached(target, RemoteHost::connect_to_stay(Arc::new(dialer)).await);
+            }
         };
         let hushed = Arc::new(AtomicBool::new(false));
         let dialer = |asks| {

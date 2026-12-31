@@ -8,8 +8,9 @@
 
 use std::env;
 use std::io::{self, IsTerminal as _};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,10 +24,9 @@ use maki_acp::router::plain_text;
 use maki_storage::auth::{ListenAuth, load_listen_auth, save_listen_auth};
 use maki_storage::{StateDir, eprintln, paths, println};
 use rcgen::CertifiedKey;
-use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy, split};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::net::TcpListener;
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, interval, sleep, timeout};
@@ -35,12 +35,12 @@ use tokio_rustls::server::TlsStream;
 use tracing::{debug, info, warn};
 
 use super::knock::{
-    ALPN, Answer, HELLO_MAX, Hello, REACHED, Refusal, Secret, Sha256Sum, Token, encode,
-    listener_tls, read_line, sum, write_line,
+    ALPN, Answer, HELLO_MAX, Hello, KNOCK_LIMIT, REACHED, Refusal, Secret, Sha256Sum, Token,
+    encode, keep_alive, listener_tls, read_line, sum, write_line,
 };
 use super::serve;
-use crate::cli::LISTEN_PORT;
 use crate::interrupt::Interrupt;
+use crate::remote::{Address, Target};
 use crate::setup;
 
 pub const NO_ADDRESS: &str = "\
@@ -48,18 +48,12 @@ pub const NO_ADDRESS: &str = "\
     maki serve --listen 100.64.0.5\n\
     Or every network of this machine:\n  \
     maki serve --listen 0.0.0.0";
-/// For all a connection does before it is let in, so nobody holds a place for long.
-const KNOCK_LIMIT: Duration = Duration::from_secs(10);
-/// How many may be at that at once. One more is closed unheard.
+/// How many may knock at once. One more is closed unheard.
 const KNOCKS_MAX: usize = 16;
 /// How soon a new secret counts, and who came in with the old one is out.
 const LOOK_INTERVAL: Duration = Duration::from_secs(2);
 /// Without file descriptors `accept` fails again at once.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
-/// A client whose machine sleeps says no goodbye, and would hold its host up for good.
-const KEEPALIVE_TIME: Duration = Duration::from_secs(30);
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-const KEEPALIVE_RETRIES: u32 = 3;
 /// For the last word of the host once the client is done.
 const PARTING_LIMIT: Duration = Duration::from_secs(10);
 /// For the last lines of a bridge that ended, in case something it left behind holds its stderr
@@ -149,16 +143,6 @@ pub async fn run(address: SocketAddr, no_jit: bool) -> Result<()> {
     Ok(())
 }
 
-fn keep_alive(stream: &TcpStream) -> io::Result<()> {
-    // Most of what goes over the wire is short, and somebody waits for it.
-    stream.set_nodelay(true)?;
-    let probes = TcpKeepalive::new()
-        .with_time(KEEPALIVE_TIME)
-        .with_interval(KEEPALIVE_INTERVAL)
-        .with_retries(KEEPALIVE_RETRIES);
-    SockRef::from(stream).set_tcp_keepalive(&probes)
-}
-
 /// Who may come in, and who is in. Dropping it ends every connection.
 struct Port {
     state: StateDir,
@@ -221,14 +205,14 @@ impl Port {
 fn invitation(address: SocketAddr, folder: &Path, secret: Option<&str>) -> String {
     let (who, host) = match address.ip() {
         ip if ip.is_unspecified() => (", on every network of this machine", ANY_ADDRESS.into()),
-        IpAddr::V4(ip) => ("", ip.to_string()),
-        IpAddr::V6(ip) => ("", format!("[{ip}]")),
+        ip => ("", ip.to_string()),
     };
-    let port = match address.port() {
-        LISTEN_PORT => String::new(),
-        port => format!(":{port}"),
+    let port = address.port();
+    let target = Target::Port {
+        address: Address { host, port },
+        folder: Some(folder.to_owned()),
     };
-    let target = quoted(&format!("maki://{host}{port}{}", folder.display()));
+    let target = quoted(&target.to_string());
     let asks = match secret {
         Some(secret) => format!("It asks once for this secret:\n  {secret}"),
         None => "It asks once for the secret, which this shows here:\n  maki serve secret".into(),
@@ -305,8 +289,8 @@ where
     let begun = Instant::now();
     info!(%peer, folder = %hello.folder, redial = hello.redial, "let in");
     match door.bridge.open(&hello).await {
-        Ok(open) => {
-            if write_line(&mut stream, &Answer::Ok(true)).await.is_ok() {
+        Ok((open, warned)) => {
+            if write_line(&mut stream, &Answer::Ok(warned)).await.is_ok() {
                 carry(stream, open).await;
             }
         }
@@ -350,9 +334,9 @@ impl Bridge {
         command
     }
 
-    /// Returns once the bridge reached the host, or with what it said as it ended. The bridge
-    /// has a time limit of its own.
-    async fn open(&self, hello: &Hello) -> Result<OpenBridge, String> {
+    /// Returns once the bridge reached the host, with what it warned of till then, or with what
+    /// it said as it ended. The bridge has a time limit of its own.
+    async fn open(&self, hello: &Hello) -> Result<(OpenBridge, String), String> {
         let spawned = self.command(hello).spawn();
         let mut child = spawned.map_err(|error| format!("{NO_BRIDGE}: {error}"))?;
         let (Some(input), Some(mut output), Some(errors)) =
@@ -360,32 +344,60 @@ impl Bridge {
         else {
             return Err(NO_BRIDGE.to_owned());
         };
-        // Read to the end, or a bridge that says much would stand still.
-        let words = tokio::spawn(last_words(errors));
-        if matches!(output.read_u8().await, Ok(REACHED)) {
-            return Ok(OpenBridge {
+        let mut words = Words {
+            errors,
+            said: Vec::new(),
+        };
+        let is_reached = {
+            let mut first = pin!(output.read_u8());
+            let first = tokio::select! {
+                // What it warned of came ahead of the byte, so it is read ahead of it too.
+                biased;
+                () = words.listen() => first.await,
+                first = &mut first => first,
+            };
+            matches!(first, Ok(REACHED))
+        };
+        if is_reached {
+            let warned = words.text();
+            // Read on, or a bridge that says much would stand still.
+            tokio::spawn(async move { words.listen().await });
+            let open = OpenBridge {
                 child,
                 input,
                 output,
-            });
+            };
+            return Ok((open, warned));
         }
-        let words = timeout(WORDS_LIMIT, words).await.ok();
-        let words = words.and_then(Result::ok).unwrap_or_default();
-        Err(match words.trim() {
-            "" => NO_WORDS.to_owned(),
-            words => words.to_owned(),
+        let _ = timeout(WORDS_LIMIT, words.listen()).await;
+        Err(match words.text() {
+            words if words.is_empty() => NO_WORDS.to_owned(),
+            words => words,
         })
     }
 }
 
-async fn last_words(mut errors: impl AsyncRead + Unpin) -> String {
-    let mut words = Vec::new();
-    let mut chunk = [0; READ_SIZE];
-    while let Ok(read @ 1..) = errors.read(&mut chunk).await {
-        words.extend_from_slice(&chunk[..read]);
-        words.drain(..words.len().saturating_sub(WORDS_MAX));
+/// The last of what a bridge says on stderr.
+struct Words {
+    errors: ChildStderr,
+    said: Vec<u8>,
+}
+
+impl Words {
+    /// To the end. Nothing is lost if it is dropped before.
+    async fn listen(&mut self) {
+        let mut chunk = [0; READ_SIZE];
+        while let Ok(read @ 1..) = self.errors.read(&mut chunk).await {
+            self.said.extend_from_slice(&chunk[..read]);
+            let too_many = self.said.len().saturating_sub(WORDS_MAX);
+            self.said.drain(..too_many);
+        }
     }
-    plain_text(&String::from_utf8_lossy(&words))
+
+    fn text(&self) -> String {
+        let plain = plain_text(&String::from_utf8_lossy(&self.said));
+        plain.trim().to_owned()
+    }
 }
 
 /// Until either side ends. The bridge ends by itself once its input did.
@@ -471,7 +483,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::fs::{self, Permissions};
     use std::iter;
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr};
     use std::os::unix::fs::PermissionsExt;
 
     use clap::Parser;
@@ -601,7 +613,7 @@ mod tests {
         async fn comes_in(&mut self) -> Client {
             let hello = self.hello();
             let (client, answer) = self.greets(&hello).await;
-            assert_eq!(answer, Answer::Ok(true));
+            assert_eq!(answer, Answer::Ok(String::new()));
             client
         }
 
@@ -631,7 +643,7 @@ mod tests {
         };
 
         let (mut client, answer) = listener.greets(&hello).await;
-        assert_eq!(answer, Answer::Ok(true));
+        assert_eq!(answer, Answer::Ok(String::new()));
         client.write_all(PING.as_bytes()).await.unwrap();
         client.flush().await.unwrap();
         let mut said = String::new();
@@ -873,6 +885,17 @@ mod tests {
 
         assert_eq!(answer, Answer::Failed(words.to_owned()));
         assert_eq!(rest_of(client).await, "");
+    }
+
+    /// Like one about a login shell that kept its keys from the host.
+    #[tokio::test]
+    async fn a_warning_of_a_bridge_that_starts_reaches_the_client() {
+        let mut listener = Listener::new("printf 'no \\033[31mkeys\\n' >&2; echo; exec cat");
+        let hello = listener.hello();
+
+        let (_client, answer) = listener.greets(&hello).await;
+
+        assert_eq!(answer, Answer::Ok("no keys".to_owned()));
     }
 
     #[tokio::test]

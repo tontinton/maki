@@ -23,6 +23,8 @@ const AUTH_DIR: &str = "auth";
 const PLUGIN_AUTH_DIR: &str = "plugins";
 /// What `maki serve --listen` keeps its key and token under.
 const LISTEN_AUTH: &str = "maki-listen";
+/// What a client of one keeps its secret under, with the host and the port behind it.
+const REMOTE_AUTH: &str = "maki-remote-";
 /// The mode bits of everybody but the owner.
 #[cfg(unix)]
 const OTHERS: u32 = 0o077;
@@ -319,7 +321,37 @@ pub fn delete_provider_credentials(dir: &StateDir, slug: &str) -> Result<bool, S
 /// `None` before the first one was saved. A file that others can read is an error, since one of
 /// them may have what it holds, and so is a broken one.
 pub fn load_listen_auth(dir: &StateDir) -> Result<Option<ListenAuth>, StorageError> {
-    let path = auth_path(dir, LISTEN_AUTH);
+    load_guarded(auth_path(dir, LISTEN_AUTH))
+}
+
+pub fn save_listen_auth(dir: &StateDir, auth: &ListenAuth) -> Result<(), StorageError> {
+    save_auth(&auth_path(dir, LISTEN_AUTH), auth)
+}
+
+/// The secret of the `maki serve --listen` at `host` and `port`, as [`load_listen_auth`].
+pub fn load_remote_auth(
+    dir: &StateDir,
+    host: &str,
+    port: u16,
+) -> Result<Option<String>, StorageError> {
+    load_guarded(remote_auth_path(dir, host, port))
+}
+
+pub fn save_remote_auth(
+    dir: &StateDir,
+    host: &str,
+    port: u16,
+    secret: &str,
+) -> Result<(), StorageError> {
+    save_auth(&remote_auth_path(dir, host, port), &secret)
+}
+
+/// `host` is a name or an IP address, so no slash is in it.
+fn remote_auth_path(dir: &StateDir, host: &str, port: u16) -> PathBuf {
+    auth_path(dir, &format!("{REMOTE_AUTH}{host}:{port}"))
+}
+
+fn load_guarded<T: DeserializeOwned>(path: PathBuf) -> Result<Option<T>, StorageError> {
     let file = match File::open(&path) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         opened => opened?,
@@ -329,10 +361,6 @@ pub fn load_listen_auth(dir: &StateDir) -> Result<Option<ListenAuth>, StorageErr
         return Err(StorageError::OpenToOthers(path));
     }
     Ok(Some(serde_json::from_reader(BufReader::new(file))?))
-}
-
-pub fn save_listen_auth(dir: &StateDir, auth: &ListenAuth) -> Result<(), StorageError> {
-    save_auth(&auth_path(dir, LISTEN_AUTH), auth)
 }
 
 /// Whatever a plugin provider decided its credentials are.
@@ -388,6 +416,9 @@ mod tests {
     const PLUGIN_TOKEN: &str = "tok-1";
     const MCP_SERVER: &str = "github";
     const NOT_REFUSED: &str = "a file that is no good was taken";
+    const BOX: &str = "box";
+    const PORT: u16 = 7777;
+    const SECRET: &str = "s3cret";
 
     fn listen_auth() -> ListenAuth {
         ListenAuth {
@@ -409,6 +440,24 @@ mod tests {
         #[cfg(unix)]
         {
             let metadata = fs::metadata(auth_path(&dir, LISTEN_AUTH)).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, PRIVATE_FILE_MODE);
+        }
+    }
+
+    #[test]
+    fn each_host_and_port_has_a_secret_of_its_own() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+
+        save_remote_auth(&dir, BOX, PORT, SECRET).unwrap();
+
+        let kept = |host, port| load_remote_auth(&dir, host, port).unwrap();
+        assert_eq!(kept(BOX, PORT).as_deref(), Some(SECRET));
+        assert_eq!(kept(BOX, PORT + 1), None);
+        assert_eq!(kept("other", PORT), None);
+        #[cfg(unix)]
+        {
+            let metadata = fs::metadata(remote_auth_path(&dir, BOX, PORT)).unwrap();
             assert_eq!(metadata.permissions().mode() & 0o777, PRIVATE_FILE_MODE);
         }
     }

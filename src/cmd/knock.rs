@@ -8,15 +8,18 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
+use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::client::Resumption;
 use tokio_rustls::rustls::client::danger::{
@@ -40,8 +43,13 @@ pub const REACHED: u8 = b'\n';
 /// The longest [`Hello`], its line end included.
 pub const HELLO_MAX: u64 = 8 * 1024;
 /// The longest [`Answer`]. It may hold the last words of a host that did not start.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const ANSWER_MAX: u64 = 64 * 1024;
+/// For all a connection does before it is let in, so nobody holds a place for long.
+pub const KNOCK_LIMIT: Duration = Duration::from_secs(10);
+/// A peer whose machine sleeps says no goodbye. The listener would hold its host up for good.
+const KEEPALIVE_TIME: Duration = Duration::from_secs(30);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const KEEPALIVE_RETRIES: u32 = 3;
 /// TLS wants a name to connect to. Nobody checks it, and it is not sent.
 const SERVER_NAME: &str = "maki";
 const TLS12_SPOKEN: &str = "TLS 1.2 is not spoken here";
@@ -63,7 +71,6 @@ impl Secret {
     }
 
     /// `None` for anything but a whole secret. White space around it comes with a paste.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn decode(text: &str) -> Option<Self> {
         let bytes = URL_SAFE_NO_PAD.decode(text.trim()).ok()?;
         let (token, fingerprint) = bytes.split_first_chunk()?;
@@ -97,8 +104,8 @@ pub struct Hello {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Answer {
-    /// Always `true`.
-    Ok(bool),
+    /// The host was reached. With what the bridge warned of, which is mostly nothing.
+    Ok(String),
     Refused(Refusal),
     /// The secret was right, and the host was not reached. In the words of the bridge.
     Failed(String),
@@ -133,6 +140,25 @@ pub async fn write_line(
     stream.flush().await
 }
 
+/// Has a peer that is gone noticed within a minute, whether or not data is under way.
+pub fn keep_alive(stream: &TcpStream) -> io::Result<()> {
+    // Most of what goes over the wire is short, and somebody waits for it.
+    stream.set_nodelay(true)?;
+    let socket = SockRef::from(stream);
+    let probes = TcpKeepalive::new()
+        .with_time(KEEPALIVE_TIME)
+        .with_interval(KEEPALIVE_INTERVAL)
+        .with_retries(KEEPALIVE_RETRIES);
+    socket.set_tcp_keepalive(&probes)?;
+    // No probe goes out while data waits for its acknowledgement, and Linux sends that again
+    // for some 15 minutes.
+    #[cfg(target_os = "linux")]
+    socket.set_tcp_user_timeout(Some(
+        KEEPALIVE_TIME + KEEPALIVE_INTERVAL * KEEPALIVE_RETRIES,
+    ))?;
+    Ok(())
+}
+
 /// `certificate` in DER and `key` in PKCS #8. There is one version and one protocol, and no
 /// session to take up again, so nothing that was recorded is of use. Early data is off unless
 /// a config turns it on.
@@ -152,7 +178,6 @@ pub fn listener_tls(certificate: Vec<u8>, key: Vec<u8>) -> Result<TlsAcceptor, T
 }
 
 /// Takes the listener with the certificate of this `fingerprint` and no other.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn client_tls(fingerprint: Sha256Sum) -> Result<ClientConfig, TlsError> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let pinned = Pinned {
@@ -171,7 +196,6 @@ pub fn client_tls(fingerprint: Sha256Sum) -> Result<ClientConfig, TlsError> {
 }
 
 /// Once it returns, `stream` ends at the listener of `config`, so the token may go out.
-#[cfg_attr(not(test), allow(dead_code))]
 pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     config: ClientConfig,
     stream: S,
@@ -227,14 +251,51 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
+/// Listeners that are what they say, and one that is not.
+#[cfg(test)]
+pub mod testing {
+    use rcgen::{CertifiedKey, KeyPair};
+    use tokio_rustls::rustls::sign::{CertifiedKey as SigningCertificate, SingleCertAndKey};
+
+    use super::*;
+
+    pub fn certified() -> CertifiedKey<KeyPair> {
+        rcgen::generate_simple_self_signed([SERVER_NAME.to_owned()]).unwrap()
+    }
+
+    pub fn owner_of(own: &CertifiedKey<KeyPair>) -> TlsAcceptor {
+        listener_tls(own.cert.der().to_vec(), own.signing_key.serialize_der()).unwrap()
+    }
+
+    /// Anybody can read the certificate off the port and show it himself.
+    pub fn thief_of(own: &CertifiedKey<KeyPair>) -> TlsAcceptor {
+        let key = PrivatePkcs8KeyDer::from(certified().signing_key.serialize_der()).into();
+        let key = aws_lc_rs::sign::any_supported_type(&key).unwrap();
+        let stolen = SigningCertificate::new(vec![own.cert.der().clone()], key);
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(SingleCertAndKey::from(stolen)));
+        config.alpn_protocols = vec![ALPN.to_vec()];
+        TlsAcceptor::from(Arc::new(config))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::net::Ipv4Addr;
+
     use rcgen::{CertifiedKey, KeyPair};
     use serde_json::{from_str, to_string};
     use test_case::test_case;
     use tokio::io::duplex;
-    use tokio_rustls::rustls::sign::{CertifiedKey as SigningCertificate, SingleCertAndKey};
+    #[cfg(target_os = "linux")]
+    use tokio::net::TcpListener;
 
+    use super::testing::{certified, owner_of, thief_of};
     use super::*;
 
     const TOKEN: Token = [7; 16];
@@ -244,6 +305,8 @@ mod tests {
     const NOT_REFUSED: &str = "a listener without the right key was taken";
     const NOT_TLS: &str = "the refusal is not one of TLS";
     const BUFFER: usize = 64 * 1024;
+    #[cfg(target_os = "linux")]
+    const A_MINUTE: Duration = Duration::from_secs(60);
 
     #[test_case(ENCODED ; "as_it_was_shown")]
     #[test_case(&format!(" {ENCODED}\n") ; "as_it_was_pasted")]
@@ -278,17 +341,13 @@ mod tests {
         let line = r#"{"token":"t","folder":"src/app","redial":false}"#;
         assert_eq!(to_string(&hello).unwrap(), line);
         for (answer, line) in [
-            (Answer::Ok(true), r#"{"ok":true}"#),
+            (Answer::Ok("slow".into()), r#"{"ok":"slow"}"#),
             (Answer::Refused(Refusal::Secret), r#"{"refused":"secret"}"#),
             (Answer::Failed("no".into()), r#"{"failed":"no"}"#),
         ] {
             assert_eq!(to_string(&answer).unwrap(), line);
             assert_eq!(from_str::<Answer>(line).unwrap(), answer);
         }
-    }
-
-    fn certified() -> CertifiedKey<KeyPair> {
-        rcgen::generate_simple_self_signed([SERVER_NAME.to_owned()]).unwrap()
     }
 
     /// Why a client that pinned `pinned` hangs up on `listener`.
@@ -303,33 +362,32 @@ mod tests {
 
     #[tokio::test]
     async fn another_certificate_is_refused() {
-        let (own, other) = (certified(), certified());
-        let certificate = other.cert.der().to_vec();
-        let listener = listener_tls(certificate, other.signing_key.serialize_der()).unwrap();
-
-        let refused = refusal(&own, listener).await;
+        let refused = refusal(&certified(), owner_of(&certified())).await;
 
         let expected = CertificateError::ApplicationVerificationFailure;
         assert_eq!(refused, TlsError::from(expected));
     }
 
-    /// Anybody can read the certificate off the port and show it himself.
     #[tokio::test]
     async fn the_right_certificate_without_its_key_is_refused() {
-        let (own, other) = (certified(), certified());
-        let key = PrivatePkcs8KeyDer::from(other.signing_key.serialize_der()).into();
-        let key = aws_lc_rs::sign::any_supported_type(&key).unwrap();
-        let stolen = SigningCertificate::new(vec![own.cert.der().clone()], key);
-        let provider = Arc::new(aws_lc_rs::default_provider());
-        let mut config = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SingleCertAndKey::from(stolen)));
-        config.alpn_protocols = vec![ALPN.to_vec()];
+        let own = certified();
 
-        let refused = refusal(&own, TlsAcceptor::from(Arc::new(config))).await;
+        let refused = refusal(&own, thief_of(&own)).await;
 
         assert_eq!(refused, TlsError::from(CertificateError::BadSignature));
+    }
+
+    /// Else a client that vanished with data under way would hold its host up for long.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn data_nobody_acknowledges_ends_the_connection_within_a_minute() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(address).await.unwrap();
+
+        keep_alive(&stream).unwrap();
+
+        let limit = SockRef::from(&stream).tcp_user_timeout().unwrap();
+        assert_eq!(limit, Some(A_MINUTE));
     }
 }

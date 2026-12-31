@@ -213,7 +213,8 @@ pub struct Cli {
     pub include_partial_messages: bool,
 
     /// Open the TUI on a session that runs in the background: `host[:folder]`
-    /// over ssh, `docker://name[/folder]` or `podman://` in a container, or
+    /// over ssh, `docker://name[/folder]` or `podman://` in a container,
+    /// `maki://host[:port][/folder]` where `maki serve --listen` runs, or
     /// `local[:folder]` on this machine. Without a target it is the last one,
     /// and a prompt goes ahead of the flag. The session goes on there if the
     /// link drops or maki quits. This is a preview. A script runs
@@ -970,6 +971,7 @@ mod tests {
     #[test_case(&["-p", "--remote", "box"], Some("`ssh box 'env PATH=") ; "print")]
     #[test_case(&["-p", "--remote"], Some("`ssh HOST 'env PATH=") ; "print_without_a_target")]
     #[test_case(&["-p", "--input-format", "stream-json", "--remote", "box"], Some("`ssh box 'env PATH=") ; "sdk")]
+    #[test_case(&["-p", "--remote", "maki://box/srv/app"], Some("`cd /srv/app && maki -p`") ; "print_at_a_port")]
     #[test_case(&["-p", "--max-turns", "3"], None ; "local_print")]
     #[test_case(&["--remote", "box", "-m", "a/b", "--yolo", "-c"], None ; "tui")]
     #[test_case(&["--remote", "box:/srv/app", "-r", SESSION_ID], None ; "tui_resume")]

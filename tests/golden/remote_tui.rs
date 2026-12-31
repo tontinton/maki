@@ -83,6 +83,11 @@ const IN_THE_INPUT: &str = "a prompt that ran came back in the input";
 const NO_WAY: &str = "the refusal names no command";
 const SSH_STAYED: &str = "an ssh outlived the TUI";
 const NO_HOST: &str = "cannot stand in for a host";
+const LISTEN_ARGS: [&str; 3] = ["serve", "--listen", "127.0.0.1:0"];
+const SECRET_ARGS: [&str; 2] = ["serve", "secret"];
+const INVITES: &str = "maki --remote ";
+const ASKS_FOR_SECRET: &str = "Secret, as";
+const NO_INVITATION: &str = "the listener printed no link";
 const NO_LAST_TARGET: &str = "no session was opened with --remote yet";
 /// The maki of a host, as a person types it for the shell there.
 const MAKI_THERE: &str = r#"env PATH="$PATH"":$HOME/.local/bin:$HOME/.cargo/bin" maki"#;
@@ -494,6 +499,49 @@ fn a_session_runs_in_a_container(engine: &str, folder: &str) {
     maki(&format!("{engine}://{HOST}{there}"), &["-c"]).shows(FIRST_ANSWER);
 
     assert_eq!(remote.hosts(), hosts, "{NOT_ONE_HOST}");
+}
+
+/// By the link the listener prints. The secret shows up on no terminal but its own.
+#[test]
+fn a_port_asks_for_its_secret_once() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let maki = |args: &[&str]| {
+        let mut command = remote.command(&sandbox, &provider);
+        command.args(args);
+        command
+    };
+    let mut listener = maki(&LISTEN_ARGS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect(NOT_STARTED);
+    let invitation = BufReader::new(listener.stdout.take().expect(NOT_STARTED));
+    let target = invitation
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| Some(line.trim().strip_prefix(INVITES)?.to_owned()));
+    let target = target.expect(NO_INVITATION);
+    let shown = maki(&SECRET_ARGS).output().expect(NOT_STARTED);
+    let secret = String::from_utf8_lossy(&shown.stdout).trim().to_owned();
+
+    let mut far = Tui::start(maki(&[REMOTE_FLAG, &target, "-m", MODEL]));
+    far.shows(ASKS_FOR_SECRET);
+    far.types(&format!("{secret}{ENTER}"));
+    far.shows(READY);
+    far.types(&format!("{FIRST}{ENTER}"));
+    far.shows(FIRST_ANSWER);
+    far.types(EXIT_LINE);
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    assert!(left.contains(&format!("{INVITES}{target} -r ")), "{left}");
+    assert!(!left.contains(&secret), "{left}");
+
+    Tui::start(maki(&[REMOTE_FLAG, &target, "-c"])).shows(FIRST_ANSWER);
+
+    listener.kill().expect(NEVER_ENDED);
+    listener.wait().expect(NEVER_ENDED);
 }
 
 /// From another folder than the one it was opened from.

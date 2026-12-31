@@ -9,6 +9,8 @@ mod knock;
 mod listen;
 mod migrate;
 #[cfg(unix)]
+mod port;
+#[cfg(unix)]
 mod serve;
 mod session;
 mod subcmd;
