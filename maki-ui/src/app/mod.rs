@@ -52,7 +52,7 @@ use crate::components::input::{InputAction, InputBox, Placeholder, Submission, s
 use crate::components::keybindings::key;
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::lua_float::FloatManager;
-use crate::components::mcp_picker::{McpPicker, McpPickerAction};
+use crate::components::mcp_picker::McpPicker;
 use crate::components::messages::RowAsk;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction, PickerMemory};
 use crate::components::pack_review::{PackReview, PackReviewAction};
@@ -77,7 +77,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::PermissionManager;
 #[cfg(test)]
 use maki_agent::{AgentEvent, Envelope};
-use maki_agent::{McpConfigErrors, McpSnapshotReader, SessionMailbox, SharedMessages};
+use maki_agent::{McpSnapshotReader, SessionMailbox, SharedMessages};
 use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
 use maki_lua::agent_autocmd::HostEvent;
@@ -740,7 +740,6 @@ impl App {
         available_models: Arc<ArcSwapOption<ModelList>>,
         picker_memory: Arc<PickerMemory>,
         mcp_reader: McpSnapshotReader,
-        mcp_config_errors: McpConfigErrors,
         lua_command_reader: LuaCommandReader,
         keymap_reader: KeymapReader,
         input_rules_reader: InputRulesReader,
@@ -771,15 +770,11 @@ impl App {
             chat_index: HashMap::new(),
             deleted_tasks: HashSet::new(),
             input_box,
-            command_palette: CommandPalette::new(
-                custom_commands,
-                mcp_reader.clone(),
-                lua_command_reader,
-            ),
+            command_palette: CommandPalette::new(custom_commands, mcp_reader, lua_command_reader),
             theme_picker: ThemePicker::new(),
             model_picker: ModelPicker::new(available_models).sharing(picker_memory),
             login_picker: LoginPicker::new(),
-            mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
+            mcp_picker: McpPicker::new(),
             rewind_picker: RewindPicker::new(),
             pending_rewind: None,
             least_run: 0,
@@ -1702,16 +1697,12 @@ impl App {
                 let action = self.login_picker.handle_key(key);
                 Some(self.handle_login_picker_action(action))
             }
-            KeyboardOwner::McpPicker => Some(match self.mcp_picker.handle_key(key) {
-                McpPickerAction::Consumed => vec![],
-                McpPickerAction::Toggle {
-                    server_name,
-                    enabled,
-                } => {
-                    vec![Action::ToggleMcp(server_name, enabled)]
+            KeyboardOwner::McpPicker => {
+                if let Some((server, enabled)) = self.mcp_picker.handle_key(key) {
+                    self.queue.toggle_mcp(server, enabled);
                 }
-                McpPickerAction::Close => vec![],
-            }),
+                Some(vec![])
+            }
             KeyboardOwner::Permissions => {
                 let action = self.permissions_picker.handle_key(key);
                 Some(self.handle_permissions_action(action))
@@ -2852,7 +2843,6 @@ impl App {
             | self.btw_modal.poll()
             | self.status_bar.clear_expired_hint()
             | self.command_palette.refresh(&self.input_box.buffer)
-            | self.mcp_picker.refresh()
             | self.model_picker.refresh()
             | self.poll_input_rules()
             | Dirty::from(self.input_box.poll_decor())

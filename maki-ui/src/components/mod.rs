@@ -380,7 +380,6 @@ pub enum Action {
     UnassignTier(String, ModelTier),
     RefreshModels,
     Compact(Option<String>),
-    ToggleMcp(String, bool),
     OpenEditor(PathBuf),
     /// A URL to open in the user's browser, e.g. a provider's keys page.
     OpenUrl(String),
@@ -423,7 +422,6 @@ impl Action {
             | Self::OpenElsewhere { .. }
             | Self::ListFiles { .. }
             | Self::Compact(_)
-            | Self::ToggleMcp(..)
             | Self::Btw(_) => Reach::Host,
             Self::NewSession(_)
             | Self::OpenFork(_)

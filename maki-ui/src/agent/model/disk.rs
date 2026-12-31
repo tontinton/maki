@@ -66,6 +66,7 @@ impl Disk {
             tool_output_lines: ToolOutputLines::default(),
             permissions,
             mcp: None,
+            mcp_error: None,
             timeouts: Timeouts::default(),
             model_policy: Arc::default(),
             defaults: SessionDefaults::default(),

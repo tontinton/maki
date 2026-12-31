@@ -3,9 +3,12 @@
 use std::mem;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use maki_agent::SnapshotLine;
+use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
     ApiError, Command, CommittedMessage, Origin, PromptInput, RejectCode, Seq, Sequenced,
-    SessionEvent, SessionId, SteerKind, SubagentEnd, SubagentStatus, ToolCallId,
+    SessionEvent, SessionId, SteerKind, SubagentEnd, SubagentStatus, ToolCall, ToolCallId,
+    ToolPart, ToolStatus,
 };
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;

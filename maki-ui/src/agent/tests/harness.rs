@@ -400,7 +400,6 @@ impl World {
             Arc::new(ArcSwapOption::empty()),
             Arc::default(),
             handles.mcp_reader(),
-            handles.deps.mcp_config_errors.clone(),
             LuaCommandReader::empty(),
             KeymapReader::empty(),
             InputRulesReader::empty(),

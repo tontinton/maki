@@ -2,12 +2,11 @@
 //! reload, a quit and a crash.
 
 use std::mem;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use maki_agent::channel::try_recv;
-use maki_agent::{McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox};
+use maki_agent::{McpSnapshotReader, RunTracker, SessionMailbox};
 use maki_config::UiConfig;
 use maki_lua::test_support::{RequestProbe, probed_event_handle};
 use maki_lua::{InputRulesReader, KeymapReader, LuaCommandReader};
@@ -67,7 +66,6 @@ pub(super) fn open_tab(
         Arc::new(ArcSwapOption::empty()),
         Arc::default(),
         McpSnapshotReader::empty(),
-        McpConfigErrors::new(PathBuf::new()),
         LuaCommandReader::empty(),
         KeymapReader::empty(),
         InputRulesReader::empty(),
@@ -79,7 +77,6 @@ pub(super) fn open_tab(
         handle.clone(),
     );
     let deps = AgentDeps {
-        mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
         host: Arc::clone(host),
         connector: Some(Arc::new(script.clone())),
     };

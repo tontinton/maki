@@ -17,13 +17,13 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use futures::FutureExt;
 use futures::future::maybe_done;
+#[cfg(test)]
+use maki_agent::McpSnapshotReader;
 use maki_agent::agent::publish_live_history;
 use maki_agent::channel::try_recv;
 use maki_agent::headless::Connector;
 use maki_agent::permissions::PermissionManager;
 use maki_agent::{CancelToken, CancelTrigger, HistorySnapshot, SessionMailbox, SharedMessages};
-#[cfg(test)]
-use maki_agent::{McpConfigErrors, McpSnapshotReader};
 use maki_lua::EventHandle;
 use maki_protocol::{AskKinds, ClientInfo, ClientKind, ConfigChange, SessionConfig, Subscriber};
 use maki_providers::Model;
@@ -64,9 +64,6 @@ pub(crate) enum Respawn {
 /// run on, so another session takes these as they are.
 #[derive(Clone)]
 pub(crate) struct AgentDeps {
-    /// Only the WP2 harness reads these back to build its app.
-    #[cfg(test)]
-    pub(crate) mcp_config_errors: McpConfigErrors,
     pub(crate) host: Arc<AttachingHost>,
     /// What the tab's sessions connect their models through, `None` for the
     /// providers the process registered.
@@ -867,6 +864,7 @@ maki.api.register_tool({
             tool_output_lines: ToolOutputLines::default(),
             permissions,
             mcp: None,
+            mcp_error: None,
             timeouts: Timeouts::default(),
             model_policy: Arc::default(),
             defaults: SessionDefaults::default(),
@@ -874,7 +872,6 @@ maki.api.register_tool({
             commands: Arc::default(),
         };
         AgentDeps {
-            mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
             host: Arc::new(AttachingHost::new(params, stack)),
             connector: None,
         }

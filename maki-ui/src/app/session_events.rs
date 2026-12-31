@@ -374,6 +374,7 @@ impl App {
                     self.follow_call(MAIN_CHAT, None, &call, left);
                 }
             }
+            SessionEvent::Mcp { .. } => self.mcp_picker.show(&self.view),
             SessionEvent::PermissionRules(rules) => self.permissions_picker.show(&rules),
             SessionEvent::Ui(event) => self.follow_ui(&event),
             SessionEvent::TaskForgotten { call, part } => {
@@ -796,6 +797,7 @@ impl App {
         }: Resync,
     ) {
         let before = mem::replace(&mut self.view, *view);
+        self.mcp_picker.show(&self.view);
         if attached {
             return self.remake_host_windows();
         }

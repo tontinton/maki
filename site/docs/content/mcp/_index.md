@@ -165,7 +165,7 @@ Permission rules for these tools go under `[mcp.<server>]` in `permissions.toml`
 
 ## Runtime toggling
 
-`/mcp` lists your servers and turns them on or off. The change is saved to the config file that defines the server.
+`/mcp` lists your servers and turns them on or off. The change is saved to the config file that defines the server. On a [remote session](/docs/remote/), both are on the host.
 
 Maki reads `mcp.toml` at startup and on `/reload`. After editing the file by hand, run `/reload` to apply it.
 

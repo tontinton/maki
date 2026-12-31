@@ -12,13 +12,13 @@ const NEW_NAME: &str = "only asks where the host is. Do without it, or list it f
 /// Our crates in `[dependencies]`, and how many product files name each.
 const CRATES: &[(&str, usize)] = &[
     ("maki-acp", 6),
-    ("maki-agent", 40),
+    ("maki-agent", 39),
     ("maki-config", 21),
     ("maki-highlight", 8),
     ("maki-lua", 36),
     ("maki-markdown", 6),
     ("maki-otel", 2),
-    ("maki-protocol", 34),
+    ("maki-protocol", 35),
     ("maki-providers", 26),
     ("maki-server", 11),
     ("maki-storage", 23),

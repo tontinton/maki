@@ -94,7 +94,7 @@ impl App {
                 vec![]
             }
             "/mcp" => {
-                self.mcp_picker.open();
+                self.mcp_picker.open(&self.view);
                 vec![]
             }
             "/login" => {

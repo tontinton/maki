@@ -42,10 +42,10 @@ use maki_agent::session::tool_use_ids;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     BackgroundNotice, CallRecord, Cutter, DoneReason, EndReason, HistorySnapshot, ImageMediaType,
-    ImageSource, McpConfigErrors, McpPromptArg, McpPromptInfo, McpServerInfo, McpServerStatus,
-    McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals, SessionControl, SharedBuf, SnapshotLine,
-    SnapshotSpan, SpanStyle, SteerKind, SubagentInfo, TaskEnd, TaskLabel, ToolDoneEvent,
-    ToolOutput, ToolStartEvent, TurnCompleteEvent, result_notice,
+    ImageSource, McpPromptArg, McpPromptInfo, McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals,
+    SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
+    TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
+    result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
@@ -245,7 +245,6 @@ fn build_app_with_session(
         Arc::new(ArcSwapOption::empty()),
         Arc::default(),
         McpSnapshotReader::empty(),
-        McpConfigErrors::new(PathBuf::new()),
         lua_commands,
         KeymapReader::empty(),
         InputRulesReader::empty(),
@@ -6913,37 +6912,6 @@ fn mcp_command_opens_picker() {
     let mut app = test_app();
     app.execute_command(cmd("/mcp"));
     assert!(app.mcp_picker.is_open());
-}
-
-#[test]
-fn mcp_toggle_dispatches_action() {
-    let mut app = test_app();
-    app.mcp_picker = McpPicker::new(
-        McpSnapshotReader::from_snapshot(McpSnapshot {
-            infos: vec![McpServerInfo {
-                name: "test-srv".into(),
-                transport_kind: "stdio",
-                tool_count: 2,
-                prompt_count: 0,
-                status: McpServerStatus::Running,
-                config_path: PathBuf::from("/tmp/config.toml"),
-                url: None,
-                oauth: None,
-                ca_file: None,
-            }],
-            prompts: vec![],
-            pids: vec![],
-            generation: 0,
-        }),
-        McpConfigErrors::new(PathBuf::new()),
-    );
-    app.execute_command(cmd("/mcp"));
-
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(matches!(
-        &actions[0],
-        Action::ToggleMcp(name, false) if name == "test-srv"
-    ));
 }
 
 #[test_case(

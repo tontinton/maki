@@ -15,8 +15,8 @@ use std::time::Duration;
 use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_acp::LinkState;
+use maki_agent::McpSnapshotReader;
 use maki_agent::permissions::PermissionManager;
-use maki_agent::{McpConfigErrors, McpSnapshotReader};
 use maki_config::project::ProjectConfig;
 use maki_config::{PermissionsConfig, UiConfig};
 use maki_lua::{BuiltinAction, EventHandle, InputRulesReader, KeymapReader, LuaCommandReader};
@@ -302,7 +302,6 @@ impl App {
             Arc::clone(&models),
             Arc::default(),
             McpSnapshotReader::empty(),
-            McpConfigErrors::new(PathBuf::new()),
             LuaCommandReader::empty(),
             KeymapReader::empty(),
             InputRulesReader::empty(),
@@ -316,6 +315,7 @@ impl App {
         app.permission_prompt.name_host(&host);
         app.host_windows.name_host(&host);
         app.status_bar.name_host(&host);
+        app.mcp_picker.name_host(&host);
         app.main_chat().show_tips_for_another_host();
         app.elsewhere = Some(Elsewhere {
             is_stale: false,

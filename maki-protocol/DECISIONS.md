@@ -1856,7 +1856,7 @@ session is the wrong machine.
 
 **Consequences.**
 - **What is served.** Every host does `ReadPermissionRules`, `RemovePermissionRule`, `Shell`, its
-  cancel and `ReadQuota`, that of a TUI too. The `/usage` and the `!` of every tab go this way.
+  cancel and `ReadQuota`, that of a TUI too. The `/mcp`, the `/usage` and the `!` of every tab go this way.
   The keys are the wire `type`s and
   `cancel_shell`. `shell` was never served before its field came, so `hide_from_model` needs no
   key of its own.

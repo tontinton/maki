@@ -26,7 +26,7 @@ use crossterm::event::{
 use futures::future::{LocalBoxFuture, join_all, select_all};
 use maki_acp::{LinkState, RemoteHost};
 use maki_agent::command::CustomCommand;
-use maki_agent::{CancelToken, McpConfigErrors, SessionMailbox, UiWaker};
+use maki_agent::{CancelToken, SessionMailbox, UiWaker};
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, UiConfig};
 use maki_lua::{
@@ -155,7 +155,6 @@ pub struct EventLoopParams {
     /// Every tab's session runs on it, and it runs the models, the MCP
     /// servers and the commands the user types with `!`.
     pub host: Arc<AttachingHost>,
-    pub mcp_config_errors: McpConfigErrors,
     pub exit_on_done: bool,
     /// How long `exit_on_done` waits for background work, `None` for not at all.
     pub background_wait: Option<Duration>,
@@ -665,7 +664,11 @@ pub(crate) fn follow_host(
                 app.flash(note);
             }
         }
-        HostUpdate::Refused { message } => app.flash(message),
+        HostUpdate::Refused { message } => {
+            // The list shows a switch as done from the key on.
+            app.mcp_picker.show(&app.view);
+            app.flash(message);
+        }
         HostUpdate::Btw { id, update } => {
             if !app.btw_update(&id, update) {
                 queue.cancel_btw(id);
@@ -741,7 +744,6 @@ struct SpawnCtx {
     keymap_reader: KeymapReader,
     input_rules_reader: InputRulesReader,
     lua_event_handle: EventHandle,
-    mcp_config_errors: McpConfigErrors,
     available_models: Arc<ArcSwapOption<ModelList>>,
     picker_memory: Arc<PickerMemory>,
     storage_writer: Arc<StorageWriter>,
@@ -778,7 +780,6 @@ impl SpawnCtx {
             Arc::clone(&self.available_models),
             Arc::clone(&self.picker_memory),
             host.mcp_reader(),
-            self.mcp_config_errors.clone(),
             self.lua_command_reader.clone(),
             self.keymap_reader.clone(),
             self.input_rules_reader.clone(),
@@ -794,8 +795,6 @@ impl SpawnCtx {
             TabStart::of(&app, claimed),
             self.lua_event_handle.clone(),
             AgentDeps {
-                #[cfg(test)]
-                mcp_config_errors: self.mcp_config_errors.clone(),
                 host: Arc::clone(host),
                 connector: None,
             },
@@ -1181,7 +1180,6 @@ impl<'t> EventLoop<'t> {
             input_history_size,
             max_log_bytes: _,
             host,
-            mcp_config_errors,
             exit_on_done,
             background_wait,
             lua_command_reader,
@@ -1218,7 +1216,6 @@ impl<'t> EventLoop<'t> {
             keymap_reader,
             input_rules_reader,
             lua_event_handle,
-            mcp_config_errors,
             available_models: bg.available,
             picker_memory: Arc::new(picker_memory),
             storage_writer,
@@ -1258,10 +1255,6 @@ impl<'t> EventLoop<'t> {
             let Rect { width, height, .. } = size_of(terminal);
             app.tell_sight(width, height, true);
             app.execute_command(command);
-        }
-        if !ctx.mcp_config_errors.is_empty() {
-            let msg = format!("MCP config error: {}", ctx.mcp_config_errors);
-            app.queue_flash(msg);
         }
         if let Some(notice) = startup_notice {
             app.queue_flash(notice);
@@ -1327,7 +1320,6 @@ impl<'t> EventLoop<'t> {
             keymap_reader: KeymapReader::empty(),
             input_rules_reader: InputRulesReader::empty(),
             lua_event_handle: EventHandle::detached(),
-            mcp_config_errors: McpConfigErrors::new(PathBuf::new()),
             available_models: Arc::default(),
             picker_memory: Arc::default(),
             storage_writer: Arc::new(writer),
@@ -1359,10 +1351,15 @@ impl<'t> EventLoop<'t> {
     async fn on(
         terminal: &'t mut Tui,
         ctx: SpawnCtx,
-        sessions: Vec<SessionTab>,
+        mut sessions: Vec<SessionTab>,
         focused: usize,
         sources: Sources,
     ) -> Result<Self> {
+        let app = &mut sessions[focused].app;
+        if let Some(error) = &app.view.mcp_error {
+            let msg = format!("MCP config error: {error}");
+            app.queue_flash(msg);
+        }
         let Sources {
             warn_rx,
             warn_tx,
@@ -2375,9 +2372,6 @@ impl<'t> EventLoop<'t> {
             }
             Action::Compact(instructions) => {
                 self.sessions[idx].queue_compact(instructions);
-            }
-            Action::ToggleMcp(server, enabled) => {
-                self.sessions[idx].end.queue().toggle_mcp(server, enabled);
             }
             Action::ShellCommand {
                 id,

@@ -181,7 +181,7 @@ async fn run_ui(
         // The host runs what the tabs ask for on this generation's stack:
         // the models, the MCP servers and the commands typed with `!`. A
         // reload builds the next one from the rebuilt stack.
-        let (mcp, mcp_config_errors) = mcp::start(&launch.cwd, trust.project_config.clone()).await;
+        let (mcp, mcp_errors) = mcp::start(&launch.cwd, trust.project_config.clone()).await;
         let mut params = HostParams::attached(launch.storage.clone());
         // It answers plugins too, but for what is about the input box and the terminal.
         let (direct, ui_action_rx) = unbounded_channel();
@@ -199,6 +199,7 @@ async fn run_ui(
                     stack.plugin_host.plugin_rules(),
                 )),
                 mcp,
+                mcp_error: (!mcp_errors.is_empty()).then(|| mcp_errors.to_string()),
                 timeouts: stack.timeouts(),
                 model_policy: Arc::new(stack.config.provider.model_policy.clone()),
                 defaults: stack.config.session_defaults,
@@ -234,7 +235,6 @@ async fn run_ui(
                 input_history_size: stack.config.storage.input_history_size,
                 max_log_bytes: stack.config.storage.max_log_bytes,
                 host: Arc::clone(&host),
-                mcp_config_errors,
                 exit_on_done: launch.cli.exit_on_done,
                 background_wait: launch.cli.background_wait(),
                 lua_command_reader: stack.plugin_host.command_reader(),

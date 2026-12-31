@@ -503,6 +503,13 @@ impl MessageQueue {
         }
     }
 
+    /// See [`TabQueue::toggle_mcp`].
+    pub(super) fn toggle_mcp(&self, server: String, enabled: bool) {
+        if let Some(shared) = &self.shared {
+            shared.toggle_mcp(server, enabled);
+        }
+    }
+
     /// See [`TabQueue::tell_ui`]. `None` without a host.
     pub(super) fn tell_ui(&self, input: UiInput) -> Option<CommandKey> {
         Some(self.shared.as_ref()?.tell_ui(input))

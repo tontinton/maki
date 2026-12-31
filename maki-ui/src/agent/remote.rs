@@ -699,6 +699,7 @@ mod tests {
     use crate::storage_writer::StorageWriter;
     use crate::{Claimed, OpenSession as StoredTab};
 
+    mod mcp;
     mod pickers;
     mod tasks;
     mod waiting;
@@ -1032,7 +1033,6 @@ mod tests {
             | Action::OpenSession { .. }
             | Action::ListFiles { .. }
             | Action::Compact(_)
-            | Action::ToggleMcp(..)
             | Action::Btw(_)
             | Action::Suspend => false,
         }
@@ -1884,7 +1884,6 @@ mod tests {
             Action::UnassignTier(name(), tier),
             Action::RefreshModels,
             Action::Compact(None),
-            Action::ToggleMcp(name(), true),
             Action::OpenEditor(CWD.into()),
             Action::OpenUrl(name()),
             Action::EditInputInEditor,

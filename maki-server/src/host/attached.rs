@@ -70,6 +70,8 @@ pub struct AttachedStack {
     pub permissions: Arc<PermissionManager>,
     /// One set of servers for every session, which the host stops.
     pub mcp: Option<McpHandle>,
+    /// Which MCP config files could not be read, for people.
+    pub mcp_error: Option<String>,
     pub timeouts: Timeouts,
     pub model_policy: Arc<ModelPolicy>,
     /// What the config asks for, which gives each model its thinking level until
@@ -312,8 +314,11 @@ impl AttachingHost {
             is_thinking_picked,
             commands: SessionCommands::new(Arc::clone(&stack.commands), self.mcp_reader()),
             mcp: stack.mcp.clone(),
-            // The frontend read the config files, and shows what is wrong there.
-            lists: Lists::new(host.params.models.clone(), stack.mcp.clone(), None),
+            lists: Lists::new(
+                host.params.models.clone(),
+                stack.mcp.clone(),
+                stack.mcp_error.clone(),
+            ),
             shells: Shells::new(stack.config.clone(), host.params.settings.retained_bytes),
             quotas: Quotas::new(stack.timeouts),
             storage: host.params.storage.clone(),
@@ -553,8 +558,8 @@ mod tests {
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         ApiError, AskAnswer, AskKinds, ClientInfo, ClientKind, Command, CommandAck, CommandKey,
-        ConfigChange, PlanFile, PromptInput, QueueItemId, QueuedWork, RejectCode, RunCause,
-        SessionApi, SessionEvent, SessionView, SubscribeRequest,
+        ConfigChange, McpStatus, PlanFile, PromptInput, QueueItemId, QueuedWork, RejectCode,
+        RunCause, SessionApi, SessionEvent, SessionView, SubscribeRequest, ToolCallId,
     };
     use maki_providers::provider::BoxFuture;
     use maki_providers::{AgentError, ContentBlock, Message, Role};
@@ -627,6 +632,15 @@ maki.api.register_tool({
   end,
 })
 "#;
+    const CONFIG_DIR: &str = ".maki";
+    const CONFIG_FILE: &str = "mcp.toml";
+    const OFF: &str = "off";
+    const SERVERS: &str = r#"
+[mcp.off]
+command = ["/nonexistent/mcp-server"]
+enabled = false
+"#;
+    const BAD_CONFIG: &str = "failed to parse mcp.toml";
     const UNBILLED: &str = "the end must name what the runs spent";
 
     struct Rig {
@@ -691,6 +705,10 @@ maki.api.register_tool({
     }
 
     fn rig_heard_by(plugins: EventHandle, script: Vec<Turn>) -> Rig {
+        rig_on(None, plugins, script)
+    }
+
+    fn rig_on(mcp: Option<McpHandle>, plugins: EventHandle, script: Vec<Turn>) -> Rig {
         let state = TempDir::new().unwrap();
         let cwd = state.path().to_path_buf();
         let permissions = Arc::new(PermissionManager::new(
@@ -703,7 +721,8 @@ maki.api.register_tool({
             config: AgentConfig::default(),
             tool_output_lines: ToolOutputLines::default(),
             permissions: Arc::clone(&permissions),
-            mcp: None,
+            mcp,
+            mcp_error: Some(BAD_CONFIG.into()),
             timeouts: Timeouts::default(),
             model_policy: Arc::default(),
             defaults: SessionDefaults::default(),
@@ -856,6 +875,43 @@ maki.api.register_tool({
             view.apply(&events.next().await.expect(NEVER_NAMED));
         }
         assert_eq!(name_of(&view, CALL).as_deref(), Some(HEADED));
+    }
+
+    fn is_off(view: &SessionView) -> bool {
+        let mut servers = view.mcp.iter();
+        servers.any(|server| server.name == OFF && server.status == McpStatus::Disabled)
+    }
+
+    /// The tabs run on one set of servers. A config file that nobody can read has no server
+    /// to show the error at, so each tab hears of it too.
+    #[tokio::test]
+    async fn a_server_switched_in_one_tab_shows_in_the_other() {
+        let cwd = TempDir::new().unwrap();
+        let dir = cwd.path().join(CONFIG_DIR);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE), SERVERS).unwrap();
+        let trusted = project::resolve_noninteractive(cwd.path(), TrustMode::Session);
+        let (servers, _) = mcp::start(cwd.path(), trusted.project_config).await;
+        let rig = rig_on(servers, EventHandle::disconnected_for_test(), Vec::new());
+        let claim = SessionClaim::fresh(&rig.storage);
+        let mut stored = StoredSession::new(&ScriptedProvider::model().spec(), ELSEWHERE);
+        stored.id = claim.id();
+        let (request, _teardown) = request(claim, Arc::new(stored), Vec::new(), &rig.permissions);
+        let mut other = rig.host.attach(request).events;
+        let mut view = SessionView::default();
+        while !is_off(&view) {
+            view.apply(&other.events.next().await.unwrap());
+        }
+        assert_eq!(view.mcp_error.as_deref(), Some(BAD_CONFIG));
+
+        let server = OFF.into();
+        let enabled = true;
+        let toggle = Command::McpToggle { server, enabled };
+        rig.send(FIRST, toggle).await.unwrap();
+
+        while is_off(&view) {
+            view.apply(&other.events.next().await.unwrap());
+        }
     }
 
     /// Both hosts wait on one mailbox until the old one is gone. The old one goes to
