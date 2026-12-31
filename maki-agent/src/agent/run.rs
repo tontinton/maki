@@ -55,6 +55,9 @@ const CONTINUE_PROMPT: &str =
 /// A model that stalls once often stalls again on the retry, so it gets
 /// plenty of chances before the turn ends empty handed.
 const MAX_NUDGES: u32 = 20;
+/// A blocked call still costs a turn, and a model that ignores the warning
+/// keeps paying for them, so the run ends after this many blocks.
+const MAX_DOOM_LOOP_BLOCKS: u32 = 3;
 const REFUSAL_NOTICE: &str = "The model declined to answer. It will likely decline again while that message is in the conversation: rewind to before it (Esc Esc) or switch models.";
 /// Counted over non-padding messages.
 const RECENT_TOOL_WINDOW: usize = 5;
@@ -450,6 +453,7 @@ impl<'h> Agent<'h> {
         self.carry_from = self.history.len();
         self.stop_continuations = 0;
         self.moved_last_round = false;
+        self.recent_calls.reset_blocks();
         self.opts = RequestOptions {
             display: self.config.thinking_display,
             ..opts
@@ -843,6 +847,13 @@ impl<'h> Agent<'h> {
             self.moved_last_round = self.process_tool_calls(response).await?;
             self.gauge
                 .append(&self.history.as_slice()[history_len_before..]);
+            if self.recent_calls.blocks() >= MAX_DOOM_LOOP_BLOCKS {
+                warn!(
+                    blocks = self.recent_calls.blocks(),
+                    "doom loop persisted after repeated blocks, ending the turn"
+                );
+                return Ok(TurnOutcome::Done(DoneReason::EndTurn));
+            }
         } else {
             if refused {
                 warn!(model = %self.model.id, self.num_turns, "model refused to answer");
@@ -1601,6 +1612,7 @@ mod tests {
     use crate::agent::hook::{
         CompactAnswer, CompactJob, CompactResult, SummaryInputs, SummaryMode,
     };
+    use crate::agent::tool_dispatch::DOOM_LOOP_MESSAGE;
     use crate::mcp::test_support::stub_session;
     use crate::mcp::tool_names;
     use crate::prompt::{PromptId, Slot, SlotEntry};
@@ -5174,6 +5186,48 @@ mod tests {
             e,
             AgentEvent::ToolDone(done) if done.is_error && done.id == expected_error_id
         )));
+    }
+
+    #[tokio::test]
+    async fn repeated_doom_loop_blocks_end_the_turn() {
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx) = make_agent(
+            MockProvider::new(vec![
+                tool_call_response("glob", "t1"),
+                tool_call_response("glob", "t2"),
+                tool_call_response("glob", "t3"),
+                tool_call_response("glob", "t4"),
+                tool_call_response("glob", "t5"),
+                tool_call_response("glob", "t6"),
+                text_response(StopReason::EndTurn),
+            ]),
+            &mut history,
+        );
+
+        assert_eq!(
+            agent.run(default_input()).await.unwrap(),
+            DoneReason::EndTurn
+        );
+        drop(agent);
+        let events = drain_events(&mut event_rx);
+
+        let done = events.iter().find_map(|e| match e.event {
+            AgentEvent::Done {
+                num_turns, reason, ..
+            } => Some((num_turns, reason)),
+            _ => None,
+        });
+        assert_eq!(done, Some((5, DoneReason::EndTurn)));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    &e.event,
+                    AgentEvent::ToolDone(done) if done.is_error && done.output.as_text() == DOOM_LOOP_MESSAGE
+                ))
+                .count(),
+            MAX_DOOM_LOOP_BLOCKS as usize
+        );
     }
 
     #[test_case(
