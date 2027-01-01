@@ -16,10 +16,13 @@ use maki_protocol::{
 use maki_storage::sessions::SessionClaim;
 use tokio::sync::mpsc::unbounded_channel;
 
+use super::events::tell_spend;
 use super::queue::InHand;
-use super::{Btws, Carried, Driver, Lifecycle, Plan, Pricing, offered, tell_spend};
+use super::{Carried, Driver, Lifecycle, Plan, Pricing, offered};
 use crate::asks::{AskRouter, question_tool};
 use crate::host::acks::Acks;
+use crate::host::btws::Btws;
+use crate::host::hosted::Hosted;
 use crate::host::inboxes::Inboxes;
 use crate::host::lists::Lists;
 use crate::host::log::EventLog;
@@ -30,8 +33,8 @@ use crate::host::rows::Rows;
 use crate::host::rules::Rules;
 use crate::host::shell::Shells;
 use crate::host::{
-    Hosted, LocalHost, Registration, SetupRequest, Start, agent_mode, blocking, carried, earlier,
-    mint, opened_history, stored, usage_log, with_plan_file, with_tool,
+    LocalHost, Registration, SetupRequest, Start, agent_mode, blocking, carried, earlier, mint,
+    opened_history, stored, usage_log, with_plan_file, with_tool,
 };
 use crate::persist::{Recorder, Recording, rules_from_stored};
 use crate::projection::{Projected, Projection};
@@ -140,7 +143,7 @@ impl LocalHost {
         let model = setup.model.clone();
         let (defaults, mcp) = (setup.defaults, setup.mcp_handle.as_deref().cloned());
         let models = self.params.models.clone();
-        let mut lists = Lists::new(models, mcp.clone(), setup.mcp_error.take());
+        let mut lists = Lists::new(models, mcp, setup.mcp_error.take());
         let settings = &self.params.settings;
         let shells = Shells::new(setup.config.clone(), settings.retained_bytes);
         let quotas = Quotas::new(setup.timeouts);
@@ -206,8 +209,7 @@ impl LocalHost {
         let ui = self.params.lua.clone();
         let ui = ui.and_then(|lua| self.windows(lua, chat));
 
-        let (gone_tx, gone) = unbounded_channel();
-        let mut log = EventLog::opening(settings, gone_tx);
+        let mut log = EventLog::opening(settings);
         let tools = runtime.tool_names().iter();
         let tools = tools.map(|name| ToolInfo { name: name.clone() }).collect();
         log.publish(None, None, SessionEvent::Tools { tools });
@@ -223,9 +225,10 @@ impl LocalHost {
             context_window: context_cap,
         };
         log.publish(None, None, SessionEvent::Config { config });
+        // Ahead of the commands, so a server whose prompts they miss is heard of again.
+        lists.tell(&mut log);
         let offered = offered(&commands, ui.as_ref());
         log.publish(None, None, SessionEvent::Commands { commands: offered });
-        lists.tell(&mut log);
         place.tell(&mut log);
         let messages = earlier::committed(history);
         let last_message = messages.last().map(|committed| committed.id.clone());
@@ -294,7 +297,6 @@ impl LocalHost {
             cwd,
             place,
             log,
-            gone,
             lua: self.params.lua.clone(),
             ui,
             news: News::default(),
@@ -311,13 +313,9 @@ impl LocalHost {
             events_ended: false,
             settled,
             pricing,
-            defaults,
             configured,
             notices: Some(notices),
-            is_thinking_picked: picked.is_some(),
             commands,
-            mcp_pending: mcp.clone(),
-            mcp,
             lists,
             btws: Btws::default(),
             moves: Moves::default(),

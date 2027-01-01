@@ -13,7 +13,7 @@ use maki_storage::sessions::SAVE_FAILED;
 use tokio::time::timeout;
 use tracing::warn;
 
-use super::{LocalHost, Request, WRITER_DRAIN, request};
+use super::{LocalHost, WRITER_DRAIN};
 use crate::persist::Recorder;
 
 /// Room for a run to stop and then for the last write. `maki serve stop` and the relay
@@ -64,13 +64,8 @@ impl LocalHost {
         let recorders = sessions.values();
         let recorders = recorders.filter_map(|hosted| hosted.recorder.upgrade());
         let recorders: Vec<Recorder> = recorders.collect();
-        let ends = sessions.values().map(|hosted| {
-            request(&hosted.requests, &hosted.name, |reply| Request::Close {
-                plugins,
-                reason: EndReason::Shutdown,
-                reply,
-            })
-        });
+        let ends = sessions.values();
+        let ends = ends.map(|hosted| hosted.close(plugins, EndReason::Shutdown));
         let all_ended = timeout(limit, join_all(ends)).await.is_ok();
         // The process exits without a drop, and nothing may be left behind in one.
         self.registry.terminals.end().await;

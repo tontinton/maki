@@ -101,9 +101,8 @@ use self::Step::{
     HandOver, Hold, Look, Plan, PlanFile, Prompt, Remove, Restart, Rewind, Save, Stop, Switch,
     Title, Turns, UnblockDisk, Wait,
 };
-use super::{
-    HostParams, LocalHost, Request, SessionFactory, SetupRequest, mint, request, session_ref,
-};
+use super::driver::Resolved;
+use super::{HostParams, LocalHost, SessionFactory, SetupRequest, mint, session_ref};
 use crate::persist::{GAP, StorageWriter, hold_queued_prompts};
 use crate::testing::sessions::{
     self, Censor, Checked, Held, Hunt, Kind, SESSION, WORK, Work, bill, bill_untold, call,
@@ -995,14 +994,8 @@ impl World {
         let hosted = self.host.live(&self.session)?;
         let by = self.subscription.id.clone();
         let path = hosted.plans.look_up(&command).await;
-        let sent = request(&hosted.requests, &self.session, |reply| Request::Command {
-            by,
-            key: CommandKey(mint()),
-            command,
-            model: model.map(Box::new),
-            path,
-            reply,
-        });
+        let (key, found) = (CommandKey(mint()), Resolved { model, path });
+        let sent = hosted.ask(|driver, reply| driver.on_command(by, key, command, found, reply));
         let ack = sent.await.ok()?.ok();
         self.look();
         ack

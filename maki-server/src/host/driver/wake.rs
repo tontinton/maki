@@ -69,7 +69,7 @@ impl Driver {
     /// claimed only as it is handed over, so a session that closes meanwhile claims
     /// nothing.
     pub(super) fn start_wake(&mut self) {
-        let workflow = self.defaults.workflow;
+        let workflow = self.defaults().workflow;
         let compaction = self.hand_from_mailbox(|mailbox| {
             let trigger = CompactTrigger::Requested(mailbox.take_compact()?);
             Some(SessionInput::Compaction { trigger, workflow })
@@ -92,7 +92,7 @@ impl Driver {
             .map(|client| client.id.clone());
         let source = super::source(&self.log, user.as_ref());
         let input =
-            AgentInput::from_defaults(String::new(), mode, Vec::new(), self.defaults, source);
+            AgentInput::from_defaults(String::new(), mode, Vec::new(), self.defaults(), source);
         let key = batch_key(&input).map(|key| (user, key));
         let woken = self
             .hand_from_mailbox(|mailbox| mailbox.claim_wake().then(|| SessionInput::Woken(input)));

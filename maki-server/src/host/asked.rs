@@ -35,9 +35,8 @@ use tokio::sync::oneshot;
 use tokio::task;
 
 use super::driver::Driver;
-use super::{
-    Hosted, Hosting, LocalHost, Request, answered, blocking, mint, session_ref, stored_title,
-};
+use super::hosted::{Hosted, Request};
+use super::{Hosting, LocalHost, blocking, mint, session_ref, stored_title};
 use crate::persist::retitle_unopened;
 use crate::services::quota;
 
@@ -223,7 +222,7 @@ impl LocalHost {
     /// One of a session that is not live is dropped, and a window then reads as closed.
     fn show(&self, asker: &Asker, action: UiAction) {
         if let Ok(hosted) = self.live_of(asker) {
-            let _ = hosted.requests.send(Request::Shown(Box::new(action)));
+            let _ = hosted.tell(|driver| driver.show(action));
         }
     }
 
@@ -240,7 +239,7 @@ impl LocalHost {
     ) -> Result<T, String> {
         let hosted = self.live_of(asker)?;
         drop(hosted.passing.lock().await);
-        hosted.look(&hosted.name, look).await.map_err(said)
+        hosted.look(look).await.map_err(said)
     }
 
     /// A change, as a client sends it.
@@ -253,10 +252,10 @@ impl LocalHost {
         let is_its = |client: &SubscriptionId| self.subscription(client).as_ref() == Ok(session);
         let by = client.filter(is_its);
         let by = by.unwrap_or_else(SubscriptionId::plugins);
-        let acked = hosted.take(session, by, CommandKey(mint()), command).await;
+        let acked = hosted.take(by, CommandKey(mint()), command).await;
         let acked = acked.map_err(said)?;
         drop(on_its_way);
-        let acked = answered(&hosted.requests, acked, session).await.flatten();
+        let acked = hosted.answered(acked).await.flatten();
         acked.map(|_| json!(true)).map_err(said)
     }
 
@@ -272,7 +271,7 @@ impl LocalHost {
         let hosted = self.live_of(asker)?;
         let to = asker.client.as_deref().map(|id| SubscriptionId(id.into()));
         let (reply, answer) = oneshot::channel();
-        let _ = hosted.requests.send(Request::Ask { to, ask, reply });
+        let _ = hosted.tell(|driver| driver.ask_client(to, ask, reply));
         Ok(answer)
     }
 
@@ -645,7 +644,7 @@ pub(super) async fn edit(
             client: asker.client.clone(),
             text,
         };
-        tell(Request::Shown(Box::new(flash)));
+        tell(Box::new(|driver| driver.show(flash)));
         NOT_EDITED
     };
     let (path, sent) = match is_here {
@@ -665,7 +664,7 @@ pub(super) async fn edit(
         text: sent.clone(),
     };
     let (reply, answer) = oneshot::channel();
-    tell(Request::Ask { to, ask, reply });
+    tell(Box::new(|driver| driver.ask_client(to, ask, reply)));
     match (answer.await, sent) {
         (Ok((call, UiAnswer::Edited { code, text })), Some(sent)) => {
             let Some(text) = text else {
@@ -674,7 +673,7 @@ pub(super) async fn edit(
             let written = blocking(move || write_if_still(&path, &sent, &text)).await;
             let failed = written.map_err(said).flatten().err();
             let code = if failed.is_none() { code } else { NOT_EDITED };
-            tell(Request::CallOver { call, failed });
+            tell(Box::new(|driver| driver.call_over(call, failed)));
             code
         }
         (Ok((_, UiAnswer::Edited { code, .. })), None) => code,

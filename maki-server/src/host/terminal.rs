@@ -104,16 +104,17 @@ mod pty {
     use rustix::termios::{Winsize, tcgetpgrp, tcsetwinsize};
     use tokio::io::unix::AsyncFd;
     use tokio::process::Command as ProcessCommand;
-    use tokio::sync::OwnedSemaphorePermit;
     use tokio::sync::mpsc::{Receiver, Sender};
+    use tokio::sync::{OwnedSemaphorePermit, oneshot};
     use tokio::time::{sleep, timeout};
     use tracing::warn;
 
     use super::TerminalPrograms;
-    use crate::host::driver::Driver;
+    use crate::host::driver::{Driver, Resolved};
+    use crate::host::hosted::Hosted;
     use crate::host::{
-        Hosted, Hosting, LocalHost, Registry, Request, blocking, internal, mint, not_subscribed,
-        post, rejected, resolve_model, unsupported,
+        Hosting, LocalHost, Registry, blocking, internal, mint, not_subscribed, rejected,
+        resolve_model, unsupported,
     };
 
     const LOGIN_SHELL: &[&str] = &["-l"];
@@ -167,7 +168,7 @@ mod pty {
             let on_its_way = self.commands.acquire().await;
             let session = self.subscription(client)?;
             let hosted = self.hosted(&session).await?;
-            let folder = hosted.look(&session, Driver::folder).await?;
+            let folder = hosted.look(Driver::folder).await?;
             let (hung_up, place) = self.registry.admit(client)?;
             // Its place has the host stay from here on.
             drop(on_its_way);
@@ -203,8 +204,7 @@ mod pty {
 
         async fn connect_again(&self, hosted: &Hosted) -> Result<(), ApiError> {
             let model = |driver: &Driver| Some(driver.view().config.as_ref()?.model.clone());
-            let name = &hosted.name;
-            let Some(had) = hosted.look(name, model).await? else {
+            let Some(had) = hosted.look(model).await? else {
                 return Ok(());
             };
             let spec = self.params.factory.after_login(had.clone()).await;
@@ -212,21 +212,20 @@ mod pty {
             // No other command gets between this look and the change, so a model that somebody
             // picked meanwhile stays. The session connects to that one anyway.
             let _in_order = hosted.sends.lock().await;
-            if hosted.look(name, model).await? != Some(had) {
+            if hosted.look(model).await? != Some(had) {
                 return Ok(());
             }
             // Nobody waits for the ack, as every later prompt is behind it.
-            let sent = post(&hosted.requests, name, |reply| Request::Command {
-                by: SubscriptionId::plugins(),
-                key: CommandKey(mint()),
-                command: HostCommand::Config {
-                    change: ConfigChange::Model { model: spec },
-                },
-                model: Some(Box::new(resolved)),
+            let command = HostCommand::Config {
+                change: ConfigChange::Model { model: spec },
+            };
+            let found = Resolved {
+                model: Some(resolved),
                 path: None,
-                reply,
-            });
-            sent.map(drop)
+            };
+            let (by, key) = (SubscriptionId::plugins(), CommandKey(mint()));
+            let (reply, _) = oneshot::channel();
+            hosted.tell(|driver| driver.on_command(by, key, command, found, reply))
         }
     }
 
@@ -846,7 +845,7 @@ mod tests {
 
         let hosted = rig.host.hosted(&rig.session).await.unwrap();
         let model = |driver: &Driver| Some(driver.view().config.as_ref()?.model.clone());
-        let model = hosted.look(&rig.session, model).await.unwrap();
+        let model = hosted.look(model).await.unwrap();
         assert_eq!(model.as_deref(), Some(PICKED));
     }
 

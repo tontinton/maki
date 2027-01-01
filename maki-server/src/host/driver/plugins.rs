@@ -23,6 +23,7 @@ use maki_storage::sessions::{StoredMode, StoredThinking};
 use serde_json::{Value, json};
 
 use super::Driver;
+use super::settings::NO_CONFIG;
 use crate::host::news::{Status, owner_name};
 use crate::host::{MS_PER_SECOND, session_ref};
 
@@ -136,9 +137,9 @@ impl Driver {
     pub(in crate::host) fn snapshot(&self) -> UiReply {
         let stored = self.recorder.session().ok_or(NOT_STORED)?;
         let view = &self.log.view;
-        let config = view.config.as_ref().ok_or(super::NO_CONFIG)?;
+        let config = view.config.as_ref().ok_or(NO_CONFIG)?;
         let model = self.model().ok();
-        let asked = chat_options(&self.defaults);
+        let asked = chat_options(&self.defaults());
         let settings = model.as_ref().map_or(asked, |model| asked.clamped(model));
         let context = view.context.as_ref();
         let window = model.map(|model| model.context_window);
@@ -170,14 +171,13 @@ impl Driver {
             return StoredSession::new("", &cwd);
         };
         let mut session = StoredSession::new(&config.model, &cwd);
-        let thinking = config.thinking.as_deref();
         let meta = &mut session.meta;
         meta.mode = Some(match config.mode {
             Mode::Build => StoredMode::Build,
             Mode::Plan { .. } => StoredMode::Plan,
         });
-        meta.thinking = thinking.and_then(|level| StoredThinking::parse_setting(level).ok());
-        meta.thinking_explicit = self.is_thinking_picked;
+        meta.thinking = self.defaults().thinking;
+        meta.thinking_explicit = config.thinking_picked;
         meta.fast = config.fast;
         meta.workflow = config.workflow;
         meta.context_window = config.context_window;
@@ -211,7 +211,7 @@ impl Driver {
     /// The model of the settings under the session's cap. A switch shows here ahead of the
     /// connection it leads to.
     pub(in crate::host) fn model(&self) -> Result<Model, String> {
-        let config = self.log.view.config.as_ref().ok_or(super::NO_CONFIG)?;
+        let config = self.log.view.config.as_ref().ok_or(NO_CONFIG)?;
         let slot = self.connection.borrow().clone();
         let connected = slot.map(|slot| slot.model.clone());
         let model = match connected.filter(|model| model.spec() == config.model) {
@@ -224,7 +224,7 @@ impl Driver {
     /// What `maki.model.get` answers.
     pub(in crate::host) fn model_state(&self) -> UiReply {
         let model = self.model()?;
-        let settings = chat_options(&self.defaults).clamped(&model);
+        let settings = chat_options(&self.defaults()).clamped(&model);
         let config = self.log.view.config.as_ref();
         Ok(json!({
             "spec": model.spec(),
@@ -247,7 +247,7 @@ impl Driver {
         if !model.supports_thinking() {
             return Err(NO_THINKING.into());
         }
-        let now = chat_options(&self.defaults).clamped(&model).thinking;
+        let now = chat_options(&self.defaults()).clamped(&model).thinking;
         // A model that always thinks has a floor for off, which has to read as off here, or
         // thinking never comes back on.
         let now = match now == ThinkingConfig::Off.clamped(&model) {

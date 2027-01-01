@@ -322,16 +322,7 @@ impl AskRouter {
         self.denies_at_once() || matches!(waiter, Waiter::Login { .. })
     }
 
-    /// Settles an unattended ask that [`Self::never_waits`]. Hands the waiter
-    /// back to be parked otherwise.
-    pub(crate) fn admit(&self, attended: bool, waiter: Waiter) -> Option<Waiter> {
-        if !attended && self.never_waits(&waiter) {
-            waiter.unanswered();
-            return None;
-        }
-        Some(waiter)
-    }
-
+    /// `false` for an unattended ask that [`Self::never_waits`], which is settled by this.
     pub(crate) fn park(
         &mut self,
         id: AskId,
@@ -339,7 +330,11 @@ impl AskRouter {
         call: Option<ToolCallId>,
         waiter: Waiter,
         attended: bool,
-    ) {
+    ) -> bool {
+        if !attended && self.never_waits(&waiter) {
+            waiter.unanswered();
+            return false;
+        }
         self.pending.push(Pending {
             id,
             origin,
@@ -348,6 +343,7 @@ impl AskRouter {
             attended,
             deadline: deadline(self.unattended, attended),
         });
+        true
     }
 
     /// Delivers `answer` and returns the origin of the ask it resolved.
@@ -728,11 +724,9 @@ pub(crate) mod tests {
         let (root, mut root_rx) = unbounded_channel();
         let mut router = router(root);
         let unseen = router.login_waiter(None).unwrap();
-        assert!(router.admit(false, unseen).is_none());
+        assert!(!router.park(AskId(ASK.into()), None, None, unseen, false));
         assert_eq!(root_rx.try_recv().ok().as_deref(), Some(LOGIN_GIVE_UP));
 
-        let seen = router.login_waiter(None).unwrap();
-        assert!(router.admit(true, seen).is_some());
         park_login(&mut router, ASK, None, None);
         assert_eq!(router.reattend(|_| false), [AskId(ASK.into())]);
         assert!(router.needs_input() && root_rx.try_recv().is_err());
@@ -746,7 +740,7 @@ pub(crate) mod tests {
     ) {
         let info = child.map(subagent);
         let waiter = router.login_waiter(info.as_ref()).unwrap();
-        router.park(AskId(id.into()), origin, None, waiter, true);
+        assert!(router.park(AskId(id.into()), origin, None, waiter, true));
     }
 
     fn park_question(
@@ -835,9 +829,7 @@ pub(crate) mod tests {
         let mut router = AskRouter::new(root, unattended);
         let waiter = router.permission_waiter(REQUEST, None).unwrap();
 
-        if let Some(waiter) = router.admit(false, waiter) {
-            router.park(AskId(ASK.into()), None, None, waiter, false);
-        }
+        router.park(AskId(ASK.into()), None, None, waiter, false);
         time::advance(DENY_AFTER * 1000).await;
 
         assert!(router.expire().is_empty());

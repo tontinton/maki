@@ -2300,7 +2300,7 @@ maki.api.register_command({
             };
             let looked_at = watch::Sender::default();
             let mut windows = Windows::new(lua, readers, MakiId::generate(), looked_at, false);
-            let mut log = EventLog::new(&HostSettings::default(), unbounded_channel().0);
+            let mut log = EventLog::new(&HostSettings::default());
             let mut acks = Acks::default();
             let buf = Arc::new(SharedBuf::new());
             let (event_tx, events) = unbounded_channel();

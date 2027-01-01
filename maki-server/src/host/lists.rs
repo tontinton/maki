@@ -3,11 +3,13 @@
 
 use std::future::pending;
 
+use maki_agent::McpCommand;
 use maki_agent::mcp::McpHandle;
-use maki_protocol::SessionEvent;
+use maki_protocol::{ApiError, CommandAck, SessionEvent, feature};
 use tokio::sync::watch;
 
 use super::log::EventLog;
+use super::unsupported;
 use crate::services::mcp;
 use crate::services::models::Models;
 
@@ -49,6 +51,14 @@ impl Lists {
             true = servers => {}
             else => pending().await,
         }
+    }
+
+    /// Only for a session that has servers. What becomes of it comes as any other change.
+    pub(super) fn toggle(&self, server: String, enabled: bool) -> Result<CommandAck, ApiError> {
+        let mcp = self.mcp.as_ref();
+        let mcp = mcp.ok_or_else(|| unsupported(feature::MCP_TOGGLE))?;
+        mcp.handle.send(McpCommand::Toggle { server, enabled });
+        Ok(CommandAck::Accepted)
     }
 
     /// What the providers say by now comes as any other change.

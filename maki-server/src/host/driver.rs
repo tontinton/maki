@@ -2,7 +2,6 @@
 //! folds them into the log and answers the host's requests. It is the only
 //! writer of the session's view, queue and asks.
 
-use std::collections::HashMap;
 use std::future::{Future, pending};
 use std::mem;
 use std::panic::{AssertUnwindSafe, resume_unwind};
@@ -14,39 +13,39 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use futures::FutureExt;
-use maki_agent::agent::{live_snapshot, retitle_live};
+use maki_agent::agent::retitle_live;
 use maki_agent::headless::Canceller;
-use maki_agent::mcp::McpHandle;
 use maki_agent::{
-    AgentEvent, AgentInput, AgentMode, Cutter, Delivery, EndReason as ControlEnd, Envelope,
-    InputSource, McpCommand, ModelSlot, SessionDefaults, SessionEndReason, SessionSpend,
-    SubagentInfo, chat_options,
+    AgentInput, AgentMode, Cutter, Delivery, EndReason as ControlEnd, InputSource, ModelSlot,
+    SessionDefaults, SessionEndReason, SessionSpend, chat_options,
 };
+use maki_lua::UiAction;
 use maki_protocol::{
-    ApiError, Ask, AskId, AskKinds, AskResolver, BackgroundTask, BtwId, BtwUpdate, CancelTarget,
-    ClientKind, Command, CommandAck, CommandInfo, CommandKey, ConfigChange, DropReason, EndReason,
-    MessageId, Mode, Origin, PermissionAsk, ProjectAnswers, PromptInput, QueuedWork, RejectCode,
-    ResumePoint, RunRecord, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView,
-    ShellId, Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolStatus, UiEvent,
-    feature,
+    ApiError, AskKinds, AskResolver, BtwId, CancelTarget, ClientKind, Command, CommandAck,
+    CommandInfo, CommandKey, DropReason, EndReason, MessageId, ProjectAnswers, PromptInput,
+    QueuedWork, RejectCode, ResumePoint, RunRecord, SessionEvent, SessionId, SessionTotals,
+    SessionView, ShellId, Subscriber, Subscription, SubscriptionId, ToolCallId, UiAnswer, UiAsk,
+    UiCallId, UiEvent, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message};
-use maki_storage::sessions::{StoredThinking, StoredWriters, normalize_title};
+use maki_storage::sessions::{StoredWriters, normalize_title};
 use maki_storage::{StateDir, now_millis};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{oneshot, watch};
-use tokio::task::{self, AbortHandle};
 use tokio::time;
 use unicode_segmentation::UnicodeSegmentation;
 
-use self::plan::{Plan, went_well};
+use self::events::{is_piece, tell_spend};
+use self::plan::Plan;
 use self::queue::InHand;
 use self::wake::due;
-use super::acks::Acks;
+use super::acks::{Acks, Reply};
+use super::btws::{About, Btws};
+use super::hosted::Request;
 use super::inboxes::Inboxes;
 use super::lists::Lists;
-use super::log::{Client, EventLog, Gone};
+use super::log::{Client, EventLog};
 use super::moves::Moves;
 use super::news::News;
 use super::paths::Found;
@@ -56,27 +55,28 @@ use super::rules::{Rules, Work};
 use super::shell::Shells;
 use super::ui::Windows;
 use super::{
-    Registration, Request, Transcript, agent_mode, ended, internal, looked_up, mint,
-    not_subscribed, parse_thinking, rejected, runnable_mode, session_ref, unsupported,
-    with_plan_file,
+    Registration, Transcript, ended, looked_up, mint, not_subscribed, rejected, session_ref,
+    unsupported,
 };
-use crate::asks::{AskRouter, RaisedQuestion, Waiter};
-use crate::clock::{epoch_ms, until};
+use crate::asks::{AskRouter, RaisedQuestion};
+use crate::clock::until;
 use crate::lua::LuaHost;
 use crate::persist::Recorder;
-use crate::projection::{self, Child, Input, Projected, Projection, changed_inboxes};
+use crate::projection::{self, Projected, Projection, changed_inboxes};
 use crate::runtime::{RuntimeEvents, SessionRuntime};
-use crate::services::btw::BtwRequest;
 use crate::services::commands::SessionCommands;
 use crate::services::quota::{Asked, Quotas};
 #[cfg(any(test, feature = "testing"))]
 use crate::testing::sessions::Gate;
 
+mod asks;
+mod events;
 mod live;
 mod open;
 mod plan;
 mod plugins;
 mod queue;
+mod settings;
 mod wake;
 
 const CALL_NOT_RUNNING: &str = "no call of the session runs under this id";
@@ -86,12 +86,6 @@ const TASK_NOT_RUNNING: &str = "no task of the session runs under this id";
 /// A title is drawn on one row, wherever it goes.
 const MAX_TITLE_BYTES: usize = 256;
 const BLANK_TITLE: &str = "a title needs something to show";
-const NO_CONFIG: &str = "the session announced no config";
-const UNRESOLVED_MODEL: &str = "the host did not resolve the model";
-const BTW_NOT_RUNNING: &str = "no side question of the session runs under this id";
-const BTW_CANCELLED: &str = "the side question was cancelled";
-const BTW_RUNNING: &str = "a side question of the session already runs under this id";
-const NEVER_CONNECTED: &str = "the session ended before it connected to its model";
 /// How long a session that ends waits for its last write. A network disk or a
 /// busy one can take many seconds and still work. A process that ends hosts has
 /// to give them at least this.
@@ -156,8 +150,6 @@ pub(super) struct Driver {
     /// Of `cwd`.
     place: Place,
     log: EventLog,
-    /// Streams their readers dropped, which start a rebind grace.
-    gone: UnboundedReceiver<Gone>,
     /// Hears of asks nobody attends, and stops and moves the calls of plugins.
     lua: Option<LuaHost>,
     /// `None` when no client draws what plugins show.
@@ -173,7 +165,6 @@ pub(super) struct Driver {
     spend: SessionSpend,
     settled: SessionTotals,
     pricing: Option<Pricing>,
-    defaults: SessionDefaults,
     /// What the user has to hear about how the session opened, and what it said itself
     /// since, like that its model cannot be reached. The first client with a user gets them,
     /// since no catch-up tells of one. `None` once it did.
@@ -181,12 +172,8 @@ pub(super) struct Driver {
     /// What the config asks for, which gives each model its thinking level
     /// until somebody picks one.
     configured: SessionDefaults,
-    is_thinking_picked: bool,
     /// Read once at open, like the TUI does at launch.
     commands: SessionCommands,
-    /// Taken once its servers are up, when their prompts join `commands`.
-    mcp_pending: Option<McpHandle>,
-    mcp: Option<McpHandle>,
     lists: Lists,
     btws: Btws,
     moves: Moves,
@@ -234,49 +221,12 @@ pub(super) struct Driver {
     closers: Vec<oneshot::Sender<SessionTotals>>,
 }
 
-/// The side questions in flight. Each runs as its own task and hands its
-/// updates to the driver, which logs them, so they keep the log's order.
-struct Btws {
-    updates: UnboundedSender<(BtwId, BtwUpdate)>,
-    updated: UnboundedReceiver<(BtwId, BtwUpdate)>,
-    running: HashMap<BtwId, Btw>,
-}
-
-struct Btw {
-    task: AbortHandle,
-    /// Who asked, so every update names the command that caused it.
-    by: SubscriptionId,
-}
-
-impl Default for Btws {
-    fn default() -> Self {
-        let (updates, updated) = unbounded_channel();
-        Self {
-            updates,
-            updated,
-            running: HashMap::new(),
-        }
-    }
-}
-
-/// An ask the router left for someone to answer.
-struct Admitted {
-    waiter: Waiter,
-    attended: bool,
-}
-
 /// What a command names, resolved by the host before the command got here.
-struct Resolved {
+pub(super) struct Resolved {
     /// Of a `ConfigChange::Model`.
-    model: Option<Model>,
-    path: Option<Found>,
-}
-
-struct PermissionRequest {
-    id: String,
-    tool: String,
-    scopes: Vec<String>,
-    reason: Option<String>,
+    pub(super) model: Option<Model>,
+    /// The driver goes by this one and never by the client's spelling.
+    pub(super) path: Option<Found>,
 }
 
 impl Driver {
@@ -326,7 +276,7 @@ impl Driver {
                     }
                 },
                 Some(raised) = self.raised.recv() => self.on_question(raised),
-                Some((id, update)) = self.btws.updated.recv() => self.on_btw(id, update),
+                Some(said) = self.btws.heard() => self.btws.hear(said, &mut self.log),
                 said = self.shells.heard() => {
                     let is_end = said.is_end();
                     self.shells.hear(said, &mut self.log);
@@ -342,11 +292,7 @@ impl Driver {
                 read = self.plan.read() => self.on_plan_read(read),
                 () = self.moves.answered() => {}
                 Ok(()) = self.kept_model.changed() => self.on_model_kept(),
-                Some(gone) = self.gone.recv() => self.log.gone(&gone),
-                () = mcp_ready(self.mcp_pending.as_ref()), if self.mcp_pending.is_some() => {
-                    self.mcp_pending = None;
-                    self.publish_commands();
-                }
+                () = self.log.dropped() => {}
                 // A session on its way out shuts its servers down, which is no
                 // news of theirs.
                 () = self.lists.changed(), if matches!(self.lifecycle, Lifecycle::Running(_)) => {
@@ -359,7 +305,7 @@ impl Driver {
                 heard = self.rules.heard() => self.rules.hear(heard, &mut self.log, &mut self.acks),
                 cost = priced(self.pricing.as_mut()), if self.pricing.is_some() => self.on_priced(&cost),
                 request = self.requests.recv(), if !self.requests_ended => match request {
-                    Some(request) => self.on_request(request),
+                    Some(request) => request(&mut self),
                     None => {
                         self.requests_ended = true;
                         self.stop(SessionEndReason::Shutdown, EndReason::Shutdown);
@@ -466,103 +412,6 @@ impl Driver {
         }
     }
 
-    /// Not async, like every handler: the session stands still for as long as
-    /// one takes.
-    fn on_envelope(&mut self, envelope: Envelope) {
-        let Envelope {
-            event, subagent, ..
-        } = envelope;
-        let running = self.root_running();
-        self.recorder
-            .record(&event, subagent.as_ref(), &self.log.view);
-        let permission = match &event {
-            AgentEvent::PermissionRequest {
-                id,
-                tool,
-                scopes,
-                reason,
-            } => Some(PermissionRequest {
-                id: id.clone(),
-                tool: tool.to_string(),
-                scopes: scopes.clone(),
-                reason: reason.clone(),
-            }),
-            _ => None,
-        };
-        let has_lapsed = matches!(event, AgentEvent::AuthRequired);
-        let has_spent = matches!(event, AgentEvent::TurnComplete(_));
-        if let (AgentEvent::Notice { text }, None, Some(held)) =
-            (&event, &subagent, &mut self.notices)
-        {
-            held.push(text.clone());
-        }
-        if subagent.is_none() {
-            if let Some(dispatch) = self
-                .hand
-                .dispatched
-                .take_if(|dispatch| dispatch.opened_by(&event, running))
-            {
-                self.start(dispatch);
-                if matches!(event, AgentEvent::RunStarted { .. }) {
-                    return;
-                }
-            }
-            if let AgentEvent::QueueItemConsumed { text, .. } = &event {
-                self.steered(text);
-            }
-        }
-        if let Some(info) = &subagent {
-            self.inboxes.note(info);
-        }
-        let ends_rewind = subagent.is_none()
-            && matches!(
-                event,
-                AgentEvent::HistoryCut { .. } | AgentEvent::RewindMissed
-            );
-        let (by, cut) = match (&event, &subagent) {
-            (
-                AgentEvent::HistoryCut {
-                    keep_through,
-                    context_size,
-                },
-                None,
-            ) => (
-                self.hand.rewinds.pop_front(),
-                Some((keep_through.is_none(), *context_size)),
-            ),
-            (AgentEvent::RewindMissed, None) => (self.hand.rewinds.pop_front(), None),
-            (AgentEvent::ToolDone(done), _) if done.backgrounded => {
-                (self.moves.sender(&done.id), None)
-            }
-            _ => (None, None),
-        };
-        let child = subagent.as_ref().map(|info| Child {
-            info,
-            started_at: epoch_ms(info.control.opened()),
-        });
-        let projected = self.projection.project(Input::Agent {
-            event,
-            subagent: child,
-            at: now_millis(),
-        });
-        self.publish_projected(projected, by.as_ref());
-        if has_spent {
-            tell_spend(&self.recorder, &mut self.log);
-        }
-        if let Some((emptied, context_size)) = cut {
-            self.rewound(emptied, context_size);
-        }
-        if ends_rewind {
-            self.dispatch();
-        }
-        if let Some(permission) = permission {
-            self.ask_permission(permission, subagent.as_ref());
-        }
-        if has_lapsed {
-            self.ask_login(subagent.as_ref());
-        }
-    }
-
     /// Hands `input` to the inbox of the running subagent `child`, read at
     /// its next turn boundary under the subagent's own settings, the way a
     /// message typed in its tab always went. A subagent that ended, or was
@@ -587,7 +436,7 @@ impl Driver {
         let images = images.into_iter().map(ImageSource::from).collect();
         let defaults = SessionDefaults {
             workflow: false,
-            ..self.defaults
+            ..self.defaults()
         };
         let mut message = AgentInput::from_defaults(
             text,
@@ -623,100 +472,6 @@ impl Driver {
         self.inboxes
             .get(call)
             .is_some_and(|(control, _)| control.end(ControlEnd::Stopped(Cutter::User)))
-    }
-
-    fn publish_projected(&mut self, projected: Vec<Projected>, by: Option<&SubscriptionId>) {
-        for Projected { origin, event } in projected {
-            match event {
-                SessionEvent::RunEnded { ref outcome, .. } => {
-                    let went_well = went_well(outcome);
-                    let withdrawn = self.router.withdraw_thread(origin.as_ref());
-                    let root = origin.is_none();
-                    // Work already handed over keeps what may join its run.
-                    if root && self.hand.dispatched.is_none() {
-                        self.end_wake();
-                        self.hand.joining = None;
-                    }
-                    if root {
-                        self.tell_wakes();
-                        self.announce_plan(went_well);
-                    }
-                    self.log.publish(origin, by.cloned(), event);
-                    self.publish_resolved(withdrawn, AskResolver::Withdrawn);
-                    if root {
-                        self.settle_unlanded();
-                        self.dispatch();
-                        self.offer_steering();
-                        self.read_plan_after_run(went_well);
-                        self.end_if_drained();
-                    }
-                }
-                SessionEvent::ToolCall { ref call } => {
-                    let root_call = origin.is_none().then(|| call.id.clone());
-                    self.log.publish(origin, by.cloned(), event);
-                    if let Some(call) = root_call {
-                        self.list_background(&call);
-                    }
-                    let withdrawn = self.router.withdraw_settled(&self.log.view);
-                    self.publish_resolved(withdrawn, AskResolver::Withdrawn);
-                }
-                SessionEvent::Subagent(ref subagent) => {
-                    let child = subagent.origin.child.clone();
-                    self.log.publish(origin, by.cloned(), event);
-                    let view = &self.log.view;
-                    if let Some(subagent) = view.subagents.get(&child) {
-                        self.recorder.keep_subagent(subagent, view);
-                    }
-                }
-                _ => self.log.publish(origin, by.cloned(), event),
-            }
-        }
-    }
-
-    /// Keeps the background list in step with the root call `id`, read off the
-    /// fold like the rest of the host's state (decision 11). It follows the
-    /// call's own event, so a list never names a call nobody announced.
-    fn list_background(&mut self, id: &ToolCallId) {
-        let view = &self.log.view;
-        let running = view
-            .root
-            .calls
-            .get(id)
-            .and_then(|state| background_task(&state.call));
-        let listed = view.background.iter().position(|task| task.call == *id);
-        if listed.map(|at| &view.background[at]) == running.as_ref() {
-            return;
-        }
-        let mut tasks = view.background.clone();
-        match (listed, running) {
-            (Some(at), Some(task)) => tasks[at] = task,
-            (Some(at), None) => {
-                tasks.remove(at);
-            }
-            (None, Some(task)) => {
-                // They answer to their plugin from now on, and are stored so.
-                let moved_along = view.subagents.values().filter(|subagent| {
-                    subagent.origin.parent_tool_call == *id
-                        || subagent.parent_call.as_ref() == Some(id)
-                });
-                for subagent in moved_along {
-                    self.recorder.keep_subagent(subagent, view);
-                }
-                tasks.push(task);
-            }
-            (None, None) => {}
-        }
-        let wakes = self.has_wake();
-        self.log
-            .publish(None, None, SessionEvent::Background { tasks, wakes });
-    }
-
-    fn publish_resolved(&mut self, asks: Vec<(AskId, Option<Origin>)>, resolver: AskResolver) {
-        for (id, origin) in asks {
-            let resolver = resolver.clone();
-            let resolved = SessionEvent::AskResolved { id, resolver };
-            self.log.publish(origin, None, resolved);
-        }
     }
 
     /// Each change replaces the whole list, so an unchanged one says nothing.
@@ -849,104 +604,80 @@ impl Driver {
         self.log.publish(None, None, SessionEvent::Notice { text });
     }
 
-    fn on_request(&mut self, request: Request) {
-        match request {
-            Request::Subscribe {
-                subscriber,
-                resume,
-                rebind,
-                reply,
-            } => {
-                let rebinding = rebind.clone();
-                let subscription = self.subscribe(subscriber, resume, rebind);
-                if let Err(unclaimed) = reply.send(subscription)
-                    && rebinding.as_ref() != Some(&unclaimed.id)
-                {
-                    // Nobody got this new subscription, so it must not
-                    // attend asks for a whole grace. A rebind whose reply
-                    // was lost keeps its grace, like any lost stream.
-                    let _ = self.detach(&unclaimed.id);
-                }
-            }
-            Request::Command {
-                by,
-                key,
-                command,
-                model,
-                path,
-                reply,
-            } => {
-                let sent_as = key.clone();
-                let acked = if self.log.client(&by).is_none() && !by.is_plugins() {
-                    Err(not_subscribed(&by))
-                } else {
-                    let model = model.map(|model| *model);
-                    let found = Resolved { model, path };
-                    self.command(by, key, command, found)
-                };
-                match acked.transpose() {
-                    Some(acked) => {
-                        let _ = reply.send(acked);
-                    }
-                    None => {
-                        if let Some(reply) = self.acks.wait(&sent_as, reply) {
-                            self.draft_acks.wait(&sent_as, reply);
-                        }
-                    }
-                }
-            }
-            Request::Shown(action) => {
-                if let Some(ui) = &mut self.ui {
-                    ui.show(*action, &mut self.log, &mut self.draft_acks);
-                }
-            }
-            Request::Look(look) => look(self),
-            Request::Ask { to, ask, reply } => {
-                if let Some(ui) = &mut self.ui {
-                    ui.ask(to, ask, reply, &mut self.log, &mut self.draft_acks);
-                }
-            }
-            Request::CallOver { call, failed } => {
-                let over = SessionEvent::Ui(UiEvent::CallOver { call, failed });
-                self.log.publish(None, None, over);
-            }
-            Request::Detach {
-                subscription,
-                reply,
-            } => {
-                let _ = reply.send(self.detach(&subscription));
-            }
-            Request::Stay { reply } => {
-                let stays = !self.is_leaving();
-                self.is_left &= !stays;
-                let _ = reply.send(stays);
-            }
-            Request::Close {
-                plugins,
-                reason,
-                reply,
-            } => {
-                self.closers.push(reply);
-                self.stop(plugins, reason);
-            }
+    /// A command waits for its ack where the driver cannot give it at once.
+    pub(super) fn on_command(
+        &mut self,
+        by: SubscriptionId,
+        key: CommandKey,
+        command: Command,
+        found: Resolved,
+        reply: Reply,
+    ) {
+        let sent_as = key.clone();
+        let acked = match self.log.client(&by).is_some() || by.is_plugins() {
+            true => self.command(by, key, command, found).transpose(),
+            false => Some(Err(not_subscribed(&by))),
+        };
+        if let Some(acked) = acked {
+            let _ = reply.send(acked);
+        } else if let Some(reply) = self.acks.wait(&sent_as, reply) {
+            self.draft_acks.wait(&sent_as, reply);
         }
     }
 
-    /// Streams dropped since the select last looked start their grace
-    /// first, so a rebind finds them dropped.
-    fn subscribe(
+    /// What a plugin shows in the session, see [`route`].
+    ///
+    /// [`route`]: super::asked::route
+    pub(super) fn show(&mut self, action: UiAction) {
+        if let Some(ui) = &mut self.ui {
+            ui.show(action, &mut self.log, &mut self.draft_acks);
+        }
+    }
+
+    /// What a plugin wants of a client. Without an answer nobody does it.
+    pub(super) fn ask_client(
+        &mut self,
+        to: Option<SubscriptionId>,
+        ask: UiAsk,
+        reply: oneshot::Sender<(UiCallId, UiAnswer)>,
+    ) {
+        if let Some(ui) = &mut self.ui {
+            ui.ask(to, ask, reply, &mut self.log, &mut self.draft_acks);
+        }
+    }
+
+    /// The text a client edited is in its file, or why it is not.
+    pub(super) fn call_over(&mut self, call: UiCallId, failed: Option<String>) {
+        let over = SessionEvent::Ui(UiEvent::CallOver { call, failed });
+        self.log.publish(None, None, over);
+    }
+
+    /// Somebody opens the live session and has yet to attach, so it does not end for being
+    /// left. Answered with `false` by one that is on its way out.
+    pub(super) fn stay(&mut self, reply: oneshot::Sender<bool>) {
+        let stays = !self.is_leaving();
+        self.is_left &= !stays;
+        let _ = reply.send(stays);
+    }
+
+    pub(super) fn close(
+        &mut self,
+        plugins: SessionEndReason,
+        reason: EndReason,
+        reply: oneshot::Sender<SessionTotals>,
+    ) {
+        self.closers.push(reply);
+        self.stop(plugins, reason);
+    }
+
+    pub(super) fn subscribe(
         &mut self,
         subscriber: Subscriber,
         resume: Option<ResumePoint>,
         rebind: Option<SubscriptionId>,
-    ) -> Subscription {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "runs on a tokio worker, which has a parker of its own"
-        )]
-        while let Ok(gone) = self.gone.try_recv() {
-            self.log.gone(&gone);
-        }
+        reply: oneshot::Sender<Subscription>,
+    ) {
+        let rebinding = rebind.clone();
         // One that answers none, like the daemon as it looks at a session, has no user.
         let has_user = subscriber.asks != AskKinds::default();
         let subscription = self.log.attach(subscriber, resume, rebind);
@@ -959,12 +690,18 @@ impl Driver {
                 self.log.publish(None, None, SessionEvent::Notice { text });
             }
         }
-        subscription
+        if let Err(unclaimed) = reply.send(subscription)
+            && rebinding.as_ref() != Some(&unclaimed.id)
+        {
+            // Nobody got this new subscription, so it must not attend asks for a whole
+            // grace. A rebind whose reply was lost keeps its grace, like any lost stream.
+            let _ = self.detach(&unclaimed.id);
+        }
     }
 
     /// Final: its asks reroute at once per `unattended_asks`, and its items
     /// still run.
-    fn detach(&mut self, subscription: &SubscriptionId) -> Result<(), ApiError> {
+    pub(super) fn detach(&mut self, subscription: &SubscriptionId) -> Result<(), ApiError> {
         if !self.log.detach(subscription) {
             return Err(not_subscribed(subscription));
         }
@@ -1003,31 +740,6 @@ impl Driver {
         let denied = self.router.expire();
         self.publish_resolved(denied, AskResolver::Timeout);
         self.dispatch();
-    }
-
-    /// Follows a change of `Clients`. An ask nobody attends any more starts
-    /// its wait, and plugins hear of it.
-    fn reattend(&mut self) {
-        let log = &self.log;
-        let deserted = self.router.reattend(|waiter| attended(log, waiter));
-        for id in deserted {
-            self.announce_pending(&id);
-        }
-    }
-
-    /// Fires `AskPending` for an ask nobody attends.
-    fn announce_pending(&self, id: &AskId) {
-        let Some(lua) = &self.lua else {
-            return;
-        };
-        if let Some(pending) = self.log.view.asks.iter().find(|pending| pending.id == *id) {
-            lua.ask_pending(
-                &self.session,
-                id,
-                &pending.ask,
-                self.log.view.title.as_deref(),
-            );
-        }
     }
 
     /// A resend gets its first ack, whatever the disk says of its path by now.
@@ -1177,22 +889,9 @@ impl Driver {
             Command::RemovePermissionRule { rule } => {
                 self.rules.remove_own(&rule, by, &mut self.log)
             }
-            Command::McpToggle { server, enabled } => {
-                let mcp = self
-                    .mcp
-                    .as_ref()
-                    .ok_or_else(|| unsupported(feature::MCP_TOGGLE))?;
-                mcp.send(McpCommand::Toggle { server, enabled });
-                Ok(CommandAck::Accepted)
-            }
+            Command::McpToggle { server, enabled } => self.lists.toggle(server, enabled),
             Command::Ui(_) => Err(unsupported(feature::UI)),
         }
-    }
-
-    /// The session's, for work that starts now.
-    fn mode(&self) -> Mode {
-        let config = self.log.view.config.as_ref();
-        config.map_or(Mode::Build, |config| config.mode.clone())
     }
 
     /// `All` stops the work in flight and drops every queued item. With no run open it
@@ -1251,19 +950,7 @@ impl Driver {
                     return Err(rejected(RejectCode::NotRunning, CALL_NOT_RUNNING));
                 }
             }
-            CancelTarget::Btw { id } => {
-                let btw = self
-                    .btws
-                    .running
-                    .remove(&id)
-                    .ok_or_else(|| rejected(RejectCode::NotRunning, BTW_NOT_RUNNING))?;
-                btw.task.abort();
-                let update = BtwUpdate::Failed {
-                    message: BTW_CANCELLED.into(),
-                };
-                self.log
-                    .publish(None, Some(by.clone()), SessionEvent::Btw { id, update });
-            }
+            CancelTarget::Btw { id } => return self.btws.cancel(id, by, &mut self.log),
             CancelTarget::Shell { id } => return self.shells.cancel(&id, by),
         }
         Ok(CommandAck::Accepted)
@@ -1377,82 +1064,6 @@ impl Driver {
         self.set(SessionEvent::TaskForgotten { call, part }, by)
     }
 
-    /// Every change reaches the runtime before the host announces it, and
-    /// background work reads the chat's thinking and fast from the seed, so
-    /// a change made while idle holds for the next wake too.
-    fn configure(
-        &mut self,
-        change: ConfigChange,
-        model: Option<Model>,
-        path: Option<Found>,
-        by: &SubscriptionId,
-    ) -> Result<CommandAck, ApiError> {
-        let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
-        let mut config = self
-            .log
-            .view
-            .config
-            .clone()
-            .ok_or_else(|| ApiError::Internal {
-                message: NO_CONFIG.into(),
-            })?;
-        let mut defaults = self.defaults;
-        let mut is_picked = self.is_thinking_picked;
-        match change {
-            ConfigChange::Model { model: spec } => {
-                let switched = model.ok_or_else(|| internal(&UNRESOLVED_MODEL))?;
-                // Or it would come back by itself on a later switch, at its price.
-                defaults.fast &= switched.may_have_fast() || spec == config.model;
-                runtime
-                    .switch_model(switched)
-                    .map_err(|_| ended(&self.session))?;
-                defaults.thinking = self.level_on(&spec);
-                config.thinking = defaults.thinking.map(|thinking| thinking.to_string());
-                config.fast = defaults.fast;
-                config.model = spec;
-            }
-            ConfigChange::Mode { mode } => {
-                let mode = runnable_mode(mode, path)?;
-                let mode = with_plan_file(mode, &self.storage)?;
-                runtime.switch_mode(agent_mode(&mode)?);
-                config.mode = mode;
-            }
-            // A session toggle, like `/yolo`, never `--yolo` or a saved rule.
-            ConfigChange::Yolo { on } => {
-                runtime.permissions().set_session_yolo(Some(on));
-                config.yolo = on;
-            }
-            ConfigChange::Thinking { thinking } => {
-                let picked = thinking.as_deref().map(parse_thinking).transpose()?;
-                is_picked = picked.is_some();
-                defaults.thinking = picked.or_else(|| self.configured.thinking_for(&config.model));
-                config.thinking = defaults.thinking.map(|thinking| thinking.to_string());
-                config.thinking_picked = is_picked;
-            }
-            ConfigChange::Fast { on } => {
-                defaults.fast = on;
-                config.fast = on;
-            }
-            ConfigChange::Workflow { on } => {
-                defaults.workflow = on;
-                config.workflow = on;
-            }
-            ConfigChange::ContextWindow { tokens } => {
-                runtime.cap_context(tokens);
-                config.context_window = tokens;
-            }
-        }
-        runtime.set_chat_opts(chat_options(&defaults));
-        self.defaults = defaults;
-        self.is_thinking_picked = is_picked;
-        self.recorder.client_set();
-        self.log
-            .publish(None, Some(by.clone()), SessionEvent::Config { config });
-        Ok(CommandAck::Accepted)
-    }
-
-    /// Answered on the model the session runs on now, from the transcript
-    /// its clients see, outside that transcript.
     fn ask_btw(
         &mut self,
         id: BtwId,
@@ -1460,71 +1071,12 @@ impl Driver {
         by: &SubscriptionId,
     ) -> Result<CommandAck, ApiError> {
         let runtime = self.runtime().ok_or_else(|| ended(&self.session))?;
-        // Taking the id over would leave the running one unstoppable.
-        if self.btws.running.contains_key(&id) {
-            return Err(rejected(RejectCode::InvalidValue, BTW_RUNNING));
-        }
-        let mut connection = runtime.connection();
-        let opts = chat_options(&self.defaults);
-        let session = runtime.session_ref().clone();
-        let updates = self.btws.updates.clone();
-        let asked = question.clone();
-        let reported = id.clone();
-        let task = tokio::spawn(async move {
-            // A session still connecting answers once it is connected.
-            let connected = connection
-                .wait_for(Option::is_some)
-                .await
-                .map(|slot| slot.clone());
-            let Ok(Some(slot)) = connected else {
-                let failed = BtwUpdate::Failed {
-                    message: NEVER_CONNECTED.into(),
-                };
-                let _ = updates.send((reported, failed));
-                return;
-            };
-            let snapshot = live_snapshot(session.id());
-            let built = task::spawn_blocking(move || {
-                BtwRequest::new(
-                    snapshot.as_deref(),
-                    &asked,
-                    Arc::clone(&slot.provider),
-                    slot.model.clone(),
-                    opts,
-                    session,
-                )
-            })
-            .await;
-            match built {
-                Ok(request) => {
-                    request
-                        .run(|update| updates.send((reported.clone(), update)).is_ok())
-                        .await;
-                }
-                Err(e) => {
-                    let failed = BtwUpdate::Failed {
-                        message: e.to_string(),
-                    };
-                    let _ = updates.send((reported, failed));
-                }
-            }
-        });
-        self.btws.running.insert(
-            id.clone(),
-            Btw {
-                task: task.abort_handle(),
-                by: by.clone(),
-            },
-        );
-        self.log.publish(
-            None,
-            Some(by.clone()),
-            SessionEvent::Btw {
-                id,
-                update: BtwUpdate::Asked { question },
-            },
-        );
-        Ok(CommandAck::Accepted)
+        let about = About {
+            connection: runtime.connection(),
+            session: runtime.session_ref().clone(),
+            opts: chat_options(&self.defaults()),
+        };
+        self.btws.start(id, question, about, by, &mut self.log)
     }
 
     /// Runs `command` as the user who runs the host, and asks nobody. It is input
@@ -1572,54 +1124,6 @@ impl Driver {
         Ok(CommandAck::Accepted)
     }
 
-    /// The thinking level of the session on `model`: what the config asks for there, unless
-    /// somebody picked one. If the config names none, the session keeps the one it has.
-    fn level_on(&self, model: &str) -> Option<StoredThinking> {
-        let follows = !self.is_thinking_picked;
-        let configured = follows
-            .then(|| self.configured.thinking_for(model))
-            .flatten();
-        configured.or(self.defaults.thinking)
-    }
-
-    /// A switch the session could not connect leaves it on the model it
-    /// had, so the host takes back what it announced. Nobody asked for
-    /// this, so it names no sender, and the session's notice says why.
-    fn on_model_kept(&mut self) {
-        let kept = self.kept_model.borrow_and_update().clone();
-        let Some(config) = self.log.view.config.as_ref() else {
-            return;
-        };
-        if config.model == kept {
-            return;
-        }
-        self.defaults.thinking = self.level_on(&kept);
-        let config = SessionConfig {
-            model: kept,
-            thinking: self.defaults.thinking.map(|thinking| thinking.to_string()),
-            ..config.clone()
-        };
-        if let Some(runtime) = self.runtime() {
-            runtime.set_chat_opts(chat_options(&self.defaults));
-        }
-        self.log
-            .publish(None, None, SessionEvent::Config { config });
-    }
-
-    /// An update of a side question cancelled meanwhile is dropped, so the
-    /// cancel stays its last word.
-    fn on_btw(&mut self, id: BtwId, update: BtwUpdate) {
-        let Some(btw) = self.btws.running.get(&id) else {
-            return;
-        };
-        let by = btw.by.clone();
-        if matches!(update, BtwUpdate::Done | BtwUpdate::Failed { .. }) {
-            self.btws.running.remove(&id);
-        }
-        self.log
-            .publish(None, Some(by), SessionEvent::Btw { id, update });
-    }
-
     /// The root history as clients were told it, and the model the session
     /// runs on. A committed message carries its id, see [`projection::named`].
     pub(super) fn transcript(&self) -> Transcript {
@@ -1652,120 +1156,6 @@ impl Driver {
             kept: self.recorder.session(),
         }
     }
-
-    /// The waiter, unless the router settled it.
-    fn admit(&self, waiter: Waiter) -> Option<Admitted> {
-        let attended = attended(&self.log, &waiter);
-        let waiter = self.router.admit(attended, waiter)?;
-        Some(Admitted { waiter, attended })
-    }
-
-    /// Tells the clients of an ask, and plugins too if none of them shows it.
-    fn raise(
-        &mut self,
-        origin: Option<Origin>,
-        call: Option<ToolCallId>,
-        admitted: Admitted,
-        ask: Ask,
-    ) {
-        let Admitted { waiter, attended } = admitted;
-        let id = AskId(mint());
-        self.router
-            .park(id.clone(), origin.clone(), call, waiter, attended);
-        let raised = SessionEvent::Ask {
-            id: id.clone(),
-            ask,
-        };
-        self.log.publish(origin, None, raised);
-        if !attended {
-            self.announce_pending(&id);
-        }
-    }
-
-    fn ask_permission(&mut self, request: PermissionRequest, subagent: Option<&SubagentInfo>) {
-        let origin = self.asker(subagent);
-        let Some(admitted) = self
-            .router
-            .permission_waiter(&request.id, subagent)
-            .and_then(|waiter| self.admit(waiter))
-        else {
-            return;
-        };
-        let call = ToolCallId(request.id);
-        let raw_input = self
-            .log
-            .view
-            .thread(origin.as_ref())
-            .and_then(|thread| thread.calls.get(&call))
-            .and_then(|state| state.call.raw_input.as_deref().cloned())
-            .unwrap_or_default();
-        let ask = Ask::Permission(Box::new(PermissionAsk {
-            tool_call: call.clone(),
-            tool: request.tool,
-            raw_input,
-            scopes: request.scopes,
-            reason: request.reason,
-            project_answers: self.project_answers.clone(),
-        }));
-        self.raise(origin, Some(call), admitted, ask);
-    }
-
-    /// The run of `subagent`, or the one of the session, waits for its user to sign
-    /// in again. With no client attached that shows a login it fails instead.
-    fn ask_login(&mut self, subagent: Option<&SubagentInfo>) {
-        let origin = self.asker(subagent);
-        let waiter = self.router.login_waiter(subagent);
-        let admitted = waiter.and_then(|waiter| self.admit(waiter));
-        if let Some(admitted) = admitted {
-            let provider = self.provider_of(origin.as_ref());
-            self.raise(origin, None, admitted, Ask::Auth { provider });
-        }
-    }
-
-    /// The provider that `origin` runs on, or the session. Every model is named
-    /// `provider/model`.
-    fn provider_of(&self, origin: Option<&Origin>) -> String {
-        let view = &self.log.view;
-        let of_subagent =
-            origin.and_then(|origin| view.subagents.get(&origin.child)?.model.as_ref());
-        let of_session = view.config.as_ref().map(|config| &config.model);
-        let model = of_subagent.or(of_session).map_or("", String::as_str);
-        let (provider, _) = model.split_once('/').unwrap_or((model, ""));
-        provider.to_owned()
-    }
-
-    /// The subagent that asks, `None` for the session itself.
-    fn asker(&self, subagent: Option<&SubagentInfo>) -> Option<Origin> {
-        let call = &subagent?.parent_tool_use_id;
-        self.projection.origin(call).cloned()
-    }
-
-    fn on_question(&mut self, raised: RaisedQuestion) {
-        let RaisedQuestion {
-            questions,
-            call,
-            scope,
-            reply,
-        } = raised;
-        // Its call was cancelled before the question got here.
-        if reply.is_closed() {
-            return;
-        }
-        let waiter = Waiter::Question { reply, scope };
-        if let Some(admitted) = self.admit(waiter) {
-            let ask = Ask::Question {
-                questions,
-                tool_call: call.clone(),
-            };
-            self.raise(None, call, admitted, ask);
-        }
-    }
-}
-
-/// Whether a client that shows the ask is attached (decision 5).
-fn attended(log: &EventLog, waiter: &Waiter) -> bool {
-    let mut clients = log.clients().iter();
-    clients.any(|client| waiter.is_shown_by(&client.subscriber.asks))
 }
 
 /// What a client can type.
@@ -1780,15 +1170,6 @@ fn offered(commands: &SessionCommands, ui: Option<&Windows>) -> Vec<CommandInfo>
 async fn plugins_heard(ui: Option<&mut Windows>) {
     match ui {
         Some(ui) => ui.heard().await,
-        None => pending().await,
-    }
-}
-
-/// Resolves once the servers' first connect pass published, never without
-/// servers to wait on.
-async fn mcp_ready(mcp: Option<&McpHandle>) {
-    match mcp {
-        Some(mcp) => mcp.ready().await,
         None => pending().await,
     }
 }
@@ -1852,45 +1233,11 @@ fn source(log: &EventLog, by: Option<&SubscriptionId>) -> InputSource {
     }
 }
 
-/// By the rows of the session file, which have a turn by the time the log tells of it.
-fn tell_spend(recorder: &Recorder, log: &mut EventLog) {
-    let Some(stored) = recorder.session() else {
-        return;
-    };
-    let models = projection::spent_by_model(&stored);
-    if models != log.view.spend {
-        log.publish(None, None, SessionEvent::Spend { models });
-    }
-}
-
-/// Whether `event` only streams a piece of what a later one says whole.
-fn is_piece(event: &AgentEvent) -> bool {
-    matches!(
-        event,
-        AgentEvent::TextDelta { .. }
-            | AgentEvent::ThinkingDelta { .. }
-            | AgentEvent::ProgressUpdate { .. }
-            | AgentEvent::PromptProgress { .. }
-            | AgentEvent::ToolOutput { .. }
-    )
-}
-
-/// What the background list says of a root call, `None` unless it runs there.
-/// Its status is the work's, where the call's own is its receipt's.
-fn background_task(call: &ToolCall) -> Option<BackgroundTask> {
-    let started_at = call.moved_at.filter(|_| call.backgrounded)?;
-    Some(BackgroundTask {
-        call: call.id.clone(),
-        tool: call.tool.clone(),
-        name: call.summary.clone().unwrap_or_else(|| call.tool.clone()),
-        status: ToolStatus::Running,
-        started_at,
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use maki_protocol::{AskKinds, ClientInfo, Seq, Sequenced, Subscriber, ToolPart};
+    use maki_protocol::{
+        AskKinds, ClientInfo, Seq, Sequenced, Subscriber, ToolCall, ToolPart, ToolStatus,
+    };
     use test_case::test_case;
 
     use super::*;
@@ -1907,7 +1254,7 @@ mod tests {
     #[test_case(Some(ClientKind::Sdk), InputSource::Headless ; "in_front_of_an_sdk")]
     #[test_case(None, InputSource::Headless ; "in_front_of_nobody")]
     fn a_prompt_of_a_plugin_comes_from_the_tui(kind: Option<ClientKind>, expected: InputSource) {
-        let mut log = EventLog::new(&HostSettings::default(), unbounded_channel().0);
+        let mut log = EventLog::new(&HostSettings::default());
         let _streams: Vec<_> = kind
             .into_iter()
             .map(|kind| {

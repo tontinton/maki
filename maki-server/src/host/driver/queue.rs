@@ -134,7 +134,7 @@ impl Driver {
         Ok(QueuedWork::Prompt {
             input,
             mode: self.mode(),
-            workflow: self.defaults.workflow,
+            workflow: self.defaults().workflow,
             command,
         })
     }
@@ -212,7 +212,7 @@ impl Driver {
             QueuedWork::Compact { instructions } => {
                 return Ok(SessionInput::Compaction {
                     trigger: CompactTrigger::Manual(instructions),
-                    workflow: self.defaults.workflow,
+                    workflow: self.defaults().workflow,
                 });
             }
         };
@@ -225,7 +225,7 @@ impl Driver {
         };
         let defaults = SessionDefaults {
             workflow,
-            ..self.defaults
+            ..self.defaults()
         };
         let mode = agent_mode(&mode).map_err(|e| e.to_string())?;
         self.commands.input(

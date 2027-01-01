@@ -26,7 +26,9 @@ use maki_protocol::{
 };
 use maki_storage::now_millis;
 use serde::Serialize;
-use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
+use tokio::sync::mpsc::{
+    Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
+};
 use tokio::time::Instant;
 
 use super::{HostSettings, mint};
@@ -56,7 +58,9 @@ pub(super) struct EventLog {
     streams: u64,
     feed_capacity: usize,
     rebind_grace: Duration,
-    gone: UnboundedSender<Gone>,
+    /// Cloned into each stream, which says through it that its reader dropped it.
+    drops: UnboundedSender<Gone>,
+    gone: UnboundedReceiver<Gone>,
     /// Epoch milliseconds of the last event that is of the session's own doing, by the
     /// host's clock.
     updated_at: u64,
@@ -93,13 +97,14 @@ enum Link {
 }
 
 /// A stream handed out for `subscription` was dropped by its reader.
-pub(super) struct Gone {
+struct Gone {
     subscription: SubscriptionId,
     stream: u64,
 }
 
 impl EventLog {
-    pub(super) fn new(settings: &HostSettings, gone: UnboundedSender<Gone>) -> Self {
+    pub(super) fn new(settings: &HostSettings) -> Self {
+        let (drops, gone) = unbounded_channel();
         Self {
             epoch: LogEpoch(mint()),
             head: Seq(0),
@@ -113,6 +118,7 @@ impl EventLog {
             streams: 0,
             feed_capacity: settings.feed_capacity,
             rebind_grace: settings.rebind_grace,
+            drops,
             gone,
             updated_at: now_millis(),
             have_tasks_moved: false,
@@ -122,10 +128,10 @@ impl EventLog {
     /// A log that only folds what it is told until [`Self::opened`]. No client can
     /// resume from before that, so none ever reads those events again: each gets the
     /// prefix. A long history would only push out the live events behind it.
-    pub(super) fn opening(settings: &HostSettings, gone: UnboundedSender<Gone>) -> Self {
+    pub(super) fn opening(settings: &HostSettings) -> Self {
         Self {
             is_opening: true,
-            ..Self::new(settings, gone)
+            ..Self::new(settings)
         }
     }
 
@@ -292,7 +298,7 @@ impl EventLog {
                 catchup: catchup.into_iter(),
                 live,
                 _gone: GoneGuard {
-                    gone: self.gone.clone(),
+                    gone: self.drops.clone(),
                     subscription: id,
                     stream,
                 },
@@ -340,8 +346,15 @@ impl EventLog {
         self.clients.iter().any(|client| client.holds_wakes)
     }
 
-    /// Starts the grace of a subscription whose current stream was dropped.
-    pub(super) fn gone(&mut self, gone: &Gone) {
+    /// Waits for a stream that its reader dropped, which starts the grace of its
+    /// subscription. Cancel-safe.
+    pub(super) async fn dropped(&mut self) {
+        if let Some(gone) = self.gone.recv().await {
+            self.start_grace(&gone);
+        }
+    }
+
+    fn start_grace(&mut self, gone: &Gone) {
         let until = grace_end(self.rebind_grace);
         if let Some(client) = self.clients.iter_mut().find(|client| {
             client.id == gone.subscription
@@ -826,7 +839,6 @@ mod tests {
     use proptest::{prop_assert, prop_assert_eq};
     use serde_json::Value;
     use test_case::test_case;
-    use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
     use crate::testing::{LiveBody, body_edit, body_runner};
@@ -871,7 +883,7 @@ mod tests {
     }
 
     fn log() -> EventLog {
-        EventLog::new(&settings(), unbounded_channel().0)
+        EventLog::new(&settings())
     }
 
     fn subscriber() -> Subscriber {
@@ -939,7 +951,7 @@ mod tests {
     /// What a session opens with is in the prefix alone, and the log starts behind it.
     #[tokio::test]
     async fn an_opening_takes_no_room_from_the_events_behind_it() {
-        let mut log = EventLog::opening(&settings(), unbounded_channel().0);
+        let mut log = EventLog::opening(&settings());
         titled(&mut log, EVICTED);
         log.opened();
         titled(&mut log, RETAINED as u64);
@@ -1054,7 +1066,7 @@ mod tests {
             retained_events: 0,
             ..settings()
         };
-        let mut log = EventLog::new(&settings, unbounded_channel().0);
+        let mut log = EventLog::new(&settings);
         titled(&mut log, TITLES);
         let resume = ResumePoint {
             epoch: log.epoch.clone(),
@@ -1070,14 +1082,13 @@ mod tests {
     /// replaced starts no grace.
     #[tokio::test]
     async fn a_rebind_outlives_the_stream_it_replaced() {
-        let (gone_tx, mut gone) = unbounded_channel();
-        let mut log = EventLog::new(&settings(), gone_tx);
+        let mut log = EventLog::new(&settings());
         let first = log.attach(subscriber(), None, None);
         let id = first.id.clone();
 
         let again = log.attach(subscriber(), None, Some(id.clone()));
         drop(first);
-        log.gone(&gone.recv().await.unwrap());
+        log.dropped().await;
 
         assert_eq!(again.id, id);
         assert_eq!(log.clients().len(), 1);
@@ -1121,7 +1132,7 @@ mod tests {
         } else {
             settings()
         };
-        let mut log = EventLog::new(&settings, unbounded_channel().0);
+        let mut log = EventLog::new(&settings);
 
         titled(&mut log, TITLES);
 

@@ -8,6 +8,7 @@
 
 mod acks;
 mod asked;
+mod btws;
 mod busy;
 #[cfg(test)]
 mod crash;
@@ -16,6 +17,7 @@ mod earlier;
 mod files;
 mod folder;
 mod grant;
+mod hosted;
 mod inboxes;
 mod lists;
 mod log;
@@ -43,20 +45,16 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use futures::future::join;
 use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
 use maki_agent::tools::{LocalTool, LocalTools};
 use maki_agent::{AgentMode, History, SessionEndReason, cut_size, owe_cut_answers};
-use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, UnattendedAsks};
-use maki_lua::UiAction;
 use maki_protocol::{
-    ApiError, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide, Draft, EndReason,
-    FileSearch, FoundFiles, HostInfo, ListFilter, McpServerConfig, Mode, OpenSession, Policy,
-    QuestionMode, RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo, SessionSummary,
-    SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
-    TrustGrant, UiAnswer, UiAsk, UiCallId, last_cut,
+    ApiError, Command, CommandAck, CommandKey, Cursor, CursorSide, Draft, EndReason, FileSearch,
+    FoundFiles, HostInfo, ListFilter, McpServerConfig, Mode, OpenSession, Policy, QuestionMode,
+    RejectCode, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
+    SubscribeRequest, Subscription, SubscriptionId, TrustGrant, last_cut,
 };
 #[cfg(unix)]
 use maki_protocol::{OpenTerminal, Terminal};
@@ -69,8 +67,8 @@ use maki_storage::sessions::{
     SESSIONS_DIR, SessionClaim, SessionError, StoredMode, StoredThinking, StoredTokenUsage,
 };
 use maki_storage::usage::UsageLog;
-use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot, watch};
+use tokio::sync::mpsc::{WeakUnboundedSender, unbounded_channel};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task;
 use tokio::time::timeout;
 use tracing::warn;
@@ -80,6 +78,7 @@ use self::driver::{Carried, Driver, PendingCost};
 pub use self::driver::{WRITER_DRAIN, stored_title};
 #[cfg(any(test, feature = "testing"))]
 pub use self::earlier::stored_view;
+use self::hosted::{Hosted, Request};
 use self::paths::{Found, Plans, named_plan};
 pub use self::shutdown::{SHUTDOWN_LIMIT, Shutdown};
 pub use self::terminal::TerminalPrograms;
@@ -87,8 +86,7 @@ use self::terminal::Terminals;
 pub use self::ui::PluginUi;
 use self::ui::{Readers, Windows};
 use crate::lua::LuaHost;
-use crate::persist::{StorageWriter, Unpriced, WeakRecorder, remove_calls, unnamed_tasks};
-use crate::runtime::Passing;
+use crate::persist::{StorageWriter, Unpriced, remove_calls, unnamed_tasks};
 use crate::services::mcp;
 use crate::services::models::Models;
 use crate::services::rules::SavedRules;
@@ -395,125 +393,6 @@ impl Registration {
     }
 }
 
-#[derive(Clone)]
-struct Hosted {
-    /// The id as whoever opened the session spelled it, a uuid too, which its clients know it
-    /// by.
-    name: SessionId,
-    cwd: PathBuf,
-    history_cwd: Option<PathBuf>,
-    requests: UnboundedSender<Request>,
-    /// Checks a `ConfigChange::Model` before the driver takes it, since
-    /// warming the catalog can take a while.
-    model_policy: Arc<ModelPolicy>,
-    plans: Arc<Plans>,
-    /// Of its folder as the session opened, which is what its user was told.
-    trust: Arc<TrustState>,
-    /// Held by one `send` from resolving its command until the driver has it,
-    /// so the session applies commands in the order they were sent.
-    sends: Arc<AsyncMutex<()>>,
-    /// For a host that goes while the session hangs.
-    recorder: WeakRecorder,
-    /// See [`SessionRuntime::passing`].
-    passing: Passing,
-}
-
-impl Hosted {
-    fn live(&self) -> bool {
-        !self.requests.is_closed()
-    }
-
-    /// A read of the live session, on its driver.
-    async fn look<T: Send + 'static>(
-        &self,
-        session: &SessionId,
-        look: impl FnOnce(&Driver) -> T + Send + 'static,
-    ) -> Result<T, ApiError> {
-        request(&self.requests, session, |reply| {
-            Request::Look(Box::new(move |driver: &Driver| {
-                let _ = reply.send(look(driver));
-            }))
-        })
-        .await
-    }
-
-    /// Hands `command` to the session with what it names looked up, and answers where its
-    /// ack comes, see [`LocalHost::send`].
-    async fn take(
-        &self,
-        session: &SessionId,
-        by: SubscriptionId,
-        key: CommandKey,
-        command: Command,
-    ) -> Result<oneshot::Receiver<Result<CommandAck, ApiError>>, ApiError> {
-        // Looked up while it waits its turn, so the paths of many clients hold
-        // up a command behind them no longer than one does.
-        let (_in_order, path) = join(self.sends.lock(), self.plans.look_up(&command)).await;
-        let model = match &command {
-            Command::Config {
-                change: ConfigChange::Model { model },
-            } => Some(resolve_model(model, &self.model_policy).await?),
-            _ => None,
-        };
-        post(&self.requests, session, |reply| Request::Command {
-            by,
-            key,
-            command,
-            model: model.map(Box::new),
-            path,
-            reply,
-        })
-    }
-}
-
-enum Request {
-    Subscribe {
-        subscriber: Subscriber,
-        resume: Option<ResumePoint>,
-        rebind: Option<SubscriptionId>,
-        reply: oneshot::Sender<Subscription>,
-    },
-    Command {
-        by: SubscriptionId,
-        key: CommandKey,
-        command: Command,
-        /// What a `ConfigChange::Model` names, resolved by the host.
-        model: Option<Box<Model>>,
-        /// The path `command` names, looked up by the host. The driver goes by
-        /// this one and never by the client's spelling.
-        path: Option<Found>,
-        reply: oneshot::Sender<Result<CommandAck, ApiError>>,
-    },
-    /// What a plugin shows in the session, see [`route`].
-    Shown(Box<UiAction>),
-    /// See [`Hosted::look`].
-    Look(Box<dyn FnOnce(&Driver) + Send>),
-    /// What a plugin wants of a client. Without an answer nobody does it.
-    Ask {
-        to: Option<SubscriptionId>,
-        ask: UiAsk,
-        reply: oneshot::Sender<(UiCallId, UiAnswer)>,
-    },
-    /// The text a client edited is in its file, or why it is not.
-    CallOver {
-        call: UiCallId,
-        failed: Option<String>,
-    },
-    Detach {
-        subscription: SubscriptionId,
-        reply: oneshot::Sender<Result<(), ApiError>>,
-    },
-    /// Somebody opens the live session and has yet to attach, so it does not end for being
-    /// left. Answered with `false` by one that is on its way out.
-    Stay { reply: oneshot::Sender<bool> },
-    /// Answered with the final totals once the session ended.
-    Close {
-        plugins: SessionEndReason,
-        reason: EndReason,
-        reply: oneshot::Sender<SessionTotals>,
-    },
-}
-
 /// A live session's history as its clients know it, each message under its
 /// id, and the model it runs on.
 #[derive(Clone)]
@@ -616,7 +495,7 @@ impl LocalHost {
     /// Whether the live session goes on, which it then does at least until its next client
     /// left. For one on its way out this waits, as its last write and its claim go with it.
     async fn stays(&self, id: &SessionId, hosted: &Hosted) -> bool {
-        let stays = request(&hosted.requests, id, |reply| Request::Stay { reply }).await;
+        let stays = hosted.ask(Driver::stay).await;
         if matches!(stays, Ok(true)) {
             return true;
         }
@@ -695,7 +574,7 @@ impl LocalHost {
     ) -> Result<(PathBuf, Resumed, SessionClaim), ApiError> {
         let (Resumed { id: reference, .. }, claim) = self.claim_new(id).await?;
         let live = match self.live(source) {
-            Some(hosted) => Some(hosted.look(source, Driver::transcript).await?),
+            Some(hosted) => Some(hosted.look(Driver::transcript).await?),
             None => None,
         };
         let storage = self.params.storage.clone();
@@ -898,7 +777,7 @@ impl SessionApi for LocalHost {
         live.retain(|_, hosted| hosted.live());
         let mut summaries = Vec::new();
         for hosted in live.values() {
-            let summary = hosted.look(&hosted.name, Driver::summary).await.ok();
+            let summary = hosted.look(Driver::summary).await.ok();
             let is_listed =
                 |it: &SessionSummary| filter.cwd.as_ref().is_none_or(|cwd| *cwd == it.cwd);
             summaries.extend(summary.filter(is_listed));
@@ -945,10 +824,10 @@ impl SessionApi for LocalHost {
         let on_its_way = self.commands.acquire().await;
         let session = self.subscription(sub)?;
         let hosted = self.hosted(&session).await?;
-        let acked = hosted.take(&session, sub.clone(), key, cmd).await?;
+        let acked = hosted.take(sub.clone(), key, cmd).await?;
         // An ack can wait for a plugin or a disk, and a cancel sent after it must not.
         drop(on_its_way);
-        answered(&hosted.requests, acked, &session).await?
+        hosted.answered(acked).await?
     }
 
     /// The driver registers the subscription it hands out.
@@ -960,13 +839,9 @@ impl SessionApi for LocalHost {
             rebind,
         } = req;
         let hosted = self.hosted(&session).await?;
-        request(&hosted.requests, &session, |reply| Request::Subscribe {
-            subscriber,
-            resume,
-            rebind,
-            reply,
-        })
-        .await
+        hosted
+            .ask(|driver, reply| driver.subscribe(subscriber, resume, rebind, reply))
+            .await
     }
 
     async fn detach(&self, sub: &SubscriptionId) -> Result<(), ApiError> {
@@ -974,36 +849,28 @@ impl SessionApi for LocalHost {
         let Some(hosted) = self.live(&session) else {
             return Ok(());
         };
-        let detached = request(&hosted.requests, &session, |reply| Request::Detach {
-            subscription: sub.clone(),
-            reply,
-        })
-        .await;
+        let sub = sub.clone();
+        let detached = hosted.ask(move |driver, reply| {
+            let _ = reply.send(driver.detach(&sub));
+        });
         // A session that ended took its subscription with it.
-        detached.unwrap_or(Ok(()))
+        detached.await.unwrap_or(Ok(()))
     }
 
     /// The driver leaves the registry before it answers, so opening the
     /// session again right after opens it anew.
     async fn close(&self, id: SessionId) -> Result<SessionTotals, ApiError> {
         let hosted = self.hosted(&id).await?;
-        request(&hosted.requests, &id, |reply| Request::Close {
-            plugins: SessionEndReason::Delete,
-            reason: EndReason::Closed,
-            reply,
-        })
-        .await
+        hosted
+            .close(SessionEndReason::Delete, EndReason::Closed)
+            .await
     }
 
     async fn delete(&self, id: SessionId) -> Result<(), ApiError> {
         let live = self.live(&id);
         if let Some(hosted) = &live {
-            request(&hosted.requests, &id, |reply| Request::Close {
-                plugins: SessionEndReason::Delete,
-                reason: EndReason::Deleted,
-                reply,
-            })
-            .await?;
+            let closed = hosted.close(SessionEndReason::Delete, EndReason::Deleted);
+            closed.await?;
         }
         let stored = session_ref(&id)?.id();
         let storage = self.params.storage.clone();
@@ -1058,42 +925,6 @@ fn own_writer(storage: StateDir) -> Arc<StorageWriter> {
         }
     });
     Arc::new(StorageWriter::new(storage, warn_tx))
-}
-
-async fn request<T>(
-    requests: &UnboundedSender<Request>,
-    session: &SessionId,
-    make: impl FnOnce(oneshot::Sender<T>) -> Request,
-) -> Result<T, ApiError> {
-    let answer = post(requests, session, make)?;
-    answered(requests, answer, session).await
-}
-
-/// What the session answers to a request. One that was on its way as the session's task
-/// went is dropped by nobody while somebody may still send others, so its answer alone
-/// would be waited for in vain.
-async fn answered<T>(
-    requests: &UnboundedSender<Request>,
-    mut answer: oneshot::Receiver<T>,
-    session: &SessionId,
-) -> Result<T, ApiError> {
-    tokio::select! {
-        biased;
-        told = &mut answer => told.ok(),
-        () = requests.closed() => answer.try_recv().ok(),
-    }
-    .ok_or_else(|| ended(session))
-}
-
-/// [`request`] without the wait for its answer.
-fn post<T>(
-    requests: &UnboundedSender<Request>,
-    session: &SessionId,
-    make: impl FnOnce(oneshot::Sender<T>) -> Request,
-) -> Result<oneshot::Receiver<T>, ApiError> {
-    let (reply, answer) = oneshot::channel();
-    requests.send(make(reply)).map_err(|_| ended(session))?;
-    Ok(answer)
 }
 
 async fn blocking<T: Send + 'static>(
@@ -1434,9 +1265,9 @@ mod tests {
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind,
-        ExcludedTools, MessageId, Origin, PermissionAnswer, PlanAct, PlanFile, PromptInput,
-        QueueItemId, QueuedWork, Sequenced, SessionConfig, SessionEvent, SessionView, Subagent,
-        TokenUsage, ToolCall, ToolCallId, ToolStatus, Unread,
+        ConfigChange, ExcludedTools, MessageId, Origin, PermissionAnswer, PlanAct, PlanFile,
+        PromptInput, QueueItemId, QueuedWork, ResumePoint, Sequenced, SessionConfig, SessionEvent,
+        SessionView, Subagent, Subscriber, TokenUsage, ToolCall, ToolCallId, ToolStatus, Unread,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
@@ -1449,9 +1280,11 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::sync::mpsc::UnboundedSender;
     use tokio::time;
 
     use super::acks::ACK_CACHE_CAP;
+    use super::driver::Resolved;
     use super::paths::{DISK_IS_SILENT, NOT_A_PLAN_FILE};
     use super::*;
     use crate::asks::DISK_LIMIT;
@@ -1461,7 +1294,6 @@ mod tests {
         Case, EXCLUDED_MODEL, ScriptedProvider, ScriptedStack, Turn, guarded_call, local_host,
     };
 
-    const SESSION_GONE: &str = "session-gone";
     const FIRST: &str = "k-1";
     const SECOND: &str = "k-2";
     const THIRD: &str = "k-3";
@@ -2188,14 +2020,9 @@ maki.api.register_tool({
             next_run_end(&mut subscription).await;
             let hosted = host.live(&session).unwrap();
             let post = |key: String, command, path| {
-                request(&hosted.requests, &session, |reply| Request::Command {
-                    by: subscription.id.clone(),
-                    key: CommandKey(key),
-                    command,
-                    model: None,
-                    path,
-                    reply,
-                })
+                let (by, key) = (subscription.id.clone(), CommandKey(key));
+                let found = Resolved { model: None, path };
+                hosted.ask(|driver, reply| driver.on_command(by, key, command, found, reply))
             };
 
             let hung = hang_the_disk().await;
@@ -2220,7 +2047,7 @@ maki.api.register_tool({
                 let refused = post(key.into(), command, path).await.unwrap();
                 assert_eq!(refused, Err(ended(&session)));
             }
-            let summary = hosted.look(&session, Driver::summary);
+            let summary = hosted.look(Driver::summary);
             assert_eq!(summary.await.unwrap().cwd, cwd.path());
 
             drop(hung);
@@ -3541,32 +3368,6 @@ maki.api.register_tool({{
         host.close(session).await.unwrap();
     }
 
-    /// The task of the session goes while a request is on its way. Whoever waits hears that
-    /// the session ended, or the answer if that was sent just before.
-    #[test_case(false ; "unread")]
-    #[test_case(true ; "answered_last")]
-    #[tokio::test]
-    async fn a_request_to_a_session_that_is_gone_is_answered(is_told: bool) {
-        let session = SessionId(SESSION_GONE.into());
-        let (requests, inbox) = unbounded_channel();
-        let (reply, answer) = oneshot::channel();
-        drop(inbox);
-        // The queue has it still.
-        let mut unread = Some(reply);
-        if is_told {
-            let _ = unread.take().unwrap().send(());
-        }
-
-        let told = answered(&requests, answer, &session).now_or_never();
-
-        let expected = if is_told {
-            Ok(())
-        } else {
-            Err(ended(&session))
-        };
-        assert_eq!(told, Some(expected));
-    }
-
     /// A caller that gave up before the reply leaves no client behind to
     /// attend asks for a grace period.
     #[tokio::test(start_paused = true)]
@@ -3579,14 +3380,9 @@ maki.api.register_tool({{
         let (reply, abandoned) = oneshot::channel();
         drop(abandoned);
 
-        let subscribe = Request::Subscribe {
-            subscriber: interactive(),
-            resume: None,
-            rebind: None,
-            reply,
-        };
-        hosted.requests.send(subscribe).unwrap();
-        hosted.look(&session, Driver::summary).await.unwrap();
+        let subscribed = hosted.tell(|it| it.subscribe(interactive(), None, None, reply));
+        subscribed.unwrap();
+        hosted.look(Driver::summary).await.unwrap();
 
         let registered: Vec<SubscriptionId> =
             host.registry.subscriptions().keys().cloned().collect();
@@ -3647,7 +3443,7 @@ maki.api.register_tool({{
 
         let mut later = Box::pin(host.send(&subscription.id, CommandKey(FIRST.into()), draft()));
         assert!(futures::poll!(&mut later).is_pending());
-        hosted.look(&session, Driver::summary).await.unwrap();
+        hosted.look(Driver::summary).await.unwrap();
         let drafted = iter::from_fn(|| subscription.events.next().now_or_never().flatten())
             .any(|event| matches!(event.event, SessionEvent::Draft { .. }));
         assert!(!drafted, "{OVERTAKEN}");

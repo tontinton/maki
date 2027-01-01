@@ -14,7 +14,7 @@ impl LocalHost {
     pub async fn is_busy(&self) -> bool {
         let sessions = self.registry.sessions().clone();
         let sessions = sessions.values();
-        let are_busy = sessions.map(|hosted| hosted.look(&hosted.name, Driver::is_busy));
+        let are_busy = sessions.map(|hosted| hosted.look(Driver::is_busy));
         // One that ended meanwhile is saved.
         join_all(are_busy).await.contains(&Ok(true)) || self.registry.terminals.is_any_open()
     }
