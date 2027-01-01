@@ -10,6 +10,7 @@ use maki_protocol::{Ask, QueueItemId, RunCause, SessionEvent};
 use tracing::info;
 
 use super::Driver;
+use super::clients::source;
 use super::queue::Dispatch;
 use crate::host::{agent_mode, mint};
 use crate::runtime::JoinKey;
@@ -90,7 +91,7 @@ impl Driver {
         let user = clients
             .find(|client| client.subscriber.asks.permission)
             .map(|client| client.id.clone());
-        let source = super::source(&self.log, user.as_ref());
+        let source = source(&self.log, user.as_ref());
         let input =
             AgentInput::from_defaults(String::new(), mode, Vec::new(), self.defaults(), source);
         let key = batch_key(&input).map(|key| (user, key));

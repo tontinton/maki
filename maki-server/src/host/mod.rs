@@ -1,5 +1,5 @@
 //! `SessionApi` in process. Each open session runs on its own [`Driver`]
-//! task, and the API reaches it with [`Request`]s, so the view, the queue,
+//! task, and the API has all done there, see [`Hosted`], so the view, the queue,
 //! the asks and who is attached change in one place and in one order.
 //!
 //! A session takes any number of subscribers. Each resumes from its log
@@ -16,15 +16,21 @@ mod driver;
 mod earlier;
 mod files;
 mod folder;
+mod fork;
 mod grant;
+mod history;
 mod hosted;
 mod inboxes;
 mod lists;
 mod log;
 mod moves;
 mod news;
+mod opening;
+mod params;
 mod paths;
 mod place;
+mod refused;
+mod registry;
 #[cfg(test)]
 mod restored;
 mod rows;
@@ -35,228 +41,59 @@ mod stored;
 mod terminal;
 mod ui;
 
-use std::collections::{HashMap, HashSet};
-use std::fmt::Display;
 use std::io::{self, Write as _};
 use std::ops::Deref;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use maki_agent::headless::{Connector, SessionSetup};
-use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
-use maki_agent::tools::{LocalTool, LocalTools};
-use maki_agent::{AgentMode, History, SessionEndReason, cut_size, owe_cut_answers};
-use maki_config::{ModelPolicy, UnattendedAsks};
+use maki_agent::session::StoredSession;
+use maki_agent::{AgentMode, SessionEndReason};
 use maki_protocol::{
-    ApiError, Command, CommandAck, CommandKey, Cursor, CursorSide, Draft, EndReason, FileSearch,
-    FoundFiles, HostInfo, ListFilter, McpServerConfig, Mode, OpenSession, Policy, QuestionMode,
-    RejectCode, SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
-    SubscribeRequest, Subscription, SubscriptionId, TrustGrant, last_cut,
+    ApiError, Command, CommandAck, CommandKey, Draft, EndReason, FileSearch, FoundFiles, HostInfo,
+    ListFilter, Mode, OpenSession, SessionApi, SessionId, SessionInfo, SessionSummary,
+    SessionTotals, SubscribeRequest, Subscription, SubscriptionId, TrustGrant,
 };
 #[cfg(unix)]
 use maki_protocol::{OpenTerminal, Terminal};
-use maki_providers::Message;
-use maki_providers::model::Model;
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::plans::new_plan_path;
-use maki_storage::sessions::{
-    SESSIONS_DIR, SessionClaim, SessionError, StoredMode, StoredThinking, StoredTokenUsage,
-};
-use maki_storage::usage::UsageLog;
-use tokio::sync::mpsc::{WeakUnboundedSender, unbounded_channel};
-use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task;
-use tokio::time::timeout;
-use tracing::warn;
 
 use self::asked::route;
-use self::driver::{Carried, Driver, PendingCost};
+use self::driver::Driver;
 pub use self::driver::{WRITER_DRAIN, stored_title};
 #[cfg(any(test, feature = "testing"))]
 pub use self::earlier::stored_view;
-use self::hosted::{Hosted, Request};
-use self::paths::{Found, Plans, named_plan};
+use self::fork::Transcript;
+pub use self::history::stored_message_id;
+use self::history::{cut_at, opened_history};
+use self::hosted::Hosted;
+use self::opening::{parse_thinking, resolve_model};
+pub use self::params::{HostParams, HostSettings, SessionFactory, SetupRequest};
+use self::paths::Found;
+use self::refused::{
+    ended, internal, not_found, not_subscribed, rejected, storage_error, unsupported,
+};
+use self::registry::{Registration, Registry};
 pub use self::shutdown::{SHUTDOWN_LIMIT, Shutdown};
 pub use self::terminal::TerminalPrograms;
-use self::terminal::Terminals;
 pub use self::ui::PluginUi;
 use self::ui::{Readers, Windows};
 use crate::lua::LuaHost;
-use crate::persist::{StorageWriter, Unpriced, remove_calls, unnamed_tasks};
-use crate::services::mcp;
-use crate::services::models::Models;
-use crate::services::rules::SavedRules;
+use crate::persist::StorageWriter;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MS_PER_SECOND: u64 = 1000;
-const UNKNOWN_MESSAGE: &str = "the cursor names no message this session committed";
-const CUT_AT_A_CALL: &str = "the cursor cuts between a tool call and its result";
-/// Joins a session id and a place in its history into the id of a message
-/// stored before the host kept ids. Minted ids are base58, which has no
-/// dash, so the two never meet.
-const STORED_ID_SEPARATOR: &str = "-";
-const SESSION_EXISTS: &str = "a session already has this id";
-const BAD_SESSION_ID: &str = "not a session id";
-const BAD_THINKING: &str = "not a thinking setting";
 const UNRESOLVED_PATH: &str = "the host sent a path without looking it up";
 const NO_PLAN_FILE: &str = "plan mode names no plan file";
 /// A session tells its clients of a write that failed. Once it ended, stderr has to do.
 const WRITE_WARNING_PREFIX: &str = "maki: ";
-/// Long enough to ride out a reconnect or a laptop lid, short enough that
-/// a client that never comes back hands its asks on.
-const DEFAULT_REBIND_GRACE: Duration = Duration::from_secs(5 * 60);
-/// Live events a subscriber may fall behind. A streaming turn sends a few
-/// per token, so a reader that pauses for seconds stays well under it.
-const DEFAULT_FEED_CAPACITY: usize = 4096;
-/// Many times the feed, so a subscriber dropped for falling behind still
-/// resumes from the log rather than the prefix.
-const DEFAULT_RETAINED_EVENTS: usize = 64 * 1024;
-/// What one session's log may hold on to, measured on the wire.
-const DEFAULT_RETAINED_BYTES: usize = 31 * 1024 * 1024;
-/// Hundreds of usual outputs, and little to send to a client that attaches over a slow
-/// link.
-const DEFAULT_EARLIER_BYTES: usize = 2 * 1024 * 1024;
-const NOT_ALLOWED: &str = "the model policy does not allow it";
 /// How many commands may be on their way to a session at once. Any more wait.
 const COMMANDS_MAX: u32 = 1 << 16;
-
-/// Builds what a session runs on: model, tools, config, MCP and the rest of
-/// the process's stack. The host applies the client's `StartConfig` over
-/// what it builds.
-#[async_trait]
-pub trait SessionFactory: Send + Sync {
-    async fn setup(&self, request: SetupRequest) -> Result<SessionSetup, ApiError>;
-
-    /// What models the sessions may run on. The host checks an open's model
-    /// against it before `setup`, so a refused one sets nothing up, and its
-    /// sessions run under it whatever their setup says.
-    fn model_policy(&self) -> Arc<ModelPolicy>;
-
-    /// What the sessions' models talk to, `None` for the providers the
-    /// process registered.
-    fn connector(&self) -> Option<Arc<dyn Connector>> {
-        None
-    }
-
-    /// The model that a session on `model` goes on with, now that somebody signed in here.
-    async fn after_login(&self, model: String) -> String {
-        model
-    }
-}
-
-/// One session to set up. The host owns ids, claims and transcripts, and
-/// hands `resumed` through for the setup to carry.
-pub struct SetupRequest {
-    pub cwd: PathBuf,
-    pub resumed: Resumed,
-    /// The client's own servers for this session, to start beside the
-    /// project's, see [`crate::services::mcp::SharedMcp`].
-    pub mcp_servers: Vec<McpServerConfig>,
-}
-
-pub struct HostParams {
-    pub factory: Arc<dyn SessionFactory>,
-    pub storage: StateDir,
-    /// `None` runs sessions no plugin hears of.
-    pub lua: Option<LuaHost>,
-    /// What those plugins show, if the clients draw it, run their commands and press their
-    /// keys. Any other host refuses `Command::Ui`.
-    pub ui: Option<PluginUi>,
-    pub settings: HostSettings,
-    /// The own host of a TUI. The person in front of it opened each session here, so one
-    /// brings back the permission rules and the yolo of its file, which no other host does.
-    pub is_tui: bool,
-    /// The one of a process whose hosts follow each other, which outlives them all. What it
-    /// cannot write is the process's to say in the end. `None` gives the host one of its own,
-    /// which ends with [`LocalHost::end`].
-    pub writer: Option<Arc<StorageWriter>>,
-    /// What `SessionEvent::Models` tells, as it grows.
-    pub models: Models,
-    /// What runs in the terminals of the clients. Any host but that of a TUI refuses them.
-    pub terminals: Option<TerminalPrograms>,
-}
-
-impl HostParams {
-    /// What every host needs. The rest defaults: no plugins and
-    /// [`HostSettings::default`], so a caller names only what it changes.
-    pub fn new(factory: Arc<dyn SessionFactory>, storage: StateDir) -> Self {
-        Self {
-            factory,
-            storage,
-            lua: None,
-            ui: None,
-            settings: HostSettings::default(),
-            is_tui: false,
-            writer: None,
-            models: Models::default(),
-            terminals: None,
-        }
-    }
-}
-
-/// How a host treats its subscribers. None of it is on the wire.
-#[derive(Debug, Clone)]
-pub struct HostSettings {
-    /// The canonical folder of a host that serves clients over a wire. It opens a
-    /// session nowhere else, whose project would run under the config, `.env` and
-    /// trust of this one. `None` goes where the request says.
-    pub folder: Option<PathBuf>,
-    /// What an ask nobody attached answers does (decision 7). A process
-    /// nobody can attach to (`maki -p`) denies at once with a zero
-    /// `deny_after`.
-    pub unattended_asks: UnattendedAsks,
-    /// How long a subscription whose stream dropped stays in `Clients`,
-    /// rebindable and attending its asks (decision 15).
-    pub rebind_grace: Duration,
-    /// Live events a subscriber may fall behind before the host drops it
-    /// (decision 21).
-    pub feed_capacity: usize,
-    /// The log keeps its newest events within both of these. A resume from
-    /// before them gets the prefix instead (decision 21). With no events to keep
-    /// it does not measure them either.
-    pub retained_events: usize,
-    pub retained_bytes: usize,
-    /// What a session told of the calls and subagents of its earlier turns may take as
-    /// it opens, the newest first (decision 39). A host whose clients show none of them
-    /// sets 0. The own host of a TUI tells them all.
-    pub earlier_bytes: usize,
-    /// `false` (`--no-commands`) offers only `/compact` and MCP prompts, no
-    /// custom commands from disk.
-    pub custom_commands: bool,
-    /// Whether a session tells its first user what of a permissions file does not
-    /// count, and that nobody answered for its folder yet, so the project files stayed
-    /// out. A process that says so before it opens a session leaves it off.
-    pub tells_open_trust: bool,
-    /// Whether a session whose model cannot be reached as it opens ends with the error.
-    /// Otherwise it goes on with a notice, and a switch connects it. One to the model it is
-    /// on does too, after a login.
-    pub ends_without_model: bool,
-    /// Whether a session ends once its last client left it, as soon as it has no work. A host
-    /// whose clients come back to one leaves this off.
-    pub ends_left: bool,
-}
-
-impl Default for HostSettings {
-    fn default() -> Self {
-        Self {
-            folder: None,
-            custom_commands: true,
-            tells_open_trust: false,
-            ends_without_model: false,
-            ends_left: false,
-            unattended_asks: UnattendedAsks::default(),
-            rebind_grace: DEFAULT_REBIND_GRACE,
-            feed_capacity: DEFAULT_FEED_CAPACITY,
-            retained_events: DEFAULT_RETAINED_EVENTS,
-            retained_bytes: DEFAULT_RETAINED_BYTES,
-            earlier_bytes: DEFAULT_EARLIER_BYTES,
-        }
-    }
-}
 
 /// The host a process runs its own sessions on. Dropping it ends them, but for as long as
 /// it takes to answer a plugin that just asked it something, see [`route`].
@@ -281,179 +118,6 @@ pub struct Hosting {
     writer: Arc<StorageWriter>,
     /// `None` for a host without [`HostParams::ui`].
     plugins: Option<Readers>,
-}
-
-/// Which sessions and subscriptions a host serves. Each driver removes its
-/// own entries, so `sessions` and `subscriptions` hold only what is live.
-#[derive(Default)]
-struct Registry {
-    sessions: Mutex<HashMap<MakiId, Hosted>>,
-    subscriptions: Mutex<HashMap<SubscriptionId, SessionId>>,
-    rules: Arc<SavedRules>,
-    /// Each goes with the subscription it is of.
-    terminals: Terminals,
-    /// The session a client looked at last, or the one of [`LocalHost::runs_only`]. A plugin
-    /// that names none means this one.
-    looked_at: watch::Sender<Option<MakiId>>,
-    /// Sessions without a message that a plugin made. The file is only there for whoever
-    /// opens it, or the listings would offer a dead entry.
-    blanks: Mutex<HashSet<MakiId>>,
-}
-
-impl Registry {
-    fn sessions(&self) -> MutexGuard<'_, HashMap<MakiId, Hosted>> {
-        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn subscriptions(&self) -> MutexGuard<'_, HashMap<SubscriptionId, SessionId>> {
-        self.subscriptions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn live(&self) -> Vec<MakiId> {
-        self.sessions().keys().copied().collect()
-    }
-
-    fn find(&self, id: MakiId) -> Option<Hosted> {
-        self.sessions().get(&id).cloned()
-    }
-
-    fn name_of(&self, id: MakiId) -> SessionId {
-        let live = self.find(id).map(|hosted| hosted.name);
-        live.unwrap_or_else(|| SessionId(id.to_string()))
-    }
-
-    fn looked_at(&self) -> Option<MakiId> {
-        *self.looked_at.borrow()
-    }
-
-    fn blanks(&self) -> MutexGuard<'_, HashSet<MakiId>> {
-        self.blanks.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// A driver's hold on its own registry entries. Weak, so a dropped host
-/// still drops every sender, which ends its sessions.
-struct Registration {
-    registry: Weak<Registry>,
-    /// Tells this driver's session entry from one opened under the same id
-    /// after it.
-    requests: WeakUnboundedSender<Request>,
-}
-
-impl Registration {
-    fn saved_rules(&self) -> Arc<SavedRules> {
-        let registry = self.registry.upgrade();
-        registry.map_or_else(Arc::default, |registry| Arc::clone(&registry.rules))
-    }
-
-    fn looked_at(&self) -> Option<MakiId> {
-        self.registry.upgrade()?.looked_at()
-    }
-
-    /// The sessions of the process.
-    fn live(&self) -> Vec<MakiId> {
-        let registry = self.registry.upgrade();
-        registry.map_or_else(Vec::new, |registry| registry.live())
-    }
-
-    fn subscribed(&self, session: &SessionId, subscription: &SubscriptionId) {
-        if let Some(registry) = self.registry.upgrade() {
-            registry
-                .subscriptions()
-                .insert(subscription.clone(), session.clone());
-        }
-    }
-
-    fn unsubscribed(&self, subscription: &SubscriptionId) {
-        if let Some(registry) = self.registry.upgrade() {
-            registry.subscriptions().remove(subscription);
-            registry.terminals.hang_up(subscription);
-        }
-    }
-
-    /// The session and its subscriptions leave before the log tells the end,
-    /// so a client told it ended never finds it live.
-    fn ended<'a>(&self, subscriptions: impl IntoIterator<Item = &'a SubscriptionId>) {
-        let Some(registry) = self.registry.upgrade() else {
-            return;
-        };
-        {
-            let mut registered = registry.subscriptions();
-            for subscription in subscriptions {
-                registered.remove(subscription);
-                registry.terminals.hang_up(subscription);
-            }
-        }
-        if let Some(own) = self.requests.upgrade() {
-            let mut sessions = registry.sessions();
-            sessions.retain(|_, hosted| !hosted.requests.same_channel(&own));
-        }
-    }
-}
-
-/// A live session's history as its clients know it, each message under its
-/// id, and the model it runs on.
-#[derive(Clone)]
-struct Transcript {
-    messages: Vec<Message>,
-    /// Where the session runs now.
-    cwd: PathBuf,
-    /// What the last request measured, the context the clients see.
-    context_size: u32,
-    model: String,
-    /// The live session's own copy, ahead of the disk.
-    kept: Option<Arc<StoredSession>>,
-}
-
-/// What a client asked a session to start with, once nothing of it is refused.
-struct Start {
-    model_policy: Arc<ModelPolicy>,
-    model: Option<Model>,
-    thinking: Option<StoredThinking>,
-    mode: Option<Mode>,
-    fast: Option<bool>,
-    workflow: Option<bool>,
-    yolo: Option<bool>,
-    context_window: Option<u32>,
-    plans: Arc<Plans>,
-    policy: Policy,
-    mcp_servers: Vec<McpServerConfig>,
-}
-
-/// What `stored`, as its recorder settled it, spent before this open. The
-/// `unpriced` rows wait for the catalog, which the open does not.
-fn carried(stored: &StoredSession, unpriced: Unpriced) -> Carried {
-    let sum = |price: fn(&StoredTokenUsage) -> Option<f64>| {
-        let rows = stored.usage_by_spec().values();
-        rows.filter_map(price).reduce(|a, b| a + b)
-    };
-    let fast = stored.meta.fast;
-    let pricing = (!unpriced.is_empty()).then(|| -> PendingCost {
-        Box::pin(async move {
-            let mut priced = Vec::new();
-            for (spec, usage) in unpriced {
-                let recorded = Model::from_spec_or_warm_catalog(&spec).await;
-                let cost = recorded
-                    .ok()
-                    .and_then(|model| model.list_cost(&usage, fast));
-                priced.extend(cost.map(|cost| (spec, cost)));
-            }
-            priced
-        })
-    });
-    Carried {
-        totals: SessionTotals {
-            usage: stored.token_usage.into(),
-            cost: sum(|row| row.cost),
-            list_cost: sum(|row| row.subsidised_list_cost.or(row.cost)),
-        },
-        model: stored.model.clone(),
-        // A session that never measured its context stores 0.
-        context_size: Some(stored.meta.context_size).filter(|&size| size > 0),
-        pricing,
-    }
 }
 
 impl LocalHost {
@@ -490,20 +154,6 @@ impl LocalHost {
             looked_at,
             self.params.is_tui,
         ))
-    }
-
-    /// Whether the live session goes on, which it then does at least until its next client
-    /// left. For one on its way out this waits, as its last write and its claim go with it.
-    async fn stays(&self, id: &SessionId, hosted: &Hosted) -> bool {
-        let stays = hosted.ask(Driver::stay).await;
-        if matches!(stays, Ok(true)) {
-            return true;
-        }
-        let gone = timeout(SHUTDOWN_LIMIT, hosted.requests.closed()).await;
-        if gone.is_err() {
-            warn!(session = %id, "a session on its way out holds up its next open");
-        }
-        false
     }
 
     fn live(&self, id: &SessionId) -> Option<Hosted> {
@@ -562,200 +212,11 @@ impl LocalHost {
         }))
     }
 
-    /// A fork of `source` as this host knows it: the history its live
-    /// session announced, or the stored one when none is open here. It
-    /// takes the id `id` proposes as a new session would.
-    async fn fork(
-        &self,
-        source: &SessionId,
-        id: Option<SessionId>,
-        cwd: Option<PathBuf>,
-        at: Option<Cursor>,
-    ) -> Result<(PathBuf, Resumed, SessionClaim), ApiError> {
-        let (Resumed { id: reference, .. }, claim) = self.claim_new(id).await?;
-        let live = match self.live(source) {
-            Some(hosted) => Some(hosted.look(Driver::transcript).await?),
-            None => None,
-        };
-        let storage = self.params.storage.clone();
-        let source = source.clone();
-        let (session, claim, cwd) =
-            blocking(move || fork_stored(&source, live, cwd, at.as_ref(), claim, &storage))
-                .await??;
-        let resumed = Resumed::stored(reference, session);
-        Ok((cwd, resumed, claim))
-    }
-
-    /// A fresh session, under the id the client proposed if it did. An id
-    /// that is live here, claimed by another process or stored is taken.
-    async fn claim_new(&self, id: Option<SessionId>) -> Result<(Resumed, SessionClaim), ApiError> {
-        let storage = self.params.storage.clone();
-        let Some(id) = id else {
-            let claim = SessionClaim::fresh(&storage);
-            return Ok((Resumed::empty(SessionRef::from(claim.id())), claim));
-        };
-        let taken = rejected(
-            RejectCode::SessionExists,
-            &format!("{SESSION_EXISTS}: {id}"),
-        );
-        let reference: SessionRef = id
-            .0
-            .parse()
-            .map_err(|_| rejected(RejectCode::InvalidValue, &format!("{BAD_SESSION_ID}: {id}")))?;
-        if self.live(&id).is_some() {
-            return Err(taken);
-        }
-        let proposed = reference.id();
-        let claim = blocking(move || {
-            let claim = SessionClaim::acquire(proposed, &storage).ok()?;
-            (!StoredSession::exists(proposed, &storage)).then_some(claim)
-        })
-        .await?
-        .ok_or(taken)?;
-        Ok((Resumed::empty(reference), claim))
-    }
-
-    /// Every refusal comes from here, before the factory starts MCP servers,
-    /// before a plan file exists and before a fork is written. `planned` is the
-    /// plan file the session was stored with.
-    async fn admit(
-        &self,
-        config: StartConfig,
-        policy: Policy,
-        mcp_servers: Vec<McpServerConfig>,
-        planned: Option<PathBuf>,
-    ) -> Result<Start, ApiError> {
-        mcp::check(&mcp_servers)?;
-        let thinking = config.thinking.as_deref().map(parse_thinking).transpose()?;
-        let model_policy = self.params.factory.model_policy();
-        let model = match &config.model {
-            // The user of a TUI waits for his screen.
-            Some(spec) if self.params.is_tui => Some(model_now(spec, &model_policy)?),
-            Some(spec) => Some(resolve_model(spec, &model_policy).await?),
-            None => None,
-        };
-        let plans = Plans::new(self.params.storage.clone(), planned);
-        let path = match config.mode.as_ref().and_then(named_plan) {
-            Some(plan) => Some(plans.check(plan).await),
-            None => None,
-        };
-        let mode = config.mode.map(|mode| runnable_mode(mode, path));
-        Ok(Start {
-            model_policy,
-            model,
-            thinking,
-            mode: mode.transpose()?,
-            fast: config.fast,
-            workflow: config.workflow,
-            yolo: config.yolo,
-            context_window: config.context_window,
-            plans,
-            policy,
-            mcp_servers,
-        })
-    }
-
-    /// [`SessionApi::open`] for a tab whose session the last host of this process had. Nobody
-    /// picked it just now, so `maki -c` goes on with the same one as before.
-    pub async fn open_again(&self, req: OpenSession) -> Result<SessionInfo, ApiError> {
-        self.open_as(req, false).await
-    }
-
     /// What waited as the last process let go of `session`, and stands in its box since it
     /// opened here: the draft alone, and the prompts behind it. For a run with nobody there
     /// to press Enter.
     pub fn waited(&self, session: &SessionId) -> Option<(Draft, Vec<String>)> {
         self.live(session)?.recorder.upgrade()?.waited()
-    }
-
-    async fn open_as(&self, req: OpenSession, is_pick: bool) -> Result<SessionInfo, ApiError> {
-        match req {
-            OpenSession::New {
-                id,
-                cwd,
-                policy,
-                config,
-                mcp_servers,
-            } => {
-                let cwd = self.in_folder(cwd).await?;
-                let (resumed, claim) = self.claim_new(id).await?;
-                let start = self.admit(config, policy, mcp_servers, None).await?;
-                self.spawn(cwd, resumed, claim, false, start).await
-            }
-            OpenSession::Resume {
-                id,
-                cwd,
-                policy,
-                config,
-                mcp_servers,
-            } => {
-                let cwd = match cwd {
-                    Some(cwd) => Some(self.in_folder(cwd).await?),
-                    None => None,
-                };
-                // The frame it opened with holds (decision 6).
-                if let Some(hosted) = self.live(&id)
-                    && self.stays(&id, &hosted).await
-                {
-                    return Ok(self.session_info(id, &hosted));
-                }
-                let reference = session_ref(&id)?;
-                let stored = reference.id();
-                if self.live(&id).is_some() {
-                    return Err(ApiError::AlreadyOpen { session: id });
-                }
-                let unsaved = self.writer.unsaved(stored);
-                let is_on_disk = unsaved.is_none();
-                let (session, claim) = match unsaved {
-                    Some((session, claim)) => (Arc::unwrap_or_clone(session), claim),
-                    None => {
-                        let storage = self.params.storage.clone();
-                        blocking(move || StoredSession::claim_and_load(stored, &storage))
-                            .await?
-                            .map_err(|e| storage_error(&id, &e))?
-                    }
-                };
-                let cwd = match cwd {
-                    Some(cwd) => cwd,
-                    None => self.in_folder(PathBuf::from(&session.cwd)).await?,
-                };
-                let planned = session.meta.plan_path.clone().map(PathBuf::from);
-                let start = self.admit(config, policy, mcp_servers, planned).await?;
-                // There is somebody to ask, so a person opened it.
-                if is_pick && matches!(start.policy.questions, QuestionMode::Ask) {
-                    let (claim, cwd) = (claim.clone(), cwd.clone());
-                    blocking(move || stored::note_opened(&claim, &cwd)).await?;
-                }
-                let resumed = Resumed::stored(reference, session);
-                self.spawn(cwd, resumed, claim, is_on_disk, start).await
-            }
-            OpenSession::Fork {
-                source,
-                id,
-                cwd,
-                at,
-                policy,
-                config,
-                mcp_servers,
-            } => {
-                let cwd = match cwd {
-                    Some(cwd) => Some(self.in_folder(cwd).await?),
-                    None => self.params.settings.folder.clone(),
-                };
-                // The plan it copies from its source goes where plans are kept, so
-                // it knows none elsewhere.
-                let mut start = self.admit(config, policy, mcp_servers, None).await?;
-                let (cwd, resumed, claim) = self.fork(&source, id, cwd, at).await?;
-                // No client knows that copy, so one that asks for plan mode without a
-                // file goes on with it.
-                let copy = resumed.session.as_ref();
-                let is_planning = copy.is_some_and(|copy| copy.meta.mode == Some(StoredMode::Plan));
-                if is_planning && start.mode == Some(Mode::Plan { path: None }) {
-                    start.mode = None;
-                }
-                self.spawn(cwd, resumed, claim, true, start).await
-            }
-        }
     }
 }
 
@@ -933,206 +394,6 @@ async fn blocking<T: Send + 'static>(
     task::spawn_blocking(work).await.map_err(|e| internal(&e))
 }
 
-/// Writes the fork of `source` cut at `at`, and says where it runs: `cwd`,
-/// or where the source runs. A `live` source gives the history its clients
-/// were told, which may be ahead of storage. It forks from the live
-/// session's own copy, so tool outputs and meta that are not saved yet come
-/// along too. A source that is only stored forks from storage, under the
-/// ids a reopen gives it.
-fn fork_stored(
-    source: &SessionId,
-    live: Option<Transcript>,
-    cwd: Option<PathBuf>,
-    at: Option<&Cursor>,
-    claim: SessionClaim,
-    storage: &StateDir,
-) -> Result<(StoredSession, SessionClaim, PathBuf), ApiError> {
-    let source_id = session_ref(source)?.id();
-    let (mut base, mut messages, ran_in, measured) = match live {
-        Some(transcript) => {
-            let ran_in = transcript.cwd;
-            let base = match transcript.kept {
-                Some(kept) => Arc::unwrap_or_clone(kept),
-                None => match StoredSession::read_only(source_id, storage) {
-                    Ok(stored) => stored,
-                    Err(e) if e.is_not_found() => {
-                        StoredSession::new(&transcript.model, &ran_in.to_string_lossy())
-                    }
-                    Err(e) => return Err(storage_error(source, &e)),
-                },
-            };
-            // The copy may be behind the history, so the live measure is
-            // the one that covers it.
-            (base, transcript.messages, ran_in, transcript.context_size)
-        }
-        None => {
-            let mut stored = StoredSession::read_only(source_id, storage)
-                .map_err(|e| storage_error(source, &e))?;
-            let mut messages = stored.drain_messages();
-            name_stored(&mut messages, source_id);
-            let ran_in = PathBuf::from(&stored.cwd);
-            let measured = stored.meta.context_size;
-            (stored, messages, ran_in, measured)
-        }
-    };
-    let keep = cut_at(&messages, at, |message| message)?;
-    let context_size = cut_size(&messages, keep, measured);
-    let kept: HashSet<String> = messages[..keep].iter().flat_map(tool_use_ids).collect();
-    // A live copy can be ahead of what its clients were told, and holds nothing
-    // of a stored one, whose messages are all here.
-    let gone: HashSet<String> = messages[keep..]
-        .iter()
-        .chain(base.messages())
-        .flat_map(tool_use_ids)
-        .filter(|call| !kept.contains(call))
-        .collect();
-    // Nothing runs in the copy, so no running work is among the roots.
-    let roots = unnamed_tasks(&base, &gone);
-    let (kept, cut) = messages.split_at(keep);
-    let told_or_not = Arc::clone(base.shared_messages());
-    owe_cut_answers(&mut base.meta, kept, cut.iter().chain(&*told_or_not));
-    messages.truncate(keep);
-    // Ahead of the fork, which can take its title from the first prompt.
-    base.replace_messages(messages);
-    let cwd = cwd.unwrap_or(ran_in);
-    let mut fork = base
-        .fork(claim.id(), &cwd.to_string_lossy(), storage)
-        .map_err(|e| internal(&e))?;
-    // The copy seeds its gauge from this, and the source's full size on a
-    // shorter copy would compact it on its first prompt.
-    fork.meta.context_size = context_size;
-    if !gone.is_empty() {
-        remove_calls(&mut fork, &gone, roots);
-    }
-    fork.save(&claim, storage).map_err(|e| internal(&e))?;
-    Ok((fork, claim, cwd))
-}
-
-/// How many of `messages` a cut at `at` keeps, each read as `message`
-/// reads it. A cut never splits a tool call from its result, and `None`
-/// cuts at the [`last_cut`].
-fn cut_at<T>(
-    messages: &[T],
-    at: Option<&Cursor>,
-    message: impl Fn(&T) -> &Message,
-) -> Result<usize, ApiError> {
-    let Some(at) = at else {
-        return Ok(last_cut(messages, message));
-    };
-    let index = messages
-        .iter()
-        .position(|held| message(held).message_id.as_ref() == Some(&at.message.0))
-        .ok_or_else(|| rejected(RejectCode::InvalidCursor, UNKNOWN_MESSAGE))?;
-    let keep = match &at.side {
-        CursorSide::Before => index,
-        CursorSide::After => index + 1,
-    };
-    if keep > 0 && message(&messages[keep - 1]).has_tool_calls() {
-        return Err(rejected(RejectCode::CursorNotCuttable, CUT_AT_A_CALL));
-    }
-    Ok(keep)
-}
-
-/// The history a session opens with from `messages` as stored. They are
-/// named by [`name_stored`] before the restore repairs them, so the names
-/// follow the file and every holder of it reads them alike. What the repair
-/// adds is named fresh, so the host and the agent know every message by
-/// one id.
-pub(super) fn opened_history(mut messages: Vec<Message>, session: MakiId) -> Vec<Message> {
-    name_stored(&mut messages, session);
-    let mut restored = History::restored(messages).into_vec();
-    for message in restored.iter_mut().filter(|m| m.message_id.is_none()) {
-        message.message_id = Some(mint());
-    }
-    restored
-}
-
-/// Names the messages a session stored before ids were kept, see
-/// [`stored_message_id`], so every reopen gives the same ids and the next
-/// save stores them.
-fn name_stored(messages: &mut [Message], session: MakiId) {
-    let names: Vec<Option<String>> = {
-        let taken = taken_names(messages);
-        messages
-            .iter()
-            .enumerate()
-            .map(|(index, message)| {
-                message
-                    .message_id
-                    .is_none()
-                    .then(|| unused_name(&taken, session, index))
-            })
-            .collect()
-    };
-    for (message, name) in messages.iter_mut().zip(names) {
-        if name.is_some() {
-            message.message_id = name;
-        }
-    }
-}
-
-/// The id the message at `index` of `messages` goes by: its own, or for one
-/// stored before ids were kept `<session>-<index>`, its place in the file.
-/// A name another message holds is never given twice, so a file that mixes
-/// both gets the first free `-<n>` after it instead. `session` is the
-/// canonical id, not how the client wrote it: a UUID and its base58 form
-/// name the same session and must give the same message ids.
-pub fn stored_message_id(messages: &[Message], session: MakiId, index: usize) -> Option<String> {
-    let message = messages.get(index)?;
-    Some(match &message.message_id {
-        Some(id) => id.clone(),
-        None => unused_name(&taken_names(messages), session, index),
-    })
-}
-
-fn taken_names(messages: &[Message]) -> HashSet<&str> {
-    messages
-        .iter()
-        .filter_map(|message| message.message_id.as_deref())
-        .collect()
-}
-
-fn unused_name(taken: &HashSet<&str>, session: MakiId, index: usize) -> String {
-    let base = format!("{session}{STORED_ID_SEPARATOR}{index}");
-    let mut name = base.clone();
-    let mut suffix = 0;
-    while taken.contains(name.as_str()) {
-        suffix += 1;
-        name = format!("{base}{STORED_ID_SEPARATOR}{suffix}");
-    }
-    name
-}
-
-/// Like `/model`: a spec the policy does not allow, or no provider serves
-/// once the catalog is warm, is refused.
-async fn resolve_model(spec: &str, policy: &ModelPolicy) -> Result<Model, ApiError> {
-    Model::from_spec_with_policy(spec, policy)
-        .await
-        .map_err(|e| rejected(RejectCode::UnknownModel, &format!("{spec}: {e}")))
-}
-
-/// Like [`resolve_model`] without warming the catalog, for an open that must not wait
-/// behind it.
-fn model_now(spec: &str, policy: &ModelPolicy) -> Result<Model, ApiError> {
-    let refused =
-        |reason: &dyn Display| rejected(RejectCode::UnknownModel, &format!("{spec}: {reason}"));
-    if !policy.allows(spec) {
-        return Err(refused(&NOT_ALLOWED));
-    }
-    Model::from_spec(spec).map_err(|e| refused(&e))
-}
-
-/// The usage ledger of the session `id`, beside its file. It names each round's
-/// project by what `cwd` holds then.
-fn usage_log(storage: &StateDir, id: MakiId, cwd: Arc<ArcSwap<String>>) -> Arc<UsageLog> {
-    Arc::new(UsageLog::new(storage.path().join(SESSIONS_DIR), id, cwd))
-}
-
-fn parse_thinking(setting: &str) -> Result<StoredThinking, ApiError> {
-    StoredThinking::parse_setting(setting)
-        .map_err(|e| rejected(RejectCode::InvalidValue, &format!("{BAD_THINKING}: {e}")))
-}
-
 /// Starts a fresh plan file for a plan mode the client left unnamed, since a
 /// remote client cannot name a file on the host.
 fn with_plan_file(mode: Mode, storage: &StateDir) -> Result<Mode, ApiError> {
@@ -1170,12 +431,6 @@ fn agent_mode(mode: &Mode) -> Result<AgentMode, ApiError> {
     }
 }
 
-fn with_tool(tools: &LocalTools, name: &str, tool: LocalTool) -> LocalTools {
-    let mut tools = HashMap::clone(tools);
-    tools.insert(name.to_owned(), tool);
-    Arc::new(tools)
-}
-
 /// Host ids are `MakiId`s, never reused even across restarts.
 fn mint() -> String {
     MakiId::generate().to_string()
@@ -1185,59 +440,10 @@ fn session_ref(id: &SessionId) -> Result<SessionRef, ApiError> {
     id.0.parse().map_err(|_| not_found(id))
 }
 
-fn storage_error(session: &SessionId, error: &SessionError) -> ApiError {
-    if error.is_not_found() {
-        not_found(session)
-    } else if error.is_busy() {
-        ApiError::AlreadyOpen {
-            session: session.clone(),
-        }
-    } else {
-        internal(error)
-    }
-}
-
-fn internal(error: &impl ToString) -> ApiError {
-    ApiError::Internal {
-        message: error.to_string(),
-    }
-}
-
-fn not_found(session: &SessionId) -> ApiError {
-    ApiError::NotFound {
-        session: session.clone(),
-    }
-}
-
-fn ended(session: &SessionId) -> ApiError {
-    ApiError::Ended {
-        session: session.clone(),
-    }
-}
-
-fn not_subscribed(subscription: &SubscriptionId) -> ApiError {
-    ApiError::NotSubscribed {
-        subscription: subscription.clone(),
-    }
-}
-
-fn rejected(code: RejectCode, message: &str) -> ApiError {
-    ApiError::Rejected {
-        code,
-        message: message.into(),
-    }
-}
-
-fn unsupported(feature: &str) -> ApiError {
-    ApiError::Unsupported {
-        feature: feature.into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
     #[cfg(target_os = "linux")]
     use std::ffi::OsStr;
     use std::fs;
@@ -1249,33 +455,42 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::Path;
     use std::slice;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use futures::future::join_all;
     use futures::{FutureExt, StreamExt};
+    use maki_agent::headless::{Connector, SessionSetup};
     use maki_agent::permissions::PermissionCheck;
+    use maki_agent::session::tool_use_ids;
     use maki_agent::tools::test_support::mock_tool;
     use maki_agent::tools::{
         DescriptionContext, ParseError, QUESTION_TOOL_NAME, Tool, ToolAudience, ToolInvocation,
         ToolRegistry, ToolSource,
     };
     use maki_agent::{AgentSeed, Cutter, TaskEnd, ToolOutput};
-    use maki_config::{ModelDefaults, ToolKey, install_model_settings};
+    use maki_config::{ModelDefaults, ModelPolicy, ToolKey, install_model_settings};
     use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind,
-        ConfigChange, ExcludedTools, MessageId, Origin, PermissionAnswer, PlanAct, PlanFile,
-        PromptInput, QueueItemId, QueuedWork, ResumePoint, Sequenced, SessionConfig, SessionEvent,
-        SessionView, Subagent, Subscriber, TokenUsage, ToolCall, ToolCallId, ToolStatus, Unread,
+        ConfigChange, Cursor, CursorSide, ExcludedTools, MessageId, Origin, PermissionAnswer,
+        PlanAct, PlanFile, Policy, PromptInput, QuestionMode, QueueItemId, QueuedWork, RejectCode,
+        ResumePoint, Sequenced, SessionConfig, SessionEvent, SessionView, StartConfig, Subagent,
+        Subscriber, TokenUsage, ToolCall, ToolCallId, ToolStatus, Unread,
     };
+    use maki_providers::model::Model;
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
-        AgentError, ContentBlock, ModelInfo, ProviderEvent, RequestOptions, Role, StopReason,
-        StreamResponse, TaskAnswer, TaskSettled, Timeouts,
+        AgentError, ContentBlock, Message, ModelInfo, ProviderEvent, RequestOptions, Role,
+        StopReason, StreamResponse, TaskAnswer, TaskSettled, Timeouts,
     };
     use maki_storage::plans::plans_dir;
-    use maki_storage::sessions::{DATA_DIR, Effort, StoredSubagent, StoredWriters};
+    use maki_storage::sessions::{
+        DATA_DIR, Effort, SESSIONS_DIR, SessionClaim, SessionError, StoredSubagent, StoredThinking,
+        StoredTokenUsage, StoredWriters,
+    };
     use maki_storage::usage::{flush, usage_scan};
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -1285,7 +500,10 @@ mod tests {
 
     use super::acks::ACK_CACHE_CAP;
     use super::driver::Resolved;
-    use super::paths::{DISK_IS_SILENT, NOT_A_PLAN_FILE};
+    use super::fork::fork_stored;
+    use super::history::{STORED_ID_SEPARATOR, UNKNOWN_MESSAGE, name_stored};
+    use super::params::DEFAULT_REBIND_GRACE;
+    use super::paths::{DISK_IS_SILENT, NOT_A_PLAN_FILE, Plans};
     use super::*;
     use crate::asks::DISK_LIMIT;
     use crate::asks::tests::{hang_the_disk, with_one_disk_thread};
@@ -3451,50 +2669,6 @@ maki.api.register_tool({{
         drop(resolving);
         assert_eq!(later.await, Ok(CommandAck::Accepted));
         host.close(session).await.unwrap();
-    }
-
-    /// The open never waits on the catalog. What it could not price opens
-    /// unpriced, and its price follows if a provider still serves the model.
-    #[test_case(true ; "priced")]
-    #[test_case(false ; "unknown_until_the_catalog_is_warm")]
-    fn carried_spend_is_priced_at_once_only_where_it_can_be(is_priced: bool) {
-        let mut stored = StoredSession::new(OTHER_MODEL, REPLY);
-        stored.token_usage.input = RESTORED_INPUT;
-        let cost = is_priced.then_some(RESTORED_COST);
-        let row = stored.token_usage.billed(cost);
-        stored.usage_by_spec_mut().insert(OTHER_MODEL.into(), row);
-        let unpriced = match is_priced {
-            true => Vec::new(),
-            false => vec![(OTHER_MODEL.into(), stored.token_usage)],
-        };
-
-        let carried = carried(&stored, unpriced);
-
-        assert_eq!(carried.pricing.is_none(), is_priced);
-        assert_eq!(carried.totals.usage.input, RESTORED_INPUT);
-        assert_eq!(carried.totals.cost, cost);
-    }
-
-    /// A flat subscription bills nothing, and a client shows what it saved.
-    #[test]
-    fn carried_spend_keeps_the_list_price_of_a_subscription() {
-        let mut stored = StoredSession::new(OTHER_MODEL, REPLY);
-        for (model, cost, list) in [
-            (OTHER_MODEL, 0.0, Some(RESTORED_COST)),
-            (CURATED_MODEL, RESTORED_COST, None),
-        ] {
-            let row = StoredTokenUsage {
-                cost: Some(cost),
-                subsidised_list_cost: list,
-                ..StoredTokenUsage::default()
-            };
-            stored.usage_by_spec_mut().insert(model.into(), row);
-        }
-
-        let totals = carried(&stored, Vec::new()).totals;
-
-        assert_eq!(totals.cost, Some(RESTORED_COST));
-        assert_eq!(totals.list_cost, Some(2.0 * RESTORED_COST));
     }
 
     /// Counts its setups, so a test sees an open that set nothing up.

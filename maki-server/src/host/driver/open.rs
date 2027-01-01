@@ -1,24 +1,30 @@
 //! How a session starts: what its file, its opener and the setup of the host say is settled
 //! once, its log tells it, and its driver goes on from there.
 
+use std::collections::HashMap;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use maki_agent::session::Resumed;
-use maki_agent::tools::QUESTION_TOOL_NAME;
+use maki_agent::session::{Resumed, StoredSession};
+use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_lua::sanitize_message;
 use maki_protocol::{
     ApiError, BackgroundMode, MessageId, Mode, QuestionMode, SessionConfig, SessionEvent,
     SessionId, SessionInfo, SessionTotals, ToolInfo,
 };
-use maki_storage::sessions::SessionClaim;
+use maki_providers::model::Model;
+use maki_storage::StateDir;
+use maki_storage::id::MakiId;
+use maki_storage::sessions::{SESSIONS_DIR, SessionClaim, StoredTokenUsage};
+use maki_storage::usage::UsageLog;
 use tokio::sync::mpsc::unbounded_channel;
 
+use super::commands::offered;
 use super::events::tell_spend;
 use super::queue::InHand;
-use super::{Carried, Driver, Lifecycle, Plan, Pricing, offered};
+use super::{Driver, Lifecycle, Plan, Pricing};
 use crate::asks::{AskRouter, question_tool};
 use crate::host::acks::Acks;
 use crate::host::btws::Btws;
@@ -28,15 +34,17 @@ use crate::host::lists::Lists;
 use crate::host::log::EventLog;
 use crate::host::moves::Moves;
 use crate::host::news::News;
+use crate::host::opening::Start;
 use crate::host::place::Place;
+use crate::host::registry::Registration;
 use crate::host::rows::Rows;
 use crate::host::rules::Rules;
 use crate::host::shell::Shells;
 use crate::host::{
-    LocalHost, Registration, SetupRequest, Start, agent_mode, blocking, carried, earlier, mint,
-    opened_history, stored, usage_log, with_plan_file, with_tool,
+    LocalHost, SetupRequest, agent_mode, blocking, earlier, mint, opened_history, stored,
+    with_plan_file,
 };
-use crate::persist::{Recorder, Recording, rules_from_stored};
+use crate::persist::{Recorder, Recording, Unpriced, rules_from_stored};
 use crate::projection::{Projected, Projection};
 use crate::runtime::{RuntimeParams, SessionRuntime};
 use crate::services::commands::SessionCommands;
@@ -246,30 +254,26 @@ impl LocalHost {
         for event in told_at_open {
             log.publish(None, None, event);
         }
-        let (settled, pricing) = match settled.map(|settled| carried(&settled, unpriced)) {
-            Some(Carried {
-                totals,
-                model,
-                context_size,
-                pricing,
-            }) => {
-                // Spent before, so it rides a `Usage` whose turn spent
-                // nothing, and the view shows it from the first event.
-                let usage = SessionEvent::Usage {
-                    message: last_message.unwrap_or_else(|| MessageId(mint())),
-                    model: model.clone(),
-                    turn: SessionTotals::default(),
-                    totals: totals.clone(),
-                    context_size,
-                    context_window,
-                    stop_reason: None,
-                };
-                log.publish(None, None, usage);
-                let pricing = pricing.map(|cost| Pricing { model, cost });
-                (totals, pricing)
-            }
-            None => (SessionTotals::default(), None),
-        };
+        let mut spent = SessionTotals::default();
+        let mut pricing = None;
+        // Let go of behind this, or the first change of the session would copy it.
+        if let Some(stored) = settled {
+            spent = spent_before(&stored);
+            pricing = price_later(&stored, unpriced);
+            // Spent before, so it rides a `Usage` whose turn spent nothing, and the view
+            // shows it from the first event.
+            let usage = SessionEvent::Usage {
+                message: last_message.unwrap_or_else(|| MessageId(mint())),
+                model: stored.model.clone(),
+                turn: SessionTotals::default(),
+                totals: spent.clone(),
+                // A session that never measured its context stores 0.
+                context_size: Some(stored.meta.context_size).filter(|&size| size > 0),
+                context_window,
+                stop_reason: None,
+            };
+            log.publish(None, None, usage);
+        }
 
         let (requests, inbox) = unbounded_channel();
         let registration = Registration {
@@ -300,7 +304,7 @@ impl LocalHost {
             lua: self.params.lua.clone(),
             ui,
             news: News::default(),
-            projection: Projection::new(mint as fn() -> String, settled.clone()),
+            projection: Projection::new(mint as fn() -> String, spent.clone()),
             rows,
             router: AskRouter::new(runtime.answer_tx().clone(), settings.unattended_asks),
             canceller: runtime.canceller(),
@@ -311,7 +315,7 @@ impl LocalHost {
             lifecycle: Lifecycle::Running(Box::new(runtime)),
             events,
             events_ended: false,
-            settled,
+            settled: spent,
             pricing,
             configured,
             notices: Some(notices),
@@ -357,5 +361,107 @@ impl LocalHost {
         driver.log.opened();
         tokio::spawn(driver.run());
         Ok(info)
+    }
+}
+
+/// What `stored`, as its recorder settled it, spent before this open.
+fn spent_before(stored: &StoredSession) -> SessionTotals {
+    let sum = |price: fn(&StoredTokenUsage) -> Option<f64>| {
+        let rows = stored.usage_by_spec().values();
+        rows.filter_map(price).reduce(|a, b| a + b)
+    };
+    SessionTotals {
+        usage: stored.token_usage.into(),
+        cost: sum(|row| row.cost),
+        list_cost: sum(|row| row.subsidised_list_cost.or(row.cost)),
+    }
+}
+
+/// The `unpriced` rows of `stored` wait for the catalog, which the open does not. One no
+/// provider serves any more is left out: its cost stays unknown rather than priced at another
+/// model's rates.
+fn price_later(stored: &StoredSession, unpriced: Unpriced) -> Option<Pricing> {
+    let (fast, is_due) = (stored.meta.fast, !unpriced.is_empty());
+    let cost = async move {
+        let mut priced = Vec::new();
+        for (spec, usage) in unpriced {
+            let recorded = Model::from_spec_or_warm_catalog(&spec).await.ok();
+            let cost = recorded.and_then(|model| model.list_cost(&usage, fast));
+            priced.extend(cost.map(|cost| (spec, cost)));
+        }
+        priced
+    };
+    is_due.then(|| Pricing {
+        model: stored.model.clone(),
+        cost: Box::pin(cost),
+    })
+}
+
+/// The usage ledger of the session `id`, beside its file. It names each round's
+/// project by what `cwd` holds then.
+fn usage_log(storage: &StateDir, id: MakiId, cwd: Arc<ArcSwap<String>>) -> Arc<UsageLog> {
+    Arc::new(UsageLog::new(storage.path().join(SESSIONS_DIR), id, cwd))
+}
+
+fn with_tool(tools: &LocalTools, name: &str, tool: LocalTool) -> LocalTools {
+    let mut tools = HashMap::clone(tools);
+    tools.insert(name.to_owned(), tool);
+    Arc::new(tools)
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const RESTORED_INPUT: u64 = 1234;
+    const RESTORED_COST: f64 = 0.5;
+    const CURATED_MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const OTHER_MODEL: &str = "scripted/recorded-model";
+    const FOLDER: &str = "/project";
+
+    /// The open never waits on the catalog. What it could not price opens
+    /// unpriced, and its price follows if a provider still serves the model.
+    #[test_case(true ; "priced")]
+    #[test_case(false ; "unknown_until_the_catalog_is_warm")]
+    fn carried_spend_is_priced_at_once_only_where_it_can_be(is_priced: bool) {
+        let mut stored = StoredSession::new(OTHER_MODEL, FOLDER);
+        stored.token_usage.input = RESTORED_INPUT;
+        let cost = is_priced.then_some(RESTORED_COST);
+        let row = stored.token_usage.billed(cost);
+        stored.usage_by_spec_mut().insert(OTHER_MODEL.into(), row);
+        let unpriced = match is_priced {
+            true => Vec::new(),
+            false => vec![(OTHER_MODEL.into(), stored.token_usage)],
+        };
+
+        let spent = spent_before(&stored);
+
+        assert_eq!(price_later(&stored, unpriced).is_none(), is_priced);
+        assert_eq!(spent.usage.input, RESTORED_INPUT);
+        assert_eq!(spent.cost, cost);
+    }
+
+    /// A flat subscription bills nothing, and a client shows what it saved.
+    #[test]
+    fn carried_spend_keeps_the_list_price_of_a_subscription() {
+        let mut stored = StoredSession::new(OTHER_MODEL, FOLDER);
+        for (model, cost, list) in [
+            (OTHER_MODEL, 0.0, Some(RESTORED_COST)),
+            (CURATED_MODEL, RESTORED_COST, None),
+        ] {
+            let row = StoredTokenUsage {
+                cost: Some(cost),
+                subsidised_list_cost: list,
+                ..StoredTokenUsage::default()
+            };
+            stored.usage_by_spec_mut().insert(model.into(), row);
+        }
+
+        let totals = spent_before(&stored);
+
+        assert_eq!(totals.cost, Some(RESTORED_COST));
+        assert_eq!(totals.list_cost, Some(2.0 * RESTORED_COST));
     }
 }

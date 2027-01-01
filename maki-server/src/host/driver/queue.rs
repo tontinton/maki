@@ -15,7 +15,8 @@ use maki_protocol::{
 use maki_providers::{ImageSource, Role};
 use maki_storage::now_millis;
 
-use super::{Driver, source};
+use super::Driver;
+use super::clients::source;
 use crate::host::{agent_mode, cut_at, ended, rejected};
 use crate::projection::Input;
 use crate::runtime::{JoinKey, SessionRuntime, Steering};

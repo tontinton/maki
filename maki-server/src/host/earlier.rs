@@ -558,7 +558,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::host::{DEFAULT_EARLIER_BYTES, HostParams, HostSettings, LocalHost, session_ref};
+    use crate::host::params::DEFAULT_EARLIER_BYTES;
+    use crate::host::{HostParams, HostSettings, LocalHost, session_ref};
     use crate::lua::LuaHost;
     use crate::testing::{ScriptedProvider, ScriptedStack, Turn, scripted_host};
 
