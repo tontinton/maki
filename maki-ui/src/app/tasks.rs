@@ -22,7 +22,7 @@ use maki_protocol::{Seq, Sequenced, SessionEvent};
 use tokio::sync::oneshot::Receiver;
 use tokio::sync::oneshot::error::TryRecvError;
 
-use crate::app::session_events::EndOutput;
+use crate::app::calls::EndOutput;
 use crate::app::{App, MAIN_CHAT};
 use crate::chat::{CANCELLED_TEXT, Chat, DONE_TEXT, ERROR_TEXT, LOST_TEXT};
 use crate::components::tool_display::without_timeout;
