@@ -11,16 +11,16 @@ use maki_agent::{ImageMediaType, ImageSource, SnapshotLine};
 use maki_lua::test_support::wait_next;
 use maki_lua::{PluginHost, PluginPermissions, PluginReach, SLICE_WARN, UiAction};
 use maki_protocol::{
-    Ask, Command, CommandInfo, OpenPick, OpenWindow, PendingCall, PermissionAsk, ProjectAnswers,
-    SessionEvent, SessionId, SessionView, SubscriptionId, ToolBodyPatch, ToolCallId, UiAnswer,
-    UiAsk, UiBinding, UiCallId, UiEvent, UiInput, UiKey, UiLists, WinId,
+    Ask, AskAnswer, Command, CommandInfo, OpenPick, OpenWindow, PendingCall, PermissionAsk,
+    ProjectAnswers, SessionEvent, SessionId, SessionView, SubscriptionId, ToolBodyPatch,
+    ToolCallId, UiAnswer, UiAsk, UiBinding, UiCallId, UiEvent, UiInput, UiKey, UiLists, WinId,
 };
 use test_case::test_case;
 use tokio::time::Instant;
 
 use super::{
     BASH, CALL, HOST, LINE, LinkState, NEXT_PROMPT, PROMPT, REASON, Status, There, config,
-    question, running_call, type_text, view_with,
+    prompts_of, question, running_call, type_text, view_with,
 };
 use crate::agent::shared_queue::Asked;
 use crate::app::NotTaken;
@@ -256,13 +256,14 @@ fn a_prompt_with_more_words_than_the_command_takes_goes_to_the_model(
 
     let line = "/memory is confusing, fix it";
     type_text(&mut there.app, line);
-    let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
+    there.app.update(Msg::Key(key(KeyCode::Enter)));
 
-    let [Action::SendMessage(sent)] = &actions[..] else {
+    let posts = there.posts();
+    let [sent] = &prompts_of(&posts)[..] else {
         panic!("{PROMPT_NOT_SENT}");
     };
     assert_eq!((sent.text.as_str(), sent.images.len()), (line, 1));
-    assert_eq!(there.sent(), []);
+    assert!(!posts.iter().any(|post| matches!(post, Command::Ui(_))));
 }
 
 /// `/thinking` takes one level.
@@ -284,18 +285,24 @@ fn a_line_with_more_words_than_the_command_takes_is_a_prompt(
         ..view_with(config())
     });
     let line = format!("/thinking {args}");
-    let actions = there.run("/thinking", args);
+    there.run("/thinking", args);
 
+    let posts = there.posts();
+    let ran = posts.iter().filter_map(|post| match post {
+        Command::Ui(input) => Some(input.clone()),
+        _ => None,
+    });
+    let ran: Vec<_> = ran.collect();
     if is_command {
-        assert!(actions.is_empty(), "{LUA_COMMAND_NOT_SENT}");
-        assert_eq!(there.sent(), [UiInput::Run { line }], "{LUA_COMMAND_RAN}");
+        assert!(prompts_of(&posts).is_empty(), "{LUA_COMMAND_NOT_SENT}");
+        assert_eq!(ran, [UiInput::Run { line }], "{LUA_COMMAND_RAN}");
         return;
     }
-    let [Action::SendMessage(sent)] = &actions[..] else {
+    let [sent] = &prompts_of(&posts)[..] else {
         panic!("{PROMPT_NOT_SENT}");
     };
     assert_eq!(sent.text, line);
-    assert_eq!(there.sent(), []);
+    assert_eq!(ran, []);
 }
 
 #[test]
@@ -465,8 +472,8 @@ fn no_enter_behind_the_one_that_closed_a_window_sends_a_prompt() {
     assert!(!there.app.is_working());
 
     // This one the user sees.
-    let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
-    assert_eq!(actions.len(), 1);
+    there.app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(there.prompts().len(), 1);
 }
 
 /// The user presses it again, as nothing happens for a round trip.
@@ -641,8 +648,8 @@ fn a_slow_command_holds_what_is_typed_for_a_second() {
     there.app.host_is_silent_for(SLICE_WARN);
     there.posts();
     assert_eq!(there.boxed(), "ab");
-    let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(matches!(&actions[..], [Action::SendMessage(_)]));
+    there.app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(there.prompts().len(), 1);
 }
 
 #[test]
@@ -1080,8 +1087,8 @@ fn a_list_has_the_keys_of_a_prompt_but_ctrl_c() {
     asks_permission(&mut there);
     there.type_key(KeyEvent::from(KeyCode::Char('y')));
     assert!(there.app.awaiting_input());
-    let actions = there.app.update(Msg::Key(CTRL_C));
-    assert!(matches!(&actions[..], [Action::AnswerAsk { .. }]));
+    there.app.update(Msg::Key(CTRL_C));
+    assert!(matches!(there.answered(), AskAnswer::Permission { .. }));
     assert!(there.screen().contains(TITLE));
 }
 
@@ -1197,17 +1204,16 @@ fn a_popup_takes_the_keys_bound_for_its_text(on: On, took: u32, sends: bool) {
     assert_eq!(there.boxed(), PROMPT);
 
     there.answer(Ok(took));
-    let actions = std::mem::take(&mut there.app.pending_actions);
-    let has_sent = matches!(&actions[..], [Action::SendMessage(_)]);
-    assert_eq!((has_sent, actions.len()), (sends, usize::from(sends)));
+    assert!(there.app.pending_actions.is_empty());
+    assert_eq!(there.prompts().len(), usize::from(sends));
     assert!(there.screen().contains(LINE), "the popup stays");
 }
 
 #[test]
 fn a_key_bound_for_normal_mode_types_in_the_box() {
     let mut there = There::below_a_popup(There::on_plugins_here, &[(ENTER, true)]);
-    let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(matches!(&actions[..], [Action::SendMessage(_)]));
+    there.app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(there.prompts().len(), 1);
 }
 
 /// The one of this process has the word of the user for it.
@@ -1236,8 +1242,8 @@ fn a_key_that_closes_a_popup_leaves_the_next_one_to_the_chat() {
     there.type_key(KeyCode::Enter);
     there.show(closed());
     there.answer(Ok(1));
-    let actions = std::mem::take(&mut there.app.pending_actions);
-    assert!(matches!(&actions[..], [Action::SendMessage(_)]));
+    assert!(there.app.pending_actions.is_empty());
+    assert_eq!(there.prompts().len(), 1);
 }
 
 /// What is typed behind it can be for whatever its handler opens.

@@ -37,10 +37,10 @@ use crate::agent::notes::{DROPPED, DROPPED_ON};
 use crate::agent::shared_queue::{Asked, mint_key};
 use crate::agent::{HostUpdate, Left, RemoteTab, TabQueue, tui_subscriber};
 use crate::app::tests::open_pack_review;
-use crate::app::{App, Msg, QueuedMessage, SubmitOutcome};
+use crate::app::{App, Msg, QueuedMessage};
 use crate::components::rewind_picker::{RewindEntry, RewindPicker, RewindPickerAction};
 use crate::components::{Action, DisplayRole, Status, key};
-use crate::event_loop::{RunNotificationState, SessionStatus, follow_host};
+use crate::event_loop::SessionStatus;
 
 /// How the text of each prompt of the user starts, and of each of another client.
 pub(super) const OWN_PROMPT: char = 'p';
@@ -411,7 +411,6 @@ pub(super) struct Desk {
     /// `None` once the user left the session.
     pub(super) tab: Option<RemoteTab>,
     pub(super) queue: TabQueue,
-    pub(super) notifications: RunNotificationState,
     pub(super) phone: Phone,
     script: Script,
     pub(super) censor: Censor,
@@ -475,7 +474,6 @@ impl Desk {
             app,
             queue: tab.queue.clone(),
             tab: Some(tab),
-            notifications: RunNotificationState::default(),
             phone,
             script: script.clone(),
             censor: censor.clone(),
@@ -523,7 +521,6 @@ impl Desk {
         *self.app = app;
         self.queue = tab.queue.clone();
         self.tab = Some(tab);
-        self.notifications = RunNotificationState::default();
         self.waiting.clear();
         self.resynced = true;
         self.has_rested = false;
@@ -544,15 +541,12 @@ impl Desk {
     /// Whether that started a run.
     pub(super) fn type_prompt(&mut self) -> bool {
         let text = self.next_prompt(true);
-        let typed = QueuedMessage {
+        let starts = !self.app.in_turn();
+        self.app.submit_prompt(QueuedMessage {
             text,
             images: Vec::new(),
-        };
-        let SubmitOutcome::Started(actions) = self.app.submit_prompt(typed) else {
-            return false;
-        };
-        self.dispatch(actions);
-        true
+        });
+        starts
     }
 
     pub(super) fn type_command(&mut self, command: &str) {
@@ -583,45 +577,42 @@ impl Desk {
     }
 
     pub(super) fn press(&mut self, code: KeyCode) {
+        let cancels = self.app.cancels();
+        let working = self.working_tasks();
         let actions = self.app.update(Msg::Key(key(code)));
+        if self.app.cancels() > cancels {
+            self.note_cancel();
+        }
+        self.stop_work_of(working);
         self.dispatch(actions);
+    }
+
+    /// The moved calls that still work, as the tab shows them.
+    fn working_tasks(&self) -> HashSet<String> {
+        let chats = self.app.chats.iter();
+        let working = chats.filter(|chat| chat.plugin.is_some() && !chat.is_finished());
+        let calls = working.filter_map(|chat| chat.task_id());
+        calls.map(|call| call.to_string()).collect()
+    }
+
+    /// Those of `before` that the tab just stopped. No plugin host is there to stop the work
+    /// of a moved call.
+    fn stop_work_of(&self, before: HashSet<String>) {
+        if self.is_far {
+            return;
+        }
+        for call in &before - &self.working_tasks() {
+            if let Ok(mailbox) = SessionMailbox::open(self.id) {
+                mailbox.cancel_call(&call);
+            }
+        }
     }
 
     /// What the event loop does about them.
     fn dispatch(&mut self, actions: Vec<Action>) {
         for action in actions {
-            match action {
-                Action::SendMessage(message) => {
-                    self.notifications = RunNotificationState::default();
-                    self.app.send_started(message);
-                }
-                Action::CancelAgent => {
-                    self.note_cancel();
-                    self.notifications = RunNotificationState::default();
-                }
-                Action::CancelSubagent { tool_use_id } => {
-                    self.queue.cancel_subagent(tool_use_id, self.app.told());
-                }
-                Action::StopTask(call) if self.is_far => self.queue.stop_task(call),
-                // No plugin host is there to stop the work of a moved call.
-                Action::StopTask(call) => {
-                    if let Ok(mailbox) = SessionMailbox::open(self.id) {
-                        mailbox.cancel_call(&call.0);
-                    }
-                }
-                Action::ShellCommand {
-                    id,
-                    line,
-                    command,
-                    visible,
-                } => self.queue.run_shell(id, line, command, visible),
-                Action::Rewind(cursor) => self.app.send_rewind(cursor),
-                Action::Compact(extra) => {
-                    self.notifications = RunNotificationState::default();
-                    self.app.queue_compact(extra);
-                }
-                Action::OpenElsewhere { request, .. } => self.asked = Some(request),
-                _ => {}
+            if let Action::OpenElsewhere { request, .. } = action {
+                self.asked = Some(request);
             }
         }
     }
@@ -832,14 +823,16 @@ impl Desk {
         let Some(entry) = rewind_entry(self.app.told(), nth) else {
             return;
         };
-        let actions = self.app.rewind_to(entry);
-        if actions.is_empty() {
+        if self.app.pending_rewind.is_some() {
+            return;
+        }
+        self.app.rewind_to(entry);
+        if self.app.pending_rewind.is_none() {
             return;
         }
         self.rewound = true;
         self.rewinds += 1;
         self.note_stopped();
-        self.dispatch(actions);
         // What is on screen goes, and nothing waits.
         let shown = chat_words(&mut self.app);
         for prompt in &mut self.prompts {
@@ -872,7 +865,13 @@ impl Desk {
             redraws,
             took,
         } = self.read(&update);
-        let actions = follow_host(&mut self.app, &mut self.notifications, update);
+        let working = (self.app.pending_rewind.is_some()).then(|| self.working_tasks());
+        let actions = self.app.take_in(update);
+        if let Some(working) = working
+            && self.app.pending_rewind.is_none()
+        {
+            self.stop_work_of(working);
+        }
         self.dispatch(actions);
         self.note_rest();
         if self.app.has_drained() {
@@ -1066,7 +1065,7 @@ impl Desk {
         if status == SessionStatus::Idle && is_at_work {
             self.fail(IDLE_AT_WORK.into());
         }
-        let _ = self.notifications.reconcile(&status);
+        let _ = self.app.notifications.reconcile(&status);
         self.app.sync_host();
     }
 
@@ -1204,7 +1203,7 @@ impl Desk {
         ensure(app.queue.tab.panel_len(app.told()) == 0, || {
             PANEL_NOT_EMPTY.into()
         })?;
-        ensure(!self.notifications.waiting_for_drain(), || {
+        ensure(!self.app.notifications.waiting_for_drain(), || {
             NEVER_NOTIFIED.into()
         })?;
         self.check_let_go()?;

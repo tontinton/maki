@@ -710,7 +710,7 @@ impl App {
     }
 
     /// What is typed next is for the window the command may open, so it waits for that.
-    pub(super) fn run_on_host(&mut self, line: String) -> Vec<Action> {
+    pub(super) fn run_on_host(&mut self, line: String) {
         if let Some(why) = self.out_of_reach() {
             self.flash(why.into());
         } else {
@@ -718,7 +718,6 @@ impl App {
             self.host_windows.run = Some(command.clone());
             self.hold_for_host(command, Vec::new());
         }
-        vec![]
     }
 }
 
@@ -731,7 +730,7 @@ impl App {
             by: None,
             event: SessionEvent::Ui(event),
         };
-        self.follow(event, |_| {});
+        self.follow(event);
     }
 
     /// The plugin reads what is on its way to its window.

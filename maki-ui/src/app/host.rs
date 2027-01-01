@@ -241,6 +241,7 @@ impl App {
     /// takes nothing, and the user can type on in the box.
     pub(crate) fn awaits_reopen(&mut self) {
         self.link.over = Some(Over::UntilReopened);
+        self.notifications.reset();
         self.status = Status::Idle;
         // What was typed for the windows of its plugins and for its questions goes into the box.
         self.view.ui.clear();
@@ -256,6 +257,7 @@ impl App {
     /// The tab hears no more of the session, for `why`.
     pub(crate) fn lose_session(&mut self, why: String) {
         self.link.over = Some(Over::ForGood);
+        self.notifications.reset();
         self.withdraw_asks();
         self.end_main_turn(ChatEventResult::Error(why), false);
         // The bar says it for good, and needs the room to answer the user.

@@ -55,8 +55,7 @@ use crate::app::next::{STAYED_MSG, UNSENT_DRAFT};
 use crate::app::plugin_calls::EditedCopy;
 use crate::app::session::policy;
 use crate::app::{
-    App, Attention, ByUser, Client, Msg, Notification, OwnHost, QueuedMessage, normalize_preview,
-    turn_response,
+    App, Attention, ByUser, Client, Msg, Notification, OwnHost, normalize_preview, turn_response,
 };
 use crate::appearance::{self, Background};
 use crate::backend::Tui;
@@ -184,20 +183,12 @@ pub(crate) struct RunNotificationState {
 }
 
 impl RunNotificationState {
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
 
-    /// New work cancels an `exit_on_done` exit still waiting on its drain.
-    fn restart(&mut self, app: &mut App) {
-        if self.waiting_for_drain() {
-            app.clear_exit_request();
-        }
-        self.reset();
-    }
-
     /// `event` is of the run the tab follows.
-    fn follow(&mut self, event: &SessionEvent) {
+    pub(crate) fn follow(&mut self, event: &SessionEvent) {
         match event {
             SessionEvent::Steered { item: Some(_), .. } => self.on_prompt_read(),
             SessionEvent::RunStarted {
@@ -225,7 +216,7 @@ impl RunNotificationState {
     }
 
     /// The tab never heard the events behind `view`, only where they led.
-    fn resync(&mut self, view: &SessionView) {
+    pub(crate) fn resync(&mut self, view: &SessionView) {
         let last = view.root.transcript.last();
         let reply = last.filter(|told| told.message.role == Role::Assistant);
         self.response_candidate = reply.and_then(|reply| turn_response(&reply.message));
@@ -249,7 +240,7 @@ impl RunNotificationState {
         self.pending_completion = Some(PendingCompletion::WaitingForQueueDrain(notification));
     }
 
-    fn on_drain(&mut self) {
+    pub(crate) fn on_drain(&mut self) {
         self.pending_completion = match self.pending_completion.take() {
             Some(PendingCompletion::WaitingForQueueDrain(notification)) => {
                 Some(PendingCompletion::Due(notification))
@@ -258,7 +249,7 @@ impl RunNotificationState {
         };
     }
 
-    fn on_manual_exit(&mut self) {
+    pub(crate) fn on_manual_exit(&mut self) {
         self.pending_completion = None;
     }
 
@@ -453,7 +444,6 @@ struct Tab {
     /// The prompts its host never got, and if that ended all it took along. The user sees them
     /// in the chat, and once the session is over also as maki exits.
     unsent: Vec<String>,
-    notifications: RunNotificationState,
     /// Looks up the model a login in this tab lands on. A pick made meanwhile
     /// in the same tab drops it.
     login: Option<AbortOnDropHandle<Result<String, ModelError>>>,
@@ -492,7 +482,6 @@ impl Tab {
             app,
             end,
             unsent: Vec::new(),
-            notifications: RunNotificationState::default(),
             login: None,
             reopening: None,
             lives: Lives::default(),
@@ -516,7 +505,7 @@ impl Tab {
             ),
             SessionStatus::Working => (ProgramState::Working, None),
             SessionStatus::Idle => (
-                self.notifications.outcome.unwrap_or(ProgramState::Idle),
+                self.app.notifications.outcome.unwrap_or(ProgramState::Idle),
                 None,
             ),
         }
@@ -538,7 +527,7 @@ impl Tab {
                 self.app.show_lost(note);
             }
         }
-        let actions = follow_host(&mut self.app, &mut self.notifications, update);
+        let actions = self.app.take_in(update);
         // One that the box gets is told with that.
         let is_kept = item.is_some_and(|item| self.end.queue.is_undelivered(&item));
         // The chat of a tab whose host ended goes with it.
@@ -548,23 +537,9 @@ impl Tab {
         actions
     }
 
-    /// Sends the run the app just started.
-    fn send(&mut self, message: QueuedMessage) {
-        self.notifications.restart(&mut self.app);
-        self.app.send_started(message);
-    }
-
-    /// Pushes a compaction to the queue, so a mid-run request lands at the
-    /// run's next boundary instead of racing its history.
-    fn queue_compact(&mut self, instructions: Option<String>) {
-        self.notifications.restart(&mut self.app);
-        self.app.queue_compact(instructions);
-    }
-
     /// The host ended, and the next one is asked for the session, as the next UI does after a
     /// `/reload`. Until it has that the tab stays as it was, with its box and what it sent.
     fn reopen(&mut self, host: Arc<dyn SessionApi>, way: Arc<dyn HostLink>) {
-        self.notifications.reset();
         self.app.awaits_reopen();
         let left = TabLeft {
             // The user may type on meanwhile.
@@ -636,40 +611,6 @@ impl Tab {
     }
 }
 
-/// What a tab does about an update of its host, short of the actions it
-/// returns.
-pub(crate) fn follow_host(
-    app: &mut App,
-    notifications: &mut RunNotificationState,
-    update: HostUpdate,
-) -> Vec<Action> {
-    match update {
-        HostUpdate::Session(told) => {
-            if app.is_own_cut(&told) {
-                notifications.restart(app);
-            }
-            app.follow(*told, |event| notifications.follow(event));
-        }
-        HostUpdate::Resync(view) => {
-            let missed_end = app.missed_end(&view);
-            notifications.resync(&view);
-            app.resync(view);
-            if let Some(told) = missed_end {
-                app.follow(told, |event| notifications.follow(event));
-            }
-        }
-        HostUpdate::Answered(asked, acked) => app.answered(asked, acked),
-        HostUpdate::Subscribed(id) => app.queue.tab.subscribed(id),
-        HostUpdate::Over(end) => app.hear_last(end),
-    }
-    // Also after a run Esc cut: an end the user saw may wait for this.
-    if app.has_drained() {
-        notifications.on_drain();
-    }
-    // What a plugin asked for acts ahead of the next word of the host.
-    mem::take(&mut app.pending_actions)
-}
-
 /// Why a tab on `host` hears no more of its session, which `told` says if anything does.
 fn why_over(host: Option<&str>, link: &LinkState, told: Option<&str>) -> String {
     match link {
@@ -736,7 +677,6 @@ impl SpawnCtx {
             return;
         }
         if !tab.end.starts_over() {
-            tab.notifications.reset();
             let Client { host, link, .. } = &self.client;
             let why = why_over(host.as_deref(), &link.borrow(), tab.end.why_over());
             tab.take_undelivered();
@@ -1429,7 +1369,7 @@ impl<'t> EventLoop<'t> {
 
             if let Some(i) = self.sessions.iter().position(|rt| {
                 rt.app.exit_request != ExitRequest::None
-                    && !rt.notifications.waiting_for_drain()
+                    && !rt.app.notifications.waiting_for_drain()
                     && !rt.app.awaits_background(Instant::now())
             }) {
                 // A backgrounded session can finish an `exit_on_done` turn.
@@ -1641,7 +1581,7 @@ impl<'t> EventLoop<'t> {
         let now = Instant::now();
         if let Some(runtime) = self.sessions.iter().find(|rt| {
             rt.app.exit_request != ExitRequest::None
-                && (rt.notifications.waiting_for_drain() || rt.app.awaits_background(now))
+                && (rt.app.notifications.waiting_for_drain() || rt.app.awaits_background(now))
                 && rt.has_ended()
         }) {
             return Err(eyre!(
@@ -1810,7 +1750,7 @@ impl<'t> EventLoop<'t> {
         };
         let mut selected = None;
         for rt in &mut self.sessions {
-            let candidate = rt.notifications.reconcile(&SessionStatus::of(&rt.app));
+            let candidate = rt.app.notifications.reconcile(&SessionStatus::of(&rt.app));
             selected = select_notification(selected, candidate);
         }
         if let Some(notification) = selected.filter(|n| self.focus.allows(n))
@@ -2157,21 +2097,7 @@ impl<'t> EventLoop<'t> {
             return;
         }
         match action {
-            Action::SendMessage(message) => self.sessions[idx].send(message),
-            Action::CancelAgent => self.sessions[idx].notifications.reset(),
-            Action::CancelSubagent { tool_use_id } => {
-                let queue = &self.sessions[idx].end.queue;
-                queue.cancel_subagent(tool_use_id, self.sessions[idx].app.told());
-            }
-            Action::Rewind(cursor) => self.sessions[idx].app.send_rewind(cursor),
-            Action::AnswerAsk { ask, answer } => {
-                self.sessions[idx].end.queue.answer(ask, answer);
-            }
-            Action::AnswerForm { ask, answer } => {
-                self.sessions[idx].end.queue.answer_form(ask, answer);
-            }
             Action::Flash(text) => self.focused_app().flash(text),
-            Action::StopTask(call) => self.sessions[idx].end.queue.stop_task(call),
             Action::OpenElsewhere { request, draft } => {
                 let place = Place::of(&request, true);
                 self.open_there(idx, *request, place, draft, None);
@@ -2199,18 +2125,6 @@ impl<'t> EventLoop<'t> {
             }
             Action::UnassignTier(spec, tier) => {
                 self.persist_tiers(model_registry::unset(&spec, tier));
-            }
-            Action::Compact(instructions) => {
-                self.sessions[idx].queue_compact(instructions);
-            }
-            Action::ShellCommand {
-                id,
-                line,
-                command,
-                visible,
-            } => {
-                let queue = &self.sessions[idx].end.queue;
-                queue.run_shell(id, line, command, visible);
             }
             Action::OpenUrl(url) => {
                 if maki_providers::browser::browser_env_uses_tty() {
@@ -2242,11 +2156,6 @@ impl<'t> EventLoop<'t> {
                     Err(e) => self.sessions[idx].app.flash(e),
                 }
             }
-            Action::Btw(question) => {
-                let rt = &mut self.sessions[idx];
-                let id = rt.end.queue.btw(question.clone());
-                rt.app.open_btw(id, &question);
-            }
             Action::PreparePack(command) => self.start_pack(idx, command),
             Action::RenewHost { trusts } => self.renew_host(idx, trusts),
             Action::MoveThere(folder) => self.move_there(idx, folder),
@@ -2264,7 +2173,6 @@ impl<'t> EventLoop<'t> {
                     reporter.repeat();
                 }
             }
-            Action::ManualExit => self.sessions[idx].notifications.on_manual_exit(),
         }
     }
 
@@ -3199,15 +3107,10 @@ mod tests {
         }
     }
 
-    /// What the loop does about a prompt, which waits if one runs.
+    /// It waits if one runs.
     fn submit(tab: &mut Tab, text: &str, images: Vec<ImageSource>) {
         let text = text.to_owned();
-        for action in tab.app.handle_submit(Submission { text, images }) {
-            let Action::SendMessage(message) = action else {
-                panic!("{NO_REQUEST}");
-            };
-            tab.send(message);
-        }
+        tab.app.handle_submit(Submission { text, images });
     }
 
     fn rows(tab: &mut Tab) -> Vec<String> {
@@ -3773,7 +3676,7 @@ mod tests {
             by: None,
             event: SessionEvent::MessageCommitted(committed),
         };
-        app.follow(event, |_| {});
+        app.follow(event);
     }
 
     #[test_case(|_| {}, [true, true] ; "a_blank_one_makes_way")]

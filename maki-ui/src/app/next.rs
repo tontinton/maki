@@ -309,8 +309,9 @@ impl App {
             first,
         } = typed;
         self.reads.join(reads);
-        let first = first.map(|first| self.carry_out(first));
-        let mut actions = first.unwrap_or_default();
+        if let Some(first) = first {
+            self.carry_out(first);
+        }
         if !(left.text.is_empty() && left.images.is_empty()) {
             drop(self.input_box.swap_draft(left));
         }
@@ -324,10 +325,10 @@ impl App {
             self.add_below(typed, Self::keep_draft);
         }
         self.input_box.buffer.move_to_end();
-        if submits {
-            actions.extend(self.update(Msg::Key(KeyCode::Enter.into())));
+        match submits {
+            true => self.update(Msg::Key(KeyCode::Enter.into())),
+            false => Vec::new(),
         }
-        actions
     }
 
     /// Keeps `key` from the session the user is about to leave. Only what sends has to

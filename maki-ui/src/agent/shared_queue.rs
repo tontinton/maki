@@ -16,9 +16,9 @@ use maki_lua::MoveOutcome;
 use maki_protocol::outbox::Acked;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
-    Draft, DropReason, Image, PermissionAnswer, PermissionRule, PlanAct, PromptInput,
-    QueueItem as HostItem, QueueItemId, QueuedWork, RunRecord, Sequenced, SessionConfig,
-    SessionEvent, SessionId, SessionView, ShellId, SubscriptionId, ToolCallId, UiInput, Waiting,
+    Draft, DropReason, Image, PermissionRule, PlanAct, PromptInput, QueueItem as HostItem,
+    QueueItemId, QueuedWork, RunRecord, Sequenced, SessionConfig, SessionEvent, SessionId,
+    SessionView, ShellId, SubscriptionId, ToolCallId, UiInput, Waiting,
 };
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -915,13 +915,8 @@ impl TabQueue {
         self.stop(Command::Cancel { target });
     }
 
-    /// The user's answer to the host's permission ask {ask}.
-    pub(crate) fn answer(&self, ask: AskId, answer: PermissionAnswer) {
-        self.answer_form(ask, AskAnswer::Permission { answer });
-    }
-
-    /// [`Self::answer`] for an ask of any other kind.
-    pub(crate) fn answer_form(&self, ask: AskId, answer: AskAnswer) {
+    /// The user's answer to what the host asked.
+    pub(crate) fn answer(&self, ask: AskId, answer: AskAnswer) {
         let command = Command::Answer { ask, answer };
         self.ask(mint_key(), command, Asked::Answer);
     }

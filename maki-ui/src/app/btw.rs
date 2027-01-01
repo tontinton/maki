@@ -8,7 +8,12 @@ use super::App;
 impl App {
     /// The host answers it on the session's model and transcript, and the
     /// modal shows each update as it lands, see [`Self::btw_update`].
-    pub(crate) fn open_btw(&mut self, id: BtwId, question: &str) {
+    pub(super) fn ask_btw(&mut self, question: &str) {
+        let id = self.queue.tab.btw(question.to_owned());
+        self.open_btw(id, question);
+    }
+
+    fn open_btw(&mut self, id: BtwId, question: &str) {
         let (tx, rx) = unbounded_channel();
         self.open_prompt(|app| app.btw_modal.open(question, rx));
         self.btw = Some((id, tx));

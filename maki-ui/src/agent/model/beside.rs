@@ -59,7 +59,7 @@ use crate::app::tests::drawn_chats;
 use crate::app::{App, Attention, Mode, Msg};
 use crate::components::keybindings::key::{FORK, POP_QUEUE};
 use crate::components::{Action, Status, key};
-use crate::event_loop::{RunNotificationState, follow_host, open_again};
+use crate::event_loop::open_again;
 use crate::reopen::Lives;
 
 const CASES: u32 = 30;
@@ -197,7 +197,6 @@ struct Seat {
     tab: RemoteTab,
     api: Arc<dyn SessionApi>,
     link: Arc<dyn HostLink>,
-    notifications: RunNotificationState,
     laptop: Laptop,
     /// What the event loop would open, see [`Action::OpenElsewhere`].
     opens: Vec<(OpenSession, Option<String>)>,
@@ -220,7 +219,6 @@ impl Seat {
             tab,
             api: Arc::clone(&remote) as _,
             link: remote,
-            notifications: RunNotificationState::default(),
             laptop,
             opens: Vec::new(),
         }
@@ -248,7 +246,6 @@ impl Seat {
             tab,
             api,
             link,
-            notifications: RunNotificationState::default(),
             laptop,
             opens: Vec::new(),
         }
@@ -258,20 +255,6 @@ impl Seat {
     fn dispatch(&mut self, actions: Vec<Action>) {
         for action in actions {
             match action {
-                Action::SendMessage(message) => self.app.send_started(message),
-                Action::CancelAgent => {}
-                Action::CancelSubagent { tool_use_id } => {
-                    let told = self.app.told();
-                    self.tab.queue.cancel_subagent(tool_use_id, told);
-                }
-                Action::AnswerAsk { ask, answer } => self.tab.queue.answer(ask, answer),
-                Action::AnswerForm { ask, answer } => self.tab.queue.answer_form(ask, answer),
-                Action::Rewind(cursor) => self.app.send_rewind(cursor),
-                Action::Compact(extra) => self.app.queue_compact(extra),
-                Action::Btw(question) => {
-                    let id = self.tab.queue.btw(question.clone());
-                    self.app.open_btw(id, &question);
-                }
                 Action::OpenElsewhere { request, draft } => self.opens.push((*request, draft)),
                 _ => panic!("{ACTS_HERE}"),
             }
@@ -285,7 +268,7 @@ impl Seat {
     async fn catch_up_for(&mut self, time: Duration) {
         sleep(time).await;
         while let Ok(update) = try_recv(&mut self.tab.host_rx) {
-            let actions = follow_host(&mut self.app, &mut self.notifications, update);
+            let actions = self.app.take_in(update);
             self.dispatch(actions);
         }
         let due = mem::take(&mut self.app.pending_actions);
@@ -363,7 +346,7 @@ impl Seat {
         told.clients.clone_from(&self.app.told().clients);
         assert_eq!(*self.app.told(), told);
         assert_eq!(Some(self.app.state.config.clone()), told.config);
-        assert!(!self.notifications.waiting_for_drain());
+        assert!(!self.app.notifications.waiting_for_drain());
         assert_eq!(self.laptop.check().await, Ok(()));
     }
 }

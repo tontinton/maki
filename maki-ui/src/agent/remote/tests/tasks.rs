@@ -66,7 +66,7 @@ fn tell_child(there: &mut There, event: SessionEvent) {
         by: None,
         event,
     };
-    there.app.follow(event, |_| {});
+    there.app.follow(event);
 }
 
 /// The user typed [`LINE`] in the tab of a subagent at work.

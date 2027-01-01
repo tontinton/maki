@@ -139,13 +139,12 @@ fn ends_retry(event: &SessionEvent) -> bool {
 }
 
 impl App {
-    /// One event of the session. `heard` hears those of the session's own run
-    /// that the tab follows.
+    /// One event of the session.
     ///
     /// What a run the tab stopped following still says, after Esc or a rewind,
     /// is `cut`. It folds, but draws only what outlives the run: its spend, and
     /// the calls and subagents it moved to the background.
-    pub(crate) fn follow(&mut self, told: Sequenced, mut heard: impl FnMut(&SessionEvent)) {
+    pub(crate) fn follow(&mut self, told: Sequenced) {
         if let SessionEvent::Btw { id, update } = told.event {
             if self.queue.tab.is_own(told.by.as_ref()) {
                 self.hear_btw(id, update);
@@ -160,7 +159,7 @@ impl App {
         }
         let cut = self.root_cut;
         if is_root && !cut {
-            heard(&told.event);
+            self.notifications.follow(&told.event);
         }
         if let SessionEvent::Models(list) = &told.event {
             self.warn_of_offline(&list.providers);
@@ -380,8 +379,7 @@ impl App {
             SessionEvent::Shell { id, update } => self.follow_shell(&id, &update),
             SessionEvent::HistoryReset { ref messages, .. } if messages.is_empty() => {
                 if self.queue.tab.is_own(by) {
-                    let actions = self.rewound(self.state.context_size);
-                    self.pending_actions.extend(actions);
+                    self.rewound(self.state.context_size);
                 } else {
                     let badges = self.chats[MAIN_CHAT].background_badges();
                     self.redraw_cut(badges);
@@ -906,8 +904,7 @@ impl App {
             // already, unless Esc cut it.
             let is_open = self.open_run().is_some();
             let was_cut = self.root_cut;
-            let actions = self.rewound(context_size.unwrap_or_default());
-            self.pending_actions.extend(actions);
+            self.rewound(context_size.unwrap_or_default());
             if is_open {
                 self.root_cut = was_cut;
                 if !was_cut {
@@ -1235,9 +1232,9 @@ mod tests {
     };
     use super::*;
     use crate::app::Msg;
-    use crate::app::queue::{QueuedMessage, SubmitOutcome};
+    use crate::app::queue::QueuedMessage;
+    use crate::components::ToolStatus as RowStatus;
     use crate::components::tool_display::format_timestamp;
-    use crate::components::{Action, ToolStatus as RowStatus};
     use jiff::Timestamp;
 
     const PROMPT: &str = "run the build";
@@ -1319,14 +1316,10 @@ mod tests {
     }
 
     fn submit(app: &mut App, text: &str) {
-        let message = QueuedMessage {
+        app.submit_prompt(QueuedMessage {
             text: text.into(),
             images: Vec::new(),
-        };
-        assert!(matches!(
-            app.submit_prompt(message),
-            SubmitOutcome::Started(_)
-        ));
+        });
     }
 
     fn rows(chat: &Chat) -> Vec<String> {
@@ -1959,12 +1952,11 @@ mod tests {
         assert!(rows(&app.chats[MAIN_CHAT]).is_empty());
     }
 
-    /// A run ended by its own event loop hears of the tab's own run alone.
+    /// The end of a subagent, or of a run that Esc cut, is none to notify of.
     #[test]
-    fn only_the_followed_run_is_told_to_the_event_loop() {
+    fn only_the_followed_run_has_an_end_to_tell() {
         let mut app = app_with_subagent_call(CALL);
-        let mut ends = 0;
-        let mut hear = |app: &mut App, run_id, subagent: Option<SubagentInfo>| {
+        let hear = |app: &mut App, run_id, subagent: Option<SubagentInfo>| {
             let event = AgentEvent::Done {
                 usage: TURN,
                 cost: None,
@@ -1979,19 +1971,14 @@ mod tests {
                 subagent,
                 run_id,
             };
-            app.hear(envelope, |event| {
-                ends += u32::from(matches!(event, SessionEvent::RunEnded { .. }));
-            });
+            app.hear(envelope);
+            app.notifications.waiting_for_drain()
         };
-        hear(
-            &mut app,
-            FIRST_RUN,
-            Some(subagent_info(CALL, RESEARCH_NAME)),
-        );
+        let subagent = subagent_info(CALL, RESEARCH_NAME);
+        assert!(!hear(&mut app, FIRST_RUN, Some(subagent)));
         cancel_app(&mut app);
-        hear(&mut app, FIRST_RUN, None);
-        hear(&mut app, NEXT_RUN, None);
-        assert_eq!(ends, 1);
+        assert!(!hear(&mut app, FIRST_RUN, None));
+        assert!(hear(&mut app, NEXT_RUN, None));
     }
 
     /// What a moved subagent says lands once its turn is over too, and what an
@@ -2045,7 +2032,7 @@ mod tests {
                 store(app, envelope);
             }
             for told in told {
-                app.follow_alone(told, |_| {});
+                app.follow_alone(told);
             }
         }
         app.refresh();
@@ -2158,7 +2145,7 @@ mod tests {
                     by: None,
                     event,
                 };
-                app.follow(event, |_| {});
+                app.follow(event);
             };
             started
                 .into_iter()
@@ -2215,13 +2202,13 @@ mod tests {
         let start = of_run(tool_start(CALL, SLOW_TOOL));
         for envelope in [start, of_run(done())] {
             for told in project(&mut projection, envelope) {
-                app.follow(told, |_| {});
+                app.follow(told);
             }
         }
         submit(&mut app, NEXT_PROMPT);
         for event in [text(STALE_TEXT), AgentEvent::StreamClosed] {
             for told in project(&mut projection, of_subagent(CALL, event)) {
-                app.follow(told, |_| {});
+                app.follow(told);
             }
         }
 
@@ -2338,7 +2325,7 @@ mod tests {
             let mut app = test_app();
             submit(&mut app, PROMPT);
             for event in &told[..heard] {
-                app.follow(event.clone(), |_| {});
+                app.follow_alone(event.clone());
             }
             app
         };
@@ -2407,13 +2394,9 @@ mod tests {
     #[test]
     fn a_rewind_the_tab_missed_still_puts_the_prompt_back() {
         let mut app = build_rewind_app();
-        for action in app.rewind_to(rewind_to_second_turn()) {
-            if let Action::Rewind(to) = action {
-                app.send_rewind(to);
-            }
-        }
-        let key = app.pending_rewind.as_ref().and_then(|it| it.key.clone());
-        app.rewind_taken(&key.unwrap());
+        app.rewind_to(rewind_to_second_turn());
+        let asked = app.pending_rewind.as_ref().map(|asked| asked.key.clone());
+        app.rewind_taken(&asked.unwrap());
         let mut view = Box::<SessionView>::default();
         let kept = app.session().messages()[..2].iter();
         let messages = kept.enumerate().map(|(index, message)| CommittedMessage {

@@ -366,7 +366,10 @@ impl App {
         };
         match clear_context {
             true => self.start_over_with(implement),
-            false => self.carry_out(implement),
+            false => {
+                self.carry_out(implement);
+                vec![]
+            }
         }
     }
 
@@ -379,13 +382,13 @@ impl App {
         self.flash(why);
     }
 
-    pub(super) fn carry_out(&mut self, Implement { prompt, card }: Implement) -> Vec<Action> {
+    pub(super) fn carry_out(&mut self, Implement { prompt, card }: Implement) {
         if let Some((text, path)) = card {
             self.main_chat().push(DisplayMessage::plan(text, path));
         }
         self.start_run(QueuedMessage {
             text: prompt,
             images: vec![],
-        })
+        });
     }
 }

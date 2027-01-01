@@ -25,6 +25,7 @@ pub(crate) mod tasks;
 #[cfg(test)]
 pub(crate) mod tests;
 mod typeahead;
+mod updates;
 pub(crate) mod view;
 
 use std::collections::{HashMap, HashSet};
@@ -67,6 +68,7 @@ use crate::components::usage_modal::UsageModal;
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Needs, Overlay, RetryInfo, Status, is_ctrl,
 };
+use crate::event_loop::RunNotificationState;
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::terminal::ctrl_h_is_backspace;
@@ -121,13 +123,11 @@ use plan_form::PlanAction;
 use plan_form::{Implement, PlanAnswers};
 use plugin_picker::PluginPicker;
 pub(crate) use queue::MessageQueue;
-#[cfg(test)]
-pub(crate) use queue::SubmitOutcome;
 use session_state::SessionState;
 use shell::{SentLine, ShellPrefix, typed_as};
 use typeahead::{Holder, InputAt, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
 
-const CANCEL_MSG: &str = "Cancelled.";
+pub(crate) const CANCEL_MSG: &str = "Cancelled.";
 const MAIN_CHAT: usize = 0;
 const EXIT_WORD: &str = "exit";
 const EXIT_COMMAND: &str = "/exit";
@@ -583,8 +583,8 @@ pub(super) struct PendingRewind {
     /// The calls that go with the cut. Those of the transcript as the user asked,
     /// and what the fold had to drop since.
     cut: HashSet<String>,
-    /// The command that asks for it, once it went out.
-    key: Option<CommandKey>,
+    /// The command that asks for it.
+    key: CommandKey,
     /// The host took that command.
     is_taken: bool,
     /// A rebuilt catch-up came since, which may have swallowed the host's word of
@@ -659,6 +659,8 @@ pub struct App {
     /// exit and never reset, not even by [`Self::clear_exit_request`].
     background_deadline: Option<Instant>,
     pub(crate) queue: MessageQueue,
+    /// What the user has yet to hear of the last run.
+    pub(crate) notifications: RunNotificationState,
     recoverable_queue: Vec<Waiting>,
     /// Bumped whenever the host opens a prompt, see [`Self::open_prompt`].
     /// The plugin windows that need input count their own, see
@@ -799,6 +801,7 @@ impl App {
             exit_on_done: None,
             background_deadline: None,
             queue: MessageQueue::new(queue),
+            notifications: RunNotificationState::default(),
             recoverable_queue: Vec::new(),
             prompts_opened: 0,
             retry_info: None,
@@ -1346,7 +1349,7 @@ impl App {
             }
             #[cfg(test)]
             Msg::Agent(envelope) => {
-                self.hear(*envelope, |_| {});
+                self.hear(*envelope);
                 vec![]
             }
         }
@@ -1361,14 +1364,16 @@ impl App {
 
     /// One Enter retries every parked run: a lapsed login fails each of
     /// them, and one left out would wait forever.
-    fn retry_auth(&mut self) -> Vec<Action> {
+    fn retry_auth(&mut self) {
         let asks: Vec<AskId> = self.lapsed_logins().map(|(ask, _)| ask.clone()).collect();
-        self.answered_asks.extend(asks.iter().cloned());
-        let answer = |ask| Action::AnswerForm {
-            ask,
-            answer: AskAnswer::Auth,
-        };
-        asks.into_iter().map(answer).collect()
+        for ask in asks {
+            self.answer(ask, AskAnswer::Auth);
+        }
+    }
+
+    fn answer(&mut self, ask: AskId, answer: AskAnswer) {
+        self.answered_asks.insert(ask.clone());
+        self.queue.tab.answer(ask, answer);
     }
 
     fn scroll_at(&mut self, column: u16, row: u16, delta: i32) -> Option<SelectionZone> {
@@ -1440,7 +1445,8 @@ impl App {
             }
             return Some(if !self.chat_accepts_input() || self.input_box.is_empty() {
                 if self.is_stoppable() {
-                    return Some(self.handle_cancel());
+                    self.handle_cancel();
+                    return Some(vec![]);
                 }
                 self.quit()
             } else {
@@ -1527,19 +1533,17 @@ impl App {
                 if key::BACKGROUND.matches(key) {
                     return Some(self.run_builtin(BuiltinAction::Background));
                 }
-                let Some(answered) = self.permission_prompt.handle_key(key) else {
-                    return Some(vec![]);
-                };
-                let AnsweredRequest { ask, answer } = answered;
-                self.answered_asks.insert(ask.clone());
-                Some(vec![Action::AnswerAsk { ask, answer }])
+                let answered = self.permission_prompt.handle_key(key);
+                if let Some(AnsweredRequest { ask, answer }) = answered {
+                    self.answer(ask, AskAnswer::Permission { answer });
+                }
+                Some(vec![])
             }
             KeyboardOwner::HostForm => {
-                let Some((ask, answer)) = self.host_forms.handle_key(key) else {
-                    return Some(vec![]);
-                };
-                self.answered_asks.insert(ask.clone());
-                Some(vec![Action::AnswerForm { ask, answer }])
+                if let Some((ask, answer)) = self.host_forms.handle_key(key) {
+                    self.answer(ask, answer);
+                }
+                Some(vec![])
             }
             KeyboardOwner::PackReview => Some(match self.pack_review.handle_key(key) {
                 Some(PackReviewAction::Accept(plan)) => self.quit_with(ExitRequest::Pack(plan)),
@@ -1643,7 +1647,10 @@ impl App {
             }
             KeyboardOwner::RewindPicker => Some(match self.rewind_picker.handle_key(key) {
                 RewindPickerAction::Consumed => vec![],
-                RewindPickerAction::Select(entry) => self.rewind_to(entry),
+                RewindPickerAction::Select(entry) => {
+                    self.rewind_to(entry);
+                    vec![]
+                }
                 RewindPickerAction::Fork(entry) => self.fork_session(Some(entry)),
             }),
             KeyboardOwner::ThemePicker => {
@@ -2392,13 +2399,14 @@ impl App {
             .take()
             .is_some_and(|t| t.elapsed() < self.status_bar.flash_duration);
         if armed {
-            return if in_subagent {
-                self.handle_subagent_cancel()
+            if in_subagent {
+                self.handle_subagent_cancel();
             } else if working {
-                self.handle_cancel()
+                self.handle_cancel();
             } else {
-                self.open_rewind_picker()
-            };
+                self.open_rewind_picker();
+            }
+            return vec![];
         }
         self.last_esc = Some(Instant::now());
         let hint = if in_subagent || working {
@@ -2562,7 +2570,8 @@ impl App {
         self.save_input_history();
         self.exit_request = req;
         self.exit_on_done = None;
-        vec![Action::ManualExit]
+        self.notifications.on_manual_exit();
+        vec![]
     }
 
     /// `--exit-on-done` holds a successful exit while work a run moved to the
@@ -2602,27 +2611,26 @@ impl App {
 
     pub(crate) fn handle_submit(&mut self, sub: Submission) -> Vec<Action> {
         let sending = self.sending(&sub.text, !sub.images.is_empty());
-        let mut actions = self.retry_auth();
-        actions.extend(match sending {
+        self.retry_auth();
+        match sending {
+            Sending::Exit => return self.quit(),
             // The prompt maki started with. An Enter sends none of the box.
             Sending::AuthRetry if !sub.text.is_empty() => {
                 self.keep_draft(&sub.text);
-                vec![]
             }
-            Sending::AuthRetry | Sending::Nothing => vec![],
-            Sending::Exit => self.quit(),
+            Sending::AuthRetry | Sending::Nothing => {}
             Sending::Shell(prefix) => self.run_shell_line(prefix),
             // The palette was closed over it.
             Sending::Message if self.command_palette.is_host_command(&sub.text) => {
                 self.run_on_host(sub.text)
             }
-            Sending::Message if self.is_main_chat() => self.submit_or_queue(sub.into()),
+            Sending::Message if self.is_main_chat() => self.submit_prompt(sub.into()),
             Sending::Message => self.queue_for_subagent(sub.into()),
-        });
-        actions
+        }
+        vec![]
     }
 
-    fn run_shell_line(&mut self, prefix: ShellPrefix) -> Vec<Action> {
+    fn run_shell_line(&mut self, prefix: ShellPrefix) {
         // The shell belongs to the session, not to the subagent being watched,
         // so the main chat comes to front where the output lands.
         self.set_active_chat(MAIN_CHAT);
@@ -2633,15 +2641,14 @@ impl App {
         let id = ShellId(mint_key().0);
         let line = typed_as(&prefix.command, prefix.visible);
         self.send_line(id.clone(), line.clone());
-        vec![Action::ShellCommand {
-            id,
-            line,
-            command: prefix.command,
-            visible: prefix.visible,
-        }]
+        let ShellPrefix {
+            command, visible, ..
+        } = prefix;
+        self.queue.tab.run_shell(id, line, command, visible);
     }
 
-    fn handle_cancel(&mut self) -> Vec<Action> {
+    /// Esc. Nobody is notified of an end the user made.
+    fn handle_cancel(&mut self) {
         let stops_wake = self.awaits_wake();
         // What the run still says draws nothing, see [`Self::follow`].
         self.root_cut = true;
@@ -2661,12 +2668,15 @@ impl App {
         self.view.wakes &= !stops_wake;
         self.recoverable_queue.clear();
         self.status = Status::Idle;
-        vec![Action::CancelAgent]
+        self.notifications.reset();
     }
 
-    fn handle_subagent_cancel(&mut self) -> Vec<Action> {
-        let id = self.active_task_id();
-        self.stop_task(&id).into_iter().collect()
+    fn handle_subagent_cancel(&mut self) {
+        if self.is_over() {
+            return self.flash(self.why_over().into());
+        }
+        // One that ended by now has nothing to stop.
+        let _ = self.stop_task(&self.active_task_id());
     }
 
     /// `None` means the owner has no [`Overlay`] of its own, as for the plan

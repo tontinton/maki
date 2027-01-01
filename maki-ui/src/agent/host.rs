@@ -337,10 +337,9 @@ mod tests {
     use crate::agent::shared_queue::TabQueue;
     use crate::agent::shared_queue::tests::{Takes, queue_alone};
     use crate::app::tests::{cancel_app, test_app};
-    use crate::app::{App, MessageQueue, QueuedMessage, SubmitOutcome};
+    use crate::app::{App, MessageQueue, QueuedMessage};
+    use crate::components::Status;
     use crate::components::rewind_picker::RewindEntry;
-    use crate::components::{Action, Status};
-    use crate::event_loop::{RunNotificationState, follow_host};
 
     const CALL: &str = "toolu_moved";
     const OWN: &str = "sub-own";
@@ -579,7 +578,6 @@ mod tests {
         updates: UnboundedReceiver<HostUpdate>,
         app: App,
         queue: TabQueue,
-        notifications: RunNotificationState,
         sent: Vec<QueueItemId>,
         /// Each test answers for the host itself.
         _takes: Takes,
@@ -600,7 +598,6 @@ mod tests {
                 sent: Vec::new(),
                 _takes: takes,
                 queue,
-                notifications: RunNotificationState::default(),
             };
             told.types();
             told.types();
@@ -609,18 +606,10 @@ mod tests {
         }
 
         fn types(&mut self) {
-            let typed = QueuedMessage {
+            self.app.submit_prompt(QueuedMessage {
                 text: PROMPT.into(),
                 images: Vec::new(),
-            };
-            let SubmitOutcome::Started(actions) = self.app.submit_prompt(typed) else {
-                return;
-            };
-            for action in actions {
-                if let Action::SendMessage(message) = action {
-                    self.app.send_started(message);
-                }
-            }
+            });
         }
 
         /// Another client emptied the queue.
@@ -658,8 +647,7 @@ mod tests {
 
         fn take(&mut self) {
             while let Ok(update) = self.updates.try_recv() {
-                let notifications = &mut self.notifications;
-                let _ = follow_host(&mut self.app, notifications, update);
+                let _ = self.app.take_in(update);
             }
         }
 
@@ -678,11 +666,7 @@ mod tests {
                 prompt_preview: String::new(),
                 prompt_text: String::new(),
             };
-            for action in self.app.rewind_to(entry) {
-                if let Action::Rewind(to) = action {
-                    self.app.send_rewind(to);
-                }
-            }
+            self.app.rewind_to(entry);
         }
 
         fn awaits_rewind(&self) -> bool {

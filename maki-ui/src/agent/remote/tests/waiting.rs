@@ -10,8 +10,8 @@ use super::{LINE, NEXT_PROMPT, PROMPT, There, config, view_with};
 use crate::agent::notes::{A_PLUGIN, ANOTHER_CLIENT};
 use crate::agent::tui_subscriber;
 use crate::app::Msg;
+use crate::components::key;
 use crate::components::keybindings::key::POP_QUEUE;
-use crate::components::{Action, key};
 
 const PHONE: &str = "phone";
 const PHONE_AS_TOLD: &str = "pho\u{1b}ne";
@@ -162,8 +162,7 @@ fn esc_stops_what_a_plugin_has_waiting_and_nothing_of_another_client() {
     there.posts();
 
     there.app.update(Msg::Key(key(KeyCode::Esc)));
-    let actions = there.app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(matches!(actions[..], [Action::CancelAgent]));
+    there.app.update(Msg::Key(key(KeyCode::Esc)));
 
     let run = RunId(TAKEN.into());
     let item = QueueItemId(LAST.into());

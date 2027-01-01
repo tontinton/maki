@@ -206,7 +206,7 @@ mod tests {
     use maki_lua::{InputSubmit, PackCommand, PluginPermissions, PluginReach};
     use maki_protocol::{
         Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CallState, CancelTarget, Command,
-        CommandAck, CommandInfo, CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide,
+        CommandAck, CommandInfo, CommittedMessage, ConfigChange, ContextFill, CursorSide,
         FileSearch, LinkState, Location, MessageId, Mode, ModelInfo, ModelList, OpenSession,
         PermissionAnswer, PermissionAsk, PermissionRule, PermissionRules, PlanAct, PlanFile,
         ProjectAnswers, PromptInput, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork,
@@ -237,7 +237,9 @@ mod tests {
     use crate::app::host::{YOLO_NOT_TAKEN_MSG, model_not_taken};
     use crate::app::session::policy;
     use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes, test_app};
-    use crate::app::{ByUser, MessageQueue, Mode as AppMode, Msg, NOT_HERE_MSG, QueuedMessage};
+    use crate::app::{
+        ByUser, CANCEL_MSG, MessageQueue, Mode as AppMode, Msg, NOT_HERE_MSG, QueuedMessage,
+    };
     use crate::chat::Chat;
     use crate::components::command::BUILTIN_COMMANDS;
     use crate::components::input::Submission;
@@ -451,6 +453,23 @@ mod tests {
             mem::take(&mut self.got)
         }
 
+        /// The prompts of [`Self::posts`].
+        fn prompts(&mut self) -> Vec<PromptInput> {
+            prompts_of(&self.posts())
+        }
+
+        /// The one answer of [`Self::posts`].
+        fn answered(&mut self) -> AskAnswer {
+            let posts = self.posts().into_iter();
+            let mut answers = posts.filter_map(|post| match post {
+                Command::Answer { answer, .. } => Some(answer),
+                _ => None,
+            });
+            let answer = answers.next().expect(SAYS_NOTHING);
+            assert_eq!(answers.next(), None);
+            answer
+        }
+
         /// The host gets all that was sent.
         fn sends(&mut self) {
             while let Ok(word) = self.words.try_recv() {
@@ -506,21 +525,16 @@ mod tests {
             self.app.change(ConfigChange::Model { model });
         }
 
-        /// Enter on `line`, and what the event loop does about it.
+        /// Enter on `line`.
         fn run_line(&mut self, line: &str) -> ShellId {
             self.app.input_box.set_input(line);
-            let mut actions = self.app.update(Msg::Key(key(KeyCode::Enter)));
-            let Some(Action::ShellCommand {
-                id,
-                line,
-                command,
-                visible,
-            }) = actions.pop()
-            else {
-                panic!("{NOT_RUN}");
-            };
-            self.queue.run_shell(id.clone(), line, command, visible);
-            id
+            self.app.update(Msg::Key(key(KeyCode::Enter)));
+            self.sends();
+            let asked = self.asked.iter().rev().find_map(|asked| match asked {
+                Asked::Shell { id, .. } => Some(id.clone()),
+                _ => None,
+            });
+            asked.expect(NOT_RUN)
         }
 
         fn tell(&mut self, event: SessionEvent) {
@@ -530,7 +544,7 @@ mod tests {
                 by: None,
                 event,
             };
-            self.app.follow(event, |_| {});
+            self.app.follow(event);
         }
 
         fn raise(&mut self, asked: Ask) {
@@ -551,7 +565,7 @@ mod tests {
                     resolver: AskResolver::Answered,
                 },
             };
-            self.app.follow(event, |_| {});
+            self.app.follow(event);
         }
 
         /// The host tells its fold anew, in which nothing is asked any more.
@@ -602,6 +616,14 @@ mod tests {
         }
     }
 
+    fn prompts_of(posts: &[Command]) -> Vec<PromptInput> {
+        let prompts = posts.iter().filter_map(|post| match post {
+            Command::Prompt { input } => Some(input.clone()),
+            _ => None,
+        });
+        prompts.collect()
+    }
+
     /// Whether the event loop acts on this machine for it, whatever [`Action::needs`] says.
     /// No wildcard, so a new one has to pick.
     fn acts_here(action: &Action) -> bool {
@@ -617,21 +639,10 @@ mod tests {
             Action::ChangeModel(_)
             | Action::EditInputInEditor
             | Action::EditForPlugin { .. }
-            | Action::SendMessage(_)
-            | Action::ShellCommand { .. }
-            | Action::ManualExit
-            | Action::CancelAgent
-            | Action::CancelSubagent { .. }
-            | Action::StopTask(_)
-            | Action::Rewind(_)
-            | Action::AnswerAsk { .. }
-            | Action::AnswerForm { .. }
             | Action::OpenElsewhere { .. }
             | Action::OpenSession { .. }
             | Action::Flash(_)
             | Action::ListFiles { .. }
-            | Action::Compact(_)
-            | Action::Btw(_)
             | Action::RenewHost { .. }
             | Action::MoveThere(_)
             | Action::OpenTerminal { .. }
@@ -830,7 +841,7 @@ mod tests {
                 error: None,
             }),
         };
-        there.app.follow(event, |_| {});
+        there.app.follow(event);
         let screen = there.screen();
         assert!(screen.contains(PROMPT), "{screen}");
         for _ in 0..2 {
@@ -880,7 +891,7 @@ mod tests {
         };
         there.announce(told.clone());
         there.app.answered(asked, Ok(CommandAck::Accepted));
-        assert_eq!(there.posts(), []);
+        assert!(matches!(&there.posts()[..], [Command::Prompt { .. }]));
         assert_eq!(there.app.state.config, told);
         assert_eq!(there.app.plan_path(), Some(Path::new(PLAN)));
         assert_eq!(there.files(), 0);
@@ -1152,15 +1163,14 @@ mod tests {
         assert!(there.screen().contains(PROMPT));
 
         let line = format!("/{name} {args}");
-        let actions = there.run(&format!("/{name}"), args);
-        let [Action::SendMessage(message)] = &actions[..] else {
+        there.run(&format!("/{name}"), args);
+        let [prompt] = &there.prompts()[..] else {
             panic!("{line} starts a run");
         };
-        assert_eq!(message.text, line.trim_end());
-        assert!(matches!(
-            &there.run("/compact", "")[..],
-            [] | [Action::Compact(None)]
-        ));
+        assert_eq!(prompt.text, line.trim_end());
+        there.run("/compact", "");
+        let instructions = None;
+        assert!(there.posts().contains(&Command::Compact { instructions }));
     }
 
     /// The host's config gives it, and gives the next model another one.
@@ -1349,7 +1359,8 @@ mod tests {
         });
         assert!(there.app.is_working());
         assert_eq!(there.app.awaited_tasks(), 1);
-        assert!(matches!(&there.run("/exit", "")[..], [Action::ManualExit]));
+        there.run("/exit", "");
+        assert_eq!(there.app.exit_request, ExitRequest::Success);
         assert_eq!(there.files(), 0);
     }
 
@@ -1374,8 +1385,9 @@ mod tests {
         let title = format!("Permission Required on {HOST}");
         assert!(screen.contains(&title), "{screen}");
         assert!(!screen.contains("/trust"), "{screen}");
-        let actions = there.app.update(Msg::Key(key(KeyCode::Char('y'))));
-        assert!(matches!(&actions[..], [Action::AnswerAsk { .. }]));
+        there.app.update(Msg::Key(key(KeyCode::Char('y'))));
+        let answer = PermissionAnswer::AllowOnce;
+        assert_eq!(there.answered(), AskAnswer::Permission { answer });
     }
 
     /// `/trust` helps here, and only where it loads nothing. Anywhere else that yes runs
@@ -1560,36 +1572,7 @@ mod tests {
             config: StartConfig::default(),
             mcp_servers: Vec::new(),
         };
-        let cursor = Cursor {
-            message: MessageId(name()),
-            side: CursorSide::Before,
-        };
         vec![
-            Action::SendMessage(QueuedMessage {
-                text: name(),
-                images: Vec::new(),
-            }),
-            Action::ManualExit,
-            Action::ShellCommand {
-                id: ShellId(name()),
-                line: name(),
-                command: name(),
-                visible: true,
-            },
-            Action::CancelAgent,
-            Action::CancelSubagent {
-                tool_use_id: name(),
-            },
-            Action::StopTask(ToolCallId(name())),
-            Action::Rewind(cursor),
-            Action::AnswerAsk {
-                ask: AskId(ASK.into()),
-                answer: PermissionAnswer::AllowOnce,
-            },
-            Action::AnswerForm {
-                ask: AskId(ASK.into()),
-                answer: AskAnswer::Dismissed,
-            },
             Action::OpenElsewhere {
                 request: Box::new(request),
                 draft: None,
@@ -1618,10 +1601,8 @@ mod tests {
             Action::RefreshProvider { slug: name() },
             Action::AssignTier(name(), tier),
             Action::UnassignTier(name(), tier),
-            Action::Compact(None),
             Action::OpenUrl(name()),
             Action::EditInputInEditor,
-            Action::Btw(name()),
             Action::PreparePack(PackCommand::parse("/packupdate", "", false).unwrap()),
             Action::RenewHost { trusts: true },
             Action::MoveThere(name()),
@@ -1659,8 +1640,8 @@ mod tests {
             }],
             ..view_with(config())
         });
-        let actions = there.run(&format!("/{GREET}"), "");
-        assert!(matches!(&actions[..], [Action::SendMessage(_)]));
+        there.run(&format!("/{GREET}"), "");
+        assert_eq!(there.prompts().len(), 1);
     }
 
     fn ago(time: Duration) -> Instant {
@@ -1735,9 +1716,8 @@ mod tests {
         there.app.input_box.set_input(typed);
         assert_eq!(there.app.exit_request, ExitRequest::None);
 
-        let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
+        there.app.update(Msg::Key(key(KeyCode::Enter)));
 
-        assert!(matches!(&actions[..], [Action::ManualExit]));
         let is_kept = asked != ExitRequest::Success;
         assert_eq!(there.app.exit_request, asked);
         let boxed = there.app.input_box.buffer.value();
@@ -2149,14 +2129,9 @@ mod tests {
 
         let mut next = There::open(view_with(config()));
         let typed = there.app.take_typed();
-        let actions = next.app.go_on_with(draft.map(str::to_owned), typed);
-        let messages: Vec<_> = actions
-            .iter()
-            .map(|action| match action {
-                Action::SendMessage(message) => message.text.as_str(),
-                _ => panic!("{SAYS_NOTHING}"),
-            })
-            .collect();
+        next.app.go_on_with(draft.map(str::to_owned), typed);
+        let prompts = next.prompts().into_iter();
+        let messages: Vec<_> = prompts.map(|prompt| prompt.text).collect();
         assert_eq!(messages, sent.into_iter().collect::<Vec<_>>());
         let left = match (sent, draft) {
             (Some(_), _) => String::new(),
@@ -2261,8 +2236,8 @@ mod tests {
         assert!(there.app.update(Msg::Key(quit)).is_empty());
         assert!(!there.app.is_awaiting_next());
         assert_eq!(there.app.input_box.buffer.value(), LINE);
-        let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
-        assert!(matches!(&actions[..], [Action::SendMessage(_)]));
+        there.app.update(Msg::Key(key(KeyCode::Enter)));
+        assert_eq!(there.prompts().len(), 1);
     }
 
     fn question() -> Ask {
@@ -2309,11 +2284,8 @@ mod tests {
         assert_eq!(there.app.main_chat().last_message_text(), LOGIN_ON_HOST);
         assert!(there.app.awaiting_input());
 
-        let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
-        let [Action::AnswerForm { answer, .. }] = &actions[..] else {
-            panic!("{SAYS_NOTHING}");
-        };
-        assert_eq!(*answer, AskAnswer::Auth);
+        there.app.update(Msg::Key(key(KeyCode::Enter)));
+        assert_eq!(there.answered(), AskAnswer::Auth);
         assert!(!there.app.awaiting_input());
     }
 
@@ -2324,11 +2296,11 @@ mod tests {
         there.raise(Ask::Auth {
             provider: HOSTS_MODEL.into(),
         });
-        let actions = there.app.handle_submit(Submission {
+        there.app.handle_submit(Submission {
             text: PROMPT.into(),
             images: Vec::new(),
         });
-        assert!(matches!(&actions[..], [Action::AnswerForm { .. }]));
+        assert_eq!(there.answered(), AskAnswer::Auth);
         assert_eq!(there.app.input_box.buffer.value(), PROMPT);
     }
 
@@ -2349,10 +2321,9 @@ mod tests {
 
         there.app.update(Msg::Key(aside));
         assert!(there.screen().contains(QUESTION));
-        let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
+        there.app.update(Msg::Key(key(KeyCode::Enter)));
         let answers = vec![vec![OPTIONS[0].to_owned()]];
-        let picked = AskAnswer::Question { answers };
-        assert!(matches!(&actions[..], [Action::AnswerForm { answer, .. }] if *answer == picked));
+        assert_eq!(there.answered(), AskAnswer::Question { answers });
     }
 
     /// Esc cuts the run, and the question of a task in the background still waits.
@@ -2363,8 +2334,8 @@ mod tests {
         let aside = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT);
         there.app.update(Msg::Key(aside));
         there.app.update(Msg::Key(key(KeyCode::Esc)));
-        let actions = there.app.update(Msg::Key(key(KeyCode::Esc)));
-        assert!(matches!(&actions[..], [Action::CancelAgent]));
+        there.app.update(Msg::Key(key(KeyCode::Esc)));
+        assert_eq!(there.app.main_chat().last_message_text(), CANCEL_MSG);
         assert!(there.app.awaiting_input());
     }
 

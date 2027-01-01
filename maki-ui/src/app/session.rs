@@ -328,15 +328,11 @@ impl App {
         tasks.collect()
     }
 
-    pub(super) fn open_rewind_picker(&mut self) -> Vec<Action> {
+    pub(super) fn open_rewind_picker(&mut self) {
         let running = self.tasks_a_rewind_may_stop();
         let messages = messages_of(&self.view.root.transcript);
-        match self.rewind_picker.open(messages, &running) {
-            Ok(()) => vec![],
-            Err(msg) => {
-                self.status_bar.flash(msg);
-                vec![]
-            }
+        if let Err(msg) = self.rewind_picker.open(messages, &running) {
+            self.status_bar.flash(msg);
         }
     }
 
@@ -348,17 +344,18 @@ impl App {
     /// A run could take a prompt that waits right before the cut and lose it to that, so none
     /// may. Esc stops what waits before it opens the picker, but a command of a plugin can send
     /// one while that is open.
-    pub(crate) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
+    pub(crate) fn rewind_to(&mut self, entry: RewindEntry) {
+        if self.is_over() {
+            return self.rewind_skipped(self.why_over().into());
+        }
         if self.pending_rewind.is_some() {
-            self.status_bar.flash(REWIND_PENDING_MSG.into());
-            return vec![];
+            return self.status_bar.flash(REWIND_PENDING_MSG.into());
         }
         if self.queue.tab.awaits_run(&self.view) {
-            self.status_bar.flash(PROMPT_WAITS_MSG.into());
-            return vec![];
+            return self.status_bar.flash(PROMPT_WAITS_MSG.into());
         }
         let Some(cursor) = self.cursor_before(entry.turn_index) else {
-            return vec![];
+            return;
         };
         let messages = messages_of(&self.view.root.transcript);
         let mut cut = cut_calls(messages, entry.turn_index);
@@ -368,13 +365,12 @@ impl App {
         self.pending_rewind = Some(PendingRewind {
             cut,
             entry,
-            cursor: cursor.clone(),
-            key: None,
+            key: self.queue.tab.rewind(cursor.clone()),
+            cursor,
             is_taken: false,
             is_resynced: false,
             on_screen: self.queue.on_screen(),
         });
-        vec![Action::Rewind(cursor)]
     }
 
     /// Where the host cuts to keep everything before the message at `index`.
@@ -412,7 +408,7 @@ impl App {
     /// A prompt sent since the tab asked runs after the cut, so it stays. The host's
     /// copy of the session may have its turn already, and the tab yet has to hear of
     /// it, so the rows come from what the tab was told.
-    pub(crate) fn rewound(&mut self, context_size: u32) -> Vec<Action> {
+    pub(crate) fn rewound(&mut self, context_size: u32) {
         let Some(PendingRewind {
             entry,
             on_screen,
@@ -422,16 +418,15 @@ impl App {
         else {
             // The tab settled it by a fold that another client had cut first.
             // What ran since went with this cut.
-            self.redraw();
-            return vec![];
+            return self.redraw();
         };
         let is_dropped = |chat: &&Chat| chat.receipt().is_some_and(|call| cut.contains(&**call));
         let dropped = self.chats.iter().filter(is_dropped);
         let dropped: HashSet<Arc<str>> = dropped.filter_map(Chat::task_id).cloned().collect();
-        let actions: Vec<Action> = dropped
-            .iter()
-            .filter_map(|id| self.stop_task(id).ok())
-            .collect();
+        for id in &dropped {
+            // One that ended has nothing to stop.
+            let _ = self.stop_task(id);
+        }
         let badges = self.chats[MAIN_CHAT].background_badges();
         let deleted = mem::take(&mut self.deleted_tasks);
 
@@ -457,7 +452,6 @@ impl App {
         self.show_spend();
         self.redraw_cut(badges);
         self.box_rewound(entry.prompt_text);
-        actions
     }
 
     /// What a cut left of the main chat, with the `badges` it had. The fold knows nothing of
@@ -509,7 +503,7 @@ impl App {
     /// swallowed it.
     pub(crate) fn rewind_taken(&mut self, key: &CommandKey) {
         let asked = self.pending_rewind.as_mut();
-        if let Some(asked) = asked.filter(|asked| asked.key.as_ref() == Some(key)) {
+        if let Some(asked) = asked.filter(|asked| asked.key == *key) {
             asked.is_taken = true;
             self.settle_rewind();
         }
@@ -520,7 +514,7 @@ impl App {
     pub(crate) fn rewind_lost(&mut self, key: &CommandKey, message: String) {
         self.rewind_taken(key);
         let asked = self.pending_rewind.as_ref();
-        if asked.is_some_and(|asked| asked.key.as_ref() == Some(key)) {
+        if asked.is_some_and(|asked| asked.key == *key) {
             self.rewind_skipped(message);
         }
     }
@@ -580,17 +574,17 @@ mod tests {
     #[test_case("/permissions", true ; "permissions")]
     #[test_case("say hi", false ; "a_prompt")]
     fn a_draft_from_afar_runs_no_command_of_the_user(draft: &str, stays: bool) {
-        let (app, actions) = enter_on(drafted_from_afar, draft);
+        let (mut app, actions) = enter_on(drafted_from_afar, draft);
         assert_eq!(app.input_box.buffer.value() == draft, stays);
-        assert_eq!(actions.is_empty(), stays);
+        assert_eq!(app.is_still(&actions), stays);
     }
 
     /// A plugin may run `/login`, which only opens a picker on the host of this process.
     #[test_case(drafted_from_afar ; "a_host")]
     #[test_case(plugin_writes ; "a_plugin")]
     fn nobody_else_has_him_sign_in_there(write: fn(&mut App, &str)) {
-        let (_, actions) = enter_on(write, "/login");
-        assert!(actions.is_empty());
+        let (mut app, actions) = enter_on(write, "/login");
+        assert!(app.is_still(&actions));
     }
 
     /// Its host told `rules`.

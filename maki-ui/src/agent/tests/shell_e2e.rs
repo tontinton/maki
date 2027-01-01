@@ -7,30 +7,12 @@ use super::*;
 const LINE: &str = "! echo hi";
 const OUTPUT: &str = "echo hi\nhi";
 const ENDLESS: &str = "! echo up; sleep 1000";
-const NOT_A_LINE: &str = "Enter on a shell line runs it";
-
-/// Types `line`, and does what the event loop does about it.
-fn run_line(app: &mut App, handles: &Hosted, line: &str) {
-    for action in type_line(app, line) {
-        let Action::ShellCommand {
-            id,
-            line,
-            command,
-            visible,
-        } = action
-        else {
-            panic!("{NOT_A_LINE}");
-        };
-        handles.tab.queue.run_shell(id, line, command, visible);
-    }
-}
 
 fn hear_until(app: &mut App, handles: &mut Hosted, is_last: impl Fn(&HostUpdate) -> bool) {
-    let mut notifications = RunNotificationState::default();
     loop {
         let update = wait_next(&mut handles.tab.host_rx, LONG_TIMEOUT).expect(HOST_SILENT);
         let is_over = is_last(&update);
-        follow_host(app, &mut notifications, update);
+        app.take_in(update);
         if is_over {
             break;
         }
@@ -59,7 +41,7 @@ fn ends(update: &HostUpdate) -> bool {
 fn a_shell_line_shows_once_and_goes_with_the_next_prompt() {
     let mut world = world([Step::new(answer(FIRST_ANSWER)).streaming(FIRST_ANSWER)]);
     let mut app = world.handles.app();
-    run_line(&mut app, &world.handles, LINE);
+    type_line(&mut app, LINE);
     hear_until(&mut app, &mut world.handles, ends);
 
     submit(&mut app, FIRST_PROMPT, Vec::new());
@@ -78,7 +60,7 @@ fn esc_stops_a_shell_line_beside_a_run() {
     let mut app = world.handles.app();
     submit(&mut app, FIRST_PROMPT, Vec::new());
     let _ = world.next_request();
-    run_line(&mut app, &world.handles, ENDLESS);
+    type_line(&mut app, ENDLESS);
     hear_until(&mut app, &mut world.handles, prints);
 
     cancel_app(&mut app);

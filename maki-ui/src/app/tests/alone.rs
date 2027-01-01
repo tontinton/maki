@@ -17,9 +17,9 @@ use maki_agent::{
 use maki_config::PermissionsConfig;
 use maki_config::project::ProjectConfig;
 use maki_protocol::{
-    Command, CommittedMessage, ConfigChange, MessageId, Mode, PlanAct, PlanFile, PlanOffer,
-    PromptInput, QueueItem, QueueItemId, QueuedWork, RunCause, Seq, Sequenced, SessionConfig,
-    SessionEvent, SessionTotals, SessionView, SpentOn, SteerKind, ToolCallId,
+    AskAnswer, AskId, Command, CommittedMessage, ConfigChange, MessageId, Mode, PlanAct, PlanFile,
+    PlanOffer, PromptInput, QueueItem, QueueItemId, QueuedWork, RunCause, Seq, Sequenced,
+    SessionConfig, SessionEvent, SessionTotals, SessionView, SpentOn, SteerKind, ToolCallId,
 };
 use maki_providers::{Message, Model, ThinkingConfig};
 use maki_server::clock::epoch_ms;
@@ -37,8 +37,9 @@ use maki_storage::sessions::{SessionClaim, StoredMode, StoredThinking};
 use crate::AppSession;
 use crate::agent::shared_queue::tests::Takes;
 use crate::app::session_state::SessionState;
-use crate::app::{App, FLASH_NO_PLAN, MAIN_CHAT, Mode as TabMode};
+use crate::app::{App, CANCEL_MSG, FLASH_NO_PLAN, MAIN_CHAT, Mode as TabMode};
 use crate::chat::Chat;
+use crate::components::Action;
 use crate::components::host_forms::HostForms;
 use crate::repaint::Dirty;
 
@@ -48,6 +49,8 @@ const NOT_ALONE: &str = "a real host has the session of this tab";
 pub(crate) struct Alone {
     /// What the tab sent.
     host: Takes,
+    /// How much of that the test looked at, see [`App::sent`].
+    seen: usize,
     projection: TabProjection,
     /// What the host stores, for tests to read back, see [`App::refresh`].
     session: Arc<AppSession>,
@@ -79,6 +82,7 @@ impl Alone {
     ) -> Self {
         Self {
             host,
+            seen: 0,
             projection: projection(),
             session: Arc::new(session),
             is_touched: false,
@@ -440,13 +444,13 @@ impl App {
     pub(in crate::app) fn tell_inboxes_alone(&mut self) {
         let changed = changed_inboxes(&self.view, |call| self.alone().inbox(call));
         for Projected { origin, event } in changed {
-            self.follow(unnumbered(Projected { origin, event }), |_| {});
+            self.follow(unnumbered(Projected { origin, event }));
         }
     }
 
     fn tell_alone(&mut self, event: SessionEvent) {
         let origin = None;
-        self.follow(unnumbered(Projected { origin, event }), |_| {});
+        self.follow(unnumbered(Projected { origin, event }));
     }
 
     /// The file a host names as the tab goes to plan mode.
@@ -574,8 +578,61 @@ impl App {
             subagent: None,
             run_id: self.alone().run,
         };
-        self.hear(envelope, |_| {});
+        self.hear(envelope);
         self.alone().saved.delete_emptied();
+    }
+
+    /// What the tab sent since the last look.
+    pub(crate) fn sent(&mut self) -> Vec<Command> {
+        let alone = self.alone_mut();
+        let sent = alone.host.commands().split_off(alone.seen);
+        alone.seen += sent.len();
+        sent
+    }
+
+    /// The prompts of [`Self::sent`].
+    pub(crate) fn sent_prompts(&mut self) -> Vec<String> {
+        let sent = self.sent().into_iter();
+        let prompts = sent.filter_map(|command| match command {
+            Command::Prompt { input } => Some(input.text),
+            _ => None,
+        });
+        prompts.collect()
+    }
+
+    /// The answers of [`Self::sent`].
+    pub(crate) fn sent_answers(&mut self) -> Vec<(AskId, AskAnswer)> {
+        let sent = self.sent().into_iter();
+        let answers = sent.filter_map(|command| match command {
+            Command::Answer { ask, answer } => Some((ask, answer)),
+            _ => None,
+        });
+        answers.collect()
+    }
+
+    /// Whether the event loop has nothing to do, and the host neither since the last look.
+    pub(crate) fn is_still(&mut self, actions: &[Action]) -> bool {
+        let acts = |command: &Command| {
+            matches!(
+                command,
+                Command::Prompt { .. }
+                    | Command::Compact { .. }
+                    | Command::Shell { .. }
+                    | Command::Btw { .. }
+                    | Command::Rewind { .. }
+                    | Command::Answer { .. }
+                    | Command::Cancel { .. }
+                    | Command::TaskStop { .. }
+            )
+        };
+        actions.is_empty() && !self.sent().iter().any(acts)
+    }
+
+    /// How often the chat says that the user stopped all.
+    pub(crate) fn cancels(&mut self) -> usize {
+        let chat = self.main_chat();
+        let rows = (0..chat.message_count()).filter_map(|at| chat.message_at(at));
+        rows.filter(|row| row.text == CANCEL_MSG).count()
     }
 
     pub(crate) fn flash_text(&self) -> Option<&str> {
@@ -594,8 +651,8 @@ impl App {
     }
 
     /// The tab without a host: each agent event is projected as the host would, and
-    /// followed. `heard` is that of [`App::follow`].
-    pub(crate) fn hear(&mut self, mut envelope: Envelope, mut heard: impl FnMut(&SessionEvent)) {
+    /// followed.
+    pub(crate) fn hear(&mut self, mut envelope: Envelope) {
         if let Some(info) = &mut envelope.subagent {
             info.control = self.alone_mut().inbox_of(info);
         }
@@ -639,7 +696,7 @@ impl App {
             {
                 items.extend(self.queue.on_screen());
             }
-            self.follow_alone(told, &mut heard);
+            self.follow_alone(told);
         }
         self.alone_mut().is_cut = false;
         self.store_subagents();
@@ -650,17 +707,21 @@ impl App {
 
     /// The events of the agent do not name the prompts of a run that the user cut, so the
     /// tab would take its start for that of another one. Only the fold hears of that.
-    pub(in crate::app) fn follow_alone(
-        &mut self,
-        told: Sequenced,
-        heard: impl FnMut(&SessionEvent),
-    ) {
-        let starts = matches!(told.event, SessionEvent::RunStarted { .. });
-        if starts && told.origin.is_none() && self.alone().is_cut {
-            self.view.apply(&told);
-        } else {
-            self.follow(told, heard);
+    /// Any other run is taken to have what is on screen.
+    pub(in crate::app) fn follow_alone(&mut self, mut told: Sequenced) {
+        if let SessionEvent::RunStarted { cause, .. } = &mut told.event
+            && told.origin.is_none()
+        {
+            if self.alone().is_cut {
+                self.view.apply(&told);
+                return;
+            }
+            let items = self.queue.on_screen();
+            if !items.is_empty() {
+                *cause = RunCause::Prompt { items };
+            }
         }
+        self.follow(told);
     }
 
     /// What the live tool bufs gained since the last look.
@@ -671,7 +732,7 @@ impl App {
         let sampled = alone.projection.sample();
         let dirty = Dirty::from(!sampled.is_empty());
         for event in sampled {
-            self.follow(unnumbered(event), |_| {});
+            self.follow(unnumbered(event));
         }
         dirty
     }

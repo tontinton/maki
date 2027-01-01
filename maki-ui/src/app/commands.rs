@@ -15,7 +15,7 @@ use super::{
 };
 use crate::agent::shared_queue::mint_key;
 use crate::components::command::{ParsedCommand, USER_ONLY_SUFFIX, needs_of};
-use crate::components::{Action, ExitRequest, Needs, Status};
+use crate::components::{Action, ExitRequest, Needs};
 
 /// The user typed the command or picked it from the list. Only this module makes one, so what
 /// takes one never happens because a plugin, a tool, a host or a link wants it.
@@ -85,12 +85,8 @@ impl App {
         match cmd.name.as_str() {
             "/compact" => {
                 let instructions = (!cmd.args.is_empty()).then(|| cmd.args.clone());
-                if self.status == Status::Streaming {
-                    self.queue_compact(instructions);
-                    return vec![];
-                }
-                self.mark_compacting();
-                vec![Action::Compact(instructions)]
+                self.queue_compact(instructions);
+                vec![]
             }
             "/help" => self.run_builtin(BuiltinAction::Help),
             "/usage" => {
@@ -101,13 +97,11 @@ impl App {
                 vec![]
             }
             "/btw" => {
-                let question = cmd.args.trim().to_string();
-                if question.is_empty() {
-                    self.flash(BTW_USAGE_MSG.into());
-                    vec![]
-                } else {
-                    vec![Action::Btw(question)]
+                match cmd.args.trim() {
+                    "" => self.flash(BTW_USAGE_MSG.into()),
+                    question => self.ask_btw(question),
                 }
+                vec![]
             }
             "/new" => self.new_session(),
             "/fork" => self.fork_session(None),
@@ -124,14 +118,15 @@ impl App {
                 self.mcp_picker.open(&self.view);
                 vec![]
             }
-            "/login" if self.own_host.is_some() => {
-                self.login_picker.open(self.storage.clone());
-                vec![]
-            }
-            "/login" => self.step_aside(TerminalProgram::Login, &cmd, by_user),
             "/terminal" => self.step_aside(TerminalProgram::Shell, &cmd, by_user),
-            name @ ("/cd" | "/reload" | "/trust") => match (name, self.own_host.clone()) {
+            name @ ("/login" | "/cd" | "/reload" | "/trust") => match (name, self.own_host.clone())
+            {
+                ("/login", None) => self.step_aside(TerminalProgram::Login, &cmd, by_user),
                 (_, None) => self.run_there(name, &cmd),
+                ("/login", Some(_)) => {
+                    self.login_picker.open(self.storage.clone());
+                    vec![]
+                }
                 ("/cd", Some(_)) => self.cmd_cd(&cmd.args),
                 ("/reload", Some(_)) => self.reload(cmd.bang),
                 // Typing `/trust` is the consent, exactly like `maki trust add
@@ -187,15 +182,21 @@ impl App {
                 }
             }
             // The host expands it, as it does what any other client typed.
-            name if self.command_palette.is_expanded(name) => self.submit_or_queue(QueuedMessage {
-                text: cmd.line(),
-                images: Vec::new(),
-            }),
+            name if self.command_palette.is_expanded(name) => {
+                self.submit_prompt(QueuedMessage {
+                    text: cmd.line(),
+                    images: Vec::new(),
+                });
+                vec![]
+            }
             _ if depth > 0 => {
                 self.run_lua_command(cmd, depth);
                 vec![]
             }
-            _ if is_of_a_plugin => self.run_on_host(cmd.line()),
+            _ if is_of_a_plugin => {
+                self.run_on_host(cmd.line());
+                vec![]
+            }
             _ => vec![],
         }
     }
@@ -206,10 +207,7 @@ impl App {
         cmd: &ParsedCommand,
         by_user: Option<ByUser>,
     ) -> Vec<Action> {
-        if !self.meets(Needs::Session) {
-            return vec![];
-        }
-        match (by_user, self.out_of_reach()) {
+        match (by_user, self.cannot_ask()) {
             (Some(by_user), None) => return vec![Action::OpenTerminal { program, by_user }],
             (Some(_), Some(away)) => self.flash(away.into()),
             (None, _) => self.flash(format!("{}{USER_ONLY_SUFFIX}", cmd.name)),

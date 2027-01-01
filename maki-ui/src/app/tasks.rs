@@ -26,9 +26,7 @@ use crate::app::session_events::EndOutput;
 use crate::app::{App, MAIN_CHAT};
 use crate::chat::{CANCELLED_TEXT, Chat, DONE_TEXT, ERROR_TEXT, LOST_TEXT};
 use crate::components::tool_display::without_timeout;
-use crate::components::{
-    Action, BackgroundOutcome, DisplayMessage, DisplayRole, ToolRole, ToolStatus,
-};
+use crate::components::{BackgroundOutcome, DisplayMessage, DisplayRole, ToolRole, ToolStatus};
 use crate::repaint::Dirty;
 
 const UNKNOWN_TASK_ERR: &str = "unknown task: ";
@@ -601,7 +599,7 @@ impl App {
     /// A tool task can be stopped only while its turn still routes to it. A
     /// plugin task can be stopped any time it is alive, idle included. A part
     /// has no run of its own, so stopping it stops its whole call.
-    pub(crate) fn stop_task(&mut self, id: &str) -> Result<Action, String> {
+    pub(crate) fn stop_task(&mut self, id: &str) -> Result<(), String> {
         let idx = self.chat_of_task(id)?;
         let chat = &self.chats[idx];
         if let Some(call) = chat.part_of() {
@@ -614,21 +612,22 @@ impl App {
         self.stop_task_at(idx, id)
     }
 
-    fn stop_task_at(&mut self, idx: usize, id: &str) -> Result<Action, String> {
+    fn stop_task_at(&mut self, idx: usize, id: &str) -> Result<(), String> {
         if idx == MAIN_CHAT {
             return Err(MAIN_STOP_ERR.to_owned());
         }
         let chat = &self.chats[idx];
         let live = !chat.is_finished();
-        let action = match &chat.plugin {
-            Some(_) if live => Action::StopTask(ToolCallId(id.to_owned())),
-            None if live && self.chat_index.get(id) == Some(&idx) => Action::CancelSubagent {
-                tool_use_id: id.to_owned(),
-            },
+        let id = id.to_owned();
+        match &chat.plugin {
+            Some(_) if live => self.queue.tab.stop_task(ToolCallId(id)),
+            None if live && self.chat_index.get(&id) == Some(&idx) => {
+                self.queue.tab.cancel_subagent(id, &self.view);
+            }
             _ => return Err(format!("{NOT_RUNNING_ERR}{id}")),
-        };
+        }
         self.end_task(idx, BackgroundOutcome::Cancelled);
-        Ok(action)
+        Ok(())
     }
 
     /// Ends the task in `tab` before its final result, if one ever comes. The
@@ -746,7 +745,7 @@ impl App {
             by: None,
             event: SessionEvent::TaskForgotten { call, part: None },
         };
-        self.follow(event, |_| {});
+        self.follow(event);
     }
 }
 
@@ -757,10 +756,10 @@ mod tests {
     use crate::app::tests::{
         MONITOR_ID, MONITOR_PLUGIN, MOVE_RECEIPT, MOVED_ID, NESTED_ID, RESEARCH_NAME, SLOW_TOOL,
         agent_msg, app_with_moved_call, app_with_plugin_task, app_with_subagent_call,
-        app_with_subagent_id, cancel_app, close_subagent_transcript, done, end_moved_call,
-        end_turn, error_app, finish_subagent, host_asks, monitor_turn, moved_done,
+        app_with_subagent_id, cancel_app, cancel_of, close_subagent_transcript, done,
+        end_moved_call, end_turn, error_app, finish_subagent, host_asks, monitor_turn, moved_done,
         moved_subagent_event, nested_event, open_plugin_task, plugin_event, reload, start_subagent,
-        streaming_app, subagent_info, tell_background, test_app, tool_start,
+        stop_of, streaming_app, subagent_info, tell_background, test_app, tool_start,
     };
     use crate::chat::{DONE_TEXT, ERROR_TEXT};
     use crate::components::input::Placeholder;
@@ -984,10 +983,8 @@ mod tests {
     ) {
         let (mut app, _buf) = app_with_moved_call();
         if matches!(stopped_by, StoppedBy::User) {
-            assert!(matches!(
-                app.stop_task(MOVED_ID),
-                Ok(Action::StopTask(call)) if call.0 == MOVED_ID
-            ));
+            app.stop_task(MOVED_ID).unwrap();
+            assert!(app.sent().contains(&stop_of(MOVED_ID)));
         }
         end_moved_call(&mut app, MOVED_ID, end, Some(FINAL_OUTPUT));
 
@@ -1180,10 +1177,8 @@ mod tests {
     fn stopping_a_part_stops_its_call() {
         let (mut app, _, part) = app_with_working_part();
 
-        assert!(matches!(
-            app.stop_task(&part),
-            Ok(Action::StopTask(call)) if call.0 == MOVED_ID
-        ));
+        app.stop_task(&part).unwrap();
+        assert!(app.sent().contains(&stop_of(MOVED_ID)));
         app.settle_stranded_parts();
         assert_eq!(part_status(&app, &part), Some(TaskStatus::Cancelled));
     }
@@ -1318,10 +1313,8 @@ mod tests {
     #[test]
     fn stop_tool_task_routes_cancellation_without_changing_focus_or_siblings() {
         let mut app = app_with_two_subagents();
-        assert!(matches!(
-            app.stop_task(TASK_ID),
-            Ok(Action::CancelSubagent { tool_use_id }) if tool_use_id == TASK_ID
-        ));
+        app.stop_task(TASK_ID).unwrap();
+        assert_eq!(app.sent(), [cancel_of(TASK_ID)]);
         assert_eq!(app.active_task_id().as_ref(), MAIN_TASK_ID);
         assert_eq!(app.chats[1].task_status(), TaskStatus::Cancelled);
         assert_eq!(app.chats[1].last_message_text(), CANCELLED_TEXT);
@@ -1335,10 +1328,8 @@ mod tests {
         if idle {
             plugin_event(&mut app, done());
         }
-        assert!(matches!(
-            app.stop_task(MONITOR_ID),
-            Ok(Action::StopTask(call)) if call.0 == MONITOR_ID
-        ));
+        app.stop_task(MONITOR_ID).unwrap();
+        assert_eq!(app.sent(), [stop_of(MONITOR_ID)]);
         assert_eq!(app.chats[1].task_status(), TaskStatus::Cancelled);
         assert_eq!(app.active_task_id().as_ref(), MAIN_TASK_ID);
     }

@@ -139,6 +139,7 @@ fn a_plan_the_host_keeps_starts_nothing(meanwhile: fn(&mut There), asks: bool) {
     assert_eq!(there.flash(), REASON);
     assert_eq!(there.asks(), asks);
     assert!(there.app.plan_taken().is_empty());
+    assert_eq!(there.prompts(), []);
 }
 
 /// The user edited the file since he was shown it, so the text he goes by is drawn too.
@@ -151,8 +152,8 @@ fn the_plan_is_carried_out_in_the_chat(edited: Option<&str>, plans: usize) {
         there.tell_offer(offer(edited));
     }
     there.tell_taken();
-    let actions = there.app.plan_taken();
-    let [Action::SendMessage(prompt)] = &actions[..] else {
+    assert!(there.app.plan_taken().is_empty());
+    let [prompt] = &there.prompts()[..] else {
         panic!("one prompt starts it");
     };
     assert!(prompt.text.contains(PLAN));
@@ -181,8 +182,8 @@ fn a_cleared_session_starts_with_the_plan(told: fn(&mut There)) {
     type_text(&mut there.app, LINE);
 
     let mut next = There::open(view_with(config()));
-    let sent = next.app.go_on_with(None, there.app.take_typed());
-    assert!(matches!(&sent[..], [Action::SendMessage(prompt)] if prompt.text.contains(PLAN)));
+    assert!(next.app.go_on_with(None, there.app.take_typed()).is_empty());
+    assert!(matches!(&next.prompts()[..], [prompt] if prompt.text.contains(PLAN)));
     assert!(next.screen().contains(STEP));
     assert_eq!(next.app.input_box.buffer.value(), LINE);
 }

@@ -41,8 +41,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::{BufferSnapshot, TaskEnd, ToolInput, ToolOutput};
 use maki_lua::{ChatItemStatus, PackCommand, PackPlan};
 use maki_protocol::{
-    AskAnswer, AskId, Cursor, FileSearch, FoundFiles, OpenSession as HostedSession,
-    PermissionAnswer, SessionId, ShellId, TerminalProgram, ToolCallId,
+    FileSearch, FoundFiles, OpenSession as HostedSession, SessionId, TerminalProgram,
     ToolStatus as WireToolStatus, UiCallId,
 };
 use maki_providers::{ImageSource, ModelTier};
@@ -57,7 +56,6 @@ use strum::{EnumDiscriminants, EnumIter};
 use tokio::sync::oneshot;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::agent::QueuedMessage;
 use crate::app::ByUser;
 
 pub(crate) use maki_providers::IMAGE_PLACEHOLDER;
@@ -311,35 +309,6 @@ pub type Reply<T> = oneshot::Sender<Result<T, String>>;
 #[cfg_attr(test, derive(EnumDiscriminants))]
 #[cfg_attr(test, strum_discriminants(derive(EnumIter, Hash)))]
 pub enum Action {
-    SendMessage(QueuedMessage),
-    ManualExit,
-    /// The user typed `line`.
-    ShellCommand {
-        id: ShellId,
-        line: String,
-        command: String,
-        visible: bool,
-    },
-    /// Esc. The app stopped all there is by then, and nobody is notified of its end.
-    CancelAgent,
-    CancelSubagent {
-        tool_use_id: String,
-    },
-    /// The same for a task of a plugin, whose host has the plugin stop it.
-    StopTask(ToolCallId),
-    /// The host cuts the session back to the cursor.
-    Rewind(Cursor),
-    /// The user's answer to the host's permission ask.
-    AnswerAsk {
-        ask: AskId,
-        answer: PermissionAnswer,
-    },
-    /// The same for any other ask: one of another host that a form drew, or a
-    /// lapsed login, for which it means to try again.
-    AnswerForm {
-        ask: AskId,
-        answer: AskAnswer,
-    },
     /// `/new` or a fork, which `request` asks the host to open. The session starts with `draft`
     /// in its box.
     OpenElsewhere {
@@ -376,11 +345,9 @@ pub enum Action {
     },
     AssignTier(String, ModelTier),
     UnassignTier(String, ModelTier),
-    Compact(Option<String>),
     /// A URL to open in the user's browser, e.g. a provider's keys page.
     OpenUrl(String),
     EditInputInEditor,
-    Btw(String),
     PreparePack(PackCommand),
     /// `/reload` on another host, or `/trust` if it `trusts`. That ends unless anything works
     /// there, and the next one reads the config anew.
@@ -413,8 +380,7 @@ impl Action {
     /// wrong machine.
     pub(crate) fn needs(&self) -> Needs {
         match self {
-            Self::ManualExit
-            | Self::OpenElsewhere { .. }
+            Self::OpenElsewhere { .. }
             | Self::OpenSession { .. }
             | Self::ListFiles { .. }
             | Self::Flash(_)
@@ -423,18 +389,7 @@ impl Action {
             | Self::RenewHost { .. }
             | Self::MoveThere(_)
             | Self::Suspend => Needs::Nothing,
-            Self::SendMessage(_)
-            | Self::ShellCommand { .. }
-            | Self::CancelAgent
-            | Self::CancelSubagent { .. }
-            | Self::StopTask(_)
-            | Self::Rewind(_)
-            | Self::AnswerAsk { .. }
-            | Self::AnswerForm { .. }
-            | Self::ChangeModel(_)
-            | Self::Compact(_)
-            | Self::OpenTerminal { .. }
-            | Self::Btw(_) => Needs::Session,
+            Self::ChangeModel(_) | Self::OpenTerminal { .. } => Needs::Session,
             Self::RebuildModel
             | Self::RefreshProvider { .. }
             | Self::AssignTier(..)

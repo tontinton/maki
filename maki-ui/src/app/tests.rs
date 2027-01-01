@@ -60,8 +60,8 @@ use maki_lua::{
     PluginPermissions, Split, TextEdit, UiAction,
 };
 use maki_protocol::{
-    Ask, AskAnswer, AskId, AskKinds, AskResolver, AttachedClient, BackgroundTask, ClientInfo,
-    ClientKind, CommandInfo, CommandKey, CommittedMessage, Cursor, CursorSide,
+    Ask, AskAnswer, AskId, AskKinds, AskResolver, AttachedClient, BackgroundTask, CancelTarget,
+    ClientInfo, ClientKind, Command, CommandInfo, CommandKey, CommittedMessage, Cursor, CursorSide,
     DoneReason as WireDoneReason, Failure, FailureKind, FoundFiles, HostLink, MessageId,
     Mode as SessionMode, ModelInfo, ModelList, ModelProvider, Offer, Offers, OpenPick,
     OpenSession as HostedSession, OpenWindow, Origin, PermissionAnswer, PermissionAsk, PlanAct,
@@ -311,7 +311,7 @@ fn tell_models(app: &mut App, models: ModelList) {
         by: None,
         event: SessionEvent::Models(models),
     };
-    app.follow(event, |_| {});
+    app.follow(event);
 }
 
 fn tempdir_app() -> (TempDir, StateDir, Arc<StorageWriter>, App) {
@@ -470,7 +470,8 @@ fn typing_and_submit() {
     app.update(Msg::Key(key(KeyCode::Char('i'))));
 
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(matches!(&actions[0], Action::SendMessage(s) if s.text == "hi"));
+    assert!(actions.is_empty());
+    assert_eq!(app.sent_prompts(), ["hi"]);
     assert_eq!(app.status, Status::Streaming);
     // Regression check: the bubble has to be on screen the same frame we
     // submit, otherwise it briefly sits one row too high before snapping down.
@@ -690,15 +691,14 @@ fn ctrl_c_in_the_chat_input(setup: fn(&mut App), status: Status) -> CtrlC {
 }
 
 fn press_ctrl_c(app: &mut App) -> CtrlC {
-    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    let cancels = app.cancels();
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
     CtrlC {
         left: app.input_box.buffer.value().to_owned(),
         empty: app.input_box.is_empty(),
         copied: app.status_bar.flash_text() == Some(FLASH_COPIED),
-        cancelled: matches!(actions.as_slice(), [Action::CancelAgent])
-            && app.status == Status::Idle,
-        quit: app.exit_request == ExitRequest::Success
-            && matches!(actions.as_slice(), [Action::ManualExit]),
+        cancelled: app.cancels() > cancels && app.status == Status::Idle,
+        quit: app.exit_request == ExitRequest::Success,
     }
 }
 
@@ -735,7 +735,7 @@ fn exit_on_done_flag_triggers_exit(event: AgentEvent, expected: ExitRequest) {
     app.status = Status::Streaming;
     let actions = app.update(agent_msg(event));
     assert_eq!(app.exit_request, expected);
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
 }
 
 #[test]
@@ -867,7 +867,7 @@ fn clipboard_text_lands_in_input_and_clears_flash() {
 fn to_the_next_session(app: &mut App, next: &mut App) {
     app.awaits_next();
     let actions = next.go_on_with(None, app.take_typed());
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
 }
 
 fn to_the_next_host(app: &mut App, next: &mut App) {
@@ -920,8 +920,8 @@ fn a_picture_behind_the_enter_stays_unsent() {
 fn submit_during_streaming_queues_message() {
     let mut app = test_app();
     app.update(Msg::Key(key(KeyCode::Char('a'))));
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(matches!(&actions[0], Action::SendMessage(_)));
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(app.sent_prompts(), ["a"]);
     assert_eq!(app.status, Status::Streaming);
 
     app.update(Msg::Key(key(KeyCode::Char('b'))));
@@ -998,31 +998,26 @@ fn clears_queue(terminate: fn(&mut App)) {
 #[test_case("!ls" ; "shell_prefix")]
 fn submit_prompt_never_interprets_text(text: &str) {
     let mut app = test_app();
-    match app.submit_prompt(queued_msg(text)) {
-        SubmitOutcome::Started(actions) => {
-            assert!(matches!(&actions[0], Action::SendMessage(_)))
-        }
-        _ => panic!("raw prompt must start the agent"),
-    }
+    app.submit_prompt(queued_msg(text));
+    assert_eq!(app.sent_prompts(), [text]);
+    assert_eq!(app.main_chat().last_message_text(), text);
 }
 
 #[test]
 fn submit_prompt_queues_while_streaming() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    assert!(matches!(
-        app.submit_prompt(queued_msg("hi")),
-        SubmitOutcome::Queued
-    ));
+    app.submit_prompt(queued_msg("hi"));
+    assert_eq!(app.main_chat().message_count(), 0);
     assert_eq!(app.queue.tab.len(&app.view), 1);
 }
 
 #[test]
 fn submit_prompt_rejects_a_blank_text() {
-    match test_app().submit_prompt(queued_msg("   ")) {
-        SubmitOutcome::Rejected(e) => assert_eq!(e, queue::EMPTY_PROMPT_ERR),
-        _ => panic!("expected rejection"),
-    }
+    let mut app = test_app();
+    app.submit_prompt(queued_msg("   "));
+    assert_eq!(app.flash_text(), Some(queue::EMPTY_PROMPT_ERR));
+    assert!(app.sent_prompts().is_empty());
 }
 
 fn queued_msg(text: &str) -> QueuedMessage {
@@ -1048,6 +1043,17 @@ fn type_and_submit(app: &mut App, text: &str) -> Vec<Action> {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
     app.update(Msg::Key(key(KeyCode::Enter)))
+}
+
+pub(super) fn stop_of(task: &str) -> Command {
+    let call = ToolCallId(task.into());
+    Command::TaskStop { call }
+}
+
+pub(super) fn cancel_of(subagent: &str) -> Command {
+    let call = ToolCallId(subagent.into());
+    let target = CancelTarget::Tool { call };
+    Command::Cancel { target }
 }
 
 pub(crate) fn cancel_app(app: &mut App) {
@@ -1321,8 +1327,8 @@ fn a_plugin_row_handler_that_agrees_runs_the_builtin_action() {
 
     assert_eq!(app.state.mode(), Mode::Build, "implementing is build mode");
     assert!(
-        !app.pending_actions.is_empty(),
-        "the implement prompt has to reach the event loop"
+        !app.sent_prompts().is_empty(),
+        "the implement prompt has to reach the host"
     );
 }
 
@@ -1340,7 +1346,7 @@ fn a_plugin_row_handler_that_declines_drops_the_builtin_action() {
     assert_eq!(app.tick(), Dirty::YES);
 
     assert_eq!(app.state.mode(), Mode::Plan);
-    assert!(app.pending_actions.is_empty());
+    assert!(app.is_still(&[]));
     assert_eq!(
         app.status_bar.flash_text(),
         None,
@@ -1404,7 +1410,7 @@ fn a_parked_plan_row_handler_gives_up_and_flashes() {
 
     assert!(app.plan_answers.action.is_none());
     assert!(
-        app.pending_actions.is_empty(),
+        app.is_still(&[]),
         "the outcome the row kept does not run in the handler's place"
     );
     assert_eq!(
@@ -1443,7 +1449,7 @@ fn a_stale_pick_answer_cannot_fire_a_second_implement() {
     // still parked.
     app.plan_form.open_with(builtin_menu());
     app.handle_plan_form_action(PlanFormAction::Implement);
-    let immediate = mem::take(&mut app.pending_actions);
+    let immediate = app.sent_prompts();
     assert!(!immediate.is_empty(), "the built-in row runs straight away");
 
     // Re-armed the way a path that only cleared the form would leave it: the
@@ -1453,7 +1459,7 @@ fn a_stale_pick_answer_cannot_fire_a_second_implement() {
     let _ = app.tick();
 
     assert!(
-        app.pending_actions.is_empty(),
+        app.is_still(&[]),
         "the stale answer must not implement the plan a second time"
     );
     assert!(
@@ -1474,9 +1480,8 @@ fn a_new_run_drops_the_picked_row_outcome_but_not_the_menu() {
     let outcome_tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
     let menu_tx = awaiting_plan_form(&mut app);
 
-    let SubmitOutcome::Started(_) = app.submit_prompt(queued_msg("go")) else {
-        panic!("a raw prompt must start a run");
-    };
+    app.submit_prompt(queued_msg("go"));
+    assert_eq!(app.sent_prompts(), ["go"]);
     let _ = outcome_tx.send(PlanActionOutcome::Proceed);
     let _ = menu_tx.send(Some(plan_menu(vec![])));
     let _ = app.tick();
@@ -1575,7 +1580,7 @@ fn a_new_draft_flashes_the_pick_it_retires() {
     let _ = app.tick();
 
     assert!(
-        app.pending_actions.is_empty(),
+        app.is_still(&[]),
         "the answer of a retired pick implements nothing"
     );
     assert_eq!(
@@ -1598,11 +1603,11 @@ fn prompt_after_a_plan_runs_in_the_mode_that_was_set(set: Option<Mode>, plans: b
         app.set_mode(mode);
     }
 
-    let actions = app.handle_submit(Submission {
+    app.handle_submit(Submission {
         text: "Implement the plan".to_owned(),
         images: vec![],
     });
-    assert!(matches!(actions.first(), Some(Action::SendMessage(_))));
+    assert_eq!(app.sent_prompts(), ["Implement the plan"]);
     let mode = app.state.config.mode.clone();
     assert_eq!(matches!(mode, SessionMode::Plan { .. }), plans);
 }
@@ -2126,12 +2131,9 @@ fn esc_in_a_plugin_task_tab_stops_its_session() {
     app.run_builtin(BuiltinAction::NextChat);
     app.last_esc = Some(Instant::now());
 
-    let actions = app.update(Msg::Key(key(KeyCode::Esc)));
+    app.update(Msg::Key(key(KeyCode::Esc)));
 
-    assert!(matches!(
-        actions.as_slice(),
-        [Action::StopTask(call)] if call.0 == MONITOR_ID
-    ));
+    assert_eq!(app.sent(), [stop_of(MONITOR_ID)]);
     assert_eq!(app.chats[1].task_status(), TaskStatus::Cancelled);
     assert_eq!(app.chats[1].last_message_text(), CANCELLED_TEXT);
     assert_eq!(app.chats[0].last_message_role(), None);
@@ -2263,8 +2265,8 @@ fn cancel_resets_all_chats_and_indices() {
         None,
     ));
 
-    let actions = app.handle_cancel();
-    assert!(matches!(actions.as_slice(), [Action::CancelAgent]));
+    app.handle_cancel();
+    assert_eq!(app.cancels(), 1);
     assert_eq!(app.chats[0].in_progress_count(), 0);
     assert_eq!(app.chats[1].in_progress_count(), 0);
     assert!(app.chats[1].is_finished());
@@ -2547,10 +2549,9 @@ const COMPACT_WITH_GUIDANCE: &str = "/compact keep the failing test names";
 #[test_case(COMPACT_WITH_GUIDANCE, Some(COMPACT_GUIDANCE) ; "guidance_forwarded")]
 fn compact_command_sets_streaming(cmdline: &str, expected: Option<&str>) {
     let mut app = test_app();
-    let actions = app.execute_command(cmd(cmdline));
-    assert!(
-        matches!(&actions[0], Action::Compact(instructions) if instructions.as_deref() == expected)
-    );
+    app.execute_command(cmd(cmdline));
+    let instructions = expected.map(str::to_owned);
+    assert!(app.sent().contains(&Command::Compact { instructions }));
     assert_eq!(app.status, Status::Streaming);
 }
 
@@ -2794,11 +2795,11 @@ fn double_esc_cancels_flushes_and_fails_tools() {
     app.update(agent_msg(tool_start("t1", "bash")));
 
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
 
     app.last_esc = Some(Instant::now());
-    let actions = app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(matches!(&actions[0], Action::CancelAgent));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert_eq!(app.cancels(), 1);
     assert_eq!(app.status, Status::Idle);
     assert_eq!(app.chats[0].in_progress_count(), 0);
 }
@@ -2807,7 +2808,7 @@ fn double_esc_cancels_flushes_and_fails_tools() {
 fn double_esc_idle_opens_rewind_picker() {
     let mut app = test_app();
     type_and_submit(&mut app, "hello");
-    app.status = Status::Idle;
+    end_turn(&mut app);
     app.session_mut()
         .push_message(Message::user("hello".into()));
     app.refresh();
@@ -2843,6 +2844,8 @@ fn no_rewind_goes_out_while_a_prompt_waits() {
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
 
     assert!(actions.is_empty());
+    let rewinds = |command: &Command| matches!(command, Command::Rewind { .. });
+    assert!(!app.sent().iter().any(rewinds));
     assert!(app.pending_rewind.is_none());
     assert_eq!(app.flash_text(), Some(PROMPT_WAITS_MSG));
     assert_eq!(app.queue.tab.text_messages(&app.view), [WAITING_PROMPT]);
@@ -4286,8 +4289,8 @@ fn what_a_cut_run_still_says_is_ignored() {
     let mut app = streaming_app();
 
     cancel_app(&mut app);
-    let actions = type_and_submit(&mut app, "new prompt");
-    assert!(matches!(&actions[0], Action::SendMessage(i) if i.text == "new prompt"));
+    type_and_submit(&mut app, "new prompt");
+    assert_eq!(app.sent_prompts(), ["new prompt"]);
 
     let says = |text: &str| AgentEvent::TextDelta { text: text.into() };
     app.update(agent_msg(says("stale text")));
@@ -4414,12 +4417,11 @@ fn help_modal_consumes_keys_and_esc_closes() {
 #[test]
 fn submit_exit_quits() {
     let mut app = test_app();
-    let actions = app.handle_submit(Submission {
+    app.handle_submit(Submission {
         text: "exit".into(),
         images: vec![],
     });
     assert_eq!(app.exit_request, ExitRequest::Success);
-    assert!(matches!(actions.as_slice(), [Action::ManualExit]));
 }
 
 #[test]
@@ -4475,7 +4477,7 @@ const SHELL_ID: &str = "shell-key";
 
 fn tell_shell(app: &mut App, update: ShellUpdate) {
     let id = ShellId(SHELL_ID.into());
-    app.follow(told_alone(SessionEvent::Shell { id, update }), |_| {});
+    app.follow(told_alone(SessionEvent::Shell { id, update }));
 }
 
 fn start_shell(app: &mut App) {
@@ -4535,9 +4537,8 @@ fn reload_persists_session_with_content_to_disk() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
     app.session_mut()
         .push_message(Message::user("hello".into()));
-    let actions = app.execute_command(cmd("/reload"));
+    app.execute_command(cmd("/reload"));
     assert_eq!(app.exit_request, ExitRequest::Reload);
-    assert!(matches!(actions.as_slice(), [Action::ManualExit]));
     app.checkpoint();
     let id = app.session().id;
     drain_writer(app, writer);
@@ -4572,11 +4573,8 @@ fn a_process_start_holds_queued_prompts(draft: Option<&str>, queued: &[&str], ex
 
     assert!(app.queue.tab.is_empty(&app.view));
     assert_eq!(app.input_box.buffer.value(), format!("{expected}\n\n"));
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    let [Action::SendMessage(input)] = actions.as_slice() else {
-        panic!("Enter sends the held prompts");
-    };
-    assert_eq!(input.text, expected);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(app.sent_prompts(), [expected]);
 }
 
 /// A plugin may have queued the prompt, so Enter must not run it as the user's
@@ -4747,10 +4745,10 @@ fn a_rewind_takes_a_summarized_call_only_with_its_summary(turn_index: usize, kep
     app.host_cuts(SMALL_HISTORY);
     // A prompt typed behind the rewind ran before the tab heard of the cut.
     mailbox.track(CUT_TURN_ID);
-    let actions = app.rewound(SMALL_HISTORY);
+    app.rewound(SMALL_HISTORY);
 
-    let stops = |action: &Action| matches!(action, Action::StopTask(_));
-    assert_eq!(actions.iter().any(stops), !kept);
+    let stops = |command: &Command| matches!(command, Command::TaskStop { .. });
+    assert_eq!(app.sent().iter().any(stops), !kept);
     assert_eq!(app.chat_of_task(RECEIPT_TURN_ID).is_ok(), kept);
     assert!(app.chat_of_task(MONITOR_ID).is_ok());
     let mut unsettled = mailbox.unsettled();
@@ -4774,8 +4772,9 @@ fn a_rewind_asks_before_it_stops_a_summarized_call() {
 
     app.open_rewind_picker();
     let rewinds = |app: &mut App| {
-        let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-        actions.iter().any(|it| matches!(it, Action::Rewind(_)))
+        app.update(Msg::Key(key(KeyCode::Enter)));
+        let sent = app.sent();
+        sent.iter().any(|it| matches!(it, Command::Rewind { .. }))
     };
     app.update(Msg::Key(key(KeyCode::Down)));
     assert!(!rewinds(&mut app));
@@ -4809,7 +4808,7 @@ fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
     let session = app.session_mut();
     let stored = kept.iter().map(|told| Message::clone(&told.message));
     session.replace_messages(stored.collect());
-    let tell = |app: &mut App, event| app.follow(told_alone(event), |_| {});
+    let tell = |app: &mut App, event| app.follow(told_alone(event));
     let reset =
         |messages: &[CommittedMessage], keep_through: Option<&str>| SessionEvent::HistoryReset {
             keep_through: keep_through.map(|id| MessageId(id.into())),
@@ -4819,7 +4818,7 @@ fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
 
     app.rewind_to(entry_at(1));
     let key = CommandKey(REWIND_KEY.into());
-    app.pending_rewind.as_mut().unwrap().key = Some(key.clone());
+    app.pending_rewind.as_mut().unwrap().key = key.clone();
     let call = named(CUT_TURN_ID, tool_use_msg(CUT_TURN_ID));
     tell(&mut app, SessionEvent::MessageCommitted(call));
     for event in [tool_start(CUT_TURN_ID, SLOW_TOOL), moved_done(CUT_TURN_ID)] {
@@ -4853,7 +4852,7 @@ fn a_lost_rewind_takes_no_later_one_with_it() {
     app.session_mut().replace_messages(messages.into());
     app.refresh();
     app.rewind_to(entry_at(1));
-    app.pending_rewind.as_mut().unwrap().key = Some(CommandKey(REWIND_KEY.into()));
+    app.pending_rewind.as_mut().unwrap().key = CommandKey(REWIND_KEY.into());
 
     app.rewind_lost(&CommandKey(FIRST_PROMPT_ID.into()), String::new());
     assert!(app.pending_rewind.is_some());
@@ -4872,13 +4871,13 @@ pub(crate) fn tell_background(app: &mut App, calls: &[&str], wakes: bool) {
     };
     let tasks = calls.iter().map(owing).collect();
     let told = told_alone(SessionEvent::Background { tasks, wakes });
-    app.follow(told, |_| {});
+    app.follow(told);
 }
 
 /// The host starts a run nobody sent.
 fn host_starts(app: &mut App, cause: RunCause) {
     let run = RunId(HOSTS_RUN.into());
-    app.follow(told_alone(SessionEvent::RunStarted { run, cause }), |_| {});
+    app.follow(told_alone(SessionEvent::RunStarted { run, cause }));
 }
 
 fn end_hosts_run(app: &mut App, outcome: RunOutcome) {
@@ -4887,7 +4886,7 @@ fn end_hosts_run(app: &mut App, outcome: RunOutcome) {
         outcome,
         spent: SessionTotals::default(),
     };
-    app.follow(told_alone(ended), |_| {});
+    app.follow(told_alone(ended));
 }
 
 fn ran_well() -> RunOutcome {
@@ -5238,12 +5237,12 @@ fn the_run_a_result_is_about_to_start_stops(typed: fn(&mut App), stop: KeyEvent)
     typed(&mut app);
 
     app.last_esc = Some(Instant::now());
-    let actions = app.update(Msg::Key(stop));
+    app.update(Msg::Key(stop));
 
-    assert!(matches!(&actions[..], [Action::CancelAgent]));
+    assert_eq!(app.cancels(), 1);
     assert!(!app.is_working());
-    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
-    assert!(matches!(&actions[..], [Action::ManualExit]));
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert_eq!(app.exit_request, ExitRequest::Success);
 }
 
 /// It starts no run before the user is done with the text, so Esc has none to stop.
@@ -5256,7 +5255,7 @@ fn esc_leaves_a_result_that_is_held_alone() {
     app.last_esc = Some(Instant::now());
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
 
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert!(app.view.wakes);
 }
 
@@ -5267,7 +5266,7 @@ fn a_session_is_at_work_until_its_plan_is_read() {
     let mut app = test_app();
     let _dir = draft_plan(&mut app, PLAN_V1);
     let offer = PlanOffer::Reading;
-    app.follow(told_alone(SessionEvent::PlanOffer { offer }), |_| {});
+    app.follow(told_alone(SessionEvent::PlanOffer { offer }));
     assert!(app.is_working());
 
     app.read_plan_alone();
@@ -5387,7 +5386,7 @@ fn cd_swaps_input_history_to_the_new_dir() {
 fn typed_slash_command_executes() {
     let mut app = test_app();
     let actions = type_and_submit(&mut app, "/help");
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert!(app.help_modal.is_open());
 }
 
@@ -5413,11 +5412,10 @@ fn run_cmdline_executes_builtin(cmdline: &str) {
 fn run_cmdline_splits_args_off_the_name() {
     let mut app = test_app();
 
-    let actions = app
-        .run_cmdline("/btw what is rust?", 0, &trusted())
+    app.run_cmdline("/btw what is rust?", 0, &trusted())
         .unwrap();
 
-    assert!(matches!(&actions[..], [Action::Btw(q)] if q == "what is rust?"));
+    assert_asks_aside(&mut app, "what is rust?");
 }
 
 /// Only the typed path clears the input, so a keybind or autocmd reaching for
@@ -5584,9 +5582,9 @@ fn run_cmdline_forwards_depth_to_lua_command() {
 #[test]
 fn slash_noncommand_sends_as_prompt() {
     let mut app = test_app();
-    let actions = type_and_submit(&mut app, "/nonexistent");
+    type_and_submit(&mut app, "/nonexistent");
     assert!(app.status_bar.flash_text().is_none());
-    assert!(actions.iter().any(|a| matches!(a, Action::SendMessage(..))));
+    assert_eq!(app.sent_prompts(), ["/nonexistent"]);
 }
 
 pub(super) fn build_rewind_app() -> App {
@@ -5636,11 +5634,10 @@ const SKIP_UNSAID: &str = "a skipped rewind must say why";
 const LATE_CUT_APPLIED: &str = "a skipped rewind must leave nothing for a later cut to apply";
 
 /// The cut a rewind asks the host for.
-fn rewind_cursor(actions: &[Action]) -> &Cursor {
-    actions
-        .iter()
-        .find_map(|action| match action {
-            Action::Rewind(cursor) => Some(cursor),
+fn rewind_cursor(sent: &[Command]) -> &Cursor {
+    sent.iter()
+        .find_map(|command| match command {
+            Command::Rewind { to } => Some(to),
             _ => None,
         })
         .expect(REWIND_EXPECTED)
@@ -5658,12 +5655,11 @@ fn cursor_before(app: &App, index: usize) -> Cursor {
 }
 
 /// A rewind the host made: asked, then confirmed with what it left.
-pub(super) fn rewind_confirmed(app: &mut App, entry: RewindEntry) -> Vec<Action> {
-    let mut actions = app.rewind_to(entry);
+pub(super) fn rewind_confirmed(app: &mut App, entry: RewindEntry) {
+    app.rewind_to(entry);
     let measured = app.state.context_size;
     app.host_cuts(measured);
-    actions.extend(app.rewound(measured));
-    actions
+    app.rewound(measured);
 }
 
 pub(super) fn rewind_to_second_turn() -> RewindEntry {
@@ -5687,8 +5683,8 @@ fn rewind_to_middle_truncates_and_populates_input() {
     app.state.context_size = MEASURED_CONTEXT;
     let expected = cursor_before(&app, 2);
 
-    let actions = app.rewind_to(rewind_to_second_turn());
-    assert_eq!(*rewind_cursor(&actions), expected);
+    app.rewind_to(rewind_to_second_turn());
+    assert_eq!(*rewind_cursor(&app.sent()), expected);
     assert_eq!(app.session().messages().len(), 5, "{CUT_BEFORE_THE_HOST}");
     assert!(!app.root_cut, "{CUT_BEFORE_THE_HOST}");
 
@@ -5788,7 +5784,7 @@ fn the_host_says_what_a_rewind_left() {
         context_window: MEASURED_CONTEXT,
         stop_reason: None,
     };
-    app.follow(told_alone(left), |_| {});
+    app.follow(told_alone(left));
 
     assert_eq!(app.state.context_size, SMALL_HISTORY);
     assert_eq!(app.chats[0].context_size, SMALL_HISTORY);
@@ -5804,7 +5800,7 @@ fn a_skipped_rewind_leaves_the_tab_as_it_was() {
 
     app.rewind_to(rewind_to_second_turn());
     app.rewind_skipped(SKIPPED_REWIND.into());
-    assert!(app.rewound(SMALL_HISTORY).is_empty());
+    app.rewound(SMALL_HISTORY);
 
     assert_eq!(app.session().messages().len(), 5, "{LATE_CUT_APPLIED}");
     assert!(
@@ -5877,12 +5873,12 @@ fn rewind_to_first_turn_clears_everything() {
         prompt_text: "first prompt".into(),
     };
     let expected = cursor_before(&app, 0);
-    let actions = rewind_confirmed(&mut app, entry);
+    rewind_confirmed(&mut app, entry);
 
     assert!(app.session().messages().is_empty());
     assert!(!app.session().tool_outputs().contains_key("tool-1"));
     assert_eq!(app.spent(), spent);
-    assert_eq!(*rewind_cursor(&actions), expected);
+    assert_eq!(*rewind_cursor(&app.sent()), expected);
 }
 
 #[test_case(Duration::ZERO,          true  ; "keeps_fresh_error")]
@@ -5959,7 +5955,7 @@ fn host_raises(app: &mut App, ask: &AskId, asked: Ask, subagent: Option<&str>) {
             depth: 1,
         })
     });
-    app.follow(told, |_| {});
+    app.follow(told);
 }
 
 /// The host asks to sign in again, for the session or for the subagent the call
@@ -5975,7 +5971,7 @@ fn host_settles(app: &mut App, ask: &AskId, resolver: AskResolver, by: Option<&s
     let id = ask.clone();
     let mut told = told_alone(SessionEvent::AskResolved { id, resolver });
     told.by = by.map(|by| SubscriptionId(by.into()));
-    app.follow(told, |_| {});
+    app.follow(told);
 }
 
 /// The host settled `ask` without this tab.
@@ -5985,15 +5981,9 @@ fn login_settles(app: &mut App, ask: &AskId) {
 
 /// Enter sent the host the word to try again for each of `asks`, in order.
 #[track_caller]
-fn assert_retries(actions: &[Action], asks: &[AskId]) {
-    let retried = actions.iter().filter_map(|action| match action {
-        Action::AnswerForm {
-            ask,
-            answer: AskAnswer::Auth,
-        } => Some(ask),
-        _ => None,
-    });
-    assert_eq!(retried.collect::<Vec<_>>(), asks.iter().collect::<Vec<_>>());
+fn assert_retries(app: &mut App, asks: &[AskId]) {
+    let retries = asks.iter().map(|ask| (ask.clone(), AskAnswer::Auth));
+    assert_eq!(app.sent_answers(), retries.collect::<Vec<_>>());
 }
 
 fn auth_retry_enter(app: &mut App) -> Vec<Action> {
@@ -6012,11 +6002,12 @@ fn auth_retry_answers_the_host_once(submit: fn(&mut App) -> Vec<Action>) {
     assert_eq!(app.chats[0].last_message_text(), AUTH_EXPIRED_MSG);
     assert!(app.awaiting_input());
 
-    let actions = submit(&mut app);
-    assert_eq!(actions.len(), 1);
-    assert_retries(&actions, &[ask]);
+    submit(&mut app);
+    assert_retries(&mut app, &[ask]);
+    assert_eq!(app.main_chat().last_message_text(), AUTH_EXPIRED_MSG);
     assert!(!app.awaiting_input());
-    assert_retries(&auth_retry_enter(&mut app), &[]);
+    auth_retry_enter(&mut app);
+    assert_retries(&mut app, &[]);
 }
 
 /// What the host says when it asks about {call} of {tool}.
@@ -6039,15 +6030,10 @@ pub(crate) fn host_asks(app: &mut App, call: &str, tool: &str, subagent: Option<
 }
 
 #[track_caller]
-fn assert_allowed(actions: &[Action], ask: &str) {
-    assert!(
-        matches!(
-            actions,
-            [Action::AnswerAsk { ask: answered, answer: PermissionAnswer::AllowOnce }]
-                if answered.0 == ask
-        ),
-        "{ASK_NOT_ANSWERED}"
-    );
+fn assert_allowed(app: &mut App, ask: &str) {
+    let answer = PermissionAnswer::AllowOnce;
+    let allowed = (AskId(ask.into()), AskAnswer::Permission { answer });
+    assert_eq!(app.sent_answers(), [allowed], "{ASK_NOT_ANSWERED}");
 }
 
 /// Subagents run in parallel and each parks its own tool call on its own ask.
@@ -6060,12 +6046,12 @@ fn concurrent_subagent_permission_requests_are_each_answered() {
     host_asks(&mut app, FIRST_ASK, ASKED_TOOL, Some("sub-a"));
     host_asks(&mut app, SECOND_ASK, ASKED_TOOL, Some("sub-b"));
 
-    let first = app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert_allowed(&first, FIRST_ASK);
+    app.update(Msg::Key(key(KeyCode::Char('y'))));
+    assert_allowed(&mut app, FIRST_ASK);
     assert!(app.permission_prompt.is_open(), "the queued ask waits");
 
-    let second = app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert_allowed(&second, SECOND_ASK);
+    app.update(Msg::Key(key(KeyCode::Char('y'))));
+    assert_allowed(&mut app, SECOND_ASK);
     assert!(!app.permission_prompt.is_open());
 }
 
@@ -6081,9 +6067,9 @@ fn only_the_hosts_ask_opens_the_prompt() {
 
     host_asks(&mut app, FIRST_ASK, ASKED_TOOL, None);
     host_asks(&mut app, FIRST_ASK, ASKED_TOOL, None);
-    let answered = app.update(Msg::Key(key(KeyCode::Char('y'))));
+    app.update(Msg::Key(key(KeyCode::Char('y'))));
 
-    assert_allowed(&answered, FIRST_ASK);
+    assert_allowed(&mut app, FIRST_ASK);
     assert!(!app.permission_prompt.is_open(), "{ASK_NOT_ANSWERED}");
 }
 
@@ -6100,7 +6086,7 @@ fn phone_attaches(app: &mut App) {
         },
     };
     let clients = vec![phone];
-    app.follow(told_alone(SessionEvent::Clients { clients }), |_| {});
+    app.follow(told_alone(SessionEvent::Clients { clients }));
 }
 
 /// Another client answered the ask on screen: it closes saying where, and
@@ -6188,7 +6174,8 @@ fn a_login_lapsed_in_a_subagent_shows_in_both_chats() {
     assert_eq!(app.chats[0].last_message_text(), AUTH_EXPIRED_MSG);
     assert!(app.awaiting_input(), "a subagent on the turn holds it");
 
-    assert_retries(&auth_retry_enter(&mut app), &[ask]);
+    auth_retry_enter(&mut app);
+    assert_retries(&mut app, &[ask]);
     assert!(!app.awaiting_input());
 }
 
@@ -6200,7 +6187,8 @@ fn cancel_clears_subagent_auth_retry() {
     cancel_app(&mut app);
 
     assert!(!app.awaiting_input());
-    assert_retries(&auth_retry_enter(&mut app), &[]);
+    auth_retry_enter(&mut app);
+    assert_retries(&mut app, &[]);
 }
 
 /// The host told of the login before it heard of the Esc.
@@ -6214,7 +6202,8 @@ fn a_login_that_lapsed_as_esc_hit_is_dropped() {
 
     assert!(!app.awaiting_input());
     assert_eq!(app.chats[0].message_count(), count_before);
-    assert_retries(&auth_retry_enter(&mut app), &[]);
+    auth_retry_enter(&mut app);
+    assert_retries(&mut app, &[]);
 }
 
 /// Output that mutates a segment already on screen, rather than appending a
@@ -6359,7 +6348,7 @@ fn open_editor(plan: Option<PlanFile>, expect_flash: bool) {
     let mut app = test_app();
     app.view.plan_file = plan;
     let actions = app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
-    assert!(actions.is_empty(), "the host has the file edited");
+    assert!(app.is_still(&actions), "the host has the file edited");
     assert!(!app.plan_form.is_visible());
     if expect_flash {
         assert_eq!(app.status_bar.flash_text().unwrap(), FLASH_NO_PLAN);
@@ -6381,15 +6370,22 @@ fn alt_o_opens_editor_for_input() {
 fn btw_empty_flashes_error() {
     let mut app = test_app();
     let actions = app.execute_command(cmd("/btw"));
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert_eq!(app.status_bar.flash_text().unwrap(), BTW_USAGE_MSG);
 }
 
 #[test]
-fn btw_with_question_returns_action() {
+fn btw_with_question_asks_the_host() {
     let mut app = test_app();
-    let actions = app.execute_command(cmd("/btw what is rust?"));
-    assert!(matches!(&actions[..], [Action::Btw(q)] if q == "what is rust?"));
+    app.execute_command(cmd("/btw what is rust?"));
+    assert_asks_aside(&mut app, "what is rust?");
+}
+
+#[track_caller]
+fn assert_asks_aside(app: &mut App, asked: &str) {
+    let sent = app.sent();
+    assert!(matches!(&sent[..], [Command::Btw { question, .. }] if question == asked));
+    assert!(app.btw_modal.is_open());
 }
 
 #[test]
@@ -6407,12 +6403,12 @@ fn btw_modal_key_routing_and_animation() {
     assert_eq!(app.btw_modal.cadence(), Cadence::SMOOTH);
 
     let actions = app.update(Msg::Key(key(KeyCode::Char('x'))));
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert!(app.btw_modal.is_open());
     assert_eq!(app.input_box.buffer.value(), "");
 
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert!(!app.btw_modal.is_open());
     assert_eq!(app.btw_modal.cadence(), Cadence::IDLE);
 }
@@ -6822,6 +6818,7 @@ fn plan_form_menu_options(
         app.update(Msg::Key(key(KeyCode::Down)));
     }
     let actions = enter_on_plan(&mut app);
+    let sent = app.sent_prompts();
     assert!(!app.plan_form.is_visible());
     assert_eq!(app.state.mode(), expected_mode);
     assert_eq!(app.view.plan_file, None);
@@ -6831,12 +6828,7 @@ fn plan_form_menu_options(
             .any(|a| matches!(a, Action::OpenElsewhere { .. })),
         has_new_session
     );
-    assert_eq!(
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::SendMessage(i) if i.text == expected_msg)),
-        has_send_message
-    );
+    assert_eq!(sent.contains(&expected_msg), has_send_message);
 }
 
 #[test]
@@ -6846,12 +6838,8 @@ fn plan_form_implement_toggled_parallel() {
     app.update(Msg::Key(key(KeyCode::Char(' '))));
     app.update(Msg::Key(key(KeyCode::Down)));
     app.update(Msg::Key(key(KeyCode::Down)));
-    let actions = enter_on_plan(&mut app);
-    assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a, Action::SendMessage(i) if i.text == expected_msg))
-    );
+    enter_on_plan(&mut app);
+    assert_eq!(app.sent_prompts(), [expected_msg]);
 }
 
 #[test]
@@ -6971,7 +6959,7 @@ fn implementing_a_vanished_plan_changes_nothing(downs: usize) {
     }
     let actions = enter_on_plan(&mut app);
 
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_PLAN));
     assert_eq!(app.state.mode(), Mode::Plan);
     assert!(is_plan_shown(&app));
@@ -7294,8 +7282,8 @@ fn held_keys_never_reach_a_modal_that_opened_while_they_waited(open: fn(&mut App
 
 /// An Enter that met an input changed under it: nothing sent, the input
 /// left as {left}, and a flash saying to press Enter again.
-fn assert_unsent(app: &App, actions: &[Action], left: &str) {
-    assert!(actions.is_empty());
+fn assert_unsent(app: &mut App, actions: &[Action], left: &str) {
+    assert!(app.is_still(actions));
     assert_eq!(app.status_bar.flash_text(), Some(INPUT_CHANGED_UNSENT));
     assert_eq!(app.input_box.buffer.value(), left);
 }
@@ -7367,18 +7355,14 @@ fn held_keys_never_answer_a_prompt_that_opened_while_they_waited(
     let tab = press_bound(&mut app, &probe, KeyCode::Tab);
     type_keys(&mut app, "y");
     host_asks(&mut app, FIRST_ASK, ASKED_TOOL, None);
-    let replayed = if handler_done {
-        app.keybind_done(tab.id())
+    if handler_done {
+        app.keybind_done(tab.id());
     } else {
         let _ = app.tick();
-        Vec::new()
-    };
+    }
 
-    let answered = replayed
-        .iter()
-        .any(|action| matches!(action, Action::AnswerAsk { .. }));
     assert!(app.permission_prompt.is_open(), "{HELD_Y_ANSWERED}");
-    assert!(!answered, "{HELD_Y_ANSWERED}");
+    assert_eq!(app.sent_answers(), [], "{HELD_Y_ANSWERED}");
     assert_eq!(app.status_bar.flash_text(), Some(HELD_KEYS_DROPPED));
 }
 
@@ -7464,9 +7448,9 @@ fn an_enter_held_while_another_plugin_edited_sends_nothing() {
     apply_edit(&mut app, edit).unwrap();
     let actions = app.keybind_done(tab.id());
 
-    assert_unsent(&app, &actions, "hi!");
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == "hi!"));
+    assert_unsent(&mut app, &actions, "hi!");
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(app.sent_prompts(), ["hi!"]);
 }
 
 /// Leaving cannot wait on a plugin, but the input it would clear is not yet
@@ -7486,7 +7470,7 @@ fn ctrl_c_first_drops_the_held_keys(text: &str, streaming: bool) {
     let pressed = press_bound(&mut app, &probe, KeyCode::Char('a'));
     type_keys(&mut app, "bc");
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert_eq!(app.exit_request, ExitRequest::None);
     assert_eq!(
         app.status,
@@ -7528,13 +7512,9 @@ fn a_streaming_esc_waits_its_turn_then_cancels() {
         "the Esc went ahead of the held keys"
     );
 
-    let actions = app.keybind_done(tab.id());
+    app.keybind_done(tab.id());
     assert_eq!(app.input_box.buffer.value(), "x");
-    assert!(
-        actions
-            .iter()
-            .any(|action| matches!(action, Action::CancelAgent))
-    );
+    assert_eq!(app.cancels(), 1);
 }
 
 /// With no typed key waiting, there is nothing for `Ctrl+C` to stop at. The
@@ -7630,9 +7610,9 @@ fn keys_held_behind_a_fork_land_in_the_fork() {
     assert!(app.replay_typeahead().is_empty());
 
     let mut fork = test_app();
-    let actions = fork.go_on_with(None, app.take_typed());
+    fork.go_on_with(None, app.take_typed());
     assert_eq!(app.input_box.buffer.value(), "", "the original got no keys");
-    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == TYPED));
+    assert_eq!(fork.sent_prompts(), [TYPED]);
 }
 
 const GLOBAL_PLUGIN: &str = "global";
@@ -7684,7 +7664,7 @@ fn an_enter_held_across_a_tab_switch_sends_nothing() {
     first.hand_typeahead_to(&mut second);
     let actions = second.keybind_done(tab.id());
 
-    assert_unsent(&second, &actions, DRAFT);
+    assert_unsent(&mut second, &actions, DRAFT);
 }
 
 /// A completion popup's `<CR>` accepts and closes it, and a second `<CR>`
@@ -7706,7 +7686,7 @@ fn a_second_enter_behind_a_completion_sends_nothing() {
     app.host_answered(&command, Ok(1));
     let actions = mem::take(&mut app.pending_actions);
 
-    assert_unsent(&app, &actions, COMPLETION);
+    assert_unsent(&mut app, &actions, COMPLETION);
 }
 
 /// The popup's keys come back as soon as the modal over it closes.
@@ -7940,16 +7920,16 @@ fn permission_answers_before_the_plan_form_once_the_float_closes() {
     assert_eq!(app.keyboard_owner(), KeyboardOwner::FocusedFloat);
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(took_a_key(&mut app, &win));
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert!(app.plan_form.is_visible());
     assert!(app.permission_prompt.is_open());
 
     app.float_mgr.close_all();
 
     assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
-    let actions = app.update(Msg::Key(key(KeyCode::Char('y'))));
+    app.update(Msg::Key(key(KeyCode::Char('y'))));
     assert!(!app.permission_prompt.is_open());
-    assert_allowed(&actions, PROMPTED_ASK);
+    assert_allowed(&mut app, PROMPTED_ASK);
     assert!(app.plan_form.is_visible());
     assert_eq!(app.state.mode(), Mode::Plan);
 }
@@ -8254,9 +8234,9 @@ fn backslash_enter_works_as_a_plugin_built_on_fallback() {
     assert_eq!(app.input_box.buffer.value(), "a\nb");
 
     app.update(Msg::Key(key(KeyCode::Enter)));
-    let (asked, actions) = serve_handler(&mut app, &mut ui);
+    let (asked, _) = serve_handler(&mut app, &mut ui);
     assert_eq!(asked, [ASKED_FALLBACK]);
-    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == "a\nb"));
+    assert_eq!(app.sent_prompts(), ["a\nb"]);
 }
 
 const GRANTED_PLUGIN: &str = "granted";
@@ -8308,9 +8288,9 @@ fn a_fallback_enter_sends(source: &str, grants: &[&str], text: &str, sends: bool
     app.update(Msg::Key(key(KeyCode::Enter)));
     let (_, actions) = serve_handler(&mut app, &mut ui);
     if sends {
-        assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == text));
+        assert_eq!(app.sent_prompts(), [text]);
     } else {
-        assert_unsent(&app, &actions, text);
+        assert_unsent(&mut app, &actions, text);
     }
 }
 
@@ -8376,20 +8356,20 @@ fn a_handler_edits_then_submits_like_a_typed_enter() {
 
     type_keys(&mut app, "hi");
     app.update(Msg::Key(key(KeyCode::Enter)));
-    let (asked, actions) = serve_handler(&mut app, &mut ui);
+    let (asked, _) = serve_handler(&mut app, &mut ui);
     let [edit, refusal] = &asked[..] else {
         panic!("{asked:?}");
     };
     assert_eq!(edit, ASKED_EDIT);
     assert!(refusal.starts_with(STALE_VERSION_ERR), "{refusal}");
-    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == "hi!"));
+    assert_eq!(app.main_chat().last_message_text(), "hi!");
     assert_eq!(app.input_box.buffer.value(), "");
 
     type_keys(&mut app, "more");
     app.update(Msg::Key(key(KeyCode::Enter)));
-    let (_, actions) = serve_handler(&mut app, &mut ui);
-    assert!(!actions.iter().any(|a| matches!(a, Action::SendMessage(_))));
-    assert_eq!(app.queue.tab.text_messages(&app.view), ["more!"]);
+    serve_handler(&mut app, &mut ui);
+    assert_eq!(app.main_chat().last_message_text(), "hi!");
+    assert_eq!(app.sent_prompts(), ["hi!", "more!"]);
 
     app.input_box.history_up();
     assert_eq!(app.input_box.buffer.value(), "more!");
@@ -8453,6 +8433,7 @@ fn a_command_runs_into_history() {
     press_enter(&mut app).unwrap();
     assert_eq!(app.input_box.buffer.value(), "");
 
+    app.close_all_overlays();
     app.update(Msg::Key(key(KeyCode::Up)));
     assert_eq!(app.input_box.buffer.value(), TYPED_COMMAND);
     app.update(Msg::Key(key(KeyCode::Up)));
@@ -8480,6 +8461,7 @@ fn a_row_picked_with_the_arrows_comes_back_by_its_full_name(
     }
     press_enter(&mut app).unwrap();
 
+    app.close_all_overlays();
     app.update(Msg::Key(key(KeyCode::Up)));
     assert_eq!(app.input_box.buffer.value(), recalled);
 }
@@ -8755,7 +8737,8 @@ fn a_login_retry_leaves_the_input_alone() {
     let ask = login_lapses(&mut app, None);
     write_as(&mut app, SHELL_LINE, named(only(Permission::Input)));
 
-    assert_retries(&auth_retry_enter(&mut app), &[ask]);
+    auth_retry_enter(&mut app);
+    assert_retries(&mut app, &[ask]);
     assert_eq!(app.input_box.buffer.value(), SHELL_LINE);
     assert!(app.input_box.history().is_empty());
 }
@@ -8987,12 +8970,13 @@ fn with_mcp_prompt(app: &mut App) {
 fn a_command_goes_to_the_host_as_it_was_typed(offer: fn(&mut App), line: &str) {
     let mut app = test_app();
     offer(&mut app);
-    let actions = app.execute_command(cmd(line));
-    assert!(matches!(&actions[..], [Action::SendMessage(sent)] if sent.text == line));
+    app.execute_command(cmd(line));
+    assert_eq!(app.sent_prompts(), [line]);
     assert_eq!(app.main_chat().last_message_text(), line);
 
-    assert!(app.execute_command(cmd(line)).is_empty());
-    assert_eq!(app.queue.tab.text_messages(&app.view), [line]);
+    app.execute_command(cmd(line));
+    assert_eq!(app.sent_prompts(), [line]);
+    assert_eq!(app.main_chat().message_count(), 1);
 }
 
 /// The bare line would go to the model otherwise.
@@ -9258,17 +9242,10 @@ fn a_handler_edits_and_falls_back_before_the_keys_behind_it(
 
     app.update(Msg::Key(key(KeyCode::Enter)));
     type_keys(&mut app, TYPED_BEHIND);
-    let (asked, actions) = serve_handler(&mut app, &mut ui);
+    let (asked, _) = serve_handler(&mut app, &mut ui);
 
     assert_eq!(asked, [ASKED_EDIT, EDITED_FLASH, ASKED_FALLBACK]);
-    let sends: Vec<_> = actions
-        .iter()
-        .filter_map(|a| match a {
-            Action::SendMessage(s) => Some(s.text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(sends, sent);
+    assert_eq!(app.sent_prompts(), sent);
     assert_eq!(app.input_box.buffer.value(), left);
 }
 
@@ -9574,7 +9551,7 @@ fn override_shadows_builtin_ctrl_when_no_overlay_open() {
 
     let actions = app.update(Msg::Key(kb::HELP.to_key_event()));
 
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert!(probe.try_recv_keybind().is_some(), "{OVERRIDE_DISPATCHED}");
     assert!(
         !app.help_modal.is_open(),
@@ -9608,7 +9585,7 @@ fn override_shadows_tab_mode_toggle() {
 
     let actions = app.update(Msg::Key(key(KeyCode::Tab)));
 
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert!(probe.try_recv_keybind().is_some(), "{OVERRIDE_DISPATCHED}");
     assert_eq!(
         app.state.mode(),
@@ -9624,7 +9601,7 @@ fn override_shadows_esc_builtin() {
 
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
 
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert!(probe.try_recv_keybind().is_some(), "{OVERRIDE_DISPATCHED}");
     assert!(
         app.last_esc.is_none(),
@@ -9688,10 +9665,11 @@ fn streaming_cancel_wins_over_quit_override() {
     app.status = Status::Streaming;
     let probe = install_override(&mut app, kb::QUIT.code, kb::QUIT.modifiers);
 
-    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
 
-    assert!(
-        matches!(&actions[0], Action::CancelAgent),
+    assert_eq!(
+        app.cancels(),
+        1,
         "built-in cancel must win while streaming even when Ctrl+C is overridden"
     );
     assert_eq!(app.status, Status::Idle);
@@ -9720,7 +9698,7 @@ fn a_key_no_notation_names_never_reaches_the_chat_behind_a_focused_float(code: K
 
     let actions = app.update(Msg::Key(KeyEvent::new(code, KeyModifiers::SUPER)));
 
-    assert!(actions.is_empty(), "the float spends the key");
+    assert!(app.is_still(&actions), "the float spends the key");
     assert_eq!(app.input_box.buffer.value(), HIDDEN_DRAFT);
     assert_eq!(app.state.mode(), mode);
     assert!(
@@ -9765,7 +9743,7 @@ fn a_key_an_unfocused_popup_claimed_never_reaches_the_chat_input() {
     app.update(Msg::Key(key(KeyCode::Char(TYPED))));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
 
-    assert!(actions.is_empty(), "no turn was sent");
+    assert!(app.is_still(&actions), "no turn was sent");
     assert_eq!(app.input_box.buffer.value(), TYPED.to_string());
     assert!(took_a_key(&mut app, &win), "{CLAIM_DELIVERED}");
 }
@@ -9901,10 +9879,11 @@ fn streaming_cancel_wins_over_esc_override() {
     app.last_esc = Some(Instant::now());
     let probe = install_override(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
-    let actions = app.update(Msg::Key(key(KeyCode::Esc)));
+    app.update(Msg::Key(key(KeyCode::Esc)));
 
-    assert!(
-        matches!(&actions[0], Action::CancelAgent),
+    assert_eq!(
+        app.cancels(),
+        1,
         "built-in cancel must win while streaming even when Esc is overridden"
     );
     assert_eq!(app.status, Status::Idle);
@@ -9928,7 +9907,7 @@ fn a_popup_claiming_esc_closes_before_the_streaming_cancel_is_armed() {
 
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
 
-    assert!(actions.is_empty(), "the popup took the Esc");
+    assert!(app.is_still(&actions), "the popup took the Esc");
     assert!(took_a_key(&mut app, &win), "{CLAIM_DELIVERED}");
     assert_eq!(app.status, Status::Streaming);
     assert!(
@@ -9989,7 +9968,7 @@ fn ctrl_c_closes_overlay_instead_of_quitting() {
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
     assert_eq!(app.exit_request, ExitRequest::None);
     assert!(!app.help_modal.is_open());
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
 }
 
 #[test]
@@ -10034,7 +10013,7 @@ fn invalid_package_command_stays_in_the_current_tui() {
 
     let actions = app.execute_command(cmd("/packdel one two"));
 
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert_eq!(app.exit_request, ExitRequest::None);
     assert_eq!(app.status_bar.flash_text(), Some(PACKDEL_USAGE));
 }
@@ -10049,7 +10028,7 @@ fn completed_package_preparation_reports_all_failures_without_exit() {
 
     let actions = app.handle_pack_preparation(PackPreparation::Complete(report));
 
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert_eq!(app.exit_request, ExitRequest::None);
     assert_eq!(app.status_bar.flash_text(), Some(PACK_FAILURES));
 }
@@ -10661,19 +10640,12 @@ fn ctrl_c_denies_permission_prompt() {
     open_permission_prompt(&mut app);
     assert!(app.permission_prompt.is_open());
 
-    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
     assert_eq!(app.exit_request, ExitRequest::None);
     assert!(!app.permission_prompt.is_open());
-    let sent = match actions.as_slice() {
-        [
-            Action::AnswerAsk {
-                ask,
-                answer: PermissionAnswer::Deny,
-            },
-        ] => Some(ask.0.as_str()),
-        _ => None,
-    };
-    assert_eq!(sent, Some(PROMPTED_ASK));
+    let answer = PermissionAnswer::Deny;
+    let denied = (AskId(PROMPTED_ASK.into()), AskAnswer::Permission { answer });
+    assert_eq!(app.sent_answers(), [denied]);
 }
 
 const TEST_AREA: Rect = Rect {
@@ -10914,12 +10886,8 @@ fn app_with_active_subagent() -> App {
 fn double_esc_in_subagent_cancels_subagent() {
     let mut app = app_with_active_subagent();
     app.last_esc = Some(Instant::now());
-    let actions = app.update(Msg::Key(key(KeyCode::Esc)));
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(
-        &actions[0],
-        Action::CancelSubagent { tool_use_id } if tool_use_id == TASK_ID
-    ));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert_eq!(app.sent(), [cancel_of(TASK_ID)]);
     assert!(app.chats[1].is_finished());
     assert_eq!(app.chats[1].last_message_text(), CANCELLED_TEXT);
 }
@@ -10928,12 +10896,12 @@ fn double_esc_in_subagent_cancels_subagent() {
 fn single_or_stale_esc_in_subagent_flashes() {
     let mut app = app_with_active_subagent();
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert_eq!(app.status_bar.flash_text().unwrap(), FLASH_CANCEL);
 
     app.last_esc = Some(Instant::now().checked_sub(Duration::from_secs(10)).unwrap());
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert!(!app.chats[1].is_finished());
 }
 
@@ -10942,10 +10910,9 @@ fn esc_in_main_chat_with_active_subagent_no_cancel() {
     let mut app = app_with_subagent();
     assert_eq!(app.active_chat, 0);
     app.last_esc = Some(Instant::now());
-    let actions = app.update(Msg::Key(key(KeyCode::Esc)));
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(&actions[0], Action::CancelAgent));
-    assert!(!matches!(&actions[0], Action::CancelSubagent { .. }));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert_eq!(app.cancels(), 1);
+    assert!(!app.sent().contains(&cancel_of(TASK_ID)));
 }
 
 #[test]
@@ -10956,13 +10923,9 @@ fn multiple_subagents_cancel_one_other_unaffected() {
 
     app.active_chat = *app.chat_index.get("task2").unwrap();
     app.last_esc = Some(Instant::now());
-    let actions = app.update(Msg::Key(key(KeyCode::Esc)));
+    app.update(Msg::Key(key(KeyCode::Esc)));
 
-    assert_eq!(actions.len(), 1);
-    assert!(matches!(
-        &actions[0],
-        Action::CancelSubagent { tool_use_id } if tool_use_id == "task2"
-    ));
+    assert_eq!(app.sent(), [cancel_of("task2")]);
     let task1_idx = *app.chat_index.get(TASK_ID).unwrap();
     assert!(!app.chats[task1_idx].is_finished());
     assert!(app.chats[app.active_chat].is_finished());
@@ -10974,7 +10937,7 @@ fn double_esc_in_finished_subagent_noop() {
     finish_subagent_task(&mut app, false);
     app.last_esc = Some(Instant::now());
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
 }
 
 #[test]
@@ -11006,7 +10969,7 @@ fn submit_in_subagent_chat_queues_for_that_subagent() {
     let (mut app, inbox) = app_with_subagent_inbox();
     let main_messages = app.chats[0].message_count();
     let actions = type_and_submit(&mut app, "q");
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert_eq!(inbox.texts(), ["q"]);
     assert!(app.queue.tab.is_empty(&app.view));
     assert_eq!(app.active_queue_entries()[0].text, "q");
@@ -11018,15 +10981,16 @@ fn submit_in_subagent_chat_queues_for_that_subagent() {
     assert!(app.input_box.is_empty());
 }
 
-#[test_case(HELP_COMMAND, |_, app| app.help_modal.is_open() ; "slash_command")]
-#[test_case("!ls", |actions, _| matches!(actions, [Action::ShellCommand { .. }]) ; "shell")]
-fn command_in_subagent_chat_runs_in_main_chat(input: &str, ran: fn(&[Action], &App) -> bool) {
+#[test_case(HELP_COMMAND, |app| app.help_modal.is_open() ; "slash_command")]
+#[test_case("!ls", |app| app.sent().iter().any(|it| matches!(it, Command::Shell { .. })) ; "shell")]
+fn command_in_subagent_chat_runs_in_main_chat(input: &str, ran: fn(&mut App) -> bool) {
     let (mut app, inbox) = app_with_subagent_inbox();
     app.chats[MAIN_CHAT].draft.text = MAIN_DRAFT.into();
 
     let actions = type_and_submit(&mut app, input);
 
-    assert!(ran(&actions, &app));
+    assert!(actions.is_empty());
+    assert!(ran(&mut app));
     assert_eq!(inbox.len(), 0);
     assert_eq!(app.active_chat, MAIN_CHAT);
     assert_eq!(app.input_box.buffer.value(), MAIN_DRAFT);
@@ -11036,8 +11000,8 @@ fn command_in_subagent_chat_runs_in_main_chat(input: &str, ran: fn(&[Action], &A
 #[test]
 fn exit_in_subagent_chat_quits() {
     let (mut app, inbox) = app_with_subagent_inbox();
-    let actions = type_and_submit(&mut app, EXIT_WORD);
-    assert!(matches!(actions.as_slice(), [Action::ManualExit]));
+    type_and_submit(&mut app, EXIT_WORD);
+    assert_eq!(app.exit_request, ExitRequest::Success);
     assert_eq!(inbox.len(), 0);
 }
 
@@ -11126,7 +11090,7 @@ fn finished_subagent_chat_takes_no_prompt() {
     finish_subagent_task(&mut app, false);
     assert!(!app.input_live(Rect::new(0, 0, 80, 24)));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert!(app.queue.tab.is_empty(&app.view));
 }
 
@@ -11180,11 +11144,11 @@ fn ctrl_c_in_subagent_chat_discards_draft_before_cancelling() {
     let mut app = app_with_active_subagent();
     app.update(Msg::Key(key(KeyCode::Char('a'))));
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert!(app.input_box.is_empty());
 
-    let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
-    assert!(matches!(&actions[0], Action::CancelAgent));
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
+    assert_eq!(app.cancels(), 1);
 }
 
 // -- What a host stores of a tab --
@@ -11540,14 +11504,14 @@ fn a_rewind_asks_the_host_to_cut_the_session_it_serves() {
     let _live = live_conversation(&mut app);
     let before = app.session().messages().len();
 
-    let actions = app.rewind_to(RewindEntry {
+    app.rewind_to(RewindEntry {
         turn_index: 1,
         prompt_preview: LIVE_AGENT_TEXT.into(),
         prompt_text: LIVE_AGENT_TEXT.into(),
     });
 
     assert!(app.alone().published.is_some(), "{MIRROR_DROPPED}");
-    assert_eq!(*rewind_cursor(&actions), cursor_before(&app, 1));
+    assert_eq!(*rewind_cursor(&app.sent()), cursor_before(&app, 1));
     assert_eq!(
         app.session().messages().len(),
         before,
@@ -11740,7 +11704,7 @@ fn trust_command_without_a_question_flashes_and_stays(state: TrustState, expecte
 
     let actions = app.execute_command(cmd(TRUST));
 
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert_eq!(app.status_bar.flash_text(), Some(expected_flash));
     assert_eq!(app.exit_request, ExitRequest::None);
 }
@@ -11958,12 +11922,11 @@ fn quit_with_running_background_tasks_takes_a_second_press(
     app.background_elsewhere = elsewhere;
 
     let first = app.update(Msg::Key(kb::QUIT.to_key_event()));
-    assert!(first.is_empty());
+    assert!(app.is_still(&first));
     assert_eq!(app.exit_request, ExitRequest::None);
     assert_eq!(app.status_bar.flash_text(), Some(flash.as_str()));
 
-    let second = app.update(Msg::Key(kb::QUIT.to_key_event()));
-    assert!(matches!(second.as_slice(), [Action::ManualExit]));
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
     assert_eq!(app.exit_request, ExitRequest::Success);
 }
 
@@ -12001,12 +11964,14 @@ fn ending_running_background_tasks_by_command_needs_the_bang(
         ..cmd(command)
     });
 
-    assert_eq!(actions.is_empty(), !bang);
+    assert!(actions.is_empty());
     assert_eq!(app.status_bar.flash_text(), (!bang).then_some(refusal));
-    if !bang {
-        assert_eq!(app.exit_request, ExitRequest::None);
-        assert_eq!(app.session().id, session);
-    }
+    let exit = match bang {
+        true => ExitRequest::Reload,
+        false => ExitRequest::None,
+    };
+    assert_eq!(app.exit_request, exit);
+    assert_eq!(app.session().id, session);
 }
 
 #[test]
@@ -12051,7 +12016,7 @@ fn a_moved_calls_tab_is_a_transcript_while_it_runs() {
 
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
 
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert_eq!(app.active_chat, MAIN_CHAT);
 }
 
@@ -12124,7 +12089,7 @@ fn rewind_stops_the_tasks_whose_receipt_it_drops(turn_index: usize, stops: bool)
     mailbox.track(RECEIPT_TURN_ID);
     end_turn(&mut app);
 
-    let actions = rewind_confirmed(
+    rewind_confirmed(
         &mut app,
         RewindEntry {
             turn_index,
@@ -12133,11 +12098,9 @@ fn rewind_stops_the_tasks_whose_receipt_it_drops(turn_index: usize, stops: bool)
         },
     );
 
-    let cancelled = actions
-        .iter()
-        .any(|action| matches!(action, Action::StopTask(call) if call.0 == RECEIPT_TURN_ID));
-    assert_eq!(cancelled, stops);
-    assert!(matches!(actions.first(), Some(Action::Rewind(_))));
+    let sent = app.sent();
+    assert_eq!(sent.contains(&stop_of(RECEIPT_TURN_ID)), stops);
+    assert!(matches!(sent.first(), Some(Command::Rewind { .. })));
     assert_eq!(app.chat_of_task(RECEIPT_TURN_ID).is_ok(), !stops);
     assert_eq!(
         app.chats[MAIN_CHAT].has_background_badge(RECEIPT_TURN_ID),
@@ -12511,9 +12474,9 @@ fn a_moved_subagent_asking_after_its_turn_ended_gets_its_answer() {
     end_turn(&mut app);
 
     ask_as_the_moved_subagent(&mut app);
-    let actions = app.update(Msg::Key(key(KeyCode::Char('y'))));
+    app.update(Msg::Key(key(KeyCode::Char('y'))));
 
-    assert_allowed(&actions, FIRST_ASK);
+    assert_allowed(&mut app, FIRST_ASK);
     assert!(!app.permission_prompt.is_open());
 }
 
@@ -12547,10 +12510,10 @@ fn esc_cannot_cancel_the_turn_over_a_moved_subagents_ask() {
     app.last_esc = Some(Instant::now());
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
 
-    assert!(actions.is_empty());
+    assert!(app.is_still(&actions));
     assert_eq!(app.status, Status::Streaming);
-    let actions = app.update(Msg::Key(key(KeyCode::Char('y'))));
-    assert_allowed(&actions, FIRST_ASK);
+    app.update(Msg::Key(key(KeyCode::Char('y'))));
+    assert_allowed(&mut app, FIRST_ASK);
 }
 
 /// A subagent nested in a moved batch has no receipt of its own. It names the
@@ -12573,12 +12536,9 @@ fn esc_in_an_adopted_nested_subagents_tab_stops_it_by_its_own_id(after_the_move:
         TaskStatus::Working
     );
     app.last_esc = Some(Instant::now());
-    let actions = app.update(Msg::Key(key(KeyCode::Esc)));
+    app.update(Msg::Key(key(KeyCode::Esc)));
 
-    assert!(matches!(
-        actions.as_slice(),
-        [Action::StopTask(call)] if call.0 == NESTED_ID
-    ));
+    assert_eq!(app.sent(), [stop_of(NESTED_ID)]);
     assert_eq!(
         app.chats[app.active_chat].task_status(),
         TaskStatus::Cancelled
@@ -13052,8 +13012,10 @@ fn one_enter_retries_every_run_parked_on_auth(esc_first: bool) {
         parked.remove(0);
     }
 
-    assert_retries(&auth_retry_enter(&mut app), &parked);
-    assert_retries(&auth_retry_enter(&mut app), &[]);
+    auth_retry_enter(&mut app);
+    assert_retries(&mut app, &parked);
+    auth_retry_enter(&mut app);
+    assert_retries(&mut app, &[]);
 }
 
 /// What happens before the receipt of a call lands.
@@ -13092,7 +13054,8 @@ fn a_login_that_lapsed_as_esc_hit_is_retried_once_its_call_moved(
     let mut rows = (0..tab.message_count()).filter_map(|row| tab.message_at(row));
     assert_eq!(rows.any(|row| row.text == AUTH_EXPIRED_MSG), parked);
     let asks = Vec::from_iter(parked.then_some(ask));
-    assert_retries(&auth_retry_enter(&mut app), &asks);
+    auth_retry_enter(&mut app);
+    assert_retries(&mut app, &asks);
 }
 
 /// A task off the turn waiting on auth holds nothing of the main session:
@@ -13107,10 +13070,12 @@ fn a_task_awaiting_auth_lets_the_main_chat_go_on() {
     assert!(!app.awaiting_input());
     assert_eq!(app.attention(), None);
 
-    let actions = type_and_submit(&mut app, QUEUED_PROMPT);
+    type_and_submit(&mut app, QUEUED_PROMPT);
 
-    assert_retries(&actions, &[ask]);
-    assert!(matches!(&actions[..], [_, Action::SendMessage(s)] if s.text == QUEUED_PROMPT));
+    let sent = app.sent();
+    let answer = AskAnswer::Auth;
+    assert_eq!(sent[0], Command::Answer { ask, answer });
+    assert!(matches!(&sent[1], Command::Prompt { input } if input.text == QUEUED_PROMPT));
 }
 
 /// A task that ended while parked, or whose login another client renewed, has no
@@ -13124,9 +13089,9 @@ fn a_task_auth_park_never_goes_stale(lift: fn(&mut App)) {
     login_lapses(&mut app, Some(MOVED_ID));
 
     lift(&mut app);
-    let actions = type_and_submit(&mut app, QUEUED_PROMPT);
+    type_and_submit(&mut app, QUEUED_PROMPT);
 
-    assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == QUEUED_PROMPT));
+    assert_eq!(app.sent_prompts(), [QUEUED_PROMPT]);
 }
 
 /// An auth ask still in flight when its subagent ended has no run to retry.
@@ -13138,7 +13103,8 @@ fn a_finished_subagent_late_auth_ask_never_parks() {
     login_lapses(&mut app, Some("sub1"));
 
     assert!(!app.awaiting_input());
-    assert_retries(&auth_retry_enter(&mut app), &[]);
+    auth_retry_enter(&mut app);
+    assert_retries(&mut app, &[]);
 }
 
 /// A moved subagent's run can end while its call is out: a woken run follows,

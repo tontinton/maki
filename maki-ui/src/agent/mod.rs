@@ -97,15 +97,13 @@ pub(crate) mod tests {
         MOVED_ID, RESEARCH_NAME, SLOW_TOOL, WORK_BESIDE, cancel_app, drawn_chats, enter_runtime,
         moved_done, store_work_beside, subagent_info, test_app, tool_start, whole_tasks,
     };
-    use crate::app::{
-        AUTH_EXPIRED_MSG, App, Mode, Msg, Notification, QueuedMessage, SubmitOutcome,
-    };
+    use crate::app::{AUTH_EXPIRED_MSG, App, Mode, Msg, Notification, QueuedMessage};
     use crate::chat::Chat;
     use crate::components::command::ParsedCommand;
     use crate::components::keybindings::key as bound;
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{Action, DisplayRole, ExitRequest, Status, key};
-    use crate::event_loop::{RunNotificationState, SessionStatus, follow_host};
+    use crate::event_loop::SessionStatus;
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     /// The agent counts its runs.
@@ -478,10 +476,10 @@ maki.api.register_tool({
         for (prompt, reply) in [(FIRST_PROMPT, FIRST_ANSWER), (SECOND_PROMPT, LAST_ANSWER)] {
             submit(&mut app, prompt, Vec::new());
             let said = told_until(&mut world.handles, drains(&app));
-            let mut notifications = take(&mut app, said);
+            take(&mut app, said);
             let response = Some(reply.to_owned());
             assert_eq!(
-                notifications.reconcile(&SessionStatus::Idle),
+                app.notifications.reconcile(&SessionStatus::Idle),
                 Some(Notification::TurnComplete { response })
             );
         }
@@ -567,38 +565,20 @@ maki.api.register_tool({
         )
     }
 
-    /// The tab hears all of `told`, as in the event loop. Returns what it would
-    /// notify of.
-    fn take(app: &mut App, told: Vec<HostUpdate>) -> RunNotificationState {
-        let mut notifications = RunNotificationState::default();
+    /// The tab hears all of `told`, as in the event loop.
+    fn take(app: &mut App, told: Vec<HostUpdate>) {
         for update in told {
-            let actions = follow_host(app, &mut notifications, update);
-            assert!(actions.is_empty(), "{NOTHING_TO_STOP}");
+            assert!(app.take_in(update).is_empty(), "{NOTHING_TO_STOP}");
         }
         app.main_chat().flush();
-        notifications
     }
 
-    /// Submits as the event loop does, at once or behind the run in flight.
+    /// At once or behind the run in flight.
     fn submit(app: &mut App, text: &str, images: Vec<ImageSource>) {
-        let typed = QueuedMessage {
+        app.submit_prompt(QueuedMessage {
             text: text.into(),
             images,
-        };
-        let started = match app.submit_prompt(typed) {
-            SubmitOutcome::Started(actions) => actions,
-            SubmitOutcome::Queued => return,
-            SubmitOutcome::Rejected(why) => panic!("{why}"),
-        };
-        for action in started {
-            send_out(app, action);
-        }
-    }
-
-    fn send_out(app: &mut App, action: Action) {
-        if let Action::SendMessage(message) = action {
-            app.send_started(message);
-        }
+        });
     }
 
     #[derive(Debug, PartialEq)]
@@ -709,10 +689,10 @@ maki.api.register_tool({
         let said = told_until(&mut world.handles, is_over);
 
         while let Ok(envelope) = try_recv(&mut world.handles.said) {
-            shimmed.hear(envelope, |_| {});
+            shimmed.hear(envelope);
         }
         let _ = shimmed.tick();
-        let _ = take(&mut hosted, said);
+        take(&mut hosted, said);
 
         let drawn = chats(&mut hosted);
         assert_eq!(drawn, chats(&mut shimmed));
@@ -925,7 +905,7 @@ maki.api.register_tool({
             })
         });
         assert_eq!(steers.count(), usize::from(joins));
-        let _ = take(&mut app, said);
+        take(&mut app, said);
 
         assert_eq!(bubbles(&mut app, FIRST_PROMPT), [0]);
         assert_eq!(bubbles(&mut app, SECOND_PROMPT), [1]);
@@ -1029,7 +1009,7 @@ maki.api.register_tool({
                 matches!(event, SessionEvent::RunStarted { .. })
             })
         });
-        let _ = take(&mut app, started);
+        take(&mut app, started);
         assert!(app.is_working());
         assert_eq!(bubbles(&mut app, SECOND_PROMPT), [1]);
         if typed {
@@ -1039,7 +1019,7 @@ maki.api.register_tool({
         cancel_app(&mut app);
         assert!(!app.is_working());
         let said = told_until(&mut world.handles, is_nth_end(1));
-        let _ = take(&mut app, said);
+        take(&mut app, said);
 
         assert_eq!(bubbles(&mut app, SECOND_PROMPT), [1]);
         assert_eq!(app.status, Status::Idle);
@@ -1055,13 +1035,13 @@ maki.api.register_tool({
         Phone::attach(&world.handles).prompt();
 
         let said = told_until(&mut world.handles, drained());
-        let mut notifications = take(&mut app, said);
+        take(&mut app, said);
 
-        assert!(!notifications.waiting_for_drain());
+        assert!(!app.notifications.waiting_for_drain());
         assert_eq!(app.exit_request, ExitRequest::Success);
         let response = Some(LAST_ANSWER.to_owned());
         assert_eq!(
-            notifications.reconcile(&SessionStatus::of(&app)),
+            app.notifications.reconcile(&SessionStatus::of(&app)),
             Some(Notification::TurnComplete { response })
         );
     }
@@ -1085,20 +1065,19 @@ maki.api.register_tool({
         let mut app = world.handles.app();
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let said = told_until(&mut world.handles, drains(&app));
-        let _ = take(&mut app, said);
+        take(&mut app, said);
         submit(&mut app, SECOND_PROMPT, Vec::new());
         let is_drained = drained();
         let said = told_until(&mut world.handles, |update| {
             let streams = |event: &SessionEvent| matches!(event, SessionEvent::MessageChunk { .. });
             is_drained(update) || (mid_run && is_told(update, streams))
         });
-        let _ = take(&mut app, said);
+        take(&mut app, said);
 
-        let to = ask_to_rewind(&mut app);
-        app.send_rewind(to);
+        ask_to_rewind(&mut app);
         submit(&mut app, RESTORED_TEXT, vec![picture()]);
         let said = told_until(&mut world.handles, drains(&app));
-        let _ = take(&mut app, said);
+        take(&mut app, said);
 
         assert_eq!(bubbles(&mut app, RESTORED_TEXT), [1]);
         let expected = [FIRST_PROMPT, FIRST_ANSWER, RESTORED_TEXT, LAST_ANSWER];
@@ -1119,18 +1098,16 @@ maki.api.register_tool({
         })
     }
 
-    /// Picks the second prompt in the rewind picker. Returns where the host is
-    /// to cut.
-    fn ask_to_rewind(app: &mut App) -> Cursor {
-        let entry = RewindEntry {
-            turn_index: 2,
+    const SECOND_PROMPT_AT: usize = 2;
+
+    /// Picks the second prompt in the rewind picker.
+    fn ask_to_rewind(app: &mut App) {
+        app.rewind_to(RewindEntry {
+            turn_index: SECOND_PROMPT_AT,
             prompt_preview: String::new(),
             prompt_text: SECOND_PROMPT.into(),
-        };
-        match <[Action; 1]>::try_from(app.rewind_to(entry)) {
-            Ok([Action::Rewind(to)]) => to,
-            _ => panic!("{NOT_ASKED_TO_CUT}"),
-        }
+        });
+        assert!(app.pending_rewind.is_some(), "{NOT_ASKED_TO_CUT}");
     }
 
     /// The host refuses to cut, so the run goes on and reads what was typed
@@ -1147,7 +1124,7 @@ maki.api.register_tool({
         let mut app = world.handles.app();
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let said = told_until(&mut world.handles, drains(&app));
-        let _ = take(&mut app, said);
+        take(&mut app, said);
         submit(&mut app, SECOND_PROMPT, Vec::new());
         for _ in 0..2 {
             let _ = world.next_request();
@@ -1157,26 +1134,23 @@ maki.api.register_tool({
             _ => false,
         };
         let said = told_until(&mut world.handles, |update| is_told(update, is_second));
-        let _ = take(&mut app, said);
+        take(&mut app, said);
 
-        let to = ask_to_rewind(&mut app);
-        app.send_rewind(Cursor {
-            message: MessageId(LOST_ID.into()),
-            ..to
-        });
+        app.view.root.transcript[SECOND_PROMPT_AT].id = MessageId(LOST_ID.into());
+        ask_to_rewind(&mut app);
         submit(&mut app, RESTORED_TEXT, Vec::new());
         let said = told_until(&mut world.handles, |update| {
             is_queued(update, RESTORED_TEXT)
         });
-        let _ = take(&mut app, said);
+        take(&mut app, said);
         world.handles.until_heard();
         release.send(()).expect(GATE_CLOSED);
         let said = told_until(&mut world.handles, drains(&app));
-        let notifications = take(&mut app, said);
+        take(&mut app, said);
 
         assert_eq!(bubbles(&mut app, RESTORED_TEXT), [0]);
         assert_eq!(app.main_chat().last_message_text(), LAST_ANSWER);
-        assert!(!notifications.waiting_for_drain());
+        assert!(!app.notifications.waiting_for_drain());
         assert!(!app.is_working());
     }
 
@@ -1192,19 +1166,19 @@ maki.api.register_tool({
         let mut app = world.handles.app();
         Phone::attach(&world.handles).prompt();
         let said = told_until(&mut world.handles, is_nth_end(1));
-        let _ = take(&mut app, said);
+        take(&mut app, said);
         Phone::attach(&world.handles).prompt();
         let said = told_until(&mut world.handles, |update| {
             is_told(update, |event| {
                 matches!(event, SessionEvent::MessageChunk { .. })
             })
         });
-        let _ = take(&mut app, said);
+        take(&mut app, said);
 
         cancel_app(&mut app);
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let said = told_until(&mut world.handles, drains(&app));
-        let _ = take(&mut app, said);
+        take(&mut app, said);
 
         assert_eq!(app.main_chat().last_message_text(), LAST_ANSWER);
     }
@@ -1227,7 +1201,7 @@ maki.api.register_tool({
         });
         while !app.has_drained() {
             let said = told_until(&mut handles, |_| true);
-            let _ = take(&mut app, said);
+            take(&mut app, said);
         }
 
         assert_eq!(app.status, Status::Idle);
@@ -1329,12 +1303,7 @@ maki.api.register_tool({
             take(app, said);
         }
         for typed in keys {
-            for action in app.update(Msg::Key(key(KeyCode::Char(*typed)))) {
-                let Action::AnswerAsk { ask, answer } = action else {
-                    panic!("{NOT_ANSWERED}");
-                };
-                handles.tab.queue.answer(ask, answer);
-            }
+            app.update(Msg::Key(key(KeyCode::Char(*typed))));
         }
         let is_over = drains(app);
         let said = told_until(handles, |update| asks(update) || is_over(update));
@@ -1559,13 +1528,12 @@ maki.api.register_tool({
         let mut app = handles.app();
 
         let mut resyncs = 0;
-        let mut notifications = RunNotificationState::default();
         for prompt in [FIRST_PROMPT, SECOND_PROMPT] {
             submit(&mut app, prompt, vec![picture()]);
             let said = told_until(&mut handles, drains(&app));
             for update in said {
                 resyncs += usize::from(matches!(&update, HostUpdate::Resync(_)));
-                let _ = follow_host(&mut app, &mut notifications, update);
+                let _ = app.take_in(update);
                 assert_eq!(bubbles(&mut app, prompt), [1]);
             }
             assert_eq!(app.status, Status::Idle);
@@ -1629,16 +1597,6 @@ maki.api.register_tool({
         })
     }
 
-    /// Enter, as the event loop does it.
-    fn press_enter(app: &mut App, handles: &Hosted) {
-        for action in app.update(Msg::Key(key(KeyCode::Enter))) {
-            let Action::AnswerForm { ask, answer } = action else {
-                panic!("{NOT_ANSWERED}");
-            };
-            handles.tab.queue.answer_form(ask, answer);
-        }
-    }
-
     /// The run of the session waits on a login, and so does the subagent of a call it
     /// moved. The rows go below all that was said before, and one Enter is for both.
     #[test]
@@ -1679,7 +1637,7 @@ maki.api.register_tool({
         let tab = app.chats.last().unwrap();
         assert_eq!(tab.last_message_text(), AUTH_EXPIRED_MSG);
 
-        press_enter(&mut app, &handles);
+        app.update(Msg::Key(key(KeyCode::Enter)));
         assert!(!app.awaiting_input());
         let answer = wait_next(&mut answers, LONG_TIMEOUT);
         assert_eq!(answer.as_deref(), Some(LOGIN_RETRY), "{NOT_ANSWERED}");

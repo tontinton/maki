@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use maki_agent::ImageSource;
 use maki_protocol::{
-    Cursor, QueueItemId, QueuedWork, RunCause, RunRecord, SessionId, SessionView, Unread, Waiting,
+    QueueItemId, QueuedWork, RunCause, RunRecord, SessionId, SessionView, Unread, Waiting,
 };
 
-use super::{Action, App, Status};
+use super::{App, Status};
 
 use crate::agent::DRAFT_GAP;
 use crate::agent::shared_queue::{QueuedInput, TabQueue, Work, open_run};
@@ -23,12 +23,6 @@ pub(crate) use crate::agent::shared_queue::QueuedMessage;
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
 const COMMAND_KEPT_MSG: &str = "command not sent, no server or file has it now";
 pub(crate) const SUBAGENT_REFUSED_PREFIX: &str = "Message not delivered, subagent ";
-
-pub(crate) enum SubmitOutcome {
-    Started(Vec<Action>),
-    Queued,
-    Rejected(&'static str),
-}
 
 pub(crate) struct MessageQueue {
     /// What the tab sent, and its way to the host.
@@ -232,31 +226,15 @@ fn waiting_prompt(message: QueuedMessage) -> QueuedInput {
 }
 
 impl App {
-    /// The one queue-or-start decision, shared by the keyboard and Lua
-    /// paths so they cannot drift. Expects raw text: interpretation (slash
+    /// The one queue-or-start decision. Expects raw text: interpretation (slash
     /// commands, `exit`, `!`) is the caller's job, or skipped on purpose.
-    pub(crate) fn submit_prompt(&mut self, msg: QueuedMessage) -> SubmitOutcome {
+    pub(crate) fn submit_prompt(&mut self, msg: QueuedMessage) {
         if msg.text.trim().is_empty() && msg.images.is_empty() {
-            return SubmitOutcome::Rejected(EMPTY_PROMPT_ERR);
-        }
-        if self.in_turn() {
+            self.flash(EMPTY_PROMPT_ERR.into());
+        } else if self.in_turn() {
             self.queue_and_notify(msg);
-            SubmitOutcome::Queued
         } else {
-            SubmitOutcome::Started(self.start_run(msg))
-        }
-    }
-
-    /// Keyboard path: nobody is around to receive an `Err`, so
-    /// rejections flash on screen instead.
-    pub(super) fn submit_or_queue(&mut self, msg: QueuedMessage) -> Vec<Action> {
-        match self.submit_prompt(msg) {
-            SubmitOutcome::Started(actions) => actions,
-            SubmitOutcome::Queued => vec![],
-            SubmitOutcome::Rejected(e) => {
-                self.flash(e.into());
-                vec![]
-            }
+            self.start_run(msg);
         }
     }
 
@@ -268,20 +246,19 @@ impl App {
     /// `App::chat_accepts_input`. A session can end before its chat hears
     /// about it, so a refused message flashes the reason instead of
     /// vanishing, see [`Self::subagent_refused`].
-    pub(super) fn queue_for_subagent(&mut self, msg: QueuedMessage) -> Vec<Action> {
+    pub(super) fn queue_for_subagent(&mut self, msg: QueuedMessage) {
         let Some(call) = self.chats[self.active_chat].task_id().cloned() else {
-            return vec![];
+            return;
         };
         #[cfg(test)]
         if self.deliver_alone(&call, &msg.text) {
-            return vec![];
+            return;
         }
         if let Some(child) = self.child_of(&call) {
             let id = self.queue.tab.send_to_subagent(child, (&msg).into());
             let text = msg.text;
             self.chats[self.active_chat].sent(Unread { id, text });
         }
-        vec![]
     }
 
     /// The host took `message`, typed for the subagent `child`, or refused it for a
@@ -350,17 +327,9 @@ impl App {
 
     /// The box it was typed in goes right behind. The other way around, a crash in between
     /// would lose the prompt.
-    pub(crate) fn send_prompt(&mut self, prompt: QueuedInput) {
+    fn send_prompt(&mut self, prompt: QueuedInput) {
         self.queue.tab.push(prompt);
         self.sync_host_now();
-    }
-
-    /// Sends the run [`Self::start_run`] just drew.
-    pub(crate) fn send_started(&mut self, message: QueuedMessage) {
-        self.send_prompt(QueuedInput {
-            work: Work::Prompt(message),
-            drawn: true,
-        });
     }
 
     /// Tells the host what of the session it does not know yet, but for the settings, see
@@ -434,25 +403,18 @@ impl App {
         self.flash(COMMAND_KEPT_MSG.into());
     }
 
-    /// A queued compaction looks like running work to Esc and the status bar.
-    pub(crate) fn mark_compacting(&mut self) {
-        self.status = Status::Streaming;
-    }
-
+    /// It goes through the queue, so one asked for in the middle of a run lands at the next
+    /// boundary of that. To Esc and the status bar it is running work from here on.
     pub(crate) fn queue_compact(&mut self, instructions: Option<String>) {
+        if self.status != Status::Streaming {
+            self.begins_work();
+            self.status = Status::Streaming;
+        }
         self.sync_host();
         self.queue.tab.push(QueuedInput {
             work: Work::Compact(instructions),
             drawn: false,
         });
-    }
-
-    /// See [`TabQueue::rewind`].
-    pub(crate) fn send_rewind(&mut self, to: Cursor) {
-        let key = self.queue.tab.rewind(to);
-        if let Some(pending) = &mut self.pending_rewind {
-            pending.key = Some(key);
-        }
     }
 
     /// A run of `items` started, so what the tab drew before it runs later.
@@ -484,7 +446,7 @@ impl App {
     }
 
     /// Whether the session runs a turn or is about to.
-    pub(super) fn in_turn(&self) -> bool {
+    pub(crate) fn in_turn(&self) -> bool {
         self.status == Status::Streaming || self.queue.tab.awaits_run(&self.view)
     }
 
@@ -524,14 +486,18 @@ impl App {
 
     /// Immediate path: kick off the agent and draw the bubble in the same
     /// frame, so the user sees their message land where it will stay.
-    pub(super) fn start_run(&mut self, message: QueuedMessage) -> Vec<Action> {
+    pub(super) fn start_run(&mut self, message: QueuedMessage) {
         self.yield_plan_to_run();
         self.clear_exit_request();
+        self.notifications.reset();
         // New work supersedes text held for recovery after an agent error.
         self.recoverable_queue.clear();
         self.status = Status::Streaming;
         let QueuedMessage { text, images } = message.clone();
         self.main_chat().show_user_message(text, images);
-        vec![Action::SendMessage(message)]
+        self.send_prompt(QueuedInput {
+            work: Work::Prompt(message),
+            drawn: true,
+        });
     }
 }
