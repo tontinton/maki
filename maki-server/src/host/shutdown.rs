@@ -111,7 +111,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
-    use tokio::time::Instant;
+    use tokio::time::{Instant, pause};
 
     use super::*;
     use crate::host::{HostParams, HostSettings, mint};
@@ -142,6 +142,13 @@ mod tests {
     const UNTOLD: &str = "a tab that just opened takes the session for idle";
     const CLOSED: &str = "a session of the next host takes no receipts";
     const DRAFT: &str = "half a thought";
+    const HANGS_AT_THE_END: &str = r#"
+-- Held, or the GC takes the callback and fails the wait.
+local parked
+maki.api.create_autocmd("SessionEnd", { callback = function()
+  maki.async.await(1, function(done) parked = done end)
+end })
+"#;
 
     fn policy(background: BackgroundMode) -> Policy {
         Policy {
@@ -458,6 +465,36 @@ end }})"#
         }
         let mailbox = SessionMailbox::open(id).unwrap();
         assert!(mailbox.track(RECEIPT), "{CLOSED}");
+    }
+
+    /// A handler has two seconds, so it holds up no driver for as long as a `/reload` waits.
+    #[tokio::test]
+    async fn a_plugin_that_hangs_costs_the_next_host_nothing() {
+        let process = Process::new();
+        let registry = Arc::new(ToolRegistry::new());
+        let plugins = PluginHost::start(Arc::clone(&registry), Interaction::None, true).unwrap();
+        plugins.load_source(PLUGIN, HANGS_AT_THE_END).unwrap();
+        let provider = ScriptedProvider::new(vec![Turn::Text(REPLY)]);
+        let stack = ScriptedStack::with_registry(provider, registry);
+        let host = LocalHost::new(HostParams {
+            is_tui: true,
+            lua: Some(LuaHost::shared(plugins.event_handle())),
+            writer: Some(Arc::clone(&process.writer)),
+            ..HostParams::new(Arc::new(stack), process.storage.clone())
+        });
+        let (session, mut watch) = open(&host, process.cwd.path(), BackgroundMode::Wake).await;
+        send(&host, &watch, prompt()).await;
+        watch.run_ended().await;
+
+        // The handler is all there is to wait for from here on.
+        pause();
+        let left = host.shutdown(SessionEndReason::Reload, SHORT_LIMIT);
+        assert!(left.await.all_ended, "{NOT_ENDED}");
+
+        let next = process.host(Vec::new());
+        next.open(resume(&session)).await.expect(NOT_KEPT);
+        let watch = attach(&next, &session).await;
+        assert_eq!(texts(&watch), [Some(PROMPT), Some(REPLY)], "{NOT_KEPT}");
     }
 
     /// It keeps neither its claim nor the word on its file.
