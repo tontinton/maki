@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::mem;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
@@ -51,33 +52,6 @@ const UNTRUSTED_DURABLE_ANSWER: &str = "use D to save a deny that outlives this 
 const TRUST_TO_SAVE_NOTICE: &str =
     "/trust saves later project answers here, this folder has no .maki files to load";
 
-const CONFIRM_ALLOW_PROJECT_HINTS: &[(&str, &str)] = &[
-    ("Enter / y", "Confirm allow-always (project)"),
-    ("any", "Cancel"),
-];
-const CONFIRM_ALLOW_ALL_HINTS: &[(&str, &str)] = &[
-    ("Enter / y", "Confirm allow-always (all projects)"),
-    ("any", "Cancel"),
-];
-const CONFIRM_SESSION_HINTS: &[(&str, &str)] =
-    &[("Enter / y", "Confirm allow (session)"), ("any", "Cancel")];
-const CONFIRM_DENY_PROJECT_HINTS: &[(&str, &str)] = &[
-    ("Enter / y", "Confirm deny-always (project)"),
-    ("any", "Cancel"),
-];
-const CONFIRM_DENY_ALL_HINTS: &[(&str, &str)] = &[
-    ("Enter / y", "Confirm deny-always (all projects)"),
-    ("any", "Cancel"),
-];
-const CONFIRM_ALLOW_PROJECT_SESSION_HINTS: &[(&str, &str)] = &[
-    ("Enter / y", "Confirm allow (project, this session)"),
-    ("any", "Cancel"),
-];
-const CONFIRM_DENY_PROJECT_SESSION_HINTS: &[(&str, &str)] = &[
-    ("Enter / y", "Confirm deny (project, this session)"),
-    ("any", "Cancel"),
-];
-
 const DENY_GUIDANCE_HINTS: &[(&str, &str)] = &[("Enter", "Deny"), ("Esc", "Cancel")];
 const QUEUED_NOTICE: &str = "more request(s) waiting";
 const TITLE: &str = "Permission Required";
@@ -113,16 +87,30 @@ fn aligned_hint_rows(rows: &[&[(&str, &str)]]) -> Vec<Line<'static>> {
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum PromptState {
+#[derive(Debug, Clone, PartialEq, Default)]
+enum PromptState {
     #[default]
     Normal,
-    ConfirmAllowAlwaysProject,
-    ConfirmAllowAlwaysGlobal,
-    ConfirmAllowSession,
-    ConfirmDenyAlwaysProject,
-    ConfirmDenyAlwaysGlobal,
+    /// The answer outlives this call, so it takes a second press.
+    Confirm(PermissionAnswer),
     DenyEditing,
+}
+
+/// What the second press does. {saved} is whether a project answer goes into a file.
+fn confirm_hint(answer: &PermissionAnswer, saved: bool) -> Line<'static> {
+    let does = match answer {
+        PermissionAnswer::AllowAlwaysProject if saved => "Confirm allow-always (project)",
+        PermissionAnswer::AllowAlwaysProject => "Confirm allow (project, this session)",
+        PermissionAnswer::AllowAlwaysGlobal => "Confirm allow-always (all projects)",
+        PermissionAnswer::AllowSession => "Confirm allow (session)",
+        PermissionAnswer::DenyAlwaysProject if saved => "Confirm deny-always (project)",
+        PermissionAnswer::DenyAlwaysProject => "Confirm deny (project, this session)",
+        PermissionAnswer::DenyAlwaysGlobal => "Confirm deny-always (all projects)",
+        PermissionAnswer::AllowOnce
+        | PermissionAnswer::Deny
+        | PermissionAnswer::DenyWithGuidance { .. } => "Confirm",
+    };
+    hint_line(&[("Enter / y", does), ("any", "Cancel")])
 }
 
 /// Who waits on an answer: the call parked on it, the subagent whose call it
@@ -343,51 +331,21 @@ impl PermissionPrompt {
         {
             return None;
         }
-        let confirm_answer = match *state {
-            PromptState::ConfirmAllowAlwaysProject => Some(PermissionAnswer::AllowAlwaysProject),
-            PromptState::ConfirmAllowAlwaysGlobal => Some(PermissionAnswer::AllowAlwaysGlobal),
-            PromptState::ConfirmAllowSession => Some(PermissionAnswer::AllowSession),
-            PromptState::ConfirmDenyAlwaysProject => Some(PermissionAnswer::DenyAlwaysProject),
-            PromptState::ConfirmDenyAlwaysGlobal => Some(PermissionAnswer::DenyAlwaysGlobal),
-            _ => None,
+        if let PromptState::Confirm(answer) = mem::take(state) {
+            let is_yes = matches!(key.code, KeyCode::Char('y') | KeyCode::Enter);
+            return is_yes.then_some(answer);
+        }
+        *state = match key.code {
+            KeyCode::Char('y') => return Some(PermissionAnswer::AllowOnce),
+            KeyCode::Char('n') => PromptState::DenyEditing,
+            KeyCode::Char('a') => PromptState::Confirm(PermissionAnswer::AllowAlwaysProject),
+            KeyCode::Char('A') => PromptState::Confirm(PermissionAnswer::AllowAlwaysGlobal),
+            KeyCode::Char('d') => PromptState::Confirm(PermissionAnswer::DenyAlwaysProject),
+            KeyCode::Char('D') => PromptState::Confirm(PermissionAnswer::DenyAlwaysGlobal),
+            KeyCode::Char('s') => PromptState::Confirm(PermissionAnswer::AllowSession),
+            _ => PromptState::Normal,
         };
-        if let Some(answer) = confirm_answer {
-            return match key.code {
-                KeyCode::Char('y') | KeyCode::Enter => Some(answer),
-                _ => {
-                    *state = PromptState::Normal;
-                    None
-                }
-            };
-        }
-        match key.code {
-            KeyCode::Char('y') => Some(PermissionAnswer::AllowOnce),
-            KeyCode::Char('n') => {
-                *state = PromptState::DenyEditing;
-                None
-            }
-            KeyCode::Char('a') => {
-                *state = PromptState::ConfirmAllowAlwaysProject;
-                None
-            }
-            KeyCode::Char('A') => {
-                *state = PromptState::ConfirmAllowAlwaysGlobal;
-                None
-            }
-            KeyCode::Char('d') => {
-                *state = PromptState::ConfirmDenyAlwaysProject;
-                None
-            }
-            KeyCode::Char('D') => {
-                *state = PromptState::ConfirmDenyAlwaysGlobal;
-                None
-            }
-            KeyCode::Char('s') => {
-                *state = PromptState::ConfirmAllowSession;
-                None
-            }
-            _ => None,
-        }
+        None
     }
 
     /// Only the deny editor has a place for {text}, anywhere else it is
@@ -497,30 +455,8 @@ impl PermissionPrompt {
         }
 
         lines.push(Line::raw(""));
-        match *state {
-            PromptState::ConfirmAllowAlwaysProject => {
-                lines.push(hint_line(if saved {
-                    CONFIRM_ALLOW_PROJECT_HINTS
-                } else {
-                    CONFIRM_ALLOW_PROJECT_SESSION_HINTS
-                }));
-            }
-            PromptState::ConfirmAllowAlwaysGlobal => {
-                lines.push(hint_line(CONFIRM_ALLOW_ALL_HINTS));
-            }
-            PromptState::ConfirmAllowSession => {
-                lines.push(hint_line(CONFIRM_SESSION_HINTS));
-            }
-            PromptState::ConfirmDenyAlwaysProject => {
-                lines.push(hint_line(if saved {
-                    CONFIRM_DENY_PROJECT_HINTS
-                } else {
-                    CONFIRM_DENY_PROJECT_SESSION_HINTS
-                }));
-            }
-            PromptState::ConfirmDenyAlwaysGlobal => {
-                lines.push(hint_line(CONFIRM_DENY_ALL_HINTS));
-            }
+        match state {
+            PromptState::Confirm(answer) => lines.push(confirm_hint(answer, saved)),
             PromptState::DenyEditing => {
                 lines.push(hint_line(DENY_GUIDANCE_HINTS));
             }
@@ -574,10 +510,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Asker, CONFIRM_ALLOW_PROJECT_HINTS, CONFIRM_ALLOW_PROJECT_SESSION_HINTS,
-        CONFIRM_DENY_PROJECT_HINTS, CONFIRM_DENY_PROJECT_SESSION_HINTS, Overlay, PermissionPrompt,
-        PromptState, QUEUED_NOTICE, TRUST_TO_SAVE_NOTICE, UNTRUSTED_DURABLE_ANSWER,
-        UNTRUSTED_NOTICE,
+        Asker, Overlay, PermissionPrompt, PromptState, QUEUED_NOTICE, TRUST_TO_SAVE_NOTICE,
+        UNTRUSTED_DURABLE_ANSWER, UNTRUSTED_NOTICE,
     };
 
     const MAIN_ID: &str = "id";
@@ -817,24 +751,24 @@ mod tests {
     /// The always-answers are scoped to the project, and the hint has to say so
     /// before the user commits to one. In an untrusted folder the answer only
     /// holds for the session, and the hint says that instead.
-    #[test_case(KeyCode::Char('a'), ProjectAnswers::Saved, PromptState::ConfirmAllowAlwaysProject, CONFIRM_ALLOW_PROJECT_HINTS ; "allow_always")]
-    #[test_case(KeyCode::Char('d'), ProjectAnswers::Saved, PromptState::ConfirmDenyAlwaysProject, CONFIRM_DENY_PROJECT_HINTS ; "deny_always")]
-    #[test_case(KeyCode::Char('a'), ProjectAnswers::SessionOnly, PromptState::ConfirmAllowAlwaysProject, CONFIRM_ALLOW_PROJECT_SESSION_HINTS ; "allow_always_untrusted")]
-    #[test_case(KeyCode::Char('d'), ProjectAnswers::SessionOnly, PromptState::ConfirmDenyAlwaysProject, CONFIRM_DENY_PROJECT_SESSION_HINTS ; "deny_always_untrusted")]
+    #[test_case('a', ProjectAnswers::Saved, PermissionAnswer::AllowAlwaysProject, "Confirm allow-always (project)" ; "allow_always")]
+    #[test_case('d', ProjectAnswers::Saved, PermissionAnswer::DenyAlwaysProject, "Confirm deny-always (project)" ; "deny_always")]
+    #[test_case('a', ProjectAnswers::SessionOnly, PermissionAnswer::AllowAlwaysProject, "Confirm allow (project, this session)" ; "allow_always_untrusted")]
+    #[test_case('d', ProjectAnswers::SessionOnly, PermissionAnswer::DenyAlwaysProject, "Confirm deny (project, this session)" ; "deny_always_untrusted")]
     fn project_answers_confirm_before_they_apply(
-        code: KeyCode,
+        pressed: char,
         project_answers: ProjectAnswers,
-        expected: PromptState,
-        hints: &[(&str, &str)],
+        expected: PermissionAnswer,
+        hint: &str,
     ) {
         let mut prompt = PermissionPrompt::new();
         open_with(&mut prompt, project_answers);
 
-        assert_eq!(answer(&mut prompt, key(code)), None);
+        assert_eq!(answer(&mut prompt, key(KeyCode::Char(pressed))), None);
 
-        assert_eq!(prompt.state, expected);
         let text = rendered(&prompt);
-        assert!(text.contains(hints[0].1), "hint missing from: {text}");
+        assert!(text.contains(hint), "hint missing from: {text}");
+        assert_eq!(answer(&mut prompt, key(KeyCode::Enter)), Some(expected));
     }
 
     /// The project answers stay on the screen in an untrusted folder, so the
