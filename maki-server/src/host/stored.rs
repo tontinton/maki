@@ -81,8 +81,8 @@ mod tests {
 
     use maki_protocol::{
         AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, ConfigChange,
-        ExcludedTools, OpenSession, Policy, PromptInput, QuestionMode, RuleLayer, SessionApi,
-        SessionConfig, SessionEvent, SessionId, StartConfig, Subscriber,
+        ExcludedTools, ListFilter, OpenSession, Policy, PromptInput, QuestionMode, RuleLayer,
+        SessionApi, SessionConfig, SessionEvent, SessionId, StartConfig, Subscriber,
     };
     use maki_providers::Message;
     use maki_storage::StateDir;
@@ -508,6 +508,31 @@ mod tests {
         let latest = StoredSession::latest_id(&cwd, &rig.storage()).unwrap();
         let expected = if counts { looked_at } else { written_last };
         assert_eq!(latest.map(|id| id.to_string()), Some(expected.0));
+    }
+
+    /// A slow disk has yet to get it, while another maki on this host asks.
+    #[tokio::test]
+    async fn continue_goes_on_with_a_session_that_just_ran_for_the_first_time() {
+        let rig = Rig::new();
+        let session = rig
+            .open(OpenSession::New {
+                id: None,
+                cwd: rig.cwd.path().to_path_buf(),
+                policy: policy(),
+                config: StartConfig::default(),
+                mcp_servers: Vec::new(),
+            })
+            .await;
+        let mut watch = rig.watch(&session, a_user()).await;
+        rig.prompt(&mut watch).await;
+
+        let last = rig.host.list(ListFilter {
+            cwd: Some(rig.cwd.path().to_path_buf()),
+            last_only: true,
+            ..ListFilter::default()
+        });
+        let last: Vec<_> = last.await.unwrap().into_iter().map(|it| it.id).collect();
+        assert_eq!(last, [session]);
     }
 
     /// `maki -r ID` in another folder. The next `-r` opens it there.

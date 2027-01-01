@@ -193,11 +193,13 @@ impl LocalHost {
         }
     }
 
-    /// See [`ListFilter::last_only`]. No other listing has one that cannot be read.
+    /// See [`ListFilter::last_only`]. No other listing has one that cannot be read. The files
+    /// know it, so what they have yet to get goes there first.
     async fn last_opened(&self, cwd: Option<PathBuf>) -> Result<Option<SessionSummary>, ApiError> {
         let Some(cwd) = cwd else {
             return Ok(None);
         };
+        self.writer.flush().await;
         let storage = self.params.storage.clone();
         let folder = cwd.to_string_lossy().into_owned();
         let last = blocking(move || StoredSession::latest_id(&folder, &storage)).await?;
