@@ -142,7 +142,7 @@ impl Driver {
         if !self.is_planning() {
             self.plan.due = None;
         }
-        let goes_on = self.dispatched.is_some() || !self.log.view.queue.is_empty();
+        let goes_on = self.hand.dispatched.is_some() || !self.log.view.queue.is_empty();
         let path = self.plan_path().map(Path::to_path_buf);
         match path.filter(|_| !goes_on && self.wants_plan_of(went_well)) {
             Some(path) => {
@@ -196,7 +196,7 @@ impl Driver {
     /// A run that goes on by now may write the file at the same time, so that text does not
     /// count.
     fn plan_after_run(&mut self, plan: Option<PlanText>, went_well: bool) {
-        if !self.root_running() && self.dispatched.is_none() {
+        if !self.root_running() && self.hand.dispatched.is_none() {
             // A result may have come in with the text, and its run goes first.
             self.tell_wakes();
             let is_left = went_well || self.plan.due == plan;

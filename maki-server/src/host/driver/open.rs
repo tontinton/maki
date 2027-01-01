@@ -1,7 +1,6 @@
 //! How a session starts: what its file, its opener and the setup of the host say is settled
 //! once, its log tells it, and its driver goes on from there.
 
-use std::collections::VecDeque;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +16,7 @@ use maki_protocol::{
 use maki_storage::sessions::SessionClaim;
 use tokio::sync::mpsc::unbounded_channel;
 
+use super::queue::InHand;
 use super::{Btws, Carried, Driver, Lifecycle, Plan, Pricing, offered, tell_spend};
 use crate::asks::{AskRouter, question_tool};
 use crate::host::acks::Acks;
@@ -301,7 +301,7 @@ impl LocalHost {
             rows,
             router: AskRouter::new(runtime.answer_tx().clone(), settings.unattended_asks),
             canceller: runtime.canceller(),
-            steering: runtime.steering(),
+            hand: InHand::new(runtime.steering()),
             kept_model: runtime.kept_model(),
             spend: runtime.spend().clone(),
             lifecycle: Lifecycle::Running(Box::new(runtime)),
@@ -334,11 +334,8 @@ impl LocalHost {
             registration,
             acks: Acks::default(),
             draft_acks: Acks::default(),
-            dispatched: None,
-            rewinds: VecDeque::new(),
             inboxes: Inboxes::default(),
             wakes,
-            joining: None,
             input_ended: false,
             ends_left: settings.ends_left,
             is_left: false,

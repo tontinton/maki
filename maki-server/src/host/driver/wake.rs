@@ -9,7 +9,8 @@ use maki_agent::{AgentInput, CompactTrigger, InputId, SessionMailbox};
 use maki_protocol::{Ask, QueueItemId, RunCause, SessionEvent};
 use tracing::info;
 
-use super::{Dispatch, Driver};
+use super::Driver;
+use super::queue::Dispatch;
 use crate::host::{agent_mode, mint};
 use crate::runtime::JoinKey;
 
@@ -48,7 +49,7 @@ impl Driver {
     /// was said as it starts. So until then nobody takes the session for idle.
     pub(super) fn has_wake(&self) -> bool {
         let is_said = self.log.view.wakes;
-        let dispatched = self.dispatched.as_ref();
+        let dispatched = self.hand.dispatched.as_ref();
         dispatched.is_some_and(|dispatch| is_said || dispatch.cause == RunCause::Wake)
             || self.wake_source().is_some_and(SessionMailbox::is_due)
     }
@@ -137,12 +138,12 @@ impl Driver {
                 .send(take(runtime.mailbox()).ok_or(())?)
                 .map_err(drop)
         };
-        self.steering.hand_over(Vec::new(), send).ok()
+        self.hand.steering.hand_over(Vec::new(), send).ok()
     }
 
     fn started_alone(&mut self, input: InputId, cause: RunCause, joining: Option<JoinKey>) {
-        self.joining = joining;
-        self.dispatched = Some(Dispatch {
+        self.hand.joining = joining;
+        self.hand.dispatched = Some(Dispatch {
             input,
             cause,
             by: None,
