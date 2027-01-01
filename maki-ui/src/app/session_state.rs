@@ -38,6 +38,7 @@ pub(crate) struct SessionState {
     catalog_model: Model,
     pub mode: Mode,
     pub plan: PlanState,
+    #[cfg(test)]
     pub warnings: Vec<String>,
     /// The word of the host, under what the tab changed since.
     pub(crate) asked: Asked,
@@ -53,6 +54,7 @@ pub(crate) struct SessionState {
     is_touched: bool,
 }
 
+#[cfg(test)]
 const PLAN_FILE_MISSING_WARNING: &str = "Plan file was deleted \u{2014} started a new plan";
 
 impl Asked {
@@ -90,6 +92,7 @@ impl SessionState {
             _ => Mode::Build,
         };
 
+        #[cfg(test)]
         let mut warnings = Vec::new();
 
         let mut plan = match &session.meta.plan_path {
@@ -104,6 +107,7 @@ impl SessionState {
                 }
             }
             Some(_) => {
+                #[cfg(test)]
                 warnings.push(PLAN_FILE_MISSING_WARNING.into());
                 PlanState::None
             }
@@ -143,6 +147,7 @@ impl SessionState {
             context_size,
             mode,
             plan,
+            #[cfg(test)]
             warnings,
             #[cfg(test)]
             is_touched: false,

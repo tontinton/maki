@@ -3,7 +3,7 @@ use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::agent::{Kept, Resync};
+use crate::agent::Kept;
 use crate::app::tasks::BackgroundMoves;
 use crate::chat::Chat;
 use crate::components::Action;
@@ -12,7 +12,6 @@ use crate::components::input::{COMMAND_PREFIX, sent_text};
 use crate::components::rewind_picker::{RewindEntry, RunningTask};
 use crate::components::usage_modal::total;
 use crate::text_buffer::Writers;
-use maki_agent::SessionMailbox;
 use maki_agent::session::tool_use_ids;
 use maki_lua::{PluginPermissions, PluginReach};
 use maki_protocol::{
@@ -21,13 +20,10 @@ use maki_protocol::{
 };
 use maki_providers::Message;
 use maki_server::last_cut;
-use maki_server::persist::{Draft, Recorder, hold_queued_prompts, rules_from_stored};
-use maki_storage::id::MakiId;
+use maki_server::persist::{Draft, rules_from_stored};
 use maki_storage::sessions::{DEFAULT_TITLE, SessionMeta, StoredTokenUsage, StoredWriters};
 
-use crate::{OpenSession, TabLeft};
-
-pub(crate) use maki_server::persist::session_has_content;
+use crate::TabLeft;
 
 use super::elsewhere::start_config;
 use super::{App, MAIN_CHAT, Mode, PendingRewind, Sending, Status};
@@ -92,16 +88,6 @@ pub(super) fn cut_calls<'a>(
     cut
 }
 
-impl OpenSession {
-    /// For a session opened from its file. Its last process may have been a host that was
-    /// stopped long ago, and the terminal may have started this one with nobody watching.
-    /// So the prompts still queued wait in the input box, after the draft, for someone to
-    /// press Enter.
-    pub fn hold_queued_prompts(&mut self) {
-        hold_queued_prompts(&mut self.session.meta);
-    }
-}
-
 impl App {
     /// As the list of sessions has it. The host names a session by its first prompt.
     pub(crate) fn title(&self) -> &str {
@@ -125,18 +111,6 @@ impl App {
             && self.has_idle_shells()
     }
 
-    /// The host has the session from here on, and `saved` is how it stores it.
-    pub(crate) fn show_saved(&mut self, saved: Recorder) {
-        self.saved = saved;
-        #[cfg(test)]
-        {
-            self.alone.is_hosted = true;
-            self.refresh();
-            // A test can put a tab on a session it did not open.
-            self.state.id = self.state.session.id;
-        }
-    }
-
     /// What the session spent, subagents included, as its host told last.
     pub(crate) fn spent(&self) -> StoredTokenUsage {
         total(&self.view.spend)
@@ -146,21 +120,9 @@ impl App {
     /// session. The host stores it at once and may still work on it for a while.
     pub(crate) fn leave(&mut self) {
         self.sync_host_now();
-        let mut leaving = self.queue.leave_session();
-        // A `/reload` can cut the run of a wake before it read the results, and before the
-        // tab heard of it. Only once the host takes nothing more, or it could claim the wake
-        // again.
-        if let Some(mailbox) = self.live_mailbox() {
-            mailbox.give_back_wake();
-        }
-        leaving.draft = Some(self.kept().draft);
-        // Of a session whose agent died, whose queue the panel has no more.
-        leaving
-            .waiting
-            .extend(self.recoverable_queue.iter().cloned());
-        // The host may never get to some, or its agent died before.
-        leaving.forgotten = self.deleted_tasks.iter().cloned().collect();
-        self.saved.leave(leaving);
+        #[cfg(test)]
+        self.leave_attached();
+        self.queue.leave_session();
     }
 
     /// What of it the host cannot know unless the tab says so.
@@ -186,21 +148,23 @@ impl App {
             cwd: self.state.cwd.clone(),
             config: self.own_config(),
             draft: self.kept().draft,
+            is_worth_a_return: self.has_content() || self.is_working(),
         }
     }
 
     /// The settings a session takes along that starts from this one. The rules stay behind,
-    /// so a yolo does too if one of them is a deny. Only the host may know of that.
+    /// so a yolo does too if one of them is a deny. Only the host knows of that, so none goes
+    /// along before the tab heard its rules.
     pub(super) fn own_config(&self) -> StartConfig {
         let is_own_deny = |rule: &PermissionRule| {
             rule.layer == RuleLayer::Session && rule.effect == RuleEffect::Deny
         };
-        let told = self.view.permission_rules.iter();
-        let has_deny = told.flat_map(|told| &told.rules).any(is_own_deny);
+        let told = self.view.permission_rules.as_ref();
+        let may_deny = told.is_none_or(|told| told.rules.iter().any(is_own_deny));
         // One that only `--yolo` or the config gave is no setting of this session.
         let yolo = self.permissions.yolo_without_rules();
         StartConfig {
-            yolo: yolo.filter(|on| !(*on && has_deny)),
+            yolo: yolo.filter(|on| !(*on && may_deny)),
             ..start_config(self.session_config())
         }
     }
@@ -216,6 +180,7 @@ impl App {
 
     /// The folder, which every reader sees at once as well.
     pub(super) fn set_cwd(&mut self, cwd: PathBuf) {
+        #[cfg(test)]
         self.saved.move_to(cwd.to_string_lossy().into_owned());
         self.state.cwd.clone_from(&cwd);
         self.queue.set_cwd(cwd);
@@ -256,17 +221,6 @@ impl App {
         self.plan_answers.abandon();
     }
 
-    /// Draws a session as the host of this process opened it, ahead of the first frame.
-    pub(crate) fn show_opened(&mut self, told: Resync) {
-        self.resync(Resync {
-            attached: false,
-            ..told
-        });
-        // The host measures the context only with the next turn.
-        self.set_context_size(MAIN_CHAT, self.state.context_size);
-        self.restore_draft();
-    }
-
     /// Puts what the host kept of the box back into it.
     pub(super) fn restore_draft(&mut self) {
         let draft = self.view.draft.clone();
@@ -291,40 +245,6 @@ impl App {
         self.permissions
             .load_session_rules(rules_from_stored(&meta.session_rules));
         self.permissions.set_session_yolo(meta.yolo);
-    }
-
-    /// Whether the session a tab starts on has something to bring back. One without a
-    /// message still has what waited in it, a draft or prompts no run took.
-    pub(crate) fn has_something_to_restore(&self) -> bool {
-        self.has_content() || !self.view.draft.is_empty() || !self.stored_queue().is_empty()
-    }
-
-    /// Resume at process start or after a `/reload`: the agent was already spawned with this
-    /// history, so the restored queue must be flushed here. Its host drew the rest, see
-    /// [`Self::show_opened`].
-    pub(crate) fn restore_resumed_session(&mut self) {
-        #[cfg(test)]
-        self.open_alone();
-        self.flush_restored_queue();
-        for w in self.state.warnings.drain(..) {
-            self.status_bar.flash(w);
-        }
-    }
-
-    /// The mailbox of the session on screen. `None` until an agent serves it,
-    /// which includes the gap between a session swap and its attach, so no
-    /// session reads another's receipts.
-    pub(super) fn live_mailbox(&self) -> Option<&SessionMailbox> {
-        self.mailbox
-            .as_ref()
-            .filter(|mailbox| mailbox.session_id() == self.state.id)
-    }
-
-    /// Nothing fires for the session any more. Returns it, for its `SessionEnd`, which has
-    /// to be the last that plugins hear.
-    pub(crate) fn silence_plugins(&mut self) -> MakiId {
-        mem::take(&mut self.plugins).silence();
-        self.state.id
     }
 
     fn tasks_a_rewind_may_stop(&self) -> Vec<RunningTask> {
@@ -476,10 +396,10 @@ impl App {
     /// chat answers to no call, and stays. Read as the user asks: by the time the tab
     /// hears of the cut, a prompt behind it may have moved calls of its own.
     fn every_call(&self) -> HashSet<String> {
-        let mailbox = self.live_mailbox();
-        let owed = mailbox.map(SessionMailbox::unsettled);
-        let mut calls: HashSet<String> = owed.unwrap_or_default().into_iter().collect();
-        calls.extend(self.view.root.calls.keys().map(|call| call.0.clone()));
+        let told = self.view.root.calls.keys();
+        let mut calls: HashSet<String> = told.map(|call| call.0.clone()).collect();
+        #[cfg(test)]
+        calls.extend(self.owed_calls());
         let of_a_call = self.chats.iter().filter(|chat| {
             chat.called_in.is_none()
                 && (chat.plugin.is_none() || chat.parent.is_some() || chat.backs_moved_call)
@@ -509,7 +429,7 @@ impl App {
     /// Puts back a draft from disk or a rewound turn. Its {writers} come back
     /// as one nameless plugin holding what was kept of their grants, see
     /// [`turn_writers`] for a turn.
-    pub(super) fn restore_input(&mut self, text: &str, writers: Option<StoredWriters>) {
+    pub(crate) fn restore_input(&mut self, text: &str, writers: Option<StoredWriters>) {
         self.input_box.set_input(text);
         if let Some(writers) = writers {
             self.input_box.buffer.add_writer(&unknown_writer(writers));
@@ -538,6 +458,26 @@ mod tests {
     const NO_REQUEST: &str = "/new asks the host for one session";
     const NOT_ITS_OWN: &str = "a yolo of this run of maki is no setting of the session";
 
+    /// Its host told `rules`.
+    fn hear_rules(app: &mut App, rules: Vec<ToldRule>) {
+        app.view.permission_rules = Some(PermissionRules {
+            rules,
+            project_read_only: false,
+            error: None,
+        });
+    }
+
+    fn new_sessions_yolo(app: &mut App) -> Option<bool> {
+        let actions = app.new_session();
+        let [Action::OpenElsewhere { request, .. }] = &actions[..] else {
+            panic!("{NO_REQUEST}");
+        };
+        let OpenSession::New { config, .. } = request.as_ref() else {
+            panic!("{NO_REQUEST}");
+        };
+        config.yolo
+    }
+
     /// A blank tab has no file, so after a `/reload` this is all it comes back from. A yolo
     /// of `--yolo` must not get into the file with the first prompt.
     #[test]
@@ -550,6 +490,9 @@ mod tests {
         picky.change(ConfigChange::ContextWindow { tokens: Some(CAP) });
         picky.set_mode(Mode::Plan);
         plain.permissions = test_permissions(true);
+        for app in [&mut picky, &mut plain] {
+            hear_rules(app, Vec::new());
+        }
 
         let (picky, plain) = (picky.tab_left().config, plain.tab_left().config);
 
@@ -580,17 +523,15 @@ mod tests {
                 Effect::Allow => RuleEffect::Allow,
                 Effect::Deny => RuleEffect::Deny,
             };
-            app.view.permission_rules = Some(PermissionRules {
-                rules: vec![ToldRule {
-                    layer: RuleLayer::Session,
-                    tool: TOOL.to_owned(),
-                    scope: None,
-                    effect,
-                }],
-                project_read_only: false,
-                error: None,
-            });
+            let rule = ToldRule {
+                layer: RuleLayer::Session,
+                tool: TOOL.to_owned(),
+                scope: None,
+                effect,
+            };
+            hear_rules(&mut app, vec![rule]);
         } else {
+            hear_rules(&mut app, Vec::new());
             app.permissions.add_session_rule(PermissionRule {
                 tool: ToolKey::native(TOOL),
                 scope: None,
@@ -599,14 +540,23 @@ mod tests {
         }
 
         assert_eq!(app.tab_left().config.yolo, left);
-        let actions = app.new_session();
-        let [Action::OpenElsewhere { request, .. }] = &actions[..] else {
-            panic!("{NO_REQUEST}");
-        };
-        let OpenSession::New { config, .. } = request.as_ref() else {
-            panic!("{NO_REQUEST}");
-        };
-        assert_eq!(config.yolo, left);
+        assert_eq!(new_sessions_yolo(&mut app), left);
+    }
+
+    /// One of them may be a deny. A yolo that is off allows nothing, so it goes along.
+    #[test_case(true, None ; "one_that_is_on")]
+    #[test_case(false, Some(false) ; "one_that_is_off")]
+    fn a_yolo_waits_for_the_rules(on: bool, before: Option<bool>) {
+        let mut app = test_app();
+        for on in [true, on] {
+            app.change(ConfigChange::Yolo { on });
+        }
+
+        assert_eq!(app.tab_left().config.yolo, before);
+        assert_eq!(new_sessions_yolo(&mut app), before);
+        hear_rules(&mut app, Vec::new());
+        assert_eq!(app.tab_left().config.yolo, Some(on));
+        assert_eq!(new_sessions_yolo(&mut app), Some(on));
     }
 
     fn pending_app() -> App {

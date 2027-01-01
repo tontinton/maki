@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::mem;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -27,7 +28,7 @@ use maki_storage::sessions::{SessionClaim, SessionMeta, StoredThinking, StoredWr
 
 use super::plugin_picker::PluginPicker;
 use super::session_state::SessionState;
-use super::{App, FLASH_NO_PLAN, Mode as TabMode, PlanState, agent_events};
+use super::{App, FLASH_NO_PLAN, MAIN_CHAT, Mode as TabMode, PlanState, agent_events};
 use crate::agent::{Resync, Told};
 use crate::components::Action;
 use crate::components::host_forms::HostForms;
@@ -69,6 +70,103 @@ impl App {
             Some(_) => self.live_mailbox().is_some(),
             None => self.alone.is_hosted,
         }
+    }
+
+    /// An attached tab is on a session its host stores with `saved`.
+    pub(crate) fn show_saved(&mut self, saved: Recorder) {
+        self.saved = saved;
+        self.alone.is_hosted = true;
+        self.refresh();
+        // A test can put a tab on a session it did not open.
+        self.state.id = self.state.session.id;
+    }
+
+    /// Draws a session as the host of an attached tab opened it.
+    pub(crate) fn show_opened(&mut self, told: Resync) {
+        self.resync(Resync {
+            attached: false,
+            ..told
+        });
+        // The host measures the context only with the next turn.
+        self.set_context_size(MAIN_CHAT, self.state.context_size);
+        self.restore_draft();
+    }
+
+    /// Whether the session an attached tab starts on has something to bring back. One without
+    /// a message still has what waited in it, a draft or prompts no run took.
+    pub(crate) fn has_something_to_restore(&self) -> bool {
+        self.has_content() || !self.view.draft.is_empty() || !self.stored_queue().is_empty()
+    }
+
+    /// Resume of an attached tab, whose agent has the history already.
+    pub(crate) fn restore_resumed_session(&mut self) {
+        self.open_alone();
+        self.flush_restored_queue();
+        for w in self.state.warnings.drain(..) {
+            self.status_bar.flash(w);
+        }
+    }
+
+    /// The mailbox of the session on screen. `None` until an agent serves it,
+    /// which includes the gap between a session swap and its attach, so no
+    /// session reads another's receipts.
+    pub(super) fn live_mailbox(&self) -> Option<&SessionMailbox> {
+        self.mailbox
+            .as_ref()
+            .filter(|mailbox| mailbox.session_id() == self.state.id)
+    }
+
+    /// The calls of the session that an agent of an attached tab still owes an answer.
+    pub(super) fn owed_calls(&self) -> Vec<String> {
+        let mailbox = self.live_mailbox();
+        mailbox.map(SessionMailbox::unsettled).unwrap_or_default()
+    }
+
+    /// The host of an attached tab may hear of an Esc late.
+    pub(super) fn cancel_wake(&self, stops_wake: bool) {
+        match self.live_mailbox() {
+            Some(mailbox) if stops_wake => mailbox.drop_due(),
+            Some(mailbox) => mailbox.end_wake(),
+            None => {}
+        }
+    }
+
+    /// Nothing fires for the session any more. Returns it, for its `SessionEnd`, which has
+    /// to be the last that plugins hear.
+    pub(crate) fn silence_plugins(&mut self) -> MakiId {
+        mem::take(&mut self.plugins).silence();
+        self.state.id
+    }
+
+    /// What an attached tab knows better than the host as it leaves.
+    pub(super) fn leave_attached(&mut self) {
+        let shared = self.queue.leave_session();
+        let mut leaving = shared.map(|shared| shared.left()).unwrap_or_default();
+        // Only once the host takes nothing more, or it could claim the wake again.
+        if let Some(mailbox) = self.live_mailbox() {
+            mailbox.give_back_wake();
+        }
+        leaving.draft = Some(self.kept().draft);
+        // Of a session whose agent died, whose queue the panel has no more.
+        leaving
+            .waiting
+            .extend(self.recoverable_queue.iter().cloned());
+        // The host may never get to some, or its agent died before.
+        leaving.forgotten = self.deleted_tasks.iter().cloned().collect();
+        self.saved.leave(leaving);
+    }
+
+    /// What the subagents spent that no host tells of. One whose process went before it had a
+    /// chat has nothing to open, and only the file knows its cost.
+    pub(super) fn untold_cost(&self) -> f64 {
+        let is_told = |id: &str| {
+            let mut told = self.view.subagents.values();
+            told.any(|subagent| subagent.origin.parent_tool_call.0 == id)
+        };
+        let stored = self.saved.session();
+        let kept = stored.iter().flat_map(|stored| stored.subagents());
+        let untold = kept.filter(|kept| !is_told(&kept.tool_use_id));
+        untold.filter_map(|kept| kept.cost).sum()
     }
 
     /// Reads back what the host stored, into the session tests look at.

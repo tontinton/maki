@@ -69,7 +69,7 @@ use maki_providers::{
     ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, TaskAnswer,
     TaskSettled, ThinkingConfig, ThinkingSupport, TokenUsage,
 };
-use maki_server::persist::runs_on_enter;
+use maki_server::persist::{hold_queued_prompts, runs_on_enter};
 use maki_server::stored_message_id;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{
@@ -4645,7 +4645,7 @@ fn a_process_start_holds_queued_prompts(draft: Option<&str>, queued: &[&str], ex
     session.meta.queued_messages = queued.iter().map(ToString::to_string).collect();
     let mut tab = tmp_tab(session);
 
-    tab.hold_queued_prompts();
+    hold_queued_prompts(&mut tab.session.meta);
     let mut app = spawned_app(tab, test_permissions(false));
     app.restore_resumed_session();
 
@@ -4672,7 +4672,7 @@ fn held_prompts_keep_their_writers(
     session.meta.input_draft_writers = draft;
     session.meta.queued_messages = vec![queued.into()];
     let mut tab = tmp_tab(session);
-    tab.hold_queued_prompts();
+    hold_queued_prompts(&mut tab.session.meta);
     tab.session.meta.input_draft_writers
 }
 

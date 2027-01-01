@@ -1,5 +1,5 @@
 //! Single-threaded ratatui event loop; the agent runs on tokio tasks off the UI thread.
-//! `TabSession` bundles all channels to a tab's session on the host. `dispatch()` processes
+//! `RemoteTab` bundles all channels to a tab's session on its host. `dispatch()` processes
 //! `Action`s returned by `App::update()`. Scroll and drag events are coalesced from
 //! the queue to avoid jank.
 
@@ -38,7 +38,7 @@ pub mod update;
 pub mod wrap;
 
 mod agent;
-pub use app::elsewhere::policy as remote_policy;
+pub use app::elsewhere::policy as tab_policy;
 mod backend;
 mod event_loop;
 mod input;
@@ -46,33 +46,35 @@ mod present;
 mod terminal;
 mod terminal_image;
 
+use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
-use maki_acp::RemoteHost;
-use maki_agent::{CancelToken, SessionMailbox};
-use maki_config::UiConfig;
+use futures::future::{join_all, try_join_all};
 use maki_lua::PackPlan;
-use maki_protocol::{SessionApi, SessionInfo, StartConfig};
+use maki_protocol::{SessionInfo, StartConfig};
 #[cfg(test)]
 use maki_server::persist::Taken;
 // The host's writer, under the name the tabs have always used for it.
 use maki_server::persist::{self as storage_writer, Draft};
+#[cfg(test)]
+use maki_storage::StateDir;
 use maki_storage::id::MakiId;
-use maki_storage::sessions::{SAVE_FAILED, SessionClaim, SessionError};
-use maki_storage::{StateDir, eprintln};
+#[cfg(test)]
+use maki_storage::sessions::{SessionClaim, SessionError};
 
-use self::components::ExitRequest;
+use self::event_loop::{EventLoop, FirstTab};
 
 /// The tabs keep their own name, but the type is the same one the drivers
 /// persist, by construction rather than by coincidence.
 pub use maki_agent::session::StoredSession as AppSession;
 
-/// A session for a tab to open, with the right to write it. Kept as one value so a
-/// tab never gets a session without its claim, which the host of the tab takes.
-pub struct OpenSession {
+/// A session for a tab to attach, with the right to write it. Only the model of the tabs still
+/// hands over whole sessions. Any other tab has its host open one.
+#[cfg(test)]
+pub(crate) struct OpenSession {
     pub session: AppSession,
     pub claim: SessionClaim,
     /// Whether its file has the session as it is. If not, the host writes it as the tab
@@ -80,7 +82,6 @@ pub struct OpenSession {
     pub is_on_disk: bool,
 }
 
-/// A tab had it open. Only the model of the tabs still hands over whole sessions.
 #[cfg(test)]
 impl From<Taken> for OpenSession {
     fn from(taken: Taken) -> Self {
@@ -92,6 +93,7 @@ impl From<Taken> for OpenSession {
     }
 }
 
+#[cfg(test)]
 impl OpenSession {
     pub fn fresh(model_spec: &str, cwd: &str, storage: &StateDir) -> Self {
         let claim = SessionClaim::fresh(storage);
@@ -106,25 +108,13 @@ impl OpenSession {
 
     pub fn load(id: MakiId, storage: &StateDir) -> Result<Self, SessionError> {
         let (session, claim) = AppSession::claim_and_load(id, storage)?;
-        Ok(Self::loaded(session, claim))
-    }
-
-    /// One a user opens from its file. `maki -c` goes on with it even if he only looks
-    /// at it, and then nothing else of it is written.
-    pub fn loaded(session: AppSession, claim: SessionClaim) -> Self {
-        if let Err(error) = claim.note_opened(&session.cwd) {
-            tracing::warn!(%error, session_id = %session.id, "`-c` opens another session");
-        }
-        Self {
+        Ok(Self {
             session,
             claim,
             is_on_disk: true,
-        }
+        })
     }
-}
 
-#[cfg(test)]
-impl OpenSession {
     /// For sessions a test built by hand. Production code claims before it
     /// reads, see [`Self::load`].
     pub(crate) fn claimed(session: AppSession, storage: &StateDir) -> Self {
@@ -137,14 +127,67 @@ impl OpenSession {
     }
 }
 
+/// A session its host opened under [`tab_policy`], for a tab to show.
+pub struct OpenedTab {
+    pub session: SessionInfo,
+    /// What its input box starts with, if the host does not know it.
+    pub draft: Option<Draft>,
+    /// Prompts to send at once.
+    pub waiting: Vec<String>,
+}
+
+impl From<SessionInfo> for OpenedTab {
+    /// The box starts with what the host kept of it.
+    fn from(session: SessionInfo) -> Self {
+        Self {
+            session,
+            draft: None,
+            waiting: Vec::new(),
+        }
+    }
+}
+
 /// What opens a tab again once the host of its session went, as at a `/reload`. A session
 /// with messages comes back from its file. One without has none, so this is all there is.
 pub struct TabLeft {
     pub id: MakiId,
     pub cwd: PathBuf,
     pub config: StartConfig,
-    /// The input box, with the prompts that never ran behind what was typed.
+    /// The input box.
     pub draft: Draft,
+    /// The user has a reason to open it again. A run may have started with no message told
+    /// yet.
+    pub is_worth_a_return: bool,
+}
+
+/// How a UI ended. Its sessions did not.
+pub struct LeftUi {
+    /// Every tab, in order.
+    pub tabs: Vec<TabLeft>,
+    pub focused: usize,
+    /// What never got to the host, one line each.
+    pub unsent: Vec<String>,
+    /// Why it ended, or what broke it.
+    pub exit: Result<Exit>,
+}
+
+impl LeftUi {
+    /// The tabs the user has a reason to open again, the one on screen first.
+    pub fn worth_a_return(&self) -> impl Iterator<Item = &TabLeft> {
+        let on_screen = self.focused.min(self.tabs.len());
+        let (ahead, rest) = self.tabs.split_at(on_screen);
+        let tabs = rest.iter().take(1).chain(ahead);
+        let tabs = tabs.chain(rest.iter().skip(1));
+        tabs.filter(|tab| tab.is_worth_a_return)
+    }
+}
+
+/// What the user wants next.
+pub enum Exit {
+    /// The shell, with this exit code.
+    Quit(i32),
+    /// The same tabs on a new host and plugins, with these packages if he changed any.
+    Reload(Option<PackPlan>),
 }
 
 /// Width of the controlling terminal, if any. Answers even when stdout is
@@ -153,129 +196,43 @@ pub fn terminal_width() -> Option<u16> {
     crossterm::terminal::size().ok().map(|(w, _)| w)
 }
 
-pub use event_loop::EventLoopParams;
+pub use event_loop::{EventLoopParams, HostKind, OwnHost, PluginEnds};
 pub use terminal::set_resume_token;
 
-/// How a UI generation ended. On `Reload` the caller opens each of the `tabs` again, of which
-/// there is at least one. Until then nobody holds their sessions. The mailboxes go back in as
-/// `EventLoopParams::handed_over`.
-pub enum RunOutcome {
-    Exit {
-        session_id: Option<MakiId>,
-        code: i32,
-    },
-    Reload {
-        tabs: Vec<TabLeft>,
-        focused: usize,
-        pack: Option<PackPlan>,
-        mailboxes: Vec<SessionMailbox>,
-    },
-}
-
-pub async fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<RunOutcome> {
-    let report = {
-        let (_guard, mut terminal) = terminal::TerminalGuard::init(params.max_log_bytes)?;
-        color_compat::init();
-        appearance::init(params.ui_config.theme.as_ref());
-        terminal::detect_ctrl_h();
-        let el = event_loop::EventLoop::new(&mut terminal, params).await?;
-        el.run(initial_prompt).await?
-    };
-    // Nothing is going to ask for a file list after the last frame, and a walk
-    // of a large tree has no business burning cores through teardown.
-    maki_agent::cancel_walks();
-    let event_loop::ShutdownReport {
-        exit,
-        tabs,
-        focused,
-        resumable,
-        unsaved,
-        mailboxes,
-    } = report;
-    for id in unsaved {
-        eprintln!("{SAVE_FAILED}{id}");
-    }
-    let pack = match exit {
-        ExitRequest::Reload => None,
-        ExitRequest::Pack(plan) => Some(plan),
-        exit => {
-            return Ok(RunOutcome::Exit {
-                session_id: resumable,
-                code: exit.code(),
-            });
-        }
-    };
-    Ok(RunOutcome::Reload {
-        tabs,
-        focused,
-        pack,
-        mailboxes,
-    })
-}
-
-/// What the TUI on a session of another host starts from.
-pub struct RemoteParams {
-    pub host: Arc<RemoteHost>,
-    /// The host, as the status bar names it.
-    pub name: String,
-    /// The first tab's. The host opened it under [`remote_policy`].
-    pub session: SessionInfo,
-    /// The user passed `--yolo`, which the host ignores for a session that was open.
-    pub asked_yolo: bool,
-    /// What the user passed as `--model`, which such a session ignores too.
-    pub asked_model: Option<String>,
-    /// See [`EventLoopParams::startup_alert`].
-    pub startup_alert: Option<String>,
-    /// Of this machine, for what is of no session, like the theme.
-    pub storage: StateDir,
-    pub ui_config: UiConfig,
-    pub input_history_size: usize,
-    /// See [`EventLoopParams::max_log_bytes`].
-    pub max_log_bytes: u64,
-    /// Quits as the user does.
-    pub stop: CancelToken,
-}
-
-/// How the TUI on another host ended. Its sessions did not.
-pub struct LeftRemote {
-    /// Those with something in them or at work, the one on screen first. Each with the
-    /// folder the host runs it in.
-    pub sessions: Vec<(MakiId, PathBuf)>,
-    /// What never got to the host, one line each.
-    pub unsent: Vec<String>,
-    pub result: Result<()>,
-}
-
-/// Leaves the plain terminal alone until the first tab has its session, so the user can read
-/// why it has none.
-pub async fn run_remote(
-    params: RemoteParams,
-    initial_prompt: Option<String>,
-) -> Result<LeftRemote> {
-    let host = Arc::clone(&params.host);
-    let SessionInfo { id, cwd, .. } = params.session.clone();
-    let opening = agent::RemoteTab::open(Arc::clone(&host) as _, host, id, cwd);
-    let Ok(opened) = params.stop.race(opening).await else {
-        return Ok(LeftRemote {
-            sessions: Vec::new(),
+/// Leaves the plain terminal alone until each tab has its session, so the user can read why
+/// one has none. Ends no session: whoever made the host does, if it is of this process.
+pub async fn run(mut params: EventLoopParams, initial_prompt: Option<String>) -> Result<LeftUi> {
+    let tabs = mem::take(&mut params.tabs).into_iter();
+    let open = |tab| FirstTab::open(Arc::clone(&params.host), Arc::clone(&params.link), tab);
+    let Ok(opened) = params.stop.race(try_join_all(tabs.map(open))).await else {
+        return Ok(LeftUi {
+            tabs: Vec::new(),
+            focused: 0,
             unsent: Vec::new(),
-            result: Ok(()),
+            exit: Ok(Exit::Quit(0)),
         });
     };
-    let (tab, view) = opened.map_err(|error| eyre!(error.describe(&params.host.info())))?;
-    // Not sooner, as the host decides how long the user looks at the plain terminal.
-    tty_probe::forget_typed();
+    let opened = opened.map_err(|error| eyre!(error.describe(&params.host.info())))?;
+    if matches!(params.kind, HostKind::There(_)) {
+        // Not sooner, as such a host decides how long the user looks at the plain terminal, and
+        // he may have typed a password for it.
+        tty_probe::forget_typed();
+    }
     let (_guard, mut terminal) = match terminal::TerminalGuard::init(params.max_log_bytes) {
         Ok(entered) => entered,
         Err(error) => {
-            // Or the host would wait for this client to come back.
-            tab.leave().await;
+            // Or a host that goes on would wait for this client to come back.
+            join_all(opened.into_iter().map(FirstTab::leave)).await;
             return Err(error);
         }
     };
     color_compat::init();
     appearance::init(params.ui_config.theme.as_ref());
     terminal::detect_ctrl_h();
-    let el = event_loop::EventLoop::there(&mut terminal, params, (tab, view)).await?;
-    Ok(el.run_there(initial_prompt).await)
+    let el = EventLoop::new(&mut terminal, params, opened).await?;
+    let left = el.run(initial_prompt).await;
+    // Nothing is going to ask for a file list after the last frame, and a walk
+    // of a large tree has no business burning cores through teardown.
+    maki_agent::cancel_walks();
+    Ok(left)
 }

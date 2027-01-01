@@ -25,9 +25,10 @@ use maki_acp::{AttachParams, Dialer, RELAYED_ENV, RemoteHost};
 use maki_agent::CancelToken;
 use maki_agent::child_guard::sigkill_process_group;
 use maki_protocol::{ApiError, StartConfig};
+use maki_server::persist::StorageWriter;
 use maki_storage::last_remote::{persist_last_remote, read_last_remote};
 use maki_storage::{StateDir, paths};
-use maki_ui::{LeftRemote, RemoteParams};
+use maki_ui::{EventLoopParams, HostKind, LeftUi};
 use rustix::process::{Pid, Signal, kill_process, setsid};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 use tokio::io::{
@@ -35,12 +36,13 @@ use tokio::io::{
     stderr, stdin, stdout,
 };
 use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::info;
 
 use super::serve::{self, ClientSettings};
-use super::tui::read_initial_prompt;
+use super::tui::{QUIT_WAIT, read_initial_prompt};
 use super::{knock, port};
 use crate::cli::Cli;
 use crate::interrupt::Interrupt;
@@ -575,7 +577,14 @@ pub async fn tui(mut cli: Cli, target: Option<Target>) -> Result<()> {
     // ssh ignores Ctrl+C, so a stop during its login ends the dial here.
     let opening = open_tui(&client, &cli, &target, &here, interrupt.stop());
     let left = match interrupt.stop().race(opening).await {
-        Ok(opened) => maki_ui::run_remote(opened?, prompt).await,
+        Ok(opened) => {
+            let params = opened?;
+            let writer = Arc::clone(&params.storage_writer);
+            let left = maki_ui::run(params, prompt).await;
+            // Of no session, which it would return.
+            let _ = writer.shutdown(QUIT_WAIT).await;
+            left
+        }
         Err(_) => {
             hang_up();
             modes.restore();
@@ -586,7 +595,7 @@ pub async fn tui(mut cli: Cli, target: Option<Target>) -> Result<()> {
     hang_up();
     let result = left.and_then(|left| {
         say(&farewell(&target, &left));
-        left.result
+        left.exit.map(drop)
     });
     interrupt.exit_if_caught().await;
     result
@@ -611,7 +620,7 @@ async fn open_tui(
     target: &Target,
     here: &Path,
     stop: CancelToken,
-) -> Result<RemoteParams> {
+) -> Result<EventLoopParams> {
     // `here` has its links resolved, so the home needs that too.
     let home = paths::home().and_then(|home| canonical(&home).ok());
     let folder = target.folder(here, home.as_deref());
@@ -625,20 +634,32 @@ async fn open_tui(
         yolo: cli.yolo.then_some(true),
         ..StartConfig::default()
     };
-    let opened = resume::open(&host, cli, &cwd, maki_ui::remote_policy(), config);
+    let opened = resume::open(&host, cli, &cwd, maki_ui::tab_policy(), config);
     let opened = opened.await;
     let session = opened.with_context(failed)?;
     let state = StateDir::resolve().context(NO_STATE_DIR)?;
     persist_last_remote(&state, &target.at(&cwd).to_string());
     let ClientSettings { storage, ui, .. } = &client.settings;
-    Ok(RemoteParams {
-        host: Arc::new(host),
-        name: target.host().to_owned(),
-        session: session.info,
+    let host = Arc::new(host);
+    // For what is of no session, as no file of one is here.
+    let writer = StorageWriter::new(state.clone(), unbounded_channel().0);
+    Ok(EventLoopParams {
+        link: Arc::clone(&host) as _,
+        host,
+        kind: HostKind::There(target.host().to_owned()),
+        tabs: vec![session.info.into()],
+        focused: 0,
+        needs_login: false,
+        pick_session: false,
+        exit_on_done: false,
+        background_wait: None,
         asked_yolo: cli.yolo,
         asked_model: cli.model.clone(),
+        startup_warnings: Vec::new(),
+        startup_notice: None,
         startup_alert: session.notice,
         storage: state,
+        storage_writer: Arc::new(writer),
         ui_config: ui.clone(),
         input_history_size: storage.input_history_size,
         max_log_bytes: storage.max_log_bytes,
@@ -647,18 +668,20 @@ async fn open_tui(
 }
 
 /// What the user reads once the screen is his again.
-fn farewell(target: &Target, left: &LeftRemote) -> String {
+fn farewell(target: &Target, left: &LeftUi) -> String {
     let mut said: String = left
         .unsent
         .iter()
         .map(|unsent| said_by(MAKI, unsent))
         .collect();
-    if !left.sessions.is_empty() {
+    let commands = left.worth_a_return().map(|tab| {
+        let command = target.resume_command(&tab.id.to_string(), &tab.cwd);
+        format!("  {command}\n")
+    });
+    let commands: String = commands.collect();
+    if !commands.is_empty() {
         said += RESUME_WITH;
-        for (session, folder) in &left.sessions {
-            let command = target.resume_command(&session.to_string(), folder);
-            said += &format!("  {command}\n");
-        }
+        said += &commands;
     }
     said
 }
@@ -1089,6 +1112,8 @@ mod tests {
 
     use maki_protocol::{HostInfo, LinkState};
     use maki_providers::test_support::isolated_home;
+    use maki_server::persist::Draft;
+    use maki_ui::{Exit, TabLeft};
     use rustix::process::getsid;
     use rustix::stdio::dup2_stderr;
     use tempfile::TempDir;
@@ -1381,15 +1406,20 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
 
     #[test]
     fn the_user_reads_how_to_come_back_and_what_never_left() {
-        let session = SESSION.parse().unwrap();
-        let left = |sessions, unsent: &[&str]| LeftRemote {
-            sessions,
+        let left = |is_worth_a_return, unsent: &[&str]| LeftUi {
+            tabs: vec![TabLeft {
+                id: SESSION.parse().unwrap(),
+                cwd: PathBuf::from("/srv/\x1b'; reboot #"),
+                config: StartConfig::default(),
+                draft: Draft::default(),
+                is_worth_a_return,
+            }],
+            focused: 0,
             unsent: unsent.iter().map(|&unsent| unsent.to_owned()).collect(),
-            result: Ok(()),
+            exit: Ok(Exit::Quit(0)),
         };
-        assert_eq!(farewell(&target(), &left(Vec::new(), &[])), "");
-        let sessions = vec![(session, PathBuf::from("/srv/\x1b'; reboot #"))];
-        let said = farewell(&target(), &left(sessions, &["Not sent: \x1b[2Jhi"]));
+        assert_eq!(farewell(&target(), &left(false, &[])), "");
+        let said = farewell(&target(), &left(true, &["Not sent: \x1b[2Jhi"]));
         assert_eq!(
             said,
             format!(

@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use maki_protocol::{ApiError, Command, CommandAck, CommandKey, ResumePoint, Subscription};
 use maki_providers::provider::BoxFuture;
+#[cfg(test)]
 use maki_server::LocalSession;
 
 pub(crate) type Acked = Result<CommandAck, ApiError>;
@@ -54,6 +55,8 @@ pub(crate) trait SessionPort: Send + Sync {
     }
 }
 
+/// Of a tab that the model of the tabs attached.
+#[cfg(test)]
 impl SessionPort for LocalSession {
     fn post(&self, key: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
         Box::pin(self.post(key, command))

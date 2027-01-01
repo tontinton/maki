@@ -1,91 +1,107 @@
+use std::collections::HashMap;
 use std::env;
 use std::io::{self, IsTerminal, Read};
-use std::path::Path;
+use std::mem;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 #[cfg(not(unix))]
 use color_eyre::eyre::bail;
+use futures::future::try_join_all;
 
-use maki_agent::CancelToken;
-use maki_agent::command::{self, CustomCommand};
 use maki_agent::permissions::PermissionManager;
+use maki_agent::{CancelToken, SessionEndReason, SessionMailbox};
 use maki_otel::emit::START_FRESH;
-use maki_server::persist::StorageWriter;
+use maki_protocol::{SameProcess, StartConfig};
+use maki_server::persist::{Draft, StorageWriter};
 use maki_server::services::mcp::{McpStartup, SharedMcp};
 use maki_server::services::models::Models;
 use maki_server::{
-    AttachedStack, AttachingHost, Fixed, HostParams, HostSettings, LuaHost, PluginUi, StackFactory,
+    Fixed, HostParams, HostSettings, LocalHost, LuaHost, PluginUi, Shutdown, StackFactory,
 };
+use maki_storage::id::MakiId;
+use maki_storage::sessions::SAVE_FAILED;
 use maki_storage::{StateDir, eprintln};
-use maki_ui::{OpenSession, RunOutcome, TabLeft};
+use maki_ui::{
+    AppSession, EventLoopParams, Exit, HostKind, LeftUi, OpenedTab, OwnHost, PluginEnds, TabLeft,
+};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::FAILURE_EXIT_CODE;
 #[cfg(unix)]
 use crate::bootstrap::report_warnings;
-use crate::bootstrap::{self, Bootstrap, Mode};
+use crate::bootstrap::{self, Bootstrap, Launch, Mode, Stack};
 use crate::cli::Cli;
 use crate::print;
 use crate::provider_scripts;
 use crate::remote::Target;
-use crate::resume::{self, Resolved};
+use crate::resume;
 use crate::sdk_mode;
 use crate::setup;
 
-fn discover_commands(disable: bool, cwd: &Path) -> Arc<[CustomCommand]> {
-    if disable {
-        return Arc::default();
+/// How long a quit waits for sessions that hang, and then for a disk that does.
+pub(super) const QUIT_WAIT: Duration = Duration::from_secs(3);
+
+/// A session the host just opened for a tab. What waited as the last process let go of it
+/// stands in the box until the user presses Enter. With `--exit-on-done` nobody is there to do
+/// that, and maki would never exit.
+fn opened_tab(host: &LocalHost, tab: OpenedTab, exit_on_done: bool) -> OpenedTab {
+    let waited = host.waited(&tab.session.id).filter(|_| exit_on_done);
+    match waited {
+        Some((draft, waiting)) => OpenedTab {
+            draft: Some(draft),
+            waiting,
+            ..tab
+        },
+        None => tab,
     }
-    command::discover_commands(cwd).into()
 }
 
-/// The tab a run opens on. Which session that is lives in [`crate::resume`],
-/// and only the TUI-only steps are left here. Prompts still queued wait for the
-/// user, but with `--exit-on-done` nobody is there to press Enter, and maki
-/// would never exit. An explicit `--model` is a choice about the session being
-/// opened, and a session's own spec is what every later switch reads.
-fn open_tab(
-    resolved: Resolved,
-    model: &str,
-    explicit_model: bool,
-    exit_on_done: bool,
-    cwd: &str,
-) -> OpenSession {
-    let mut tab = resolved.into_session(model, cwd);
-    if !exit_on_done {
-        tab.hold_queued_prompts();
-    }
-    if explicit_model {
-        tab.session.set_model(model.to_owned());
-    }
-    tab
+/// A session goes on with its own model, unless the user passed `--model`, which the stack
+/// has resolved. A new one runs on that of the stack anyway. Without a login that is only a
+/// placeholder, which nobody asked for.
+fn names_model(cli: &Cli, is_placeholder: bool) -> bool {
+    let goes_on = cli.continue_session || matches!(cli.resume, Some(Some(_)));
+    goes_on && cli.model.is_some() && !is_placeholder
 }
 
-/// The tabs of the UI before a `/reload`, and what the user has to hear of them. What waited
-/// in one is held as in [`open_tab`], so the two cannot differ.
-fn reopen_tabs(
-    left: Vec<TabLeft>,
-    writer: &StorageWriter,
-    storage: &StateDir,
+/// The tab maki starts with, and what the user has to hear of it.
+async fn first_tab(
+    host: &LocalHost,
+    launch: &Launch,
+    stack: &Stack,
+) -> Result<(OpenedTab, Option<String>)> {
+    let cli = &launch.cli;
+    let config = StartConfig {
+        model: names_model(cli, stack.model_error.is_some()).then(|| stack.model.spec()),
+        ..StartConfig::default()
+    };
+    let opened = resume::open_here(host, cli, &launch.cwd, config, &launch.storage).await?;
+    setup::report_session_start(opened.start_type, Some(&opened.info.id));
+    let tab = opened_tab(host, opened.info.into(), cli.exit_on_done);
+    Ok((tab, opened.notice))
+}
+
+/// The tabs of the UI before a `/reload`, all opened at once, and what the user has to hear of
+/// them.
+async fn reopen_tabs(
+    host: &LocalHost,
+    left: &[TabLeft],
     exit_on_done: bool,
-) -> (Vec<OpenSession>, Vec<String>) {
+) -> Result<(Vec<OpenedTab>, Vec<String>)> {
+    let opening = left.iter().map(|tab| resume::reopen(host, tab));
     let mut tabs = Vec::with_capacity(left.len());
     let mut lost = Vec::new();
-    for left in left {
-        let (mut tab, notice) = resume::reopen(left, writer, storage);
-        if !exit_on_done {
-            tab.hold_queued_prompts();
-        }
-        if notice.is_some() {
-            setup::report_session_start(START_FRESH, Some(tab.session.id));
+    for (left, (tab, notice)) in left.iter().zip(try_join_all(opening).await?) {
+        if tab.session.id.0 != left.id.to_string() {
+            setup::report_session_start(START_FRESH, Some(&tab.session.id));
         }
         lost.extend(notice);
-        tabs.push(tab);
+        tabs.push(opened_tab(host, tab, exit_on_done));
     }
-    (tabs, lost)
+    Ok((tabs, lost))
 }
 
 pub(super) fn read_initial_prompt(cli_prompt: Option<String>) -> Result<Option<String>> {
@@ -119,11 +135,7 @@ pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
         finish_headless(boot).await;
         exit_unless_answered(answered?).await;
     } else {
-        let cwd_str = boot.launch.cwd.to_string_lossy().into_owned();
-        let resolved =
-            resume::resolve_here(&boot.launch.cli, &cwd_str, &boot.launch.storage).await?;
-        setup::report_session_start(resolved.start_type, Some(&resolved.id));
-        run_ui(boot, resolved, &cwd_str, legacy_notice).await?;
+        run_ui(boot, legacy_notice).await?;
     }
     Ok(())
 }
@@ -167,12 +179,19 @@ async fn finish_headless(boot: Bootstrap) {
     }
 }
 
-async fn run_ui(
-    boot: Bootstrap,
-    mut resolved: Resolved,
-    cwd_str: &str,
-    mut legacy_notice: Option<String>,
-) -> Result<()> {
+/// What a `/reload` leaves for the next host and its UI.
+struct Reloaded {
+    tabs: Vec<TabLeft>,
+    focused: usize,
+    /// What never got to the last host, which the user has to hear.
+    unsent: Vec<String>,
+    /// A result no run read yet is only in there, so they have to outlive the rebuild.
+    mailboxes: Vec<SessionMailbox>,
+}
+
+/// Each round has a stack of its own, a host that runs the sessions on it, and a UI that shows
+/// them. The host outlives its UI, and ends before the next round.
+async fn run_ui(boot: Bootstrap, mut legacy_notice: Option<String>) -> Result<()> {
     let Bootstrap {
         mut launch,
         mut trust,
@@ -182,17 +201,7 @@ async fn run_ui(
         mut notice,
         ..
     } = boot;
-    let mut not_opened = Vec::from_iter(resolved.notice.take());
-    let mut tabs = vec![open_tab(
-        resolved,
-        &stack.model.spec(),
-        launch.cli.model.is_some(),
-        launch.cli.exit_on_done,
-        cwd_str,
-    )];
-    let mut focused = 0;
-    let mut handed_over = Vec::new();
-    // One for all generations, so a session that no disk took yet outlives a `/reload`. Each
+    // One for all rounds, so a session that no disk took yet outlives a `/reload`. Each
     // session tells what becomes of its own writes, and nobody is there for the rest.
     let storage_writer = Arc::new(StorageWriter::new(
         launch.storage.clone(),
@@ -200,22 +209,9 @@ async fn run_ui(
     ));
     let mut initial_prompt = read_initial_prompt(launch.cli.initial_prompt.take())?;
     let mut pick_session = matches!(launch.cli.resume, Some(None));
+    let mut reloaded: Option<Reloaded> = None;
 
     loop {
-        for OpenSession { session, .. } in &mut tabs {
-            // `seed` leaves a level the user picked alone, so a tab that has not
-            // spoken yet can be seeded on every pass.
-            if session.messages().is_empty() {
-                stack
-                    .config
-                    .session_defaults
-                    .seed(&mut session.meta, &session.model);
-            }
-        }
-
-        // The host runs what the tabs ask for on this generation's stack:
-        // the models, the MCP servers and the commands typed with `!`. A
-        // reload builds the next one from the rebuilt stack.
         let permissions = Arc::new(PermissionManager::new(
             stack.config.permissions.clone(),
             launch.cwd.clone(),
@@ -230,16 +226,10 @@ async fn run_ui(
             mcp: SharedMcp::new(McpStartup::Background).signing_in(),
             ..stack.session_factory(&launch, McpStartup::Background, CancelToken::none())
         });
-        // The first tabs and those the host opens share the servers, which stay up while this
-        // is held.
-        let servers = factory
-            .mcp
-            .join(&launch.cwd, &[], trust.project_config.clone());
-        let (mcp, mcp_error) = servers.await;
         let model_policy = Arc::clone(&factory.model_policy);
         // It answers plugins too, but for what is about the input box and the terminal.
-        let (direct, ui_action_rx) = unbounded_channel();
-        let params = HostParams {
+        let (direct, asks) = unbounded_channel();
+        let host = Arc::new(LocalHost::new(HostParams {
             is_tui: true,
             models: Models::discover_later(Arc::clone(&model_policy)),
             lua: Some(LuaHost::shared(stack.plugin_host.event_handle())),
@@ -253,80 +243,104 @@ async fn run_ui(
                 ..HostSettings::default()
             },
             ..HostParams::new(Arc::clone(&factory) as _, launch.storage.clone())
+        }));
+
+        let focused = reloaded.as_ref().map_or(0, |last| last.focused);
+        let opened = match reloaded.take() {
+            Some(last) => {
+                let exit_on_done = launch.cli.exit_on_done;
+                let opened = reopen_tabs(&host, &last.tabs, exit_on_done).await;
+                drop(last.mailboxes);
+                let unsent = last.unsent.into_iter();
+                opened.map(|(tabs, lost)| (tabs, Vec::from_iter(unsent.chain(lost))))
+            }
+            None => {
+                let opened = first_tab(&host, &launch, &stack).await;
+                opened.map(|(tab, notice)| (vec![tab], Vec::from_iter(notice)))
+            }
         };
-        let host = Arc::new(AttachingHost::new(
-            params,
-            AttachedStack {
-                config: stack.config.agent.clone(),
-                tool_output_lines: stack.config.ui.tool_output_lines,
-                permissions,
-                trust: trust.state.clone(),
-                mcp: mcp.as_deref().cloned(),
-                mcp_error,
-                timeouts: stack.timeouts(),
-                model_policy,
-                defaults: stack.config.session_defaults,
-                host_prompt: launch.cli.host_prompt(),
-                commands: discover_commands(launch.cli.no_commands, &launch.cwd),
-            },
-        ));
+        let left = match opened {
+            Ok((tabs, notices)) => {
+                let plugins = &stack.plugin_host;
+                let own = OwnHost {
+                    permissions: Arc::clone(&permissions),
+                    model_policy,
+                    config: stack.config.agent.clone(),
+                    trust: trust.state.clone(),
+                    plugins: PluginEnds {
+                        commands: plugins.command_reader(),
+                        keymaps: plugins.keymap_reader(),
+                        input_rules: plugins.input_rules_reader(),
+                        events: plugins.event_handle(),
+                        asks,
+                        waker: plugins.ui_waker(),
+                    },
+                };
+                let params = EventLoopParams {
+                    host: Arc::clone(&host) as _,
+                    link: Arc::new(SameProcess),
+                    kind: HostKind::Here(Box::new(own)),
+                    tabs,
+                    focused,
+                    needs_login: stack.model_error.is_some(),
+                    pick_session: mem::take(&mut pick_session),
+                    exit_on_done: launch.cli.exit_on_done,
+                    background_wait: launch.cli.background_wait(),
+                    asked_yolo: false,
+                    asked_model: None,
+                    startup_warnings: mem::take(&mut warnings),
+                    startup_notice: notice.take(),
+                    // The scripts are read per run: plugins have just (re)loaded,
+                    // and a script one of them now replaces is no longer worth a
+                    // word. An alert, not a status-bar flash: all of them say where
+                    // the user's files are, and a 1.5s flash is too short to read.
+                    startup_alert: notices
+                        .into_iter()
+                        .chain(legacy_notice.take())
+                        .chain(provider_scripts::startup_warning())
+                        .chain(stack.config.permissions.faults.iter().cloned())
+                        .reduce(|shown, next| format!("{shown}\n\n{next}")),
+                    storage: launch.storage.clone(),
+                    storage_writer: Arc::clone(&storage_writer),
+                    ui_config: stack.config.ui.clone(),
+                    input_history_size: stack.config.storage.input_history_size,
+                    max_log_bytes: stack.config.storage.max_log_bytes,
+                    stop: CancelToken::none(),
+                };
+                let left = maki_ui::run(params, initial_prompt.take()).await;
+                left.context("run UI")
+            }
+            Err(refused) => Err(refused),
+        };
 
-        let outcome = maki_ui::run(
-            maki_ui::EventLoopParams {
-                // The startup default only (`--model`, then last-used, then
-                // config). It catches a session whose model will not resolve.
-                // Otherwise each tab runs on its own recorded spec.
-                model: stack.model.clone(),
-                needs_login: stack.model_error.is_some(),
-                sessions: std::mem::take(&mut tabs),
-                focused,
-                startup_warnings: std::mem::take(&mut warnings),
-                startup_notice: notice.take(),
-                // The scripts are read per run: plugins have just (re)loaded,
-                // and a script one of them now replaces is no longer worth a
-                // word. An alert, not a status-bar flash: all of them say where
-                // the user's files are, and a 1.5s flash is too short to read.
-                startup_alert: std::mem::take(&mut not_opened)
-                    .into_iter()
-                    .chain(legacy_notice.take())
-                    .chain(provider_scripts::startup_warning())
-                    .chain(stack.config.permissions.faults.iter().cloned())
-                    .reduce(|shown, next| format!("{shown}\n\n{next}")),
-                pick_session: std::mem::take(&mut pick_session),
-                storage: launch.storage.clone(),
-                storage_writer: Arc::clone(&storage_writer),
-                ui_config: stack.config.ui.clone(),
-                input_history_size: stack.config.storage.input_history_size,
-                max_log_bytes: stack.config.storage.max_log_bytes,
-                host: Arc::clone(&host),
-                exit_on_done: launch.cli.exit_on_done,
-                background_wait: launch.cli.background_wait(),
-                lua_command_reader: stack.plugin_host.command_reader(),
-                keymap_reader: stack.plugin_host.keymap_reader(),
-                input_rules_reader: stack.plugin_host.input_rules_reader(),
-                ui_action_rx,
-                ui_waker: stack.plugin_host.ui_waker(),
-                lua_event_handle: stack.plugin_host.event_handle(),
-                trust: trust.state.clone(),
-                handed_over: std::mem::take(&mut handed_over),
-            },
-            initial_prompt.take(),
-        )
-        .await;
-        // The UI ended every session first. The process groups die at once,
-        // so a quit or a reload never waits on a server that hangs, and
-        // the reap follows. A reload starts the next generation's servers.
-        factory.mcp.kill();
-        factory.mcp.shutdown().await;
-        drop(mcp);
-        let outcome = outcome.context("run UI")?;
-
-        match outcome {
-            RunOutcome::Exit { session_id, code } => {
-                if let Some(session_id) = session_id {
+        let goes_on = matches!(&left, Ok(left) if matches!(left.exit, Ok(Exit::Reload(_))));
+        let Shutdown {
+            mailboxes, drafts, ..
+        } = end_host(&host, &factory.mcp, goes_on).await;
+        drop(host);
+        if !goes_on {
+            for unsaved in storage_writer.shutdown(QUIT_WAIT).await {
+                eprintln!("{SAVE_FAILED}{unsaved}");
+            }
+        }
+        let LeftUi {
+            mut tabs,
+            focused,
+            unsent,
+            exit,
+        } = left?;
+        if !goes_on {
+            for unsent in &unsent {
+                eprintln!("{unsent}");
+            }
+        }
+        let pack = match exit.context("run UI")? {
+            Exit::Reload(pack) => pack,
+            Exit::Quit(code) => {
+                if let Some(session) = resumable(tabs.get(focused), &launch.storage) {
                     let argv0 = env::args_os().next().unwrap_or_default();
                     eprintln!(
-                        "Resume session:\n\n  {} -r {session_id}",
+                        "Resume session:\n\n  {} -r {session}",
                         argv0.to_string_lossy()
                     );
                 }
@@ -336,174 +350,130 @@ async fn run_ui(
                 }
                 return Ok(());
             }
-            RunOutcome::Reload {
-                tabs: left,
-                focused: last_focused,
-                pack,
-                mailboxes,
-            } => {
-                // Held across the rebuild: a result no run drained yet lives
-                // only there.
-                handed_over = mailboxes;
-                let started = Instant::now();
-                // Ahead of the rebuild, which takes longer than another maki needs to
-                // open one of the sessions.
-                (tabs, not_opened) = reopen_tabs(
-                    left,
-                    &storage_writer,
-                    &launch.storage,
-                    launch.cli.exit_on_done,
-                );
-                focused = last_focused;
-                let mut last_good = stack.config.clone();
-                // With what answers and removals changed since it was loaded.
-                last_good.permissions = host.permissions().saved_config();
-                let last_good = (last_good, stack.model.clone());
-                let was_trusted = trust.project_config.is_trusted();
-                // Re-read the store: a `/trust` grant, or a `maki trust add`
-                // run in another terminal, only takes effect from here.
-                trust = launch.resolve_trust();
-                let (new_stack, new_warnings, pack_report) = bootstrap::rebuild(
-                    &launch,
-                    stack,
-                    &mut teardown,
-                    &trust,
-                    was_trusted,
-                    pack,
-                    Some(last_good),
-                )
-                .await?;
-                stack = new_stack;
-                if let Some(report) = pack_report {
-                    notice = report.changed().then(|| report.summary());
-                    warnings = bootstrap::sanitize_warnings(&report.failures);
-                }
-                warnings.extend(new_warnings);
-                tracing::info!(
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    tabs = tabs.len(),
-                    "reload: rebuilt plugins and config"
-                );
-            }
+        };
+        let started = Instant::now();
+        keep_drafts(&mut tabs, drafts);
+        let mut last_good = stack.config.clone();
+        // With what answers and removals changed since it was loaded.
+        last_good.permissions = permissions.saved_config();
+        let last_good = (last_good, stack.model.clone());
+        let was_trusted = trust.project_config.is_trusted();
+        // Re-read the store: a `/trust` grant, or a `maki trust add`
+        // run in another terminal, only takes effect from here.
+        trust = launch.resolve_trust();
+        let (new_stack, new_warnings, pack_report) = bootstrap::rebuild(
+            &launch,
+            stack,
+            &mut teardown,
+            &trust,
+            was_trusted,
+            pack,
+            Some(last_good),
+        )
+        .await?;
+        stack = new_stack;
+        if let Some(report) = pack_report {
+            notice = report.changed().then(|| report.summary());
+            warnings = bootstrap::sanitize_warnings(&report.failures);
+        }
+        warnings.extend(new_warnings);
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            tabs = tabs.len(),
+            "reload: rebuilt plugins and config"
+        );
+        reloaded = Some(Reloaded {
+            tabs,
+            focused,
+            unsent,
+            mailboxes,
+        });
+    }
+}
+
+/// Ends every session, with the reason that plugins read, and then the MCP servers. Their
+/// process groups die at once, so neither a quit nor a reload waits on one that hangs. Whoever
+/// holds them has no session wait for them either.
+async fn end_host(host: &LocalHost, mcp: &SharedMcp, goes_on: bool) -> Shutdown {
+    let reason = match goes_on {
+        true => SessionEndReason::Reload,
+        false => SessionEndReason::Shutdown,
+    };
+    let servers = mcp.held();
+    let ended = host.shutdown(reason, QUIT_WAIT).await;
+    mcp.kill();
+    mcp.shutdown().await;
+    drop(servers);
+    ended
+}
+
+/// The host knows best which prompts never ran, so what is in each box comes from there.
+fn keep_drafts(tabs: &mut [TabLeft], mut drafts: HashMap<MakiId, Draft>) {
+    for tab in tabs {
+        if let Some(draft) = drafts.remove(&tab.id) {
+            tab.draft = draft;
         }
     }
+}
+
+/// The session of the tab on screen, if a later maki can go on with it.
+fn resumable(tab: Option<&TabLeft>, storage: &StateDir) -> Option<MakiId> {
+    let id = tab.filter(|tab| tab.is_worth_a_return)?.id;
+    AppSession::exists(id, storage).then_some(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
-    use maki_protocol::{Mode as SessionMode, StartConfig};
+    use maki_agent::session::StoredSession;
+    use maki_protocol::{
+        AskKinds, ClientInfo, ClientKind, Mode as SessionMode, OpenSession, SessionApi, SessionId,
+        SessionInfo, SessionView, Subscriber,
+    };
     use maki_providers::Message;
-    use maki_server::persist::Draft;
     use maki_server::testing::sessions::{block, log_in};
-    use maki_storage::id::MakiId;
-    use maki_storage::sessions::{Effort, SessionClaim, StoredMode, StoredThinking};
-    use maki_ui::AppSession;
+    use maki_server::testing::{ScriptedProvider, ScriptedStack, Watch};
+    use maki_storage::sessions::SessionClaim;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
-    const STARTUP_SPEC: &str = "anthropic/claude-sonnet-4-5";
     const STORED_SPEC: &str = "zai/glm-4.6";
-    const CWD: &str = "/project";
     const STORED_MESSAGE: &str = "the turn the stored session already had";
     const QUEUED_PROMPT: &str = "the prompt it never got to";
     const DRAFT: &str = "half a thought";
     const LEVEL: &str = "high";
     const CAP: u32 = 50_000;
-    const PLAN: &str = "/project/a-plan-nobody-wrote-yet.md";
+    const PLAN: &str = "a-plan-nobody-wrote-yet.md";
     const PLAN_GONE: &str = "the user would read that his plan file was deleted";
+    const GONE_MODEL: &str = "a-package-that-went/its-model";
+    const CLIENT: &str = "reload-tests";
     const CLAIMED: &str = "claim";
+    const SAVED: &str = "save";
+    const OPENS: &str = "the host opens a session";
     const NOT_BLOCKED: &str = "the disk still works";
     const LOST: &str = "no tab may lose its session";
     const OF_ANOTHER: &str = "a tab has the settings of another one";
+    const NOT_PICKED: &str = "a reload makes `-c` go on with another session";
 
-    fn stored_session(cwd: &str) -> AppSession {
-        let mut stored = AppSession::new(STORED_SPEC, cwd);
-        stored.push_message(Message::user(STORED_MESSAGE.to_owned()));
-        stored.meta.queued_messages = vec![QUEUED_PROMPT.to_owned()];
-        stored
+    #[test_case(&["maki", "-m", STORED_SPEC], false, false ; "a_new_session_runs_on_that_of_the_stack")]
+    #[test_case(&["maki", "-r", "-m", STORED_SPEC], false, false ; "so_does_one_under_the_picker")]
+    #[test_case(&["maki", "-c"], false, false ; "a_session_goes_on_with_its_own")]
+    #[test_case(&["maki", "-c", "-m", STORED_SPEC], false, true ; "unless_the_user_names_another")]
+    #[test_case(&["maki", "-c", "-m", STORED_SPEC], true, false ; "but_not_a_placeholder")]
+    fn a_named_model_is_for_a_session_that_goes_on(
+        args: &[&str],
+        is_placeholder: bool,
+        names: bool,
+    ) {
+        assert_eq!(names_model(&Cli::parse_from(args), is_placeholder), names);
     }
 
-    fn resumed_session(explicit_model: bool, exit_on_done: bool) -> (MakiId, AppSession) {
-        let dir = tempdir().expect("tempdir");
-        let storage = StateDir::from_path(dir.path().join("state"));
-        let cwd = dir.path().to_string_lossy().into_owned();
-        let mut stored = stored_session(&cwd);
-        let stored_id = stored.id;
-        stored
-            .save(
-                &SessionClaim::acquire(stored_id, &storage).expect("claim"),
-                &storage,
-            )
-            .expect("write session to disk");
-        let resolved = resume::resolve(&Cli::parse_from(["maki", "-c"]), &cwd, &storage)
-            .expect("continue resolves");
-        let session = open_tab(resolved, STARTUP_SPEC, explicit_model, exit_on_done, &cwd).session;
-        (stored_id, session)
-    }
-
-    #[test]
-    fn a_resumed_tab_does_not_send_its_queue() {
-        let (_, session) = resumed_session(false, false);
-
-        assert!(session.meta.queued_messages.is_empty());
-        let draft = session.meta.input_draft.as_deref().map(str::trim_end);
-        assert_eq!(draft, Some(QUEUED_PROMPT));
-    }
-
-    #[test]
-    fn exit_on_done_still_sends_the_queue() {
-        let (_, session) = resumed_session(false, true);
-
-        assert_eq!(session.meta.queued_messages, [QUEUED_PROMPT]);
-        assert_eq!(session.meta.input_draft, None);
-    }
-
-    /// A session's recorded spec is the single source of truth for the model
-    /// its tab runs on, so both directions matter. An explicit `--model` used
-    /// to be ignored on a resumed session, and without one the startup default
-    /// must not overwrite the recorded spec, or per tab models die on every
-    /// restart.
-    #[test_case(false, STORED_SPEC ; "a resumed tab keeps its own spec")]
-    #[test_case(true, STARTUP_SPEC ; "explicit model wins over a resumed spec")]
-    fn explicit_model_overrides_only_a_resumed_spec(explicit_model: bool, expected_spec: &str) {
-        let (stored_id, session) = resumed_session(explicit_model, false);
-
-        assert_eq!(session.id, stored_id);
-        assert_eq!(
-            session
-                .messages()
-                .iter()
-                .filter_map(|m| m.user_text())
-                .collect::<Vec<_>>(),
-            vec![STORED_MESSAGE]
-        );
-        assert_eq!(session.model, expected_spec);
-    }
-
-    /// A fresh tab opens on the startup spec, which already folded in
-    /// `--model`, and under the id the resolver picked, so what the run
-    /// reports is what it writes.
-    #[test]
-    fn a_fresh_tab_opens_on_the_resolved_id_and_the_startup_spec() {
-        let dir = tempdir().expect("tempdir");
-        let storage = StateDir::from_path(dir.path().join("state"));
-        let cli = Cli::parse_from(["maki"]);
-        let resolved = resume::resolve(&cli, CWD, &storage).expect("a fresh session");
-        let id = resolved.id.id();
-        let session = open_tab(resolved, STARTUP_SPEC, false, false, CWD).session;
-
-        assert_eq!(session.id, id);
-        assert!(session.messages().is_empty());
-        assert_eq!(session.model, STARTUP_SPEC);
-    }
-
-    /// What outlives the UIs of one process.
+    /// What outlives the hosts of one process.
     struct Process {
         dir: TempDir,
         storage: StateDir,
-        writer: StorageWriter,
+        writer: Arc<StorageWriter>,
     }
 
     impl Process {
@@ -514,126 +484,202 @@ mod tests {
             Self {
                 dir,
                 storage,
-                writer,
+                writer: Arc::new(writer),
             }
+        }
+
+        fn host(&self) -> LocalHost {
+            let stack = ScriptedStack::new(ScriptedProvider::new(Vec::new()));
+            LocalHost::new(HostParams {
+                is_tui: true,
+                writer: Some(Arc::clone(&self.writer)),
+                settings: HostSettings {
+                    ends_left: true,
+                    ..HostSettings::default()
+                },
+                ..HostParams::new(Arc::new(stack), self.storage.clone())
+            })
         }
 
         fn claim(&self, id: MakiId) -> SessionClaim {
             SessionClaim::acquire(id, &self.storage).expect(CLAIMED)
         }
 
-        fn reload(&self, tabs: Vec<TabLeft>) -> (Vec<OpenSession>, Vec<String>) {
-            reopen_tabs(tabs, &self.writer, &self.storage, false)
+        fn cwd(&self) -> String {
+            self.dir.path().to_string_lossy().into_owned()
+        }
+
+        fn session(&self) -> AppSession {
+            let mut stored = AppSession::new(STORED_SPEC, &self.cwd());
+            stored.push_message(Message::user(STORED_MESSAGE.to_owned()));
+            stored.meta.queued_messages = vec![QUEUED_PROMPT.to_owned()];
+            stored
+        }
+
+        /// On disk, and nobody has it open.
+        fn stored(&self) -> MakiId {
+            let mut stored = self.session();
+            let claim = self.claim(stored.id);
+            stored.save(&claim, &self.storage).expect(SAVED);
+            stored.id
+        }
+
+        fn plain_tab(&self, id: MakiId) -> TabLeft {
+            TabLeft {
+                id,
+                cwd: self.dir.path().to_path_buf(),
+                config: StartConfig::default(),
+                draft: Draft::default(),
+                is_worth_a_return: false,
+            }
+        }
+
+        /// A tab whose user changed all there is.
+        fn picky_tab(&self, id: MakiId) -> TabLeft {
+            TabLeft {
+                config: StartConfig {
+                    model: Some(STORED_SPEC.to_owned()),
+                    mode: Some(SessionMode::Plan {
+                        path: Some(self.dir.path().join(PLAN)),
+                    }),
+                    thinking: Some(LEVEL.to_owned()),
+                    fast: Some(true),
+                    workflow: Some(true),
+                    yolo: Some(true),
+                    context_window: Some(CAP),
+                },
+                draft: Draft {
+                    text: DRAFT.to_owned(),
+                    writers: None,
+                },
+                ..self.plain_tab(id)
+            }
+        }
+
+        fn check_picky(&self, tab: &OpenedTab, view: &SessionView) {
+            let draft = tab.draft.as_ref().map(|draft| &*draft.text);
+            assert_eq!(draft, Some(DRAFT));
+            let config = view.config.clone().unwrap();
+            let SessionMode::Plan { path: Some(plan) } = &config.mode else {
+                panic!("{PLAN_GONE}");
+            };
+            assert_ne!(*plan, self.dir.path().join(PLAN), "{PLAN_GONE}");
+            assert_eq!(config.model, STORED_SPEC);
+            assert_eq!(config.thinking.as_deref(), Some(LEVEL));
+            assert!(config.thinking_picked && config.fast && config.workflow && config.yolo);
+            assert_eq!(config.context_window, Some(CAP));
+            assert!(view.root.transcript.is_empty());
         }
     }
 
-    fn plain_tab(id: MakiId) -> TabLeft {
-        TabLeft {
-            id,
-            cwd: CWD.into(),
-            config: StartConfig::default(),
-            draft: Draft::default(),
-        }
+    async fn reload(host: &LocalHost, left: &[TabLeft]) -> (Vec<OpenedTab>, Vec<String>) {
+        reopen_tabs(host, left, false).await.expect(OPENS)
     }
 
-    /// A tab whose user changed all there is.
-    fn picky_tab(id: MakiId) -> TabLeft {
-        TabLeft {
-            config: StartConfig {
-                model: Some(STORED_SPEC.to_owned()),
-                mode: Some(SessionMode::Plan {
-                    path: Some(PLAN.into()),
-                }),
-                thinking: Some(LEVEL.to_owned()),
-                fast: Some(true),
-                workflow: Some(true),
-                yolo: Some(true),
-                context_window: Some(CAP),
+    async fn seen(host: &LocalHost, session: &SessionInfo) -> SessionView {
+        let subscriber = Subscriber {
+            asks: AskKinds::default(),
+            client: ClientInfo {
+                name: CLIENT.into(),
+                version: CLIENT.into(),
+                kind: ClientKind::Tui,
             },
-            draft: Draft {
-                text: DRAFT.to_owned(),
-                writers: None,
-            },
-            ..plain_tab(id)
-        }
-    }
-
-    fn check_picky(session: &AppSession) {
-        let meta = &session.meta;
-        let level = StoredThinking::Effort {
-            level: Effort::High,
         };
-        assert_eq!((&*session.model, &*session.cwd), (STORED_SPEC, CWD));
-        assert_eq!(meta.input_draft.as_deref(), Some(DRAFT));
-        assert_eq!(meta.mode, Some(StoredMode::Plan));
-        assert_eq!((meta.thinking, meta.thinking_explicit), (Some(level), true));
-        assert_eq!(
-            (meta.fast, meta.workflow, meta.yolo),
-            (true, true, Some(true))
-        );
-        assert_eq!(meta.context_window, Some(CAP));
-        assert_eq!(meta.plan_path, None, "{PLAN_GONE}");
-        assert!(session.messages().is_empty());
+        Watch::attach(host, &session.id, subscriber).await.view
+    }
+
+    fn ids(tabs: &[OpenedTab]) -> Vec<String> {
+        tabs.iter().map(|tab| tab.session.id.0.clone()).collect()
+    }
+
+    /// Prompts still queued wait for the user, unless nobody is there to press Enter.
+    #[test_case(false, &[] ; "it_waits_for_enter")]
+    #[test_case(true, &[QUEUED_PROMPT] ; "exit_on_done_sends_it")]
+    #[tokio::test]
+    async fn a_resumed_tab_has_what_waited(exit_on_done: bool, sends: &[&str]) {
+        let process = Process::new();
+        let host = process.host();
+        let resume = OpenSession::Resume {
+            id: SessionId(process.stored().to_string()),
+            cwd: None,
+            policy: maki_ui::tab_policy(),
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        let session = host.open(resume).await.expect(OPENS);
+
+        let tab = opened_tab(&host, session.into(), exit_on_done);
+
+        assert_eq!(tab.waiting, sends);
+        let draft = tab.draft.map(|draft| draft.text);
+        assert_eq!(draft, exit_on_done.then(String::new));
+        let told = seen(&host, &tab.session).await.draft;
+        assert_eq!(told.trim_end(), QUEUED_PROMPT);
     }
 
     /// No file has any of it.
     #[tokio::test]
     async fn a_blank_tab_keeps_draft_mode_and_yolo_over_a_reload() {
         let process = Process::new();
-        let ids = [MakiId::generate(), MakiId::generate()];
+        let blank = [MakiId::generate(), MakiId::generate()];
+        let left = [process.picky_tab(blank[0]), process.plain_tab(blank[1])];
+        let host = process.host();
 
-        let (tabs, lost) = process.reload(vec![picky_tab(ids[0]), plain_tab(ids[1])]);
-
-        assert!(lost.is_empty(), "{lost:?}");
-        let sessions: Vec<_> = tabs.iter().map(|tab| &tab.session).collect();
-        assert_eq!([sessions[0].id, sessions[1].id], ids);
-        check_picky(sessions[0]);
-        let plain = &sessions[1].meta;
-        assert_eq!((plain.yolo, plain.mode), (None, None), "{OF_ANOTHER}");
-        assert_eq!(plain.input_draft, None, "{OF_ANOTHER}");
-    }
-
-    /// Nothing runs by itself after a `/reload`, as after a start.
-    #[tokio::test]
-    async fn what_waited_stands_in_the_box_after_a_reload() {
-        let process = Process::new();
-        let mut stored = stored_session(CWD);
-        let id = stored.id;
-        let claim = process.claim(id);
-        stored.save(&claim, &process.storage).expect("save");
-        drop(claim);
-
-        let (tabs, lost) = process.reload(vec![plain_tab(id)]);
+        let (tabs, lost) = reload(&host, &left).await;
 
         assert!(lost.is_empty(), "{lost:?}");
-        let session = &tabs[0].session;
-        assert_eq!((session.id, session.messages().len()), (id, 1), "{LOST}");
-        assert!(session.meta.queued_messages.is_empty());
-        let draft = session.meta.input_draft.as_deref().map(str::trim_end);
-        assert_eq!(draft, Some(QUEUED_PROMPT));
+        assert_eq!(ids(&tabs), blank.map(|id| id.to_string()));
+        process.check_picky(&tabs[0], &seen(&host, &tabs[0].session).await);
+        let plain = seen(&host, &tabs[1].session).await;
+        let config = plain.config.unwrap();
+        assert!(!config.yolo, "{OF_ANOTHER}");
+        assert_eq!(config.mode, SessionMode::Build, "{OF_ANOTHER}");
+        assert_eq!(tabs[1].draft, Some(Draft::default()), "{OF_ANOTHER}");
     }
 
-    /// As on a full disk. It still has to be written.
+    /// The one on screen goes by its place. Nobody picked any of them, so `-c` goes on with
+    /// the same one as before. What waited runs on Enter.
     #[tokio::test]
-    async fn a_session_without_a_file_comes_back_after_a_reload() {
+    async fn the_tabs_come_back_in_their_order() {
         let process = Process::new();
-        let stored = stored_session(CWD);
+        let (last, blank, first) = (process.stored(), MakiId::generate(), process.stored());
+        let order = [first, blank, last];
+        let latest = || StoredSession::latest_id(&process.cwd(), &process.storage).unwrap();
+        process.claim(last).note_opened(&process.cwd()).unwrap();
+        process.claim(first).note_opened(&process.cwd()).unwrap();
+        let host = process.host();
+
+        let left = order.map(|id| process.plain_tab(id));
+        let (tabs, lost) = reload(&host, &left).await;
+
+        assert!(lost.is_empty(), "{lost:?}");
+        assert_eq!(ids(&tabs), order.map(|id| id.to_string()));
+        assert_eq!(latest(), Some(first), "{NOT_PICKED}");
+        let view = seen(&host, &tabs[0].session).await;
+        assert_eq!(view.root.transcript.len(), 1, "{LOST}");
+        assert!(view.queue.is_empty() && tabs[0].waiting.is_empty());
+        assert_eq!(view.draft.trim_end(), QUEUED_PROMPT);
+    }
+
+    /// It still has to be written.
+    #[tokio::test]
+    async fn a_session_of_a_full_disk_comes_back_after_a_reload() {
+        let process = Process::new();
+        let stored = process.session();
         let id = stored.id;
         let claim = process.claim(id);
         assert!(block(&log_in(process.dir.path(), id)), "{NOT_BLOCKED}");
         process.writer.send(Arc::new(stored), claim);
         assert_eq!(process.writer.flush().await, [id], "{NOT_BLOCKED}");
+        let host = process.host();
 
-        let (tabs, lost) = process.reload(vec![plain_tab(id)]);
+        let (tabs, lost) = reload(&host, &[process.plain_tab(id)]).await;
 
         assert!(lost.is_empty(), "{lost:?}");
-        let OpenSession {
-            session,
-            is_on_disk,
-            ..
-        } = &tabs[0];
-        assert_eq!((session.id, session.messages().len()), (id, 1), "{LOST}");
-        assert!(!is_on_disk);
+        assert_eq!(ids(&tabs), [id.to_string()]);
+        let view = seen(&host, &tabs[0].session).await;
+        assert_eq!(view.root.transcript.len(), 1, "{LOST}");
+        assert!(!AppSession::exists(id, &process.storage), "{NOT_BLOCKED}");
     }
 
     /// Nobody holds it while the UI is away.
@@ -642,11 +688,29 @@ mod tests {
         let process = Process::new();
         let id = MakiId::generate();
         let _another_maki = process.claim(id);
+        let host = process.host();
 
-        let (tabs, lost) = process.reload(vec![picky_tab(id)]);
+        let (tabs, lost) = reload(&host, &[process.picky_tab(id)]).await;
 
         assert!(matches!(&*lost, [said] if said.contains(&id.to_string())));
-        assert_ne!(tabs[0].session.id, id);
-        check_picky(&tabs[0].session);
+        assert_ne!(ids(&tabs), [id.to_string()]);
+        process.check_picky(&tabs[0], &seen(&host, &tabs[0].session).await);
+    }
+
+    /// The tab keeps the rest, and maki does not look for the model in the network.
+    #[tokio::test]
+    async fn a_model_that_went_over_a_reload_is_told() {
+        let process = Process::new();
+        let id = MakiId::generate();
+        let mut left = process.picky_tab(id);
+        left.config.model = Some(GONE_MODEL.to_owned());
+        let host = process.host();
+
+        let (tabs, lost) = reload(&host, &[left]).await;
+
+        assert!(matches!(&*lost, [said] if said.contains(GONE_MODEL)));
+        assert_eq!(ids(&tabs), [id.to_string()]);
+        let config = seen(&host, &tabs[0].session).await.config.unwrap();
+        assert!(config.yolo && config.workflow);
     }
 }

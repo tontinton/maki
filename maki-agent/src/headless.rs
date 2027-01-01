@@ -601,6 +601,14 @@ impl ContextSpec {
         )
     }
 
+    /// What the first run would offer, see [`RequestTools::listed`].
+    fn listed(&self, model: &Model, workflow: bool) -> Value {
+        let excluded: Vec<&str> = self.excluded_tools.iter().map(String::as_str).collect();
+        let offers = (workflow, self.mcp, self.background);
+        let config = &self.config;
+        RequestTools::listed(&self.registry, &self.vars, model, config, &excluded, offers)
+    }
+
     fn builder(self) -> RunContextBuilder {
         let spec = Arc::new(self);
         Arc::new(move |model, workflow| {
@@ -992,15 +1000,14 @@ async fn spawn_with_vars(
         )
     };
     let context = LiveContext::open(spec, read_vars, prompt_slots).await;
-    // Only its tools are read, and no slot names one.
     let workflow = params.defaults.workflow;
-    let initial = context.spec.render(&params.model, workflow).await;
+    let listed = context.spec.listed(&params.model, workflow);
 
     let mcp = params
         .mcp_handle
         .as_deref()
         .map(|h| McpSession::new(h.clone(), &params.resumed.history));
-    let tool_names = advertised_tool_names(initial.tools.definitions(), mcp.as_ref());
+    let tool_names = advertised_tool_names(&listed, mcp.as_ref());
 
     let (guard, events) = event_stream();
     let base_tx = guard.sender(0);
@@ -2077,6 +2084,7 @@ fn extract_tool_names(tools: &Value) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::future::{pending, ready};
     use std::pin::pin;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2108,7 +2116,8 @@ mod tests {
     use crate::mcp::McpCommand;
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::session::StoredSession;
-    use crate::tools::test_support::stub_seed;
+    use crate::tools::test_support::{mock_tool, stub_seed};
+    use crate::tools::{DescriptionContext, ParseError, Tool, ToolInvocation, ToolSource};
     use crate::{
         BackgroundNotice, Envelope, ImageMediaType, ImageSource, InputSource, RunTracker, TaskEnd,
     };
@@ -2120,6 +2129,9 @@ mod tests {
     const PLAN_PATH: &str = "/project/plan.md";
     const CWD: &str = "/project";
     const LONG_WAIT: Duration = Duration::from_secs(3600);
+    const OPEN_GUARD: Duration = Duration::from_secs(30);
+    const MUTE: &str = "mute";
+    const HELD_UP: &str = "an open waits for a plugin";
     const WAITS_FOR_WORK: &str = "the keep-alive must wait while a receipt is outstanding";
     const ENDS_WHEN_IDLE: &str = "nothing out and nothing woke: the session may end";
     const KEPT_FOR_META: &str = "a lapsed task stays unsettled, so the session meta keeps it";
@@ -2873,6 +2885,46 @@ mod tests {
         next_done(&mut events).await;
         assert_eq!(slot_window(), LISTED_WINDOW, "{DISCOVERY_HEALS}");
         assert_eq!(listed.len(), 1, "{LISTED_ONCE}");
+    }
+
+    /// A tool whose plugin is too busy to say what it does.
+    struct Mute(Arc<dyn Tool>);
+
+    impl Tool for Mute {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn description(&self, ctx: &DescriptionContext) -> Cow<'_, str> {
+            self.0.description(ctx)
+        }
+        fn describe(&self, _: &DescriptionContext) -> Option<BoxFuture<'static, Option<String>>> {
+            Some(Box::pin(pending()))
+        }
+        fn schema(&self) -> Value {
+            self.0.schema()
+        }
+        fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+            self.0.parse(input)
+        }
+    }
+
+    /// The user of a TUI looks at the plain terminal until the session is there.
+    #[tokio::test]
+    async fn an_open_waits_for_no_plugin() {
+        let registry = ToolRegistry::new();
+        let mute = Mute(mock_tool(MUTE, ToolAudience::MAIN));
+        let plugin = Arc::from(MUTE);
+        registry
+            .register(Arc::new(mute), ToolSource { plugin })
+            .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let model = Model::from_spec(OPENED_ON).unwrap();
+        let (mode, registry) = (BackgroundMode::Blocking, Arc::new(registry));
+
+        let opening = spawn_session_on(&tmp, model, mode, registry, NO_TURNS, None);
+        let (handle, _events) = timeout(OPEN_GUARD, opening).await.expect(HELD_UP);
+
+        assert_eq!(handle.tool_names, [MUTE]);
     }
 
     /// The cap rides on the stored session, and every turn's refresh from

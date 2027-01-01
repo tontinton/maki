@@ -8,41 +8,62 @@ pub(crate) mod shared_queue;
 #[cfg(test)]
 mod spoken;
 
+#[cfg(test)]
 use std::env;
 #[cfg(test)]
 use std::mem;
 #[cfg(test)]
 use std::panic::resume_unwind;
+#[cfg(test)]
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
-use futures::FutureExt;
-use futures::future::maybe_done;
-use maki_agent::agent::publish_live_history;
-use maki_agent::channel::try_recv;
-use maki_agent::headless::Connector;
-use maki_agent::permissions::PermissionManager;
-use maki_agent::{CancelToken, CancelTrigger, HistorySnapshot, SessionMailbox, SharedMessages};
-use maki_lua::EventHandle;
-use maki_protocol::{AskKinds, ClientInfo, ClientKind, SessionConfig, Subscriber};
 #[cfg(test)]
-use maki_protocol::{ConfigChange, UiAnswer, UiCallId, UiInput};
+use arc_swap::ArcSwap;
+#[cfg(test)]
+use futures::FutureExt;
+#[cfg(test)]
+use futures::future::maybe_done;
+#[cfg(test)]
+use maki_agent::agent::publish_live_history;
+#[cfg(test)]
+use maki_agent::channel::try_recv;
+#[cfg(test)]
+use maki_agent::headless::Connector;
+#[cfg(test)]
+use maki_agent::permissions::PermissionManager;
+#[cfg(test)]
+use maki_agent::{CancelToken, CancelTrigger, HistorySnapshot, SessionMailbox, SharedMessages};
+#[cfg(test)]
+use maki_lua::EventHandle;
+use maki_protocol::{AskKinds, ClientInfo, ClientKind, Subscriber};
+#[cfg(test)]
+use maki_protocol::{ConfigChange, SessionConfig, UiAnswer, UiCallId, UiInput};
+#[cfg(test)]
 use maki_providers::Model;
+#[cfg(test)]
 use maki_server::persist::Recorder;
+#[cfg(test)]
 use maki_server::{AttachRequest, Attached, AttachingHost, PluginFeed};
 #[cfg(test)]
 use maki_storage::id::MakiId;
+#[cfg(test)]
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+#[cfg(test)]
 use tokio_util::task::AbortOnDropHandle;
+#[cfg(test)]
 use tracing::{info, warn};
 
+#[cfg(test)]
 use crate::OpenSession;
 use crate::app::App;
 
+#[cfg(test)]
 use self::host::TabHost;
 pub(crate) use self::host::{HostUpdate, NotTaken, Resync, Told};
 pub(crate) use self::remote::{Left, RemoteTab, Unanswered};
+#[cfg(test)]
 use self::settings::Said;
 pub(crate) use self::settings::{DRAFT_GAP, Kept, apply_change};
 pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
@@ -64,7 +85,9 @@ pub(crate) enum Respawn {
 }
 
 /// What every session a tab attaches shares. The host owns the stack they
-/// run on, so another session takes these as they are.
+/// run on, so another session takes these as they are. Only the model of the tabs still
+/// attaches any, like all behind `#[cfg(test)]` here.
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct AgentDeps {
     pub(crate) host: Arc<AttachingHost>,
@@ -75,6 +98,7 @@ pub(crate) struct AgentDeps {
 
 /// What a tab starts its session on: the session with the right to write it, and the
 /// settings the tab shows. The host takes all of it over from there.
+#[cfg(test)]
 pub(crate) struct TabStart {
     pub(crate) open: OpenSession,
     /// As the catalog has it, before the session's cap.
@@ -83,6 +107,7 @@ pub(crate) struct TabStart {
     pub(crate) permissions: Arc<PermissionManager>,
 }
 
+#[cfg(test)]
 impl TabStart {
     pub(crate) fn of(app: &App, open: OpenSession) -> Self {
         Self {
@@ -106,15 +131,14 @@ struct Leaving {
 /// The tab's session on the host. What the tab asks of it (`queue`) goes
 /// out per session, so an old one can never take new input, and what it says
 /// comes on `host_rx`, so the tab hears no other.
+#[cfg(test)]
 pub(crate) struct TabSession {
     /// The tab's, so it outlives each session of it.
-    #[cfg(test)]
     pub(crate) spoken: Spoken,
     /// All the host tells the tab, in order: every event of the session, and
     /// right behind it what the tab has to do about it.
     pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
     pub(crate) history: SharedMessages,
-    #[cfg(test)]
     pub(crate) deps: AgentDeps,
     /// The tab's intents for the host: prompts, removals, rewinds and Esc,
     /// which is a watermark on the tab's run ids, and its settings.
@@ -127,22 +151,15 @@ pub(crate) struct TabSession {
     plugins: PluginFeed,
     task: AbortOnDropHandle<()>,
     /// Fires as `task` ends, however it does.
-    #[cfg(test)]
     let_go: CancelToken,
-    #[cfg(test)]
     leaving: Vec<Leaving>,
 }
 
+#[cfg(test)]
 impl TabSession {
     /// Only the tab's host task lives here, see [`AgentDeps`].
     pub(crate) fn open(start: TabStart, lua_handle: EventHandle, deps: AgentDeps) -> Self {
-        attach_session(
-            start,
-            lua_handle,
-            deps,
-            #[cfg(test)]
-            Spoken::default(),
-        )
+        attach_session(start, lua_handle, deps, Spoken::default())
     }
 
     pub(crate) fn apply_to_app(&self, app: &mut App) {
@@ -176,7 +193,6 @@ impl TabSession {
     /// The tab of the model took another session, which runs on the host from here on, on the
     /// app's settings, permissions and Lua handle, and the one it had ends. Product tabs never
     /// do that.
-    #[cfg(test)]
     pub(crate) fn attach_for(&mut self, asked: Option<UiCallId>, open: OpenSession, app: &mut App) {
         // The session before takes nothing more. Its runs stay below those of the next, so an
         // Esc meant for that one covers nothing here. Both live here so no caller can swap
@@ -187,7 +203,6 @@ impl TabSession {
             TabStart::of(app, open),
             app.lua_event_handle.clone(),
             self.deps.clone(),
-            #[cfg(test)]
             mem::take(&mut self.spoken),
         );
         let old = mem::replace(self, new);
@@ -219,7 +234,6 @@ impl TabSession {
 
     /// Fires once the host of `session` let go of it. `None` for one this tab did
     /// not leave.
-    #[cfg(test)]
     pub(crate) fn leaving(&self, session: MakiId) -> Option<CancelToken> {
         let mut leaving = self.leaving.iter();
         let left = leaving.find(|left| left.session == session)?;
@@ -228,7 +242,6 @@ impl TabSession {
 
     /// The tab of `closed` goes, and its session with it. What that tab left
     /// before still has its end to write.
-    #[cfg(test)]
     pub(crate) fn take_leaving(&mut self, closed: Self) {
         self.leaving.extend(closed.leaving);
     }
@@ -238,16 +251,7 @@ impl TabSession {
     }
 
     /// Hand back the host task, dropping every channel so the runtime can
-    /// wind down. The caller sends `CancelAll` first and then awaits all
-    /// tabs at once via [`join_all`] instead of paying a serial timeout
-    /// per tab.
-    #[cfg(not(test))]
-    pub(crate) fn into_task(self) -> AbortOnDropHandle<()> {
-        self.task
-    }
-
-    /// What the tab left before and still writes is waited for too.
-    #[cfg(test)]
+    /// wind down. What the tab left before and still writes is waited for too.
     pub(crate) fn into_task(self) -> AbortOnDropHandle<()> {
         let Self { task, leaving, .. } = self;
         AbortOnDropHandle::new(tokio::spawn(async move {
@@ -283,6 +287,7 @@ impl TabQueue {
 /// Wait for every agent task under one shared timeout, not one per task. A
 /// task that panicked was logged when it did, and the shutdown after this
 /// still has to run, so it only ends its own wait.
+#[cfg(test)]
 pub(crate) async fn join_all(tasks: Vec<AbortOnDropHandle<()>>, timeout: Duration) {
     info!(
         count = tasks.len(),
@@ -304,13 +309,13 @@ pub(crate) async fn join_all(tasks: Vec<AbortOnDropHandle<()>>, timeout: Duratio
 /// The tab's session, attached to the host, and the task that serves the
 /// tab from it. The mirror and the mailbox are in place before this
 /// returns, so nobody reads a session that is not there yet.
+#[cfg(test)]
 fn attach_session(
     start: TabStart,
     lua_handle: EventHandle,
     deps: AgentDeps,
-    #[cfg(test)] mut spoken: Spoken,
+    mut spoken: Spoken,
 ) -> TabSession {
-    #[cfg(test)]
     spoken.listen(&deps.host);
     let TabStart {
         open:
@@ -359,12 +364,9 @@ fn attach_session(
     }));
     let (updates, host_rx) = unbounded_channel();
     let host = TabHost::new(saved.clone(), (queue_feed, posted), updates);
-    #[cfg(test)]
     let host = host.telling_drains(spoken.speaker());
-    #[cfg(test)]
     let (ended, let_go) = CancelToken::new();
     let mut serving = Box::pin(maybe_done(async move {
-        #[cfg(test)]
         let _ended = ended;
         host.serve(session, events).await;
     }));
@@ -374,11 +376,9 @@ fn attach_session(
     let task = AbortOnDropHandle::new(tokio::spawn(serving));
 
     TabSession {
-        #[cfg(test)]
         spoken,
         host_rx,
         history: mirror,
-        #[cfg(test)]
         deps,
         queue,
         teardown,
@@ -386,9 +386,7 @@ fn attach_session(
         saved,
         plugins,
         task,
-        #[cfg(test)]
         let_go,
-        #[cfg(test)]
         leaving: Vec::new(),
     }
 }

@@ -92,8 +92,8 @@ use self::ui::{Readers, Windows};
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
 use crate::persist::{
-    Recorder, Recording, StorageWriter, Unpriced, WeakRecorder, remove_calls, rules_from_stored,
-    unnamed_tasks,
+    Draft, Recorder, Recording, StorageWriter, Unpriced, WeakRecorder, remove_calls,
+    rules_from_stored, unnamed_tasks,
 };
 use crate::runtime::{RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
@@ -962,6 +962,8 @@ impl LocalHost {
         let thinking = config.thinking.as_deref().map(parse_thinking).transpose()?;
         let model_policy = self.params.factory.model_policy();
         let model = match &config.model {
+            // The user of a TUI waits for his screen.
+            Some(spec) if self.params.is_tui => Some(model_now(spec, &model_policy)?),
             Some(spec) => Some(resolve_model(spec, &model_policy).await?),
             None => None,
         };
@@ -1044,7 +1046,9 @@ impl LocalHost {
         match (model, &stored) {
             (Some(model), _) => setup.model = model,
             (None, Some(stored)) => {
-                notices.extend(stored::keep_model(&mut setup.model, stored, &model_policy).await);
+                let (model, can_wait) = (&mut setup.model, !self.params.is_tui);
+                let kept = stored::keep_model(model, stored, &model_policy, can_wait);
+                notices.extend(kept.await);
             }
             (None, None) => {}
         }
@@ -1213,11 +1217,21 @@ impl LocalHost {
         tokio::spawn(Driver::new(opening, runtime, events, raised, inbox, registration).run());
         Ok(info)
     }
-}
 
-#[async_trait]
-impl SessionApi for LocalHost {
-    async fn open(&self, req: OpenSession) -> Result<SessionInfo, ApiError> {
+    /// [`SessionApi::open`] for a tab whose session the last host of this process had. Nobody
+    /// picked it just now, so `maki -c` goes on with the same one as before.
+    pub async fn open_again(&self, req: OpenSession) -> Result<SessionInfo, ApiError> {
+        self.open_as(req, false).await
+    }
+
+    /// What waited as the last process let go of `session`, and stands in its box since it
+    /// opened here: the draft alone, and the prompts behind it. For a run with nobody there
+    /// to press Enter.
+    pub fn waited(&self, session: &SessionId) -> Option<(Draft, Vec<String>)> {
+        self.live(session)?.recorder.upgrade()?.waited()
+    }
+
+    async fn open_as(&self, req: OpenSession, is_pick: bool) -> Result<SessionInfo, ApiError> {
         let launch = match req {
             OpenSession::New {
                 id,
@@ -1280,7 +1294,7 @@ impl SessionApi for LocalHost {
                 let planned = session.meta.plan_path.clone().map(PathBuf::from);
                 let start = self.admit(config, &mcp_servers, planned).await?;
                 // There is somebody to ask, so a person opened it.
-                if matches!(policy.questions, QuestionMode::Ask) {
+                if is_pick && matches!(policy.questions, QuestionMode::Ask) {
                     let (claim, cwd) = (claim.clone(), cwd.clone());
                     blocking(move || stored::note_opened(&claim, &cwd)).await?;
                 }
@@ -1330,6 +1344,13 @@ impl SessionApi for LocalHost {
             }
         };
         self.spawn(launch).await
+    }
+}
+
+#[async_trait]
+impl SessionApi for LocalHost {
+    async fn open(&self, req: OpenSession) -> Result<SessionInfo, ApiError> {
+        self.open_as(req, true).await
     }
 
     async fn list(&self, mut filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError> {

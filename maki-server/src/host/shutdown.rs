@@ -1,15 +1,18 @@
 //! How a process that exits leaves its host: nothing of a session may be
 //! only in memory by then.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use futures::future::join_all;
 use maki_agent::{SessionEndReason, SessionMailbox};
 use maki_protocol::EndReason;
+use maki_storage::id::MakiId;
 use tokio::time::timeout;
 use tracing::warn;
 
-use super::{Hosted, LocalHost, Request, WRITER_DRAIN, request, session_ref};
+use super::{LocalHost, Request, WRITER_DRAIN, request, session_ref};
+use crate::persist::{Draft, Recorder};
 
 /// Room for a run to stop and then for the last write. `maki serve stop` and the relay
 /// of maki-acp kill a process 40 seconds after they asked it to end, so this has to stay
@@ -22,6 +25,9 @@ pub struct Shutdown {
     /// whoever holds it last. So a process that opens the sessions again on its next host
     /// keeps these until it did, and then the result starts its run there.
     pub mailboxes: Vec<SessionMailbox>,
+    /// The input box of each session as whoever opens it next shows it, with what waited
+    /// behind the draft. One without a message has no file that would have it.
+    pub drafts: HashMap<MakiId, Draft>,
     /// Whether every session ended in time.
     pub all_ended: bool,
 }
@@ -43,6 +49,9 @@ impl LocalHost {
         let ids = sessions.iter().filter_map(|(id, _)| session_ref(id).ok());
         let mailboxes = ids.filter_map(|session| SessionMailbox::open(session.id()).ok());
         let mailboxes = mailboxes.collect();
+        let recorders = sessions.iter();
+        let recorders = recorders.filter_map(|(_, hosted)| hosted.recorder.upgrade());
+        let recorders: Vec<Recorder> = recorders.collect();
         let ends = sessions.iter().map(|(id, hosted)| {
             request(&hosted.requests, id, |reply| Request::Close {
                 plugins,
@@ -54,20 +63,14 @@ impl LocalHost {
         if !all_ended {
             let hanging = self.registry.live();
             warn!(?hanging, ?limit, "sessions outlived the shutdown");
-            sessions.iter().for_each(|(_, hosted)| hosted.seal());
         }
+        // One that hangs is written once more by this, and its driver has no say after that.
+        let taken = recorders.iter().filter_map(Recorder::take);
         Shutdown {
             mailboxes,
+            drafts: taken.map(|it| (it.session.id, it.held())).collect(),
             all_ended,
         }
-    }
-}
-
-impl Hosted {
-    /// Writes the session once more without asking its driver, which has no say after that.
-    /// One that ended has let go of its recorder.
-    fn seal(&self) {
-        drop(self.recorder.upgrade().and_then(|recorder| recorder.take()));
     }
 }
 
@@ -118,6 +121,7 @@ mod tests {
     const WOKEN: usize = 4;
     const NOT_KEPT: &str = "what the last host had in memory is lost";
     const CLOSED: &str = "a session of the next host takes no receipts";
+    const DRAFT: &str = "half a thought";
 
     fn policy(background: BackgroundMode) -> Policy {
         Policy {
@@ -354,6 +358,26 @@ end }})"#
             _ => None,
         };
         watch.find(heard).await;
+    }
+
+    /// The next tab on it has nothing else to get it from.
+    #[tokio::test(start_paused = true)]
+    async fn a_blank_session_leaves_what_is_in_its_box() {
+        let process = Process::new();
+        let host = process.host(Vec::new());
+        let (session, watch) = open(&host, process.cwd.path(), BackgroundMode::Wake).await;
+        let draft = Command::SetDraft {
+            text: DRAFT.into(),
+            writers: None,
+        };
+        send(&host, &watch, draft).await;
+
+        let left = host.shutdown(SessionEndReason::Reload, SHUTDOWN_LIMIT);
+        let drafts = left.await.drafts;
+
+        assert!(!process.is_stored(&session));
+        let id = session_ref(&session).unwrap().id();
+        assert_eq!(drafts[&id].text, DRAFT, "{NOT_KEPT}");
     }
 
     /// It is in no file, only in the mailbox.

@@ -349,7 +349,7 @@ pub(super) struct World {
 }
 
 impl World {
-    /// A new tab and its agent loop, as `SpawnCtx::spawn_runtime` builds
+    /// A new tab and its agent loop, as a start of maki built
     /// them, with the bundled plugins and the test's own {plugin} loaded,
     /// answering with {steps} in order.
     pub(super) fn start(plugin: &str, source: &str, steps: Vec<Step>) -> Self {

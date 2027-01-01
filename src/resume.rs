@@ -1,12 +1,11 @@
 //! What `-c`, `-r`, `--fork-session` and `--session-id` mean. One definition,
-//! so the TUI, the SDK and `--print` cannot disagree about a flag again. The
-//! TUI on this machine resolves them against storage ([`resolve`]). The
-//! headless modes and `--remote` do through their host ([`open`]).
+//! so the TUI, the SDK and `--print` cannot disagree about a flag again. Each
+//! asks its host for the session ([`open`]), which claims, reads and forks. And how
+//! a tab gets its session again after a `/reload` ([`reopen`]).
 
 use std::fmt::Display;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::Arc;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Report, eyre};
@@ -17,11 +16,11 @@ use maki_protocol::{
     ApiError, HostInfo, ListFilter, Mode, OpenSession as HostOpen, Policy, RejectCode, SessionApi,
     SessionId, SessionInfo, StartConfig,
 };
-use maki_server::persist::StorageWriter;
+use maki_server::LocalHost;
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
-use maki_storage::sessions::{SessionClaim, SessionError, StoredMode, StoredThinking};
-use maki_ui::{OpenSession, TabLeft};
+use maki_storage::sessions::SessionError;
+use maki_ui::{OpenedTab, TabLeft, tab_policy};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -37,6 +36,7 @@ const STARTS_OVER: &str = "cannot be opened, so this is a new one:";
 /// The same for a tab of a `/reload`.
 const LOST_SESSION: &str = "A tab could not go on with its session";
 const INPUT_STAYS: &str = "so it has a new one, with what was in its input:";
+const LOST_SETTING: &str = "A tab could not keep a setting over the reload:";
 const PICKER_NEEDS_ID: &str = "-r/--resume needs a session id with --print or --fork-session";
 const ID_IN_USE: &str = "--session-id names a session that already exists";
 const ID_IN_USE_HINT: &str = "pass -r/--resume to continue it, or --fork-session to copy it";
@@ -49,44 +49,7 @@ const BUSY_HINT: &str = "  --fork-session  work on a copy of it
   or drop -c/-r to start a new session here";
 const OPENS_THERE: &str = "open it in its own folder";
 
-pub struct Resolved {
-    /// The id this run writes under: the resumed one, `--session-id`, a fresh
-    /// fork id, or a generated one. Always concrete, so every caller can report
-    /// it before the run starts, and always spelled the way whoever named it
-    /// spelled it, since every `session_id` the run reports is this reference.
-    pub id: SessionRef,
-    pub start_type: &'static str,
-    /// The right to write [`Self::id`], and nothing else: the session a copy
-    /// was read from stays free. A second run on the same session is refused
-    /// right here, before any request goes out.
-    claim: SessionClaim,
-    /// The transcript to restore, under [`Self::id`] either way: the stored
-    /// session itself when the run continues it in place, or the copy a fork or
-    /// a redirecting `--session-id` already wrote under the new id.
-    session: Option<StoredSession>,
-    /// Why `-c` starts a new session although there is one to go on with.
-    pub notice: Option<String>,
-}
-
-impl Resolved {
-    /// What the TUI needs: the stored session itself, or a fresh one. Either
-    /// way it carries [`Self::id`], so a tab cannot open under one id while the
-    /// run writes another.
-    pub fn into_session(self, model_spec: &str, cwd: &str) -> OpenSession {
-        if let Some(session) = self.session {
-            return OpenSession::loaded(session, self.claim);
-        }
-        let mut session = StoredSession::new(model_spec, cwd);
-        session.id = self.id.id();
-        OpenSession {
-            session,
-            claim: self.claim,
-            is_on_disk: false,
-        }
-    }
-}
-
-/// What `-r` or `-c` points at, settled before anything is claimed or read.
+/// What `-r` or `-c` points at, settled before the host is asked for it.
 enum Source {
     /// The caller's own spelling of the id. [`MakiId`] renders canonical
     /// base58, so rebuilding this from the id would answer a client that
@@ -98,25 +61,6 @@ enum Source {
 }
 
 impl Source {
-    fn from_flags(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Option<Self>> {
-        match &cli.resume {
-            Some(Some(raw)) => return parse_id(raw).map(|reference| Some(Self::Named(reference))),
-            Some(None) if cli.print || cli.fork_session => return Err(eyre!(PICKER_NEEDS_ID)),
-            // A fresh tab for the session picker to open over.
-            Some(None) => return Ok(None),
-            None => {}
-        }
-        if !cli.continue_session {
-            return Ok(None);
-        }
-        match StoredSession::latest_id(cwd, storage) {
-            Ok(Some(id)) => return Ok(Some(Self::Latest(id))),
-            Ok(None) => info!(NO_PREVIOUS_SESSION),
-            Err(e) => warn!(error = %e, "{LATEST_UNREADABLE}"),
-        }
-        Ok(None)
-    }
-
     fn reference(&self) -> SessionRef {
         match self {
             Self::Named(reference) => reference.clone(),
@@ -132,263 +76,33 @@ impl Source {
         }
     }
 
-    /// [`Self::unreadable`] as a host refuses: a latest session that is gone
-    /// or will not load starts over, one another process holds does not.
+    /// Starting over suits a latest session that is missing or will not
+    /// parse. A busy one is intact and just belongs to someone else, and
+    /// quietly opening another session would hide that. A session named by id
+    /// has to open or fail loudly.
     fn starts_over(&self, error: &ApiError) -> bool {
         matches!(self, Self::Latest(_))
             && matches!(error, ApiError::NotFound { .. } | ApiError::Internal { .. })
     }
 
-    /// Starting over suits a latest session that is missing or will not
-    /// parse. A busy one is intact and just belongs to someone else, and
-    /// quietly opening another session would hide that. A session named by id
-    /// has to open or fail loudly. Returns what the user has to hear.
-    fn unreadable(&self, e: SessionError) -> Result<String> {
-        match self {
-            Self::Latest(_) if !e.is_busy() => Ok(self.given_up(&e)),
-            _ => Err(with_busy_hint(e)),
-        }
-    }
-
-    fn given_up(&self, error: &impl Display) -> String {
+    /// What the user has to hear of that.
+    fn given_up(&self, error: &ApiError) -> String {
         warn!(%error, "{LATEST_UNREADABLE}");
         let id = self.reference();
+        let error = match error {
+            ApiError::Internal { message } => message.clone(),
+            error => error.to_string(),
+        };
         plain_line(&format!("{LAST_SESSION}, {id}, {STARTS_OVER} {error}"))
     }
 }
 
-/// Everything here follows from one question: is the id this run writes under
-/// the one it loaded its transcript from? Only then is the run continuing that
-/// transcript *in place*, which is what decides both the start it reports and
-/// the one stored transcript it may write over. A fork answers no by
-/// construction, and so does a `--session-id` naming anything but the session
-/// being resumed, which is why both land on a transcript of their own, report
-/// [`START_FRESH`], and find the original as off
-/// limits as any other session's.
-///
-/// A run claims only the id it writes. The source of a copy is read without a
-/// claim, so another run holding it open does not stop the copy.
-pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
-    let source = Source::from_flags(cli, cwd, storage)?;
-    // `--fork-session` promises to leave the original alone, so its transcript
-    // is never a candidate to write over, however the id lands.
-    let in_place = source
-        .as_ref()
-        .filter(|_| !cli.fork_session)
-        .map(Source::reference);
-    let id = target_id(cli, in_place.clone())?;
-
-    let Some(source) = source else {
-        return unwritten(id, cli.fork_session, storage);
-    };
-    if continues_in_place(in_place.as_ref(), &id) {
-        let notice = match StoredSession::claim_and_load(id.id(), storage) {
-            Ok((mut session, claim)) => {
-                session.set_cwd(cwd.to_owned());
-                return Ok(Resolved {
-                    id,
-                    start_type: source.start_type(),
-                    claim,
-                    session: Some(session),
-                    notice: None,
-                });
-            }
-            Err(e) => source.unreadable(e)?,
-        };
-        return Ok(Resolved {
-            notice: Some(notice),
-            ..unwritten(target_id(cli, None)?, cli.fork_session, storage)?
-        });
-    }
-
-    // The target is claimed before the source is read, so `--fork-session`
-    // onto its own source id fails as an id already in use.
-    let claim = claim_unused(&id, cli.fork_session, storage)?;
-    let (session, notice) = match StoredSession::read_only(source.reference().id(), storage) {
-        Ok(session) => (Some(copy(session, &claim, cwd, storage)?), None),
-        Err(e) => (None, Some(source.unreadable(e)?)),
-    };
-    Ok(Resolved {
-        id,
-        start_type: START_FRESH,
-        claim,
-        session,
-        notice,
-    })
-}
-
-/// Opens a tab again that the UI before a `/reload` left. Its session comes from the `writer`
-/// if no disk has all of it yet, else from its file. Without either it never had a message, and
-/// starts anew under its id.
-///
-/// Nobody held the session meanwhile, so another maki can have it by now. Then the tab gets a
-/// new one, and the user has to hear what comes along with it.
-pub fn reopen(
-    left: TabLeft,
-    writer: &StorageWriter,
-    storage: &StateDir,
-) -> (OpenSession, Option<String>) {
-    let id = left.id;
-    if let Some((session, claim)) = writer.unsaved(id) {
-        let unsaved = OpenSession {
-            session: Arc::unwrap_or_clone(session),
-            claim,
-            is_on_disk: false,
-        };
-        return (unsaved, None);
-    }
-    match reload(&left, storage) {
-        Ok(tab) => (tab, None),
-        Err(error) => {
-            warn!(%error, session_id = %id, "a tab lost its session over a reload");
-            let notice = plain_line(&format!("{LOST_SESSION}, {id}, {INPUT_STAYS} {error}"));
-            (anew(&left, SessionClaim::fresh(storage)), Some(notice))
-        }
-    }
-}
-
-/// Not through [`OpenSession::loaded`], which has `-c` go on with the session. That stays the
-/// one the user opened last, which need not be in the last tab.
-fn reload(left: &TabLeft, storage: &StateDir) -> Result<OpenSession, SessionError> {
-    let claim = SessionClaim::acquire(left.id, storage)?;
-    let session = match StoredSession::load_claimed(&claim, storage) {
-        Err(error) if error.is_not_found() => return Ok(anew(left, claim)),
-        loaded => loaded?,
-    };
-    Ok(OpenSession {
-        session,
-        claim,
-        is_on_disk: true,
-    })
-}
-
-/// A session with nothing in it but what the tab had.
-fn anew(left: &TabLeft, claim: SessionClaim) -> OpenSession {
-    let config = &left.config;
-    let model = config.model.as_deref().unwrap_or_default();
-    let mut session = StoredSession::new(model, &left.cwd.to_string_lossy());
-    session.id = claim.id();
-    let meta = &mut session.meta;
-    if let Some(Mode::Plan { path }) = &config.mode {
-        meta.mode = Some(StoredMode::Plan);
-        // Most blank tabs have only the name of a file yet, and the next name does as well.
-        let plan = path.as_ref().filter(|path| path.exists());
-        meta.plan_path = plan.map(|path| path.to_string_lossy().into_owned());
-    }
-    let level = config.thinking.as_deref();
-    meta.thinking = level.and_then(|level| StoredThinking::parse_setting(level).ok());
-    meta.thinking_explicit = meta.thinking.is_some();
-    meta.fast = config.fast.unwrap_or_default();
-    meta.workflow = config.workflow.unwrap_or_default();
-    meta.yolo = config.yolo;
-    meta.context_window = config.context_window;
-    left.draft.store(meta);
-    OpenSession {
-        session,
-        claim,
-        is_on_disk: false,
-    }
-}
-
-/// [`resolve`] for a user who can open another TUI: a session that a background host of
-/// this machine runs names the command that reaches it.
-pub async fn resolve_here(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
-    let error = match resolve(cli, cwd, storage) {
-        Ok(resolved) => return Ok(resolved),
-        Err(error) => error,
-    };
-    if let Some(Busy(
-        busy @ SessionError::Busy {
-            id,
-            owner: Some(owner),
-        },
-    )) = error.downcast_ref()
-        && let Some(folder) = folder_of_host(*owner, storage).await
-    {
-        let here = Target::Local { folder: None };
-        let command = here.resume_command(&id.to_string(), &folder);
-        return Err(eyre!(ways_out(busy, Some(&command))));
-    }
-    Err(error)
-}
-
-/// `--session-id` when given, else the session continued in place, else a
-/// new one.
-fn target_id(cli: &Cli, in_place: Option<SessionRef>) -> Result<SessionRef> {
-    match &cli.session_id {
-        Some(raw) => parse_id(raw),
-        None => Ok(in_place.unwrap_or_else(SessionRef::generate)),
-    }
-}
-
-/// A run with no transcript to restore, under an id nothing was written for.
-fn unwritten(id: SessionRef, forking: bool, storage: &StateDir) -> Result<Resolved> {
-    let claim = claim_unused(&id, forking, storage)?;
-    Ok(Resolved {
-        id,
-        start_type: START_FRESH,
-        claim,
-        session: None,
-        notice: None,
-    })
-}
-
-/// A copy is a session of its own from the moment it resolves, written before
-/// the run starts rather than at the end of its first turn. Every consumer then
-/// reads the fork from one place: the TUI opens the file it was handed, a
-/// headless turn writes back to the same one instead of creating a blank
-/// session under the new id, and a fork whose run dies early is still there.
-fn copy(
-    session: StoredSession,
-    claim: &SessionClaim,
-    cwd: &str,
-    storage: &StateDir,
-) -> Result<StoredSession> {
-    let id = claim.id();
-    let mut copy = session
-        .fork(id, cwd, storage)
-        .map_err(|e| eyre!("failed to fork into session {id}: {e}"))?;
-    copy.save(claim, storage)
-        .map_err(|e| eyre!("failed to write session {id}: {e}"))?;
-    Ok(copy)
-}
-
-/// The one question [`Resolved`] is built on, so the start a run reports and
-/// the transcript it is allowed to replace cannot disagree about whether it is
-/// the same session.
-fn continues_in_place(in_place: Option<&SessionRef>, id: &SessionRef) -> bool {
-    in_place.is_some_and(|original| original.id() == id.id())
-}
-
-/// An id this run is about to write from scratch: a generated one, or the
-/// `--session-id` a fork or a redirect lands on. A run replaces the transcript
-/// it writes to, so finding one there is refused rather than silently emptied.
-/// The lock comes before the `exists` check, so two runs naming the same new
-/// `--session-id` cannot both pass it.
-fn claim_unused(id: &SessionRef, forking: bool, storage: &StateDir) -> Result<SessionClaim> {
-    let claim = SessionClaim::acquire(id.id(), storage).map_err(with_busy_hint)?;
-    if StoredSession::exists(id.id(), storage) {
-        let hint = match forking {
-            true => ID_IN_USE_FORK_HINT,
-            false => ID_IN_USE_HINT,
-        };
-        return Err(eyre!("{ID_IN_USE}: {id}\n{hint}"));
-    }
-    Ok(claim)
-}
-
-/// Another process has the session open.
+/// The host cannot open a session, and there is more than one sensible way out.
 #[derive(Debug, Error)]
-#[error("{}", ways_out(.0, None))]
-struct Busy(SessionError);
-
-/// A busy session is the one failure with more than one sensible way out, so
-/// its message lists them.
-fn with_busy_hint(e: SessionError) -> Report {
-    match e.is_busy() {
-        true => Report::new(Busy(e)),
-        false => eyre!("{e}"),
-    }
+#[error("{text}")]
+struct Refused {
+    session: SessionId,
+    text: String,
 }
 
 /// `there` is the command that opens the session where it runs, if that is known.
@@ -401,15 +115,14 @@ fn ways_out(error: &impl Display, there: Option<&str>) -> String {
 pub struct Opened {
     pub info: SessionInfo,
     pub start_type: &'static str,
-    /// See [`Resolved::notice`].
+    /// Why `-c` starts a new session although there is one to go on with.
     pub notice: Option<String>,
 }
 
-/// Opens what the flags name on `host`, as [`resolve`] does in storage:
-/// `-c` resumes the session a person had open last in `cwd`, `-r` the one
+/// Opens what the flags name on `host`: `-c` resumes the session a person had open last in `cwd`, `-r` the one
 /// named, `--fork-session` or a `--session-id` naming another session forks
-/// it, and anything else opens a new one. The host claims, reads and forks,
-/// so it works the same on a host in another process.
+/// it, and anything else opens a new one. It works the same on a host in another
+/// process.
 pub async fn open(
     host: &dyn SessionApi,
     cli: &Cli,
@@ -419,7 +132,11 @@ pub async fn open(
 ) -> Result<Opened> {
     let source = match &cli.resume {
         Some(Some(raw)) => Some(Source::Named(parse_id(raw)?)),
-        Some(None) => return Err(eyre!(PICKER_NEEDS_ID)),
+        Some(None) if cli.print || cli.fork_session || cli.remote.is_some() => {
+            return Err(eyre!(PICKER_NEEDS_ID));
+        }
+        // A fresh session for the picker to open over.
+        Some(None) => None,
         None if cli.continue_session => latest(host, cwd).await.map(Source::Latest),
         None => None,
     };
@@ -446,10 +163,11 @@ pub async fn open(
         return open_new().await;
     };
     let original = source.reference();
+    // `--fork-session` promises to leave the original alone, however the id lands.
     let in_place = !cli.fork_session
         && target
             .as_ref()
-            .is_none_or(|target| continues_in_place(Some(&original), target));
+            .is_none_or(|target| original.id() == target.id());
     let request = match in_place {
         true => HostOpen::Resume {
             id: host_id(original),
@@ -491,6 +209,144 @@ pub async fn open(
         start_type,
         notice: None,
     })
+}
+
+/// [`open`] for the first tab on the host of this process.
+pub async fn open_here(
+    host: &LocalHost,
+    cli: &Cli,
+    cwd: &Path,
+    config: StartConfig,
+    storage: &StateDir,
+) -> Result<Opened> {
+    match open(host, cli, cwd, tab_policy(), config).await {
+        Ok(opened) => Ok(opened),
+        Err(refused) => Err(why_here(refused, storage).await),
+    }
+}
+
+/// What a host of this process refused, as the files here say it. They know which process has
+/// a session open, and if that is a background host there is a command that reaches it.
+async fn why_here(refused: Report, storage: &StateDir) -> Report {
+    if let Some(ApiError::Internal { message }) = refused.downcast_ref() {
+        return eyre!(message.clone());
+    }
+    let missing = match refused.downcast_ref() {
+        Some(ApiError::NotFound { session }) => Some(session),
+        _ => None,
+    };
+    let unopened = refused.downcast_ref::<Refused>();
+    let session = missing.or(unopened.map(|refused| &refused.session));
+    let Some(Ok(id)) = session.map(|session| session.0.parse::<MakiId>()) else {
+        return refused;
+    };
+    let is_missing = missing.is_some();
+    let Err(why) = StoredSession::claim_and_load(id, storage) else {
+        return refused;
+    };
+    if let SessionError::Busy { owner, .. } = &why {
+        let folder = match *owner {
+            Some(owner) => folder_of_host(owner, storage).await,
+            None => None,
+        };
+        let here = Target::Local { folder: None };
+        let there = folder.map(|folder| here.resume_command(&id.to_string(), &folder));
+        return eyre!(ways_out(&why, there.as_deref()));
+    }
+    match is_missing {
+        true => eyre!("{why}"),
+        false => refused,
+    }
+}
+
+/// Opens a tab again that the UI before a `/reload` left. Its session comes from the writer
+/// of the process if no disk has all of it yet, else from its file. Without either it never
+/// had a message, and starts anew under its id.
+///
+/// Nobody held the session meanwhile, so another maki can have it by now. Then the tab gets a
+/// new one. Returns what the user has to hear of that, and of a setting that is gone.
+pub async fn reopen(host: &LocalHost, left: &TabLeft) -> Result<(OpenedTab, Option<String>)> {
+    let id = SessionId(left.id.to_string());
+    let resume = HostOpen::Resume {
+        id: id.clone(),
+        cwd: None,
+        policy: tab_policy(),
+        config: StartConfig::default(),
+        mcp_servers: Vec::new(),
+    };
+    let error = match host.open_again(resume).await {
+        Ok(session) => return Ok((session.into(), None)),
+        Err(ApiError::NotFound { .. }) => match anew(host, Some(id), left).await {
+            Ok(opened) => return Ok(opened),
+            Err(error) => error,
+        },
+        Err(error) => error,
+    };
+    warn!(%error, session_id = %left.id, "a tab lost its session over a reload");
+    let notice = plain_line(&format!(
+        "{LOST_SESSION}, {}, {INPUT_STAYS} {error}",
+        left.id
+    ));
+    let (tab, _) = anew(host, None, left).await?;
+    Ok((tab, Some(notice)))
+}
+
+/// A session with nothing in it but what the tab had, less what the host does not take any
+/// more, like the model of a package that is gone.
+async fn anew(
+    host: &LocalHost,
+    id: Option<SessionId>,
+    left: &TabLeft,
+) -> Result<(OpenedTab, Option<String>), ApiError> {
+    let mut config = left.config.clone();
+    if let Some(Mode::Plan { path }) = &mut config.mode {
+        // Most blank tabs have only the name of a file yet, and the next name does as well.
+        path.take_if(|path| !path.exists());
+    }
+    let mut notice = None;
+    loop {
+        let request = HostOpen::New {
+            id: id.clone(),
+            cwd: left.cwd.clone(),
+            policy: tab_policy(),
+            config: config.clone(),
+            mcp_servers: Vec::new(),
+        };
+        let error = match host.open(request).await {
+            Ok(session) => {
+                let draft = Some(left.draft.clone());
+                let tab = OpenedTab {
+                    draft,
+                    ..session.into()
+                };
+                return Ok((tab, notice));
+            }
+            Err(error) => error,
+        };
+        let mut fewer = config.clone();
+        let why = match &error {
+            ApiError::Rejected {
+                code: RejectCode::UnknownModel,
+                message,
+            } => {
+                fewer.model = None;
+                message
+            }
+            ApiError::Rejected {
+                code: RejectCode::InvalidValue,
+                message,
+            } => {
+                fewer = StartConfig::default();
+                message
+            }
+            _ => return Err(error),
+        };
+        if fewer == config {
+            return Err(error);
+        }
+        config = fewer;
+        notice = Some(plain_line(&format!("{LOST_SETTING} {why}")));
+    }
 }
 
 /// The command that opens a session another process has in the folder it is stored in, on
@@ -556,11 +412,15 @@ fn refused(
                 true => ID_IN_USE_FORK_HINT,
                 false => ID_IN_USE_HINT,
             };
-            eyre!("{ID_IN_USE}: {id}\n{hint}")
+            let text = format!("{ID_IN_USE}: {id}\n{hint}");
+            let session = SessionId(id);
+            Report::new(Refused { session, text })
         }
-        ApiError::AlreadyOpen { .. } => {
-            let error = plain_line(&error.to_string());
-            eyre!(ways_out(&error, there.as_deref()))
+        ApiError::AlreadyOpen { ref session } => {
+            let session = session.clone();
+            let said = plain_line(&error.to_string());
+            let text = ways_out(&said, there.as_deref());
+            Report::new(Refused { session, text })
         }
         // The message names the value, which the user passed.
         ApiError::Rejected {
@@ -580,7 +440,7 @@ pub(crate) fn parse_id<T: FromStr<Err: Display>>(raw: &str) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use clap::Parser;
@@ -589,9 +449,10 @@ mod tests {
         SessionSummary, SessionTotals, SubscribeRequest, Subscription, SubscriptionId,
     };
     use maki_providers::{Message, TokenUsage};
-    use maki_server::HostSettings;
-    use maki_server::testing::scripted_host;
-    use maki_storage::sessions::SESSIONS_DIR;
+    use maki_server::HostParams;
+    use maki_server::testing::sessions::log_in;
+    use maki_server::testing::{ScriptedProvider, ScriptedStack};
+    use maki_storage::sessions::SessionClaim;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
@@ -610,7 +471,6 @@ mod tests {
     const ID_PLACEHOLDER: &str = "{id}";
     const SURVIVED: &str = "a refused run must leave the session it pointed at alone";
     const COPY_ON_DISK: &str = "a copy has to be a session on disk before the run starts";
-    const FORK_CWD: &str = "/project/fork";
     const RESUME_CWD: &str = "/project/resume";
     const STORED_INPUT_TOKENS: u64 = 1_234;
     /// A session id spelled as the hex uuid a Claude Code compatible client
@@ -623,16 +483,13 @@ mod tests {
     const MINTED_ID: &str = "minted-by-the-host";
     const OLDER_ID: &str = "CNK1hV6GWoysH3KQMm5wv";
     const NEWEST_ID: &str = "CNK1hV6GWoysH3KQMm5ww";
-    const ORIGINAL_FREE: &str = "a fork holds its copy, not the session it copied";
     const TEMPDIR: &str = "create a temp dir";
     const CLAIMED: &str = "claim the session";
     const SAVED: &str = "write session to disk";
-    const RESOLVES: &str = "the flags resolve to a session";
-    const MISSING_HISTORY_OK: &str = "missing history must not be an error";
+    const BROKEN: &str = "nobody can open it";
     const HELD_ELSEWHERE: &str = "another run holds it";
     const SOURCE_ON_DISK: &str = "the source is on disk";
     const ID_PARSES: &str = "the test id is a valid session id";
-    const CARRIES_TARGET_ID: &str = "the copy has to carry the id the run writes under";
     const COPY_CWD: &str = "a copy belongs to the directory that forked it";
     const COPY_USAGE: &str = "a copy pays for the turns it runs, not the ones it inherited";
     const EXPECTED_ERROR: &str = "expected an error, got session";
@@ -695,19 +552,42 @@ mod tests {
         Cli::parse_from(owned)
     }
 
-    fn user_texts(resolved: &Resolved) -> Vec<&str> {
-        resolved
-            .session
-            .as_ref()
-            .map(|s| s.messages().iter().filter_map(|m| m.user_text()).collect())
-            .unwrap_or_default()
+    /// The own host of a TUI, as each start makes one.
+    fn host(storage: &StateDir) -> LocalHost {
+        let stack = ScriptedStack::new(ScriptedProvider::new(Vec::new()));
+        LocalHost::new(HostParams {
+            is_tui: true,
+            ..HostParams::new(Arc::new(stack), storage.clone())
+        })
     }
 
-    fn refusal(cli: &Cli, cwd: &str, storage: &StateDir) -> String {
-        match resolve(cli, cwd, storage) {
+    async fn start(
+        host: &LocalHost,
+        args: &[&str],
+        stored: MakiId,
+        cwd: &str,
+        storage: &StateDir,
+    ) -> Result<Opened> {
+        let config = StartConfig::default();
+        let cli = cli(args, stored);
+        open_here(host, &cli, Path::new(cwd), config, storage).await
+    }
+
+    async fn refusal(args: &[&str], stored: MakiId, cwd: &str, storage: &StateDir) -> String {
+        match start(&host(storage), args, stored, cwd, storage).await {
             Err(e) => e.to_string(),
-            Ok(r) => panic!("{EXPECTED_ERROR} {}", r.id),
+            Ok(opened) => panic!("{EXPECTED_ERROR} {}", opened.info.id),
         }
+    }
+
+    fn opened_id(opened: &Opened) -> MakiId {
+        opened.info.id.0.parse().expect(ID_PARSES)
+    }
+
+    fn user_texts(id: MakiId, storage: &StateDir) -> Vec<String> {
+        let stored = StoredSession::load(id, storage).expect(COPY_ON_DISK);
+        let texts = stored.messages().iter().filter_map(|m| m.user_text());
+        texts.map(str::to_owned).collect()
     }
 
     fn stored_messages(storage: &StateDir, id: MakiId) -> usize {
@@ -722,34 +602,21 @@ mod tests {
     #[test_case(&["-r", "--model", FRESH_MODEL], START_FRESH, false ; "bare resume takes a model for the fresh tab")]
     #[test_case(&["-r", ID_PLACEHOLDER], START_RESUME, true ; "an explicit id resumes")]
     #[test_case(&["-c"], START_CONTINUE, true ; "continue takes the latest session")]
-    fn flags_pick_a_session_and_a_start_type(
+    #[test_case(&["-c", "--session-id", ID_PLACEHOLDER], START_CONTINUE, true ; "an id the run already resolved to")]
+    #[test_case(&["-r", ID_PLACEHOLDER, "--session-id", ID_PLACEHOLDER], START_RESUME, true ; "the resumed id spelled twice")]
+    #[tokio::test]
+    async fn flags_pick_a_session_and_a_start_type(
         args: &[&str],
         expected_start: &str,
-        expect_history: bool,
+        is_stored: bool,
     ) {
         let (_dir, storage, cwd, stored) = storage_with_stored_session();
-        let resolved = resolve(&cli(args, stored), &cwd, &storage).expect(RESOLVES);
+        let host = host(&storage);
+        let opened = start(&host, args, stored, &cwd, &storage).await;
+        let opened = opened.expect(OPENS);
 
-        assert_eq!(resolved.start_type, expected_start);
-        if expect_history {
-            assert_eq!(resolved.id.id(), stored);
-            assert_eq!(user_texts(&resolved), vec![STORED_MESSAGE]);
-        } else {
-            assert_ne!(resolved.id.id(), stored);
-            assert!(resolved.session.is_none());
-        }
-    }
-
-    /// Nothing about copying a session is a reason to keep it locked.
-    #[test]
-    fn a_fork_leaves_the_session_it_copied_free() {
-        let (_dir, storage, cwd, stored) = storage_with_stored_session();
-
-        let resolved =
-            resolve(&cli(&["--fork-session", "-c"], stored), &cwd, &storage).expect(RESOLVES);
-
-        assert_ne!(resolved.id.id(), stored);
-        SessionClaim::acquire(stored, &storage).expect(ORIGINAL_FREE);
+        assert_eq!(opened.start_type, expected_start);
+        assert_eq!(opened_id(&opened) == stored, is_stored);
     }
 
     /// A copy claims only the id it writes, so a session another run has open
@@ -757,191 +624,94 @@ mod tests {
     #[test_case(&["-c", "--fork-session"] ; "forking the latest session")]
     #[test_case(&["-r", ID_PLACEHOLDER, "--fork-session"] ; "forking a named session")]
     #[test_case(&["-c", "--session-id", UNUSED_SESSION_ID] ; "redirecting the latest session")]
-    fn a_session_another_run_holds_can_still_be_copied(args: &[&str]) {
+    #[tokio::test]
+    async fn a_session_another_run_holds_can_still_be_copied(args: &[&str]) {
         let (_dir, storage, cwd, stored) = storage_with_stored_session();
         let _other_run = SessionClaim::acquire(stored, &storage).expect(HELD_ELSEWHERE);
-        let source_file = storage
-            .path()
-            .join(SESSIONS_DIR)
-            .join(format!("{stored}.jsonl"));
+        let source_file = log_in(storage.path(), stored);
         let before = fs::read(&source_file).expect(SOURCE_ON_DISK);
 
-        let resolved = resolve(&cli(args, stored), &cwd, &storage).expect(RESOLVES);
+        let host = host(&storage);
+        let opened = start(&host, args, stored, &cwd, &storage).await;
+        let copy = opened_id(&opened.expect(OPENS));
 
-        assert_ne!(resolved.id.id(), stored);
-        assert_eq!(user_texts(&resolved), vec![STORED_MESSAGE]);
-        let copy = StoredSession::load(resolved.id.id(), &storage).expect(COPY_ON_DISK);
-        assert_eq!(copy.messages().len(), 1);
-        assert_eq!(
-            fs::read(&source_file).expect(SURVIVED),
-            before,
-            "{SURVIVED}"
-        );
+        assert_ne!(copy, stored);
+        assert_eq!(user_texts(copy, &storage), [STORED_MESSAGE]);
+        let after = fs::read(&source_file).expect(SURVIVED);
+        assert_eq!(after, before, "{SURVIVED}");
     }
+
     /// The user would take it for lost history, or go on without a word of it.
     #[test_case(|_| HALF_A_HEADER.into() ; "a_file_cut_short")]
     #[test_case(|log| log.replacen(LOG_FORMAT, NEWER_FORMAT, 1) ; "one_of_a_newer_maki")]
     #[tokio::test]
     async fn continue_says_why_it_starts_over(breaks: fn(&str) -> String) {
-        let (host, state) = scripted_host(Vec::new(), HostSettings::default());
-        let storage = StateDir::from_path(state.path().to_path_buf());
-        let cwd = state.path().to_string_lossy().into_owned();
+        let (_dir, storage, cwd) = empty_storage();
         let stored = save_session(&storage, &cwd, STORED_SPEC, STORED_MESSAGE);
-        let log = storage
-            .path()
-            .join(SESSIONS_DIR)
-            .join(format!("{stored}.jsonl"));
+        let log = log_in(storage.path(), stored);
         let whole = fs::read_to_string(&log).expect(SOURCE_ON_DISK);
         let broken = breaks(&whole);
         assert_ne!(broken, whole);
         fs::write(&log, &broken).unwrap();
-        let cli = cli(&["-c"], stored);
+        let why = StoredSession::load(stored, &storage).expect_err(BROKEN);
 
-        let here = resolve(&cli, &cwd, &storage).expect(RESOLVES);
-        let there = open(&*host, &cli, state.path(), policy(), StartConfig::default());
-        let there = there.await.expect(OPENS);
+        let host = host(&storage);
+        let opened = start(&host, &["-c"], stored, &cwd, &storage).await;
+        let opened = opened.expect(OPENS);
 
-        assert_ne!(here.id.id(), stored);
-        assert_ne!(there.info.id.0, stored.to_string());
-        for notice in [here.notice, there.notice] {
-            let notice = notice.expect(STARTS_OVER);
-            assert!(notice.contains(&stored.to_string()), "{notice}");
-        }
+        assert_ne!(opened_id(&opened), stored);
+        let notice = opened.notice.expect(STARTS_OVER);
+        assert!(notice.contains(&stored.to_string()), "{notice}");
+        assert!(notice.ends_with(&plain_line(&why.to_string())), "{notice}");
         assert_eq!(fs::read_to_string(&log).expect(SURVIVED), broken);
+        // Named, it is refused with the same words.
+        let named = refusal(&["-r", ID_PLACEHOLDER], stored, &cwd, &storage).await;
+        assert_eq!(named, why.to_string());
     }
 
-    /// `--continue` in a directory nobody has worked in yet is a fresh start,
-    /// not a reason to refuse to launch.
-    #[test]
-    fn continue_without_history_is_fresh() {
-        let (_dir, storage, cwd) = empty_storage();
-
-        let resolved =
-            resolve(&cli(&["-c"], MakiId::generate()), &cwd, &storage).expect(MISSING_HISTORY_OK);
-
-        assert_eq!(resolved.start_type, START_FRESH);
-        assert!(resolved.session.is_none());
-    }
-
-    /// A fork is the transcript under a new id, so the original is still there
-    /// to resume afterwards.
-    #[test]
-    fn fork_copies_the_history_under_a_new_id() {
-        let (_dir, storage, cwd, stored) = storage_with_stored_session();
-        let resolved = resolve(
-            &cli(&["-r", ID_PLACEHOLDER, "--fork-session"], stored),
-            &cwd,
-            &storage,
-        )
-        .expect(RESOLVES);
-
-        assert_eq!(resolved.start_type, START_FRESH);
-        assert_ne!(resolved.id.id(), stored);
-        assert_eq!(user_texts(&resolved), vec![STORED_MESSAGE]);
-        assert_eq!(
-            resolved.session.as_ref().map(|s| s.id),
-            Some(resolved.id.id()),
-            "{CARRIES_TARGET_ID}"
-        );
-        assert_eq!(stored_messages(&storage, stored), 1, "{SURVIVED}");
-    }
-
-    /// Both ways of copying write the new session before the run starts, so
-    /// every consumer reads one file: the tab the TUI opens, the transcript a
-    /// headless turn writes back to, and the entry `maki session list` shows
-    /// even when the run dies in its first turn.
+    /// Both ways of copying write the new session before the run starts, so a run that
+    /// dies in its first turn leaves it. The original is still there to resume.
     #[test_case(&["-r", ID_PLACEHOLDER, "--fork-session"] ; "a fork")]
     #[test_case(&["-r", ID_PLACEHOLDER, "--session-id", UNUSED_SESSION_ID] ; "a redirected write target")]
-    fn a_copy_is_a_session_of_its_own(args: &[&str]) {
+    #[tokio::test]
+    async fn a_copy_is_a_session_of_its_own(args: &[&str]) {
         let (_dir, storage, cwd, stored) = storage_with_stored_session();
+        let elsewhere = tempdir().expect(TEMPDIR);
+        let folder = elsewhere.path().to_string_lossy();
 
-        let resolved = resolve(&cli(args, stored), FORK_CWD, &storage).expect(RESOLVES);
+        let host = host(&storage);
+        let opened = start(&host, args, stored, &folder, &storage).await;
+        let opened = opened.expect(OPENS);
 
-        let copy = StoredSession::load(resolved.id.id(), &storage).expect(COPY_ON_DISK);
+        assert_eq!(opened.start_type, START_FRESH);
+        let copy = StoredSession::load(opened_id(&opened), &storage).expect(COPY_ON_DISK);
         assert_eq!(copy.messages().len(), 1);
-        assert_eq!(copy.cwd, FORK_CWD, "{COPY_CWD}");
+        assert_eq!(copy.cwd, folder, "{COPY_CWD}");
         assert_eq!(copy.token_usage.input, 0, "{COPY_USAGE}");
         let original = StoredSession::load(stored, &storage).expect(SURVIVED);
         assert_eq!(original.cwd, cwd, "{SURVIVED}");
-        assert_eq!(
-            original.token_usage.input, STORED_INPUT_TOKENS,
-            "{SURVIVED}"
-        );
+        let spent = original.token_usage.input;
+        assert_eq!(spent, STORED_INPUT_TOKENS, "{SURVIVED}");
     }
 
-    #[test]
-    fn an_in_place_resume_adopts_the_current_workspace() {
-        let (_dir, storage, _cwd, stored) = storage_with_stored_session();
-
-        let session = resolve(&cli(&["-r", ID_PLACEHOLDER], stored), RESUME_CWD, &storage)
-            .expect(RESOLVES)
-            .into_session(STORED_SPEC, RESUME_CWD)
-            .session;
-
-        assert_eq!(session.cwd, RESUME_CWD);
-    }
-
-    /// `--session-id` names where the run is written, which is a separate
-    /// question from which transcript it continues. Naming the session being
-    /// resumed is a no-op rather than a collision, the run was going to write
-    /// there anyway.
-    #[test_case(&["-c", "--session-id", ID_PLACEHOLDER] ; "an id the run already resolved to")]
-    #[test_case(&["-r", ID_PLACEHOLDER, "--session-id", ID_PLACEHOLDER] ; "the resumed id spelled twice")]
-    fn session_id_names_the_id_the_run_writes_under(args: &[&str]) {
-        let (_dir, storage, cwd, stored) = storage_with_stored_session();
-
-        let resolved = resolve(&cli(args, stored), &cwd, &storage).expect(RESOLVES);
-
-        assert_eq!(resolved.id.id(), stored);
-        assert_eq!(user_texts(&resolved), vec![STORED_MESSAGE]);
-    }
-
-    /// `--session-id` naming anything but the session being resumed is a copy
-    /// under a new id, not a continuation of the old one, so it reports the
-    /// start a fork reports and leaves the original's transcript alone.
-    #[test]
-    fn a_redirected_session_id_starts_fresh_and_keeps_the_original() {
-        let (_dir, storage, cwd, stored) = storage_with_stored_session();
-        let target: MakiId = UNUSED_SESSION_ID.parse().expect(ID_PARSES);
-
-        let resolved = resolve(
-            &cli(
-                &["-r", ID_PLACEHOLDER, "--session-id", UNUSED_SESSION_ID],
-                stored,
-            ),
-            &cwd,
-            &storage,
-        )
-        .expect(RESOLVES);
-
-        assert_eq!(resolved.start_type, START_FRESH);
-        assert_eq!(resolved.id.id(), target);
-        assert_eq!(user_texts(&resolved), vec![STORED_MESSAGE]);
-        assert_eq!(
-            resolved.session.as_ref().map(|s| s.id),
-            Some(target),
-            "{CARRIES_TARGET_ID}"
-        );
-        assert_eq!(stored_messages(&storage, stored), 1, "{SURVIVED}");
-    }
-
-    /// Every `session_id` a run reports is [`Resolved::id`], so a caller that
+    /// Every `session_id` a run reports is the one of its host, so a caller that
     /// named the session by hex uuid has to be answered with the string it
     /// sent: an SDK client correlating by that string cannot be handed a second
     /// spelling of the session it just asked for.
     #[test_case(&["-r", HEX_SESSION_ID], true ; "resuming an id spelled as hex")]
     #[test_case(&["--session-id", HEX_SESSION_ID], false ; "writing under an id spelled as hex")]
-    fn the_reported_id_keeps_the_callers_spelling(args: &[&str], stored: bool) {
+    #[tokio::test]
+    async fn the_reported_id_keeps_the_callers_spelling(args: &[&str], stored: bool) {
         let (_dir, storage, cwd) = empty_storage();
         let id: MakiId = HEX_SESSION_ID.parse().expect(ID_PARSES);
         if stored {
             save_session_as(&storage, id, &cwd, STORED_SPEC, STORED_MESSAGE);
         }
 
-        let resolved = resolve(&cli(args, id), &cwd, &storage).expect(RESOLVES);
+        let host = host(&storage);
+        let opened = start(&host, args, id, &cwd, &storage).await;
 
-        assert_eq!(resolved.id.as_str(), HEX_SESSION_ID, "{SPELLING}");
-        assert_eq!(resolved.id.id(), id);
+        assert_eq!(opened.expect(OPENS).info.id.0, HEX_SESSION_ID, "{SPELLING}");
     }
 
     /// A run replaces the transcript it writes to, so `--session-id` pointing
@@ -950,10 +720,11 @@ mod tests {
     /// place, and `--fork-session` promises to leave the original alone.
     #[test_case(&["--session-id", ID_PLACEHOLDER], ID_IN_USE_HINT ; "an id already in use")]
     #[test_case(&["-r", ID_PLACEHOLDER, "--session-id", ID_PLACEHOLDER, "--fork-session"], ID_IN_USE_FORK_HINT ; "a fork claiming the id it forked from")]
-    fn a_claimed_session_id_is_refused(args: &[&str], hint: &str) {
+    #[tokio::test]
+    async fn a_claimed_session_id_is_refused(args: &[&str], hint: &str) {
         let (_dir, storage, cwd, stored) = storage_with_stored_session();
 
-        let error = refusal(&cli(args, stored), &cwd, &storage);
+        let error = refusal(args, stored, &cwd, &storage).await;
 
         assert!(error.contains(ID_IN_USE), "{error}");
         assert!(error.contains(hint), "{error}");
@@ -968,45 +739,34 @@ mod tests {
     #[test_case(&["-r", "--print"], PICKER_NEEDS_ID ; "no picker in print mode")]
     #[test_case(&["-r", "--print", "--input-format", "stream-json"], PICKER_NEEDS_ID ; "no picker in sdk mode")]
     #[test_case(&["-r", "--fork-session"], PICKER_NEEDS_ID ; "no picker for a fork")]
-    fn an_unopenable_session_flag_errors(args: &[&str], expected: &str) {
+    #[tokio::test]
+    async fn an_unopenable_session_flag_errors(args: &[&str], expected: &str) {
         let (_dir, storage, cwd, stored) = storage_with_stored_session();
 
-        let error = refusal(&cli(args, stored), &cwd, &storage);
+        let error = refusal(args, stored, &cwd, &storage).await;
 
         assert!(error.contains(expected), "{error}");
     }
 
     /// Two runs on one session used to both load it and both write it back, and
-    /// whichever finished last wiped the other's turns. The second one is now
-    /// refused before any request goes out. `-c` must refuse too, not quietly
-    /// start a new session and hide the conflict.
-    #[test_case(&["-c"] ; "two continues of the same session")]
-    #[test_case(&["-r", ID_PLACEHOLDER] ; "two resumes of the same session")]
-    #[test_case(&["-c", "--session-id", ID_PLACEHOLDER] ; "a redirect onto a session already running")]
-    #[test_case(&["--session-id", UNUSED_SESSION_ID] ; "two runs naming one new session id")]
-    fn a_session_another_run_holds_is_refused(args: &[&str]) {
+    /// whichever finished last wiped the other's turns. The second one is refused
+    /// before any request goes out, in words that name the process. `-c` must refuse
+    /// too, not quietly start a new session and hide the conflict.
+    #[test_case(&["-c"], ID_PLACEHOLDER ; "two continues of the same session")]
+    #[test_case(&["-r", ID_PLACEHOLDER], ID_PLACEHOLDER ; "two resumes of the same session")]
+    #[test_case(&["--session-id", UNUSED_SESSION_ID], UNUSED_SESSION_ID ; "two runs naming one new session id")]
+    #[tokio::test]
+    async fn a_busy_session_at_the_start_is_a_plain_line(args: &[&str], busy: &str) {
         let (_dir, storage, cwd, stored) = storage_with_stored_session();
-        let _first = resolve(&cli(args, stored), &cwd, &storage).expect(RESOLVES);
+        let busy = busy.replace(ID_PLACEHOLDER, &stored.to_string());
+        let busy: MakiId = busy.parse().expect(ID_PARSES);
+        let _other_run = SessionClaim::acquire(busy, &storage).expect(HELD_ELSEWHERE);
+        let why = SessionClaim::acquire(busy, &storage).expect_err(BROKEN);
 
-        let error = refusal(&cli(args, stored), &cwd, &storage);
+        let error = refusal(args, stored, &cwd, &storage).await;
 
-        assert!(error.contains(BUSY_HINT), "{error}");
+        assert_eq!(error, format!("{why}\n{BUSY_HINT}"));
         assert_eq!(stored_messages(&storage, stored), 1, "{SURVIVED}");
-    }
-
-    /// The tab the TUI opens is the session `Resolved` reported, so a tab
-    /// cannot open under one id while the run writes another.
-    #[test_case(&[] ; "a fresh session")]
-    #[test_case(&["-c"] ; "a continued session")]
-    #[test_case(&["-c", "--fork-session"] ; "a fork")]
-    fn the_tab_opens_under_the_resolved_id(args: &[&str]) {
-        let (_dir, storage, cwd, stored) = storage_with_stored_session();
-        let resolved = resolve(&cli(args, stored), &cwd, &storage).expect(RESOLVES);
-        let reported = resolved.id.id();
-        assert_eq!(
-            resolved.into_session(FRESH_MODEL, &cwd).session.id,
-            reported
-        );
     }
 
     /// A host that answers every open with the id it was proposed, or the

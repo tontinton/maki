@@ -249,6 +249,27 @@ impl RequestTools {
         }
     }
 
+    /// The array of [`Self::build_with_background`] for the names in it. No plugin is asked
+    /// how it describes its tools, as somebody waits for the session to open.
+    pub(crate) fn listed(
+        registry: &ToolRegistry,
+        vars: &crate::template::Vars,
+        model: &Model,
+        config: &AgentConfig,
+        excluded: &[&str],
+        (workflow, mcp, background): (bool, bool, bool),
+    ) -> Value {
+        let filter = ToolFilter::from_config(config, model, excluded);
+        let ctx = DescriptionContext {
+            filter: &filter,
+            audience: ToolAudience::MAIN,
+            workflow,
+            mcp,
+        };
+        let has_examples = model.supports_tool_examples();
+        registry.definitions_with_background(vars, &ctx, has_examples, background)
+    }
+
     /// For an array the host built itself, like a Lua subagent publishing what
     /// its caller picked. The filter is read back off that array, so the names
     /// the model was shown and the names a script may reach are one set, and

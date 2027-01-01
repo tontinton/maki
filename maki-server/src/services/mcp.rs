@@ -116,13 +116,17 @@ impl SharedMcp {
         }
     }
 
-    /// Stops the servers that a session still holds, as one that hangs does.
+    /// The servers that sessions run on. The last session of a set waits for its servers to
+    /// stop as it ends, but not while somebody keeps these. [`Self::shutdown`] then finds them.
+    pub fn held(&self) -> Vec<Arc<McpHandle>> {
+        let running = self.lock();
+        let held = running.iter().filter_map(|it| it.handle.upgrade());
+        held.collect()
+    }
+
+    /// Stops the servers that somebody still holds.
     pub async fn shutdown(&self) {
-        let handles: Vec<_> = {
-            let running = self.lock();
-            let held = running.iter().filter_map(|it| it.handle.upgrade());
-            held.collect()
-        };
+        let handles = self.held();
         join_all(handles.iter().map(|handle| handle.shutdown())).await;
     }
 

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use maki_agent::session::StoredSession;
 use maki_config::ModelPolicy;
 use maki_protocol::Mode;
-use maki_providers::model::Model;
+use maki_providers::model::{Model, ModelError};
 use maki_storage::sessions::{SessionClaim, SessionMeta, StoredMode};
 use tracing::warn;
 
@@ -17,17 +17,24 @@ const GOES_ON: &str = "the session goes on with";
 const PLAN_GONE: &str = "The plan file is gone, the next plan starts a new one:";
 
 /// Puts the model `stored` ran on in place of `model`, the one the host gives a new session.
-/// If that is not to be had, it stays, and this returns what the user has to hear.
+/// If that is not to be had, it stays, and this returns what the user has to hear. Only one who
+/// `can_wait` has the catalog of all models fetched for one that nobody here knows.
 pub(super) async fn keep_model(
     model: &mut Model,
     stored: &StoredSession,
     policy: &ModelPolicy,
+    can_wait: bool,
 ) -> Option<String> {
     let (spec, given) = (&stored.model, model.spec());
     if *spec == given {
         return None;
     }
-    match Model::from_spec_with_policy(spec, policy).await {
+    let found = match can_wait {
+        true => Model::from_spec_with_policy(spec, policy).await,
+        false if policy.allows(spec) => Model::from_spec(spec),
+        false => Err(ModelError::NotAllowed(spec.clone())),
+    };
+    match found {
         Ok(ran_on) => {
             *model = ran_on;
             None

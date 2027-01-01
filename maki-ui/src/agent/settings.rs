@@ -61,6 +61,7 @@ impl Said {
 
     /// To a host that holds wakes until the tab says that it need not, see
     /// [`AttachingHost::attach`](maki_server::AttachingHost::attach).
+    #[cfg(test)]
     pub(super) fn holding_wakes(self) -> Self {
         Self {
             holds_wakes: true,
@@ -131,6 +132,7 @@ impl Said {
     }
 
     /// See [`Leaving::plan`](maki_server::persist::Leaving::plan).
+    #[cfg(test)]
     pub(super) fn unheard_plan(&self) -> Option<Option<PlanFile>> {
         self.is_plan_unheard.then(|| self.plan.clone())
     }
@@ -195,6 +197,7 @@ impl Settings {
     }
 
     /// The changes the host has yet to answer.
+    #[cfg(test)]
     pub(super) fn unheard(&self) -> Vec<ConfigChange> {
         let pending = self.pending.iter();
         pending.map(|pending| pending.change.clone()).collect()

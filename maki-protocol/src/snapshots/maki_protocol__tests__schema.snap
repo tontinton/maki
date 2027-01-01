@@ -981,6 +981,7 @@ expression: catalog()
   "OpenSession": [
     {
       "config": {
+        "context_window": 100000,
         "fast": true,
         "mode": {
           "type": "plan"
@@ -1037,6 +1038,7 @@ expression: catalog()
         "side": "before"
       },
       "config": {
+        "context_window": 100000,
         "fast": true,
         "mode": {
           "type": "plan"
@@ -2597,6 +2599,7 @@ expression: catalog()
   ],
   "StartConfig": [
     {
+      "context_window": 100000,
       "fast": true,
       "mode": {
         "type": "plan"

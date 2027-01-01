@@ -227,6 +227,7 @@ impl App {
     /// of the stream. A handler that submits a prompt meets a tab that still reads as
     /// streaming until then. A catch-up from the fold tells every run again, so none is
     /// ever missed.
+    #[cfg(test)]
     pub(crate) fn knows_what_plugins_heard(&self) -> bool {
         let open = usize::from(self.open_run().is_some());
         self.view.root.runs.len() - open >= self.plugins.runs_ended()
@@ -297,7 +298,9 @@ impl App {
         let children = self.view.children.values();
         let theirs: Vec<_> = children.map(|child| billed(&child.totals)).collect();
         let costs = theirs.iter().map(|theirs| theirs.cost);
-        let cost = own_cost(spent.cost, costs.chain([Some(self.untold_cost())]));
+        #[cfg(test)]
+        let costs = costs.chain([Some(self.untold_cost())]);
+        let cost = own_cost(spent.cost, costs);
         let listed = theirs.iter().map(|theirs| theirs.subsidised_list_cost);
         let list_cost = own_cost(spent.subsidised_list_cost, listed);
         let main = self.main_chat();
@@ -856,20 +859,6 @@ impl App {
         self.follow_plan_file();
         self.follow_plan_offer();
         self.remake_host_windows();
-    }
-
-    /// What the subagents spent that no host tells of. One whose process went before it had a
-    /// chat has nothing to open, and only the file knows its cost. So it comes from the
-    /// recorder, and a tab on another host counts it to the main chat.
-    fn untold_cost(&self) -> f64 {
-        let is_told = |id: &str| {
-            let mut told = self.view.subagents.values();
-            told.any(|subagent| subagent.origin.parent_tool_call.0 == id)
-        };
-        let stored = self.saved.session();
-        let kept = stored.iter().flat_map(|stored| stored.subagents());
-        let untold = kept.filter(|kept| !is_told(&kept.tool_use_id));
-        untold.filter_map(|kept| kept.cost).sum()
     }
 
     /// The host took the rewind `taken`. If that is the one the tab waits on and

@@ -13,7 +13,7 @@ use maki_protocol::{
     QueueItemId, QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, SessionView,
     ShellId, SubscriptionId, ToolCallId, UiInput, Unread,
 };
-use maki_server::persist::{Leaving, Waiting};
+use maki_server::persist::Waiting;
 use tokio::sync::oneshot::{Receiver, channel};
 
 use super::{Action, App, Status};
@@ -492,14 +492,12 @@ impl MessageQueue {
         }
     }
 
-    /// What is queued stays that of the session the tab leaves, see [`TabQueue::close`]
-    /// and [`TabQueue::left`]. The next one brings a queue of its own.
-    pub(super) fn leave_session(&mut self) -> Leaving {
-        let Some(shared) = self.shared.take() else {
-            return Leaving::default();
-        };
+    /// What is queued stays that of the session the tab leaves, see [`TabQueue::close`]. The
+    /// next one brings a queue of its own.
+    pub(super) fn leave_session(&mut self) -> Option<TabQueue> {
+        let shared = self.shared.take()?;
         shared.close();
-        shared.left()
+        Some(shared)
     }
 
     /// See [`TabQueue::read_permission_rules`].
@@ -788,26 +786,45 @@ impl App {
         self.queue.shared.as_ref()
     }
 
-    /// What waited in the file of the session. The host leaves that to the tab and tells no
-    /// event of it, so it comes from the recorder until the tab took it.
+    /// What waited in the file of an attached session. The host leaves that to the tab and tells
+    /// no event of it, so it comes from the recorder until the tab took it.
+    #[cfg(test)]
     pub(super) fn stored_queue(&self) -> Vec<String> {
         let stored = self.saved.session();
         stored.map_or_else(Vec::new, |stored| stored.meta.queued_messages.clone())
     }
 
-    /// Push restored queue items only here, once `attach` swapped the shared queue. Earlier
-    /// they would fill one that is about to die.
-    pub(crate) fn flush_restored_queue(&mut self) {
-        // The live queue owns the text from here on.
-        self.recoverable_queue.clear();
-        let stored = self.stored_queue();
+    /// Sends `texts`, which waited as the last process let go of the session.
+    pub(crate) fn send_waiting(&mut self, texts: &[String]) {
+        if texts.is_empty() {
+            return;
+        }
+        let waiting = self.restored(texts);
+        // The box goes first, or the host would hold them behind the draft still.
+        self.sync_host_within(Duration::ZERO);
+        self.queue.send_all(waiting);
+    }
+
+    /// What of `texts` can go out again. The rest goes back to the input.
+    fn restored(&mut self, texts: &[String]) -> Vec<QueuedInput> {
         let mut waiting = Vec::new();
-        for text in &stored {
+        for text in texts {
             match self.restored_prompt(text) {
                 Some(prompt) => waiting.push(prompt),
                 None => self.give_back(text),
             }
         }
+        waiting
+    }
+
+    /// Push restored queue items only here, once `attach` swapped the shared queue. Earlier
+    /// they would fill one that is about to die.
+    #[cfg(test)]
+    pub(crate) fn flush_restored_queue(&mut self) {
+        // The live queue owns the text from here on.
+        self.recoverable_queue.clear();
+        let stored = self.stored_queue();
+        let waiting = self.restored(&stored);
         if waiting.is_empty() && !stored.is_empty() {
             self.saved.queue_to_draft(self.kept().draft);
         }

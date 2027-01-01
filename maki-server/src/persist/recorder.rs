@@ -799,6 +799,13 @@ impl Recorder {
         self.with(|record| record.held.take_out(prompt)).flatten()
     }
 
+    /// What waited in the file the session came from, apart from the draft it stands behind in
+    /// the box. `None` if nothing did.
+    pub(crate) fn waited(&self) -> Option<(Draft, Vec<String>)> {
+        let held = self.with(|record| (record.held.draft.clone(), record.held.prompts.clone()));
+        held.filter(|(_, prompts)| !prompts.is_empty())
+    }
+
     /// `draft` is of somebody who was not told of what is held. Returns the box with that
     /// behind it, if there is any.
     pub(crate) fn hold_behind(&self, draft: Draft) -> Option<Draft> {

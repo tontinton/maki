@@ -22,7 +22,9 @@ use maki_protocol::{
     SessionId, SessionView, ShellId, SubscriptionId, ToolCallId, UiInput,
 };
 use maki_providers::provider::BoxFuture;
-use maki_server::persist::{Leaving, Waiting};
+#[cfg(test)]
+use maki_server::persist::Leaving;
+use maki_server::persist::Waiting;
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -385,6 +387,7 @@ impl Entries {
     }
 
     /// The part of [`Leaving`] that is about prompts.
+    #[cfg(test)]
     fn left(&self) -> Leaving {
         let again = self.resend.iter();
         let again = again.filter(|(item, _)| !self.taken_back.contains(item));
@@ -656,7 +659,8 @@ impl TabQueue {
     }
 
     /// What the tab knows better than the host of what it sent, once it
-    /// [closed](Self::close) the session.
+    /// [closed](Self::close) the session. Only of use to an attached one.
+    #[cfg(test)]
     pub(crate) fn left(&self) -> Leaving {
         let mut left = self.shared.entries().left();
         if let Some(settings) = self.shared.settings() {

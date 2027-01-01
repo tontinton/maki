@@ -2,8 +2,8 @@
 //! Double-esc: first esc flashes a hint, second within `flash_duration` cancels/rewinds.
 //! `run_id` invalidates in-flight agent events. It bumps in exactly four
 //! places, one per transition: `start_run`, `handle_cancel`, `rewound`
-//! and `TabSession::attach`. `enter_run` catches up with a run sent behind a
-//! rewind. Everything else only reads it.
+//! and, in tests, `TabSession::attach_for`. `enter_run` catches up with a run sent
+//! behind a rewind. Everything else only reads it.
 
 mod agent_events;
 #[cfg(test)]
@@ -75,8 +75,7 @@ use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, s
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::PermissionManager;
 #[cfg(test)]
-use maki_agent::{AgentEvent, Envelope};
-use maki_agent::{SessionMailbox, SharedMessages};
+use maki_agent::{AgentEvent, Envelope, SessionMailbox, SharedMessages};
 use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
 use maki_lua::agent_autocmd::HostEvent;
@@ -91,12 +90,15 @@ use maki_protocol::{
     ShellId, ToolCallId,
 };
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model};
+#[cfg(test)]
 use maki_server::PluginFeed;
 use maki_storage::StateDir;
 use maki_storage::input_history::InputHistory;
 use maki_storage::model::persist_expanded_providers;
 
-use crate::storage_writer::{Recorder, StorageWriter, Waiting};
+#[cfg(test)]
+use crate::storage_writer::Recorder;
+use crate::storage_writer::{StorageWriter, Waiting};
 use ratatui::layout::{Position, Rect};
 use strum::{EnumIter, IntoEnumIterator};
 use tokio::sync::oneshot;
@@ -123,7 +125,6 @@ use plugin_picker::PluginPicker;
 pub(crate) use queue::MessageQueue;
 #[cfg(test)]
 pub(crate) use queue::SubmitOutcome;
-pub(crate) use session::session_has_content;
 use session_state::SessionState;
 use shell::{SentLine, ShellPrefix, typed_as};
 use typeahead::{Hold, Holder, InputAt, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
@@ -681,11 +682,12 @@ pub struct App {
     pub(crate) trust: TrustState,
     /// The side question the modal shows, and where its answer goes.
     pub(crate) btw: Option<(BtwId, UnboundedSender<BtwEvent>)>,
+    /// Like `saved`, `plugins` and `mailbox`, of a tab the model of the tabs attached.
+    #[cfg(test)]
     pub(crate) shared_history: Option<SharedMessages>,
     pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
-    /// The file of an attached session, for what no event tells: how to leave it, and what
-    /// waited in it. Sealed for one that a request opened.
+    #[cfg(test)]
     pub(crate) saved: Recorder,
     /// `Some` for a session of another host, of which the tab knows what that host told
     /// ([`Self::view`]) and nothing else.
@@ -702,8 +704,7 @@ pub struct App {
     /// loaded session resolves its level the same way.
     pub(crate) permissions: Arc<PermissionManager>,
     pub(crate) lua_event_handle: EventHandle,
-    /// How plugins hear of the session from its host. Silent for one the tab has yet to
-    /// attach, and for one on another host.
+    #[cfg(test)]
     pub(crate) plugins: PluginFeed,
     /// The input Lua was last told about. A fast typist would otherwise wake
     /// every handler once per keystroke. A caret or a selection that moved on
@@ -725,8 +726,7 @@ pub struct App {
     /// plan row handler answers long after the key press that started it.
     pub(super) pending_actions: Vec<Action>,
     typeahead: Typeahead,
-    /// The agent's mailbox, held here so the live session outlives every
-    /// write of its receipts.
+    #[cfg(test)]
     pub(crate) mailbox: Option<SessionMailbox>,
 }
 
@@ -817,9 +817,11 @@ impl App {
             storage,
             trust: TrustState::Inert,
             btw: None,
+            #[cfg(test)]
             shared_history: None,
             paste_rx: vec![],
             mouse_paste_rx: vec![],
+            #[cfg(test)]
             saved: Recorder::default(),
             elsewhere: None,
             next: None,
@@ -829,6 +831,7 @@ impl App {
             ui_config,
             permissions,
             lua_event_handle,
+            #[cfg(test)]
             plugins: PluginFeed::default(),
             announced_input: InputAt::default(),
             input_writer: InputWriter::Untouched,
@@ -839,6 +842,7 @@ impl App {
             plan_answers: PlanAnswers::default(),
             pending_actions: Vec::new(),
             typeahead: Typeahead::default(),
+            #[cfg(test)]
             mailbox: None,
         };
         // The manager arrives forked from the prototype the process was
@@ -2652,13 +2656,8 @@ impl App {
             .filter(|queued| is_of_a_plugin(queued));
         let of_plugins = of_plugins.map(|queued| queued.id.clone()).collect();
         self.queue.cancel(open, of_plugins, stops_wake);
-        // Its host may hear of the Esc only once a `/reload` is through.
-        if let Some(mailbox) = self.live_mailbox() {
-            match stops_wake {
-                true => mailbox.drop_due(),
-                false => mailbox.end_wake(),
-            }
-        }
+        #[cfg(test)]
+        self.cancel_wake(stops_wake);
         // Nothing is due for the user any more, so the next key meets an idle tab. If the
         // host could not stop it, its run still shows.
         self.view.wakes &= !stops_wake;

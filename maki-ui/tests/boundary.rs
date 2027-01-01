@@ -11,16 +11,16 @@ const NEW_NAME: &str = "only asks where the host is. Do without it, or list it f
 
 /// Our crates in `[dependencies]`, and how many product files name each.
 const CRATES: &[(&str, usize)] = &[
-    ("maki-acp", 2),
-    ("maki-agent", 37),
-    ("maki-config", 20),
+    ("maki-acp", 1),
+    ("maki-agent", 36),
+    ("maki-config", 19),
     ("maki-highlight", 8),
-    ("maki-lua", 35),
+    ("maki-lua", 34),
     ("maki-markdown", 6),
     ("maki-otel", 1),
-    ("maki-protocol", 35),
-    ("maki-providers", 26),
-    ("maki-server", 11),
+    ("maki-protocol", 36),
+    ("maki-providers", 25),
+    ("maki-server", 7),
     ("maki-storage", 22),
 ];
 
@@ -29,16 +29,16 @@ const CRATES: &[(&str, usize)] = &[
 /// it would have to hold. Not seen are a flag copied into a local, and a bool from outside.
 /// `Reach::` alone may grow, by one for a command that comes with a merge of main.
 const WHERE_THE_HOST_IS: &[(&str, usize)] = &[
-    ("Here(", 15),
-    ("There(", 20),
+    ("Here(", 6),
+    ("There(", 10),
     ("Reach::", 32),
-    ("RemoteHost", 2),
-    ("RemoteTab", 11),
+    ("RemoteHost", 0),
+    ("RemoteTab", 8),
     (".elsewhere", 15),
     (".cannot_open(", 3),
-    (".here(", 4),
-    (".is_over(", 12),
-    (".why_over(", 8),
+    (".here(", 3),
+    (".is_over(", 9),
+    (".why_over(", 6),
 ];
 
 const TEST_ONLY: [&str; 2] = ["#[cfg(test)]", "#[cfg(all(test"];

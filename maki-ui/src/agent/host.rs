@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::future::{pending, ready};
 use std::mem;
+#[cfg(test)]
 use std::sync::Arc;
 
 use futures::future::{Fuse, FusedFuture};
@@ -27,9 +28,12 @@ use maki_protocol::{
 use maki_providers::Role;
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::Recorder;
+#[cfg(test)]
 use maki_server::{LocalSession, WRITER_DRAIN};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::time::{Instant, sleep_until, timeout};
+#[cfg(test)]
+use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until};
 
 use super::port::{Acked, SessionPort};
 use super::shared_queue::{Asked, Drain, Posted, QueueFeed, mint_key};
@@ -316,7 +320,7 @@ pub(super) struct TabHost {
     /// Where the WP2 harness waits for the drain of a run.
     #[cfg(test)]
     drains: Option<Speaker>,
-    /// The session as its host stores it. Sealed for one on another host.
+    /// An attached session as its host stores it. Sealed for any other.
     saved: Recorder,
     queue: QueueFeed,
     posted: UnboundedReceiver<Posted>,
@@ -350,6 +354,8 @@ pub(super) struct TabHost {
 }
 
 impl TabHost {
+    /// For a session that the model of the tabs attached.
+    #[cfg(test)]
     pub(super) fn new(
         saved: Recorder,
         queue: (QueueFeed, UnboundedReceiver<Posted>),
@@ -361,7 +367,7 @@ impl TabHost {
         }
     }
 
-    /// For a session another process runs and stores.
+    /// For a session its host stores by itself.
     pub(super) fn remote(
         (queue, posted): (QueueFeed, UnboundedReceiver<Posted>),
         updates: UnboundedSender<HostUpdate>,
@@ -400,6 +406,7 @@ impl TabHost {
     ///
     /// The session is on disk once it ended. One whose host died without a word
     /// is stored here instead.
+    #[cfg(test)]
     pub(super) async fn serve(mut self, session: Arc<LocalSession>, subscription: Subscription) {
         let ended = self.listen(&*session, subscription).await;
         self.saved.close();

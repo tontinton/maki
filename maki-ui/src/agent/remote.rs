@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 use std::future::ready;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -27,7 +28,7 @@ use maki_providers::provider::BoxFuture;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionMeta, StoredWriters};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
@@ -66,14 +67,16 @@ struct RemotePort {
     link: Arc<dyn HostLink>,
     session: SessionId,
     subscription: Mutex<SubscriptionId>,
-    outbox: Arc<Outbox>,
+    outbox: Outbox,
     said_last: Mutex<SaidLast>,
     leaving: CancelTrigger,
+    /// The host ends next, so the tab goes without a word to it.
+    host_ends: AtomicBool,
     unanswered: Arc<Unanswered>,
     /// The last times, within [`REOPEN_PAUSE`].
     reopened_at: Mutex<Vec<Instant>>,
     told: Arc<Mutex<Told>>,
-    over: Arc<OnceLock<String>>,
+    over: OnceLock<String>,
 }
 
 /// What the tab said last and says again. The lock is held as either goes out, or an older one
@@ -178,12 +181,13 @@ pub(crate) struct Left {
 /// A tab's end of a session that a request opened.
 pub(crate) struct RemoteTab {
     session: MakiId,
+    /// The tab's intents for the host: prompts, removals, rewinds and Esc,
+    /// which is a watermark on the tab's run ids, and its settings.
     pub(crate) queue: TabQueue,
-    /// As [`TabSession::host_rx`](super::TabSession::host_rx).
+    /// All the host tells the tab, in order: every event of the session, and
+    /// right behind it what the tab has to do about it.
     pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
-    unanswered: Arc<Unanswered>,
-    outbox: Arc<Outbox>,
-    over: Arc<OnceLock<String>>,
+    port: Arc<RemotePort>,
     /// `true` once all the tab posted got there.
     task: AbortOnDropHandle<bool>,
 }
@@ -205,12 +209,9 @@ impl RemoteTab {
             let message = NO_CONFIG.into();
             return Err(ApiError::Internal { message });
         };
-        let unanswered = Arc::<Unanswered>::default();
-        let over = Arc::<OnceLock<_>>::default();
         let outbox = Outbox::new(Arc::clone(&host), Arc::clone(&link), &subscription);
-        let outbox = Arc::new(outbox);
         let port = Arc::new(RemotePort {
-            outbox: Arc::clone(&outbox),
+            outbox,
             host,
             link,
             session,
@@ -225,7 +226,8 @@ impl RemoteTab {
                 },
             }),
             leaving: CancelToken::new().0,
-            unanswered: Arc::clone(&unanswered),
+            host_ends: AtomicBool::new(false),
+            unanswered: Arc::default(),
             reopened_at: Mutex::default(),
             told: Arc::new(Mutex::new(Told {
                 ended: None,
@@ -234,7 +236,7 @@ impl RemoteTab {
                 cwd,
                 is_stored: false,
             })),
-            over: Arc::clone(&over),
+            over: OnceLock::new(),
         });
         let (queue, feed, posted) = queue(Some(Start {
             host: Arc::clone(&port) as _,
@@ -243,15 +245,13 @@ impl RemoteTab {
         }));
         let (updates, host_rx) = unbounded_channel();
         let tab = TabHost::remote((feed, posted), updates);
-        let task = AbortOnDropHandle::new(tokio::spawn(serve(tab, port, subscription)));
+        let task = tokio::spawn(serve(tab, Arc::clone(&port), subscription));
         let tab = Self {
             session: id,
             queue,
             host_rx,
-            unanswered,
-            outbox,
-            over,
-            task,
+            port,
+            task: AbortOnDropHandle::new(task),
         };
         Ok((tab, view))
     }
@@ -263,7 +263,7 @@ impl RemoteTab {
     /// The app of a tab on another host, which runs the session in `cwd`, with `view` as
     /// [`Self::open`] returned it.
     pub(crate) fn app(&self, cwd: &Path, view: SessionView, client: Client) -> App {
-        let unanswered = Arc::clone(&self.unanswered);
+        let unanswered = Arc::clone(&self.port.unanswered);
         let app = App::elsewhere(self.session, cwd, client, unanswered);
         self.shown_in(app, view)
     }
@@ -275,13 +275,6 @@ impl RemoteTab {
         app
     }
 
-    /// Waits a moment for what was posted to get there, while the tab stays on the session.
-    pub(crate) async fn until_heard(&self) {
-        if timeout(LEAVE_WAIT, self.outbox.drained()).await.is_err() {
-            warn!(session = %self.session, "the host did not hear all its tab said");
-        }
-    }
-
     /// The tab hears no more of the session: it left, the session is over or its host is
     /// gone for good.
     pub(crate) fn is_finished(&self) -> bool {
@@ -290,7 +283,15 @@ impl RemoteTab {
 
     /// Why the tab hears no more of the session, if its host said so.
     pub(crate) fn why_over(&self) -> Option<&str> {
-        self.over.get().map(String::as_str)
+        self.port.over.get().map(String::as_str)
+    }
+
+    /// [`Self::leave`] for a host that ends next. It only loses sight of its client. One that
+    /// it knows to have left holds no wakes any more, and a session that nobody is on ends by
+    /// itself, for another reason than its host.
+    pub(crate) async fn part(self) -> Left {
+        self.port.host_ends.store(true, Ordering::Relaxed);
+        self.leave().await
     }
 
     /// The session goes on without the tab. Waits a moment for what was posted to get
@@ -333,7 +334,9 @@ async fn serve(mut tab: TabHost, port: Arc<RemotePort>, subscription: Subscripti
     // The draft too is gone with a host that took it.
     let is_lost = port.lost_its_queue();
     tab.settle(is_lost).await;
-    port.detach(gives_up).await;
+    if !port.host_ends.load(Ordering::Relaxed) {
+        port.detach(gives_up).await;
+    }
     is_told && !is_lost
 }
 
