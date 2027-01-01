@@ -199,6 +199,10 @@ enum Step {
     UnblockDisk,
     /// The user types a key into the input and leaves it there.
     Draft,
+    /// He takes the last one out again, if the host has it.
+    Erase,
+    /// He types a word in the chat of a subagent, and goes back to the main one.
+    DraftAside,
     /// Opens a form only the tab knows of, or closes it.
     Form,
     Rename,

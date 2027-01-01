@@ -309,6 +309,8 @@ pub(super) struct TabHost {
     bodies: LiveBodies,
     /// The last rewind the host took from the tab.
     rewind_taken: Option<CommandKey>,
+    /// See [`Self::skip`].
+    kept: Vec<HostUpdate>,
 }
 
 impl TabHost {
@@ -324,6 +326,7 @@ impl TabHost {
             catch_up: None,
             bodies: LiveBodies::default(),
             rewind_taken: None,
+            kept: Vec::new(),
         }
     }
 
@@ -338,6 +341,7 @@ impl TabHost {
     /// posted. So the user hears of all that was refused or never got an answer, as the last
     /// `answers` have it, but for what the tab behind this one still has.
     pub(super) fn settle(&mut self, end: End, answers: Vec<(Asked, Acked)>) {
+        self.tell_kept();
         for (asked, acked) in answers {
             if end != End::Host || !matches!(asked, Asked::Item(_)) {
                 self.answered(asked, acked);
@@ -414,6 +418,26 @@ impl TabHost {
                 }
             }
             _ => self.follow(told),
+        }
+    }
+
+    /// The app is far behind, and gets a fold in place of `told` and all else it has yet to hear.
+    /// What the user has to hear and no fold says is kept until that is there.
+    pub(super) fn skip(&mut self, told: Sequenced) {
+        let kept = match told.event {
+            SessionEvent::Btw { .. } => return self.follow(told),
+            SessionEvent::ItemDropped { .. } => self.dropped_elsewhere(&told),
+            SessionEvent::Notice { .. } | SessionEvent::SessionEnded { .. } => {
+                Some(HostUpdate::Session(Box::new(told)))
+            }
+            _ => None,
+        };
+        self.kept.extend(kept);
+    }
+
+    fn tell_kept(&mut self) {
+        for update in mem::take(&mut self.kept) {
+            self.tell(update);
         }
     }
 
@@ -526,6 +550,7 @@ impl TabHost {
         }
         self.replay(&catch_up.told, &known);
         self.tell_gone(self.queue.drop_unnamed());
+        self.tell_kept();
     }
 
     /// The runs of `view` that ended and whose end is no news.
@@ -626,6 +651,10 @@ impl TabHost {
                 self.queue.announced(config.clone());
                 self.config = Some(config.clone());
                 Some(HostUpdate::Config { note })
+            }
+            SessionEvent::Draft { text, .. } => {
+                self.queue.drafted(text);
+                None
             }
             event @ (SessionEvent::HistoryReset { .. } | SessionEvent::Notice { .. }) => {
                 let own = (self.own.as_slice(), self.replaying);
@@ -930,7 +959,7 @@ mod tests {
 
     use super::*;
     use crate::agent::shared_queue::TabQueue;
-    use crate::agent::shared_queue::tests::queue_alone;
+    use crate::agent::shared_queue::tests::detached;
     use crate::app::tests::{cancel_app, test_app};
     use crate::app::{App, MessageQueue, QueuedMessage, SubmitOutcome};
     use crate::components::rewind_picker::RewindEntry;
@@ -1251,8 +1280,7 @@ mod tests {
 
     impl Hosted {
         fn new() -> Self {
-            // Each test answers for the host itself.
-            let (queue, feed, _) = queue_alone();
+            let (queue, feed) = detached();
             let (tell, updates) = unbounded_channel();
             let mut host = TabHost::new(feed, tell);
             host.own.push(SubscriptionId(OWN.into()));

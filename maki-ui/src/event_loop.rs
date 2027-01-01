@@ -100,6 +100,8 @@ const STARTS_ANOTHER: &str = "/new starts another";
 /// still hold it, or have yet to store it, for some seconds.
 const REOPEN_TRIES: u32 = 10;
 const REOPEN_PAUSE: Duration = Duration::from_secs(1);
+/// How long a `/new` or a `/fork` waits for a setting picked right before it.
+const SETTINGS_WAIT: Duration = Duration::from_secs(3);
 const NOT_REOPENED: &str = "the host could not open it again";
 const SIGNED_IN: &str = "Signed in. /model lists the models";
 const TERMINAL_OVER: &str = "The terminal is over";
@@ -465,11 +467,23 @@ struct Tab {
 enum Behind {
     /// Nothing that would open its session again.
     Nobody,
-    /// The next host of this process, or the end of that. Results wait for it, or the end of
-    /// this one would cut the runs they start.
+    /// The end of this process.
+    TheEnd,
+    /// The next host and UI of this process.
     NextHost,
     /// The next UI, see [`Exit::Redial`].
     NextUi,
+}
+
+impl Behind {
+    /// Results wait for the next one then, or the end of this one would cut the runs they start.
+    fn ends_host(self) -> bool {
+        matches!(self, Self::TheEnd | Self::NextHost)
+    }
+
+    fn has_next_tab(self) -> bool {
+        matches!(self, Self::NextHost | Self::NextUi)
+    }
 }
 
 impl Tab {
@@ -585,25 +599,30 @@ impl Tab {
             unsent,
             ..
         } = self;
-        if behind == Behind::NextHost {
+        if behind.ends_host() {
             end.host_ends();
             end.queue.sync_hold(true);
         }
         let is_over = app.is_over() || end.starts_over();
-        let mut tab = app.tab_left();
         app.leave();
-        let draft = match behind {
-            Behind::NextUi => {
+        let mut tab = app.tab_left();
+        let draft = match behind.has_next_tab() {
+            true => {
                 let unrun = end.queue.take_unrun(!tab.has_messages);
                 tab.input = Some(app.input_left(unrun));
                 String::new()
             }
-            Behind::Nobody | Behind::NextHost => tab.draft.text.clone(),
+            false => tab.draft.text.clone(),
         };
         let heard = async move {
-            let Left { notes, is_told } = end.leave().await;
+            let Left {
+                notes,
+                is_told,
+                is_overwritten,
+            } = end.leave().await;
             let shown = unsent.into_iter().filter(|_| is_over);
-            let draft = Some(draft).filter(|draft| !is_told && !draft.is_empty());
+            let is_there = is_told && !is_overwritten;
+            let draft = Some(draft).filter(|draft| !is_there && !draft.is_empty());
             let draft = draft.map(|draft| format!("{UNSENT_DRAFT}: {draft}"));
             shown.chain(notes).chain(draft).collect()
         };
@@ -716,6 +735,40 @@ impl SpawnCtx {
     fn first_tab(&self, first: FirstTab) -> Tab {
         let (app, end) = first.seat(self.client.clone());
         Tab::new(app, end)
+    }
+
+    /// Has the host open what `request` says for the tab on `queue`. A setting the user picked
+    /// right before goes first. The request names none that he took back, and could overtake it.
+    fn opens(
+        &self,
+        queue: &TabQueue,
+        request: HostedSession,
+    ) -> impl Future<Output = OpenedThere> + use<> {
+        let (api, way) = (Arc::clone(&self.api), Arc::clone(&self.way));
+        let heard = queue.when_settings_heard();
+        async move {
+            if let Some(heard) = heard {
+                let _ = timeout(SETTINGS_WAIT, heard).await;
+            }
+            open_there(api, way, request).await
+        }
+    }
+
+    /// The session of `tab` ended, or its host did.
+    fn end_if_lost(&self, tab: &mut Tab) {
+        if !tab.has_ended() || tab.app.is_over() {
+            return;
+        }
+        if !tab.end.starts_over() {
+            tab.notifications.reset();
+            let Client { host, link, .. } = &self.client;
+            let why = why_over(host.as_deref(), &link.borrow(), tab.end.why_over());
+            tab.take_undelivered();
+            tab.app.lose_session(why);
+        } else if !tab.app.is_awaiting_next() {
+            // The user may be on his way to another one, which takes the tab or leaves it.
+            tab.reopen(Arc::clone(&self.api), Arc::clone(&self.way));
+        }
     }
 
     /// The host of `tab` ended, and the next one answered for its session. The tab is on that
@@ -860,7 +913,7 @@ impl FirstTab {
             app.restore_input(&text, writers);
         }
         if let Some(input) = self.input {
-            app.go_on_from(input);
+            app.go_on_from(input.without(&self.waiting));
         }
         app.send_waiting(&self.waiting);
         (app, tab)
@@ -1314,10 +1367,16 @@ impl<'t> EventLoop<'t> {
         // Nobody reads it any more, and a handler that asks for something would wait in vain.
         self.ui_action_rx.close();
         self.openings.clear();
-        let behind = match &exit {
-            _ if self.ctx.client.own_host.is_some() => Behind::NextHost,
-            ExitRequest::Redial(_) if result.is_ok() => Behind::NextUi,
-            _ => Behind::Nobody,
+        let goes_on = matches!(
+            exit,
+            ExitRequest::Reload | ExitRequest::Pack(_) | ExitRequest::Redial(_)
+        );
+        let is_here = self.ctx.client.own_host.is_some();
+        let behind = match (is_here, goes_on && result.is_ok()) {
+            (true, true) => Behind::NextHost,
+            (true, false) => Behind::TheEnd,
+            (false, true) => Behind::NextUi,
+            (false, false) => Behind::Nobody,
         };
         let tabs = mem::take(&mut self.sessions).into_iter();
         let (tabs, leaving): (Vec<_>, Vec<_>) = tabs.map(|tab| tab.leave(behind)).unzip();
@@ -1700,12 +1759,8 @@ impl<'t> EventLoop<'t> {
     /// Exits with the editor's status code; `-1` (flashed on the session's
     /// app) when the editor could not be launched.
     fn open_editor(&mut self, idx: usize, path: &Path) -> i32 {
-        let result = {
-            let _pause = self.input.pause();
-            terminal::open_in_editor(path, self.terminal)
-        };
-        self.focus.on_resume();
-        match result {
+        let stop = self.stop.clone();
+        match self.lend_terminal(|tui| terminal::open_in_editor(path, tui, &stop)) {
             Ok(code) => code,
             Err(e) => {
                 self.sessions[idx].app.flash(e);
@@ -1722,12 +1777,14 @@ impl<'t> EventLoop<'t> {
         by_user: ByUser,
     ) {
         self.clear_program_status();
+        self.read_hosts(false);
         let is_login = program == TerminalProgram::Login;
         let ended = {
             let _pause = self.input.pause();
             let (host, stop) = (&*self.ctx.api, &self.stop);
             remote_terminal::show(self.terminal, host, client, program, by_user, stop).await
         };
+        self.read_hosts(true);
         self.focused_app().back_from_terminal();
         self.focus.on_resume();
         if let Some(reporter) = &mut self.program_resume {
@@ -1737,6 +1794,24 @@ impl<'t> EventLoop<'t> {
             Ok(0) if is_login => self.focused_app().flash(SIGNED_IN.into()),
             Ok(_) => {}
             Err(why) => self.focused_app().flash(format!("{TERMINAL_OVER}: {why}")),
+        }
+    }
+
+    /// Nothing else happens here until `act` is done with the terminal.
+    fn lend_terminal<T>(&mut self, act: impl FnOnce(&mut Tui) -> T) -> T {
+        self.read_hosts(false);
+        let done = {
+            let _pause = self.input.pause();
+            act(self.terminal)
+        };
+        self.focus.on_resume();
+        self.read_hosts(true);
+        done
+    }
+
+    fn read_hosts(&self, on: bool) {
+        for rt in &self.sessions {
+            rt.end.queue.reads(on);
         }
     }
 
@@ -2168,14 +2243,12 @@ impl<'t> EventLoop<'t> {
             }
             Action::OpenUrl(url) => {
                 if maki_providers::browser::browser_env_uses_tty() {
-                    let result = {
-                        let _pause = self.input.pause();
+                    let result = self.lend_terminal(|tui| {
                         terminal::teardown();
                         let result = maki_providers::open_url(&url);
-                        terminal::resume(self.terminal);
+                        terminal::resume(tui);
                         result
-                    };
-                    self.focus.on_resume();
+                    });
                     if let Err(e) = result {
                         warn!(error = %e, url, "failed to open browser");
                     }
@@ -2189,13 +2262,10 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::EditInputInEditor => {
-                let current_text = self.sessions[idx].app.input_box.buffer.value();
-                let result = {
-                    let _pause = self.input.pause();
-                    terminal::edit_temp_content(current_text, self.terminal)
-                };
-                self.focus.on_resume();
-                match result {
+                let current_text = self.sessions[idx].app.input_box.buffer.value().to_owned();
+                let stop = self.stop.clone();
+                let edit = |tui: &mut Tui| terminal::edit_temp_content(&current_text, tui, &stop);
+                match self.lend_terminal(edit) {
                     Ok(edited) if edited == current_text => {}
                     Ok(edited) => self.sessions[idx].app.input_box.rewrite_input(&edited),
                     Err(e) => self.sessions[idx].app.flash(e),
@@ -2218,9 +2288,7 @@ impl<'t> EventLoop<'t> {
             }
             Action::Suspend => {
                 self.clear_program_status();
-                let _pause = self.input.pause();
-                terminal::suspend(self.terminal);
-                self.focus.on_resume();
+                self.lend_terminal(terminal::suspend);
                 if let Some(reporter) = &mut self.program_resume {
                     reporter.repeat();
                 }
@@ -2319,8 +2387,8 @@ impl EventLoop<'_> {
         draft: Option<String>,
         call: Option<UiCallId>,
     ) {
-        let (api, way) = (Arc::clone(&self.ctx.api), Arc::clone(&self.ctx.way));
-        let opening = tokio::spawn(open_there(api, way, request));
+        let queue = &self.sessions[idx].end.queue;
+        let opening = tokio::spawn(self.ctx.opens(queue, request));
         let app = &mut self.sessions[idx].app;
         if place != Place::Behind {
             app.awaits_next();
@@ -2500,23 +2568,8 @@ impl EventLoop<'_> {
 
     /// The tabs whose sessions ended, or whose host did.
     fn end_lost_sessions(&mut self) {
-        let SpawnCtx {
-            client: Client { host, link, .. },
-            api,
-            way,
-            ..
-        } = &self.ctx;
-        let is_lost = |rt: &&mut Tab| rt.has_ended() && !rt.app.is_over();
-        for rt in self.sessions.iter_mut().filter(is_lost) {
-            if !rt.end.starts_over() {
-                rt.notifications.reset();
-                let why = why_over(host.as_deref(), &link.borrow(), rt.end.why_over());
-                rt.take_undelivered();
-                rt.app.lose_session(why);
-            } else if !rt.app.is_awaiting_next() {
-                // The user may be on his way to another one, which takes the tab or leaves it.
-                rt.reopen(Arc::clone(api), Arc::clone(way));
-            }
+        for rt in &mut self.sessions {
+            self.ctx.end_if_lost(rt);
         }
     }
 
@@ -3096,14 +3149,15 @@ mod tests {
             tab
         }
 
-        /// What the loop does about the one session that `actions` ask for.
-        async fn follow(&self, actions: Vec<Action>) -> (Tab, Place, Option<String>) {
+        /// What the loop does about the one session that `actions` of the tab `from` ask for.
+        async fn follow(&self, from: &Tab, actions: Vec<Action>) -> (Tab, Place, Option<String>) {
             let Ok([Action::OpenElsewhere { request, draft }]) = <[Action; 1]>::try_from(actions)
             else {
                 panic!("{NO_REQUEST}");
             };
             let place = Place::of(&request, true);
-            let on_host = self.ask(*request).await;
+            let opened = self.ctx.opens(&from.end.queue, *request).await;
+            let on_host = opened.map_err(|error| error.to_string()).expect(NOT_OPENED);
             (self.ctx.tab_on(on_host), place, draft)
         }
 
@@ -3216,8 +3270,7 @@ mod tests {
                 stored.save(&claim, storage).unwrap();
             }
             let asked = rig.provider.requests();
-            let picture = ImageSource::new(ImageMediaType::Png, Arc::from(LATE));
-            submit(&mut tab, LATE, vec![picture]);
+            submit(&mut tab, LATE, vec![picture()]);
             tab.app.input_box.set_input(TYPED);
 
             rig.come_back(&mut tab).await;
@@ -3280,6 +3333,106 @@ mod tests {
                 let told = notes.iter().filter(|note| note.contains(text));
                 assert_eq!(told.count(), 1, "{LOST} {text}: {notes:?}");
             }
+        });
+    }
+
+    fn picture() -> ImageSource {
+        ImageSource::new(ImageMediaType::Png, Arc::from(LATE))
+    }
+
+    /// The file has the texts, and no file has the pictures. Each is in the box once.
+    #[test]
+    fn a_reload_keeps_the_pictures() {
+        runtime().block_on(async {
+            let rig = Rig::with(vec![Turn::Text(REPLY), Turn::Stall(REPLY)]);
+            let mut tab = rig.first().await;
+            rig.prompt(&mut tab, USER_TEXT).await;
+            submit(&mut tab, RUNNING, Vec::new());
+            while tab.app.told().root.transcript.len() <= A_TURN {
+                rig.hear(&mut tab).await;
+            }
+            submit(&mut tab, WAITING, vec![picture()]);
+            tab.app.input_box.set_input(TYPED);
+            tab.app.input_box.attach_image(picture());
+
+            let (left, heard) = tab.leave(Behind::NextHost);
+
+            assert!(heard.await.is_empty());
+            rig.end_host().await;
+            let asked = rig.provider.requests();
+            let (api, way) = (Arc::clone(&rig.ctx.api), Arc::new(SameProcess));
+            let resumed = api.open(left.resume()).await;
+            let (opened, _) = left.reopened(&*api, resumed).await.unwrap();
+            let first = FirstTab::open(Arc::clone(&api), way, opened).await.unwrap();
+            let mut next = rig.ctx.first_tab(first);
+            let boxed = next.app.input_box.swap_draft(input::Draft::default());
+            assert_eq!(boxed.text.trim_end(), [TYPED, WAITING].join(TEXT_GAP));
+            assert_eq!(boxed.images.len(), 2);
+            assert_eq!(rig.provider.requests(), asked);
+        });
+    }
+
+    /// The host has one draft for all its clients, and a phone typed last.
+    #[test_case(true ; "that_of_a_phone_took_its_place")]
+    #[test_case(false ; "that_the_host_still_has")]
+    fn a_tab_that_goes_says_a_draft_nobody_keeps(is_overwritten: bool) {
+        runtime().block_on(async {
+            let rig = Rig::new();
+            let mut tab = rig.first().await;
+            tab.app.input_box.set_input(TYPED);
+            tab.app.sync_host_now();
+            let request = HostedSession::Resume {
+                id: SessionId(tab.id().to_string()),
+                cwd: None,
+                policy: policy(),
+                config: StartConfig::default(),
+                mcp_servers: Vec::new(),
+            };
+            let mut phone = rig.ctx.tab_on(rig.ask(request).await);
+            while phone.app.told().draft != TYPED {
+                rig.hear(&mut phone).await;
+            }
+            if is_overwritten {
+                phone.app.input_box.set_input(LATE);
+                phone.app.sync_host_now();
+                while tab.app.told().draft != LATE {
+                    rig.hear(&mut tab).await;
+                }
+            }
+
+            let (_, heard) = tab.leave(Behind::Nobody);
+
+            let notes = heard.await;
+            let told = notes.iter().filter(|note| note.contains(TYPED));
+            assert_eq!(told.count(), usize::from(is_overwritten), "{notes:?}");
+        });
+    }
+
+    /// Or its tab takes prompts that nobody runs.
+    #[test]
+    fn a_local_session_that_is_closed_says_so() {
+        runtime().block_on(async {
+            let rig = Rig::new();
+            let mut tab = rig.first().await;
+            rig.ctx.end_if_lost(&mut tab);
+            assert!(!tab.app.is_over());
+            let session = SessionId(tab.id().to_string());
+            rig.ctx.api.close(session).await.unwrap();
+            let ends = async {
+                while !tab.has_ended() {
+                    while let Ok(update) = try_recv(&mut tab.end.host_rx) {
+                        tab.follow(update);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            timeout(LOGIN_GUARD, ends).await.expect(NOT_ENDED);
+
+            rig.ctx.end_if_lost(&mut tab);
+
+            assert!(tab.app.is_over());
+            let rows = rows(&mut tab);
+            assert!(rows.iter().any(|row| row.contains(IS_OVER)), "{rows:?}");
         });
     }
 
@@ -3417,7 +3570,7 @@ mod tests {
             let id = tab.id();
             tab.app.input_box.set_input(TYPED);
 
-            let (left, heard) = tab.leave(Behind::NextHost);
+            let (left, heard) = tab.leave(Behind::TheEnd);
 
             assert!(heard.await.is_empty());
             assert_eq!((left.id, &*left.draft.text), (id, TYPED));
@@ -3444,7 +3597,7 @@ mod tests {
             }
 
             let actions = command(&mut first, "/new");
-            let (mut next, place, draft) = rig.follow(actions).await;
+            let (mut next, place, draft) = rig.follow(&first, actions).await;
 
             assert_eq!((place, draft), (Place::New, None));
             assert_ne!(next.id(), first.id());
@@ -3472,12 +3625,32 @@ mod tests {
 
                 first.app.change(change.clone());
                 let actions = command(&mut first, line);
-                let (next, ..) = rig.follow(actions).await;
+                let (next, ..) = rig.follow(&first, actions).await;
 
                 let told = next.app.told().config.as_ref().unwrap();
                 assert_ne!(*told, before, "{line}");
                 assert_eq!(*told, first.app.state.config, "{line}");
             }
+        });
+    }
+
+    /// The request cannot say that there is none any more, so the host has to hear of it first.
+    #[test]
+    fn a_cap_lifted_right_ahead_of_a_fork_stays_away() {
+        runtime().block_on(async {
+            let rig = Rig::new();
+            let mut first = rig.first().await;
+            let tokens = Some(CAP);
+            first.app.change(ConfigChange::ContextWindow { tokens });
+            rig.prompt(&mut first, USER_TEXT).await;
+
+            let tokens = None;
+            first.app.change(ConfigChange::ContextWindow { tokens });
+            let actions = command(&mut first, "/fork");
+            let (next, ..) = rig.follow(&first, actions).await;
+
+            let told = next.app.told().config.as_ref().unwrap();
+            assert_eq!(told.context_window, None);
         });
     }
 
@@ -3493,7 +3666,7 @@ mod tests {
             rig.prompt(&mut from, USER_TEXT).await;
 
             let actions = command(&mut from, "/fork");
-            let (mut fork, place, _) = rig.follow(actions).await;
+            let (mut fork, place, _) = rig.follow(&from, actions).await;
 
             assert!(!place.takes(&from.app));
             assert_eq!(fork.app.told().root.transcript.len(), A_TURN);
@@ -3539,7 +3712,7 @@ mod tests {
             let rig = Rig::new();
             let mut first = rig.first().await;
             let actions = command(&mut first, "/new");
-            let (next, ..) = rig.follow(actions).await;
+            let (next, ..) = rig.follow(&first, actions).await;
             let before = rig.live().await;
 
             let (_, heard) = next.leave(Behind::Nobody);

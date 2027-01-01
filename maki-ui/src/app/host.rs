@@ -246,10 +246,11 @@ impl App {
     pub(crate) fn awaits_reopen(&mut self) {
         self.link.over = Some(Over::UntilReopened);
         self.status = Status::Idle;
-        // What was typed for the windows of its plugins goes into the box.
+        // What was typed for the windows of its plugins and for its questions goes into the box.
         self.view.ui.clear();
         self.view.picks.clear();
         self.remake_host_windows();
+        self.withdraw_asks();
     }
 
     pub(super) fn is_awaiting_reopen(&self) -> bool {
@@ -259,6 +260,7 @@ impl App {
     /// The tab hears no more of the session, for `why`.
     pub(crate) fn lose_session(&mut self, why: String) {
         self.link.over = Some(Over::ForGood);
+        self.withdraw_asks();
         self.end_main_turn(ChatEventResult::Error(why), false);
         // The bar says it for good, and needs the room to answer the user.
         self.status = Status::Idle;

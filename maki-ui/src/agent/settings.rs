@@ -33,6 +33,8 @@ pub(crate) fn told_draft(view: &SessionView) -> Draft {
 /// What the tab said last.
 pub(crate) struct Said {
     draft: Draft,
+    /// What the host told of a draft since, which can be that of another client.
+    told: Option<String>,
     drafted_at: Option<Instant>,
     holds_wakes: bool,
 }
@@ -42,6 +44,7 @@ impl Said {
     pub(super) fn starting(draft: Draft) -> Self {
         Self {
             draft,
+            told: None,
             drafted_at: None,
             holds_wakes: false,
         }
@@ -63,8 +66,20 @@ impl Said {
             writers: draft.writers,
         };
         self.draft = draft;
+        self.told = None;
         self.drafted_at = Some(Instant::now());
         Some(said)
+    }
+
+    /// The host told the draft `text`, whoever said it.
+    pub(super) fn heard(&mut self, text: &str) {
+        self.told = Some(text.to_owned());
+    }
+
+    /// Whether the host let go of what the tab said for the draft of another client.
+    pub(super) fn is_overwritten(&self) -> bool {
+        let told = self.told.as_ref();
+        told.is_some_and(|told| !told.contains(&self.draft.text))
     }
 
     /// Whether that is news to the host.
@@ -121,6 +136,10 @@ impl Settings {
         self.pending.len() < before
     }
 
+    pub(super) fn is_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// What the tab shows: the host's settings under its pending changes.
     pub(super) fn shown(&self) -> SessionConfig {
         let mut shown = self.host.clone();
@@ -173,6 +192,7 @@ mod tests {
 
     const DRAFT: &str = "half a thought";
     const LONGER_DRAFT: &str = "half a thought more";
+    const OF_A_PHONE: &str = "typed elsewhere";
     const MODEL_A: &str = "anthropic/model-a";
     const MODEL_B: &str = "anthropic/model-b";
     const MODEL_C: &str = "openai/model-c";
@@ -255,6 +275,25 @@ mod tests {
         assert_eq!(drafts(&mut said, DRAFT, DRAFT_GAP), [DRAFT]);
         drafts(&mut said, &paste, Duration::ZERO);
         assert_eq!(drafts(&mut said, DRAFT, Duration::ZERO), [DRAFT]);
+    }
+
+    /// There is one draft for all clients, and the last one to type has it.
+    #[test_case(&[DRAFT], false ; "its_own")]
+    #[test_case(&[DRAFT, LONGER_DRAFT], false ; "one_that_goes_on_with_it")]
+    #[test_case(&[DRAFT, OF_A_PHONE], true ; "that_of_a_phone")]
+    #[test_case(&[OF_A_PHONE, DRAFT], false ; "its_own_behind_that_of_a_phone")]
+    fn a_tab_knows_when_its_draft_is_gone_from_the_host(told: &[&str], is_overwritten: bool) {
+        let mut said = started();
+        assert_eq!(drafts(&mut said, DRAFT, Duration::ZERO), [DRAFT]);
+        for text in told {
+            said.heard(text);
+        }
+        assert_eq!(said.is_overwritten(), is_overwritten);
+        assert_eq!(
+            drafts(&mut said, LONGER_DRAFT, Duration::ZERO),
+            [LONGER_DRAFT]
+        );
+        assert!(!said.is_overwritten());
     }
 
     /// The host has what the file has.

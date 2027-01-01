@@ -100,7 +100,8 @@ pub struct TabLeft {
     pub config: StartConfig,
     /// The input box.
     pub draft: Draft,
-    /// Only of an [`Exit::Redial`]. The session can be live, and its host have some of this.
+    /// All of the input that the next tab on the session goes on with, if the user wants one. The
+    /// session can be live, and its host have some of this.
     pub input: Option<InputLeft>,
     /// It had one, so its session has a file, unless somebody deleted that.
     pub has_messages: bool,

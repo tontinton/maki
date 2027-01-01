@@ -5,8 +5,9 @@
 use std::mem;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use maki_protocol::{QueueItemId, TEXT_GAP};
+use maki_protocol::{QueueItem, QueueItemId, QueuedWork, TEXT_GAP};
 
+use super::image_paste::Reads;
 use super::plan_form::Implement;
 use super::session::{turn_writers, unknown_writer};
 use super::{App, MAIN_CHAT, Msg, QueuedMessage};
@@ -14,18 +15,22 @@ use crate::components::Action;
 use crate::components::input::Draft;
 use crate::components::keybindings::key;
 
-const STILL_OPENING_MSG: &str = "the new session is still on its way";
+pub(super) const STILL_OPENING_MSG: &str = "the new session is still on its way";
 pub(crate) const STAYED_MSG: &str = "stayed in this session";
 pub(crate) const HOST_ENDED_MSG: &str =
     "The host ended, and with it all that ran. What waited stands in the input";
 pub(crate) const UNSENT_DRAFT: &str = "Not sent, still in the input";
 
-/// What a tab hands to the one that opens its session again, and no host has for sure.
+/// All that the user typed or attached in a tab, for the one that opens its session again. No
+/// host has it for sure. Every way there hands this on.
 #[derive(Clone)]
 pub struct InputLeft {
     typed: Draft,
+    /// The draft the host had as far as the tab knew, which its box went on from.
+    told: String,
     /// The prompts it sent and heard of no run with.
     unrun: Vec<(QueueItemId, QueuedMessage)>,
+    reads: Reads,
 }
 
 impl InputLeft {
@@ -35,6 +40,12 @@ impl InputLeft {
         let texts = sent.chain([&*self.typed.text]);
         let texts: Vec<&str> = texts.filter(|text| !text.is_empty()).collect();
         (!texts.is_empty()).then(|| format!("{UNSENT_DRAFT}: {}", texts.join(TEXT_GAP)))
+    }
+
+    /// Less those of `texts`, which go out again by themselves.
+    pub(crate) fn without(mut self, texts: &[String]) -> Self {
+        self.unrun.retain(|(_, sent)| !texts.contains(&sent.text));
+        self
     }
 }
 
@@ -48,11 +59,12 @@ pub(super) struct Next {
     left: Draft,
 }
 
-/// What a tab hands to the one that comes after it.
+/// What was typed in a tab for the session it goes to.
 pub(crate) struct Typed {
     /// See [`App::hand_on_draft`].
     left: Draft,
     draft: Draft,
+    reads: Reads,
     submits: bool,
     first: Option<Implement>,
 }
@@ -62,6 +74,29 @@ pub(crate) struct Typed {
 fn stands_in(whole: &str, text: &str) -> bool {
     let apart = |text: &str| format!("{TEXT_GAP}{text}{TEXT_GAP}");
     apart(whole).contains(&apart(text))
+}
+
+/// The prompts in `whole`, which the host put there behind the draft `told`, each with a gap
+/// behind it. `None` if that is not what `whole` is.
+fn behind<'a>(whole: &'a str, told: &str) -> Option<&'a str> {
+    let mut rest = whole.strip_prefix(told)?;
+    if !rest.is_empty() && !told.ends_with(TEXT_GAP) {
+        rest = rest.strip_prefix(TEXT_GAP)?;
+    }
+    (rest.is_empty() || rest.ends_with(TEXT_GAP)).then_some(rest)
+}
+
+/// What the box of the next tab keeps of `whole`, which the host had, as all that was `typed`
+/// goes in there too. The draft `told` is where he went on from, so he may have changed it or
+/// taken it out.
+fn kept<'a>(whole: &'a str, told: &str, typed: &str) -> &'a str {
+    if typed.contains(whole) {
+        return "";
+    }
+    match !typed.is_empty() && stands_in(whole, typed) {
+        true => whole,
+        false => behind(whole, told).unwrap_or(whole),
+    }
 }
 
 impl App {
@@ -86,29 +121,61 @@ impl App {
         self.host_windows.copies = mem::take(&mut before.host_windows.copies);
         self.lose_copies();
         self.go_on_from(before.input_left(unrun));
+        before.hand_typeahead_to(self);
     }
 
     /// The input of a tab that goes, with the `unrun` prompts it sent.
     pub(crate) fn input_left(&mut self, unrun: Vec<(QueueItemId, QueuedMessage)>) -> InputLeft {
+        self.gather_drafts();
+        let told = &self.view.draft;
+        // The next host has a prompt that waits in the same box, and that one has to stay.
+        let says_the_same = |queued: &QueueItem| match &queued.work {
+            QueuedWork::Prompt { input, .. } => input.text.trim() == told.trim(),
+            QueuedWork::Compact { .. } => false,
+        };
+        let is_sent = self.view.queue.iter().any(says_the_same);
+        InputLeft {
+            told: if is_sent { String::new() } else { told.clone() },
+            typed: self.input_box.swap_draft(Draft::default()),
+            unrun,
+            reads: mem::take(&mut self.reads),
+        }
+    }
+
+    /// The tab goes, and only its box is kept. So that gets what was typed for a question and in
+    /// the chats of subagents too.
+    pub(super) fn gather_drafts(&mut self) {
+        self.withdraw_asks();
         self.set_active_chat(MAIN_CHAT);
-        let typed = self.input_box.swap_draft(Draft::default());
-        InputLeft { typed, unrun }
+        for idx in 0..self.chats.len() {
+            let draft = mem::take(&mut self.chats[idx].draft);
+            self.add_below(draft, Self::hold);
+        }
     }
 
     /// The input goes on as the tab before on this session left it. None of it is sent.
-    pub(crate) fn go_on_from(&mut self, InputLeft { typed, unrun }: InputLeft) {
-        // He went on with the draft after the host had stored it.
-        if typed.text.contains(self.input_box.buffer.value()) {
-            drop(self.input_box.swap_draft(Draft::default()));
+    pub(crate) fn go_on_from(&mut self, left: InputLeft) {
+        let InputLeft {
+            typed,
+            told,
+            unrun,
+            reads,
+        } = left;
+        let mut there = self.input_box.swap_draft(Draft::default());
+        there.text = kept(&there.text, &told, &typed.text).to_owned();
+        if !there.text.is_empty() {
+            drop(self.input_box.swap_draft(there));
         }
         self.keep_unrun(unrun, typed);
+        self.reads.join(reads);
     }
 
     /// The session does not come back, and the box has what the tab sent and no run took.
     pub(crate) fn take_back(&mut self, unrun: Vec<(QueueItemId, QueuedMessage)>) {
         let items: Vec<QueueItemId> = unrun.iter().map(|(item, _)| item.clone()).collect();
         self.queue.settled(&items, &self.view);
-        let InputLeft { typed, unrun } = self.input_left(unrun);
+        self.set_active_chat(MAIN_CHAT);
+        let typed = self.input_box.swap_draft(Draft::default());
         self.keep_unrun(unrun, typed);
     }
 
@@ -218,6 +285,7 @@ impl App {
         Typed {
             left: Draft::default(),
             draft: self.input_box.swap_draft(left),
+            reads: mem::take(&mut self.reads),
             submits,
             first: self.first.take(),
         }
@@ -238,9 +306,11 @@ impl App {
         let Typed {
             left,
             draft: typed,
+            reads,
             submits,
             first,
         } = typed;
+        self.reads.join(reads);
         let first = first.map(|first| self.carry_out(first));
         let mut actions = first.unwrap_or_default();
         if !(left.text.is_empty() && left.images.is_empty()) {
@@ -272,8 +342,14 @@ impl App {
             self.no_next(STAYED_MSG.into());
             return true;
         }
-        // Whatever comes behind the Enter was not meant to go with it.
         next.submits = key.code == KeyCode::Enter && key.modifiers.is_empty();
         next.submits
+    }
+
+    /// Something got into the box. Whatever comes behind the Enter was not meant to go with it.
+    pub(super) fn typed_on(&mut self) {
+        if let Some(next) = &mut self.next {
+            next.submits = false;
+        }
     }
 }

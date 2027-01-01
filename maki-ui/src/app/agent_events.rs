@@ -78,6 +78,12 @@ impl App {
         }
     }
 
+    /// The host that asked is gone or the tab is, so nobody hears an answer any more.
+    pub(super) fn withdraw_asks(&mut self) {
+        self.view.asks.clear();
+        self.follow_asks(|_| false);
+    }
+
     /// About a call of the session, or of the subagent the call `subagent` opened. The answer
     /// goes back as a command, so every client sees it settled.
     fn ask_permission(&mut self, ask: AskId, subagent: Option<String>, permission: PermissionAsk) {

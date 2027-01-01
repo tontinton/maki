@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::thread;
 
 use crate::{clipboard, image};
+use futures::FutureExt;
+use futures::future::Shared;
 use maki_agent::{ImageMediaType, ImageSource};
-use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::oneshot::{self, Receiver};
 use tokio::task::spawn_blocking;
 
@@ -16,9 +17,28 @@ pub(super) const READING_CLIPBOARD_MSG: &str = "Reading clipboard...";
 const NO_TEXT_NO_VISION_MSG: &str =
     "clipboard has no text, and the model does not support image input";
 
+#[derive(Clone)]
 pub(crate) enum PastedContent {
     Image(ImageSource),
     Text(String),
+}
+
+/// Shared, as the next UI can fail to come up and leave all of it to the one behind that.
+type Reading<T> = Shared<Receiver<T>>;
+
+/// What is still read for the input box, as from a clipboard. The user may be in the next tab
+/// by the time it is there.
+#[derive(Clone, Default)]
+pub(crate) struct Reads {
+    pub(super) paste: Vec<Reading<Result<PastedContent, String>>>,
+    pub(super) mouse_paste: Vec<Reading<Option<String>>>,
+}
+
+impl Reads {
+    pub(super) fn join(&mut self, Self { paste, mouse_paste }: Self) {
+        self.paste.extend(paste);
+        self.mouse_paste.extend(mouse_paste);
+    }
 }
 
 /// Tries an image first for a vision model, keeping its error if text fails too.
@@ -52,19 +72,18 @@ pub(super) fn spawn_read<T: Send + 'static>(
 
 /// A reader that died without an answer goes too, or a paste gated on the
 /// list being empty would stay off for the rest of the session.
-pub(super) fn take_ready<T>(receivers: &mut Vec<Receiver<T>>) -> Option<T> {
+pub(super) fn take_ready<T: Clone>(readings: &mut Vec<Reading<T>>) -> Option<T> {
     let mut ready = None;
-    receivers.retain_mut(|rx| {
+    readings.retain_mut(|reading| {
         if ready.is_some() {
             return true;
         }
-        match rx.try_recv() {
-            Ok(value) => {
-                ready = Some(value);
+        match reading.now_or_never() {
+            Some(read) => {
+                ready = read.ok();
                 false
             }
-            Err(TryRecvError::Empty) => true,
-            Err(TryRecvError::Closed) => false,
+            None => true,
         }
     });
     ready
@@ -82,22 +101,23 @@ impl App {
         spawn_blocking(move || {
             let _ = tx.send(image::load_file_image(&path, media_type).map(PastedContent::Image));
         });
-        self.paste_rx.push(rx);
+        self.reads.paste.push(rx.shared());
     }
 
     /// We only get `Ctrl+V` or an empty paste when the terminal could not
     /// paste for us, so we read the clipboard ourselves.
     pub(super) fn start_clipboard_paste(&mut self) {
         let vision = self.state.model.supports_vision();
-        self.paste_rx.push(spawn_read(move || {
+        let reading = spawn_read(move || {
             pick_paste(vision, image::load_clipboard_image, clipboard::read_text)
-        }));
+        });
+        self.reads.paste.push(reading.shared());
         self.status_bar.flash(READING_CLIPBOARD_MSG.into());
     }
 
     pub fn poll_paste(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
-        while let Some(result) = take_ready(&mut self.paste_rx) {
+        while let Some(result) = take_ready(&mut self.reads.paste) {
             dirty = Dirty::YES;
             match result {
                 Ok(PastedContent::Text(text)) => {
@@ -110,6 +130,7 @@ impl App {
                         self.status_bar.flash(IMAGE_NOT_SUPPORTED_MSG.into());
                     } else {
                         self.input_box.attach_image(source);
+                        self.typed_on();
                         self.status_bar.flash("Image attached".into());
                     }
                 }
@@ -165,10 +186,10 @@ mod tests {
         let (answer, answered) = oneshot::channel();
         let (_reading, pending) = oneshot::channel();
         answer.send(TEXT).unwrap();
-        let mut receivers = vec![died, answered, pending];
+        let mut readings = Vec::from([died, answered, pending].map(Receiver::shared));
 
-        assert_eq!(take_ready(&mut receivers), Some(TEXT));
-        assert_eq!(take_ready(&mut receivers), None);
-        assert_eq!(receivers.len(), 1);
+        assert_eq!(take_ready(&mut readings), Some(TEXT));
+        assert_eq!(take_ready(&mut readings), None);
+        assert_eq!(readings.len(), 1);
     }
 }

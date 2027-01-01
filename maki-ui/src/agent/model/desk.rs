@@ -27,9 +27,9 @@ use tokio::task::{JoinHandle, unconstrained, yield_now};
 use tokio::time::sleep;
 
 use super::Step::{
-    self, Call, Cancel, Censors, Draft, EndWork, Fail, Finish, Form, Overload, PhoneCancelAll,
-    PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhonePrompt, PhoneRemove,
-    PhoneRewind, Remove, Rewind, Run, RunAll, Say, Type, TypeCompact,
+    self, Call, Cancel, Censors, Draft, DraftAside, EndWork, Erase, Fail, Finish, Form, Overload,
+    PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhonePrompt,
+    PhoneRemove, PhoneRewind, Remove, Rewind, Run, RunAll, Say, Type, TypeCompact,
 };
 use super::outline;
 use super::script::Script;
@@ -45,6 +45,8 @@ use crate::event_loop::{RunNotificationState, SessionStatus, follow_host};
 /// How the text of each prompt of the user starts, and of each of another client.
 pub(super) const OWN_PROMPT: char = 'p';
 const PHONE_PROMPT: char = 'q';
+/// The same of each word for a subagent.
+const ASIDE: char = 'x';
 /// How a word of a reply starts, and the name of a call of the model.
 pub(super) const REPLY: char = 'r';
 pub(super) const CALL: char = 'c';
@@ -559,6 +561,25 @@ impl Desk {
         self.press(KeyCode::Enter);
     }
 
+    fn type_aside(&mut self) {
+        let mut subagents = 1..self.app.chats.len();
+        let at = subagents.find(|at| self.app.chats[*at].takes_messages());
+        let Some(at) = at.filter(|_| !self.app.any_overlay_open()) else {
+            return;
+        };
+        self.app.set_active_chat(at);
+        for typed in format!("{ASIDE}{} ", next_name()).chars() {
+            self.press(KeyCode::Char(typed));
+        }
+        self.app.set_active_chat(0);
+    }
+
+    /// What the user typed for subagents and did not send.
+    pub(super) fn aside(&self) -> Words {
+        let chats = self.app.chats.iter().skip(1);
+        chats.flat_map(|chat| words_of(&chat.draft.text)).collect()
+    }
+
     pub(super) fn press(&mut self, code: KeyCode) {
         let actions = self.app.update(Msg::Key(key(code)));
         self.dispatch(actions);
@@ -684,6 +705,13 @@ impl Desk {
             }
             Rewind(nth) => self.rewind(nth),
             Draft => self.press(KeyCode::Char(DRAFT_KEY)),
+            Erase => {
+                let draft = self.app.draft().text;
+                if draft.ends_with(DRAFT_KEY) && self.app.told().draft == draft {
+                    self.press(KeyCode::Backspace);
+                }
+            }
+            DraftAside => self.type_aside(),
             Form if self.app.any_overlay_open() => self.app.close_all_overlays(),
             Form => open_pack_review(&mut self.app),
             PhonePrompt => {

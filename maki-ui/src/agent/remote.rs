@@ -37,6 +37,8 @@ pub(crate) struct Left {
     pub(crate) notes: Vec<String>,
     /// All the tab posted got there, its draft too.
     pub(crate) is_told: bool,
+    /// Another client wrote a draft over that since.
+    pub(crate) is_overwritten: bool,
 }
 
 /// A tab's end of a session that a request opened.
@@ -157,7 +159,11 @@ impl RemoteTab {
         }
         // One Esc can stop several things.
         notes.dedup();
-        Left { notes, is_told }
+        Left {
+            notes,
+            is_told,
+            is_overwritten: self.queue.is_draft_overwritten(),
+        }
     }
 }
 
@@ -211,15 +217,16 @@ mod tests {
     use maki_config::{
         DEFAULT_INPUT_HISTORY_SIZE, ModelDefaults, UiConfig, install_model_settings,
     };
-    use maki_lua::{PackCommand, PluginPermissions, PluginReach};
+    use maki_lua::{InputSubmit, PackCommand, PluginPermissions, PluginReach};
     use maki_protocol::{
         Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CallState, CancelTarget, Command,
         CommandAck, CommandInfo, CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide,
         FileSearch, LinkState, Location, MessageId, Mode, ModelInfo, ModelList, OpenSession,
         PermissionAnswer, PermissionAsk, PermissionRule, PermissionRules, PlanAct, PlanFile,
-        ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork, RejectCode,
-        RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate, StartConfig,
-        SubscriptionId, TerminalProgram, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus, UiCallId,
+        ProjectAnswers, PromptInput, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork,
+        RejectCode, RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate,
+        StartConfig, SubscriptionId, TerminalProgram, ToolBodyPatch, ToolCall, ToolCallId,
+        ToolStatus, UiCallId,
     };
     use maki_providers::{
         ContentBlock, ImageMediaType, ImageSource, Message, Model, ModelTier, Role,
@@ -230,6 +237,7 @@ mod tests {
     use maki_storage::state_writer::StateWriter;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
     use serde_json::Value;
     use strum::IntoEnumIterator;
     use tempfile::TempDir;
@@ -245,7 +253,9 @@ mod tests {
     use crate::app::session::policy;
     use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes, test_app};
     use crate::app::{ByUser, MessageQueue, Mode as AppMode, Msg, NOT_HERE_MSG, QueuedMessage};
+    use crate::chat::Chat;
     use crate::components::command::BUILTIN_COMMANDS;
+    use crate::components::input::Submission;
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{
         Action, ActionDiscriminants, DisplayRole, ExitRequest, Needs, Status, buffer_text, key,
@@ -2002,6 +2012,94 @@ mod tests {
         assert_eq!(next.app.input_box.buffer.value(), expected);
     }
 
+    /// The next host had what the tab knew of, or a draft that only another client saw.
+    #[test_case(DRAFT, DRAFT, "half the thought", "half the thought" ; "one_he_changed")]
+    #[test_case(DRAFT, DRAFT, "", "" ; "one_he_took_out")]
+    #[test_case(DRAFT, "half a thought\n\nrun the build\n\n", "half the thought", "run the build\n\nhalf the thought" ; "one_ahead_of_a_queue")]
+    #[test_case(DRAFT, "half a thought\n\nrun the build\n\n", "", "run the build\n\n" ; "one_he_took_out_ahead_of_a_queue")]
+    #[test_case(DRAFT, "half a thought\n\nneither", LINE, "half a thought\n\nneither\n\nyes, and then" ; "one_another_client_went_on_with")]
+    #[test_case("", TYPED, LINE, "neither\n\nyes, and then" ; "one_of_another_client")]
+    fn a_draft_he_edited_since_does_not_come_back(
+        told: &str,
+        filed: &str,
+        typed: &str,
+        expected: &str,
+    ) {
+        let on = |draft: &str| {
+            There::open(SessionView {
+                draft: draft.into(),
+                ..view_with(config())
+            })
+        };
+        let mut before = on(told);
+        before.app.input_box.set_input(typed);
+        let mut next = on(filed);
+
+        next.app.take_over(&mut before.app, Vec::new());
+
+        assert_eq!(next.app.input_box.buffer.value(), expected);
+    }
+
+    /// A prompt that waits says the same, as his box was yet to be told empty.
+    #[test]
+    fn a_prompt_that_reads_like_the_draft_stays_in_the_box() {
+        let input = PromptInput {
+            text: PROMPT.into(),
+            images: Vec::new(),
+        };
+        let work = QueuedWork::Prompt {
+            input,
+            mode: Mode::Build,
+            workflow: false,
+            command: None,
+        };
+        let queued = QueueItem {
+            id: QueueItemId(PROMPT.into()),
+            by: None,
+            work,
+        };
+        let mut before = There::open(SessionView {
+            draft: PROMPT.into(),
+            queue: vec![queued],
+            ..view_with(config())
+        });
+        before.app.input_box.set_input("");
+        let filed = format!("{PROMPT}\n\n");
+        let mut next = There::open(SessionView {
+            draft: filed.clone(),
+            ..view_with(config())
+        });
+        next.app.take_over(&mut before.app, Vec::new());
+        assert_eq!(next.app.input_box.buffer.value(), filed);
+    }
+
+    /// Nothing else keeps it, neither the next tab nor the draft of the session.
+    #[test_case(false ; "for_the_next_tab")]
+    #[test_case(true ; "for_the_session")]
+    fn what_he_typed_for_a_subagent_goes_into_the_box(is_left: bool) {
+        let mut before = There::open(view_with(config()));
+        before.app.input_box.set_input(DRAFT);
+        let mut chat = Chat::new(Some(CALL), BASH.into(), UiConfig::default());
+        chat.draft.text = LINE.into();
+        chat.draft.images.push(picture());
+        before.app.chats.push(chat);
+        let both = format!("{DRAFT}\n\n{LINE}");
+
+        if is_left {
+            before.app.leave();
+            let said = Command::SetDraft {
+                text: both,
+                writers: None,
+            };
+            assert!(before.posts().contains(&said));
+            return;
+        }
+        let mut next = There::open(view_with(config()));
+        next.app.go_on_from(before.app.input_left(Vec::new()));
+        let boxed = next.app.input_box.swap_draft(Default::default());
+        assert_eq!((boxed.text, boxed.images.len()), (both, 1));
+    }
+
     /// The same words inside of another text are no prompt that waits.
     #[test]
     fn a_prompt_within_another_text_is_not_lost() {
@@ -2148,6 +2246,40 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_behind_the_enter_stays_unsent_too() {
+        let mut there = There::open(view_with(config()));
+        there.app.awaits_next();
+        type_text(&mut there.app, LINE);
+        there.app.update(Msg::Key(key(KeyCode::Enter)));
+        there.app.update(Msg::Paste(TYPED.into()));
+        let mut next = There::open(view_with(config()));
+        let typed = there.app.take_typed();
+        assert!(next.app.go_on_with(None, typed).is_empty());
+        let boxed = next.app.input_box.buffer.value();
+        assert_eq!(boxed, format!("{LINE}{TYPED}"));
+    }
+
+    /// The box is for the session that is yet to come, and the plugin would send it here.
+    #[test]
+    fn no_plugin_sends_the_box_of_the_next_session() {
+        let mut there = There::open(view_with(config()));
+        there.app.awaits_next();
+        type_text(&mut there.app, LINE);
+        let snapshot = there.app.input_snapshot();
+        let submit = InputSubmit {
+            version: snapshot["version"].as_u64().unwrap(),
+            session_id: snapshot["session_id"].as_str().unwrap().into(),
+            caller: PluginReach::new(PluginPermissions::trusted()),
+        };
+        let area = Rect::new(0, 0, SCREEN.0, SCREEN.1);
+
+        let sent = there.app.submit_input(submit, area).map(drop);
+
+        assert_eq!(sent, Err(there.app.cannot_open().unwrap().to_owned()));
+        assert_eq!(there.app.input_box.buffer.value(), LINE);
+    }
+
+    #[test]
     fn ctrl_c_takes_a_new_back() {
         let mut there = There::open(view_with(config()));
         there.app.awaits_next();
@@ -2212,6 +2344,21 @@ mod tests {
         assert!(!there.app.awaiting_input());
     }
 
+    /// As `maki -c` starts with one on a session whose login lapsed.
+    #[test]
+    fn a_prompt_behind_a_lapsed_login_goes_into_the_box() {
+        let mut there = There::open(view_with(config()));
+        there.raise(Ask::Auth {
+            provider: HOSTS_MODEL.into(),
+        });
+        let actions = there.app.handle_submit(Submission {
+            text: PROMPT.into(),
+            images: Vec::new(),
+        });
+        assert!(matches!(&actions[..], [Action::AnswerForm { .. }]));
+        assert_eq!(there.app.input_box.buffer.value(), PROMPT);
+    }
+
     /// Put aside, a question leaves the keys to the chat and still waits.
     #[test]
     fn a_question_can_be_put_aside() {
@@ -2251,6 +2398,9 @@ mod tests {
     /// What he typed for it goes to the input.
     #[test_case(|there| there.hear_answer(another()) ; "answered_by_another_client")]
     #[test_case(There::fall_behind ; "gone_while_the_tab_was_away")]
+    #[test_case(|there| there.app.awaits_reopen() ; "gone_with_its_host")]
+    #[test_case(|there| there.app.lose_session(REASON.into()) ; "gone_with_the_session")]
+    #[test_case(|there| there.app.leave() ; "left_by_the_tab")]
     fn an_answer_elsewhere_closes_the_form(settles: fn(&mut There)) {
         let mut there = There::open(view_with(config()));
         there.raise(question());

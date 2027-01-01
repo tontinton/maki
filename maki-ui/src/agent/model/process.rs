@@ -387,8 +387,8 @@ impl World {
             tab.host_ends();
             tab.queue.sync_hold(true);
             desk.app.stay();
-            left.push(desk.app.tab_left());
             desk.app.leave();
+            left.push(desk.app.tab_left());
             tabs.push(tab.leave());
         }
         let gone = join_all(tabs).await.into_iter();

@@ -93,9 +93,11 @@ async fn reopen_tabs(
     left: &[TabLeft],
     exit_on_done: bool,
 ) -> Result<(Vec<OpenedTab>, Vec<String>)> {
-    let opening = left
-        .iter()
-        .map(|tab| resume::reopen(host, tab, host.open_again(tab.resume())));
+    let opening = left.iter().map(|tab| {
+        resume::reopen(host, &SameProcess, tab, move || {
+            host.open_again(tab.resume())
+        })
+    });
     let mut tabs = Vec::with_capacity(left.len());
     let mut lost = Vec::new();
     for (left, (tab, notice)) in left.iter().zip(try_join_all(opening).await?) {

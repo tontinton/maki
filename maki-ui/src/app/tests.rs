@@ -33,6 +33,7 @@ use crate::selection::{RowPos, SelectableZone, SelectionState, SelectionZone};
 use crate::text_buffer::{Decoration, EDIT_CONFLICT_ERR, INPUT_REPLACED_ERR, Mark};
 use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+use futures::FutureExt;
 use maki_agent::SessionMailbox;
 use maki_agent::permissions::DEFAULT_DENY_GUIDANCE;
 use maki_agent::pick::PickList;
@@ -820,7 +821,7 @@ fn paste_file_path_triggers_image_load() {
     let _runtime = enter_runtime();
     let mut app = test_app();
     app.update(Msg::Paste("file:///tmp/nonexistent.png".into()));
-    assert!(!app.paste_rx.is_empty());
+    assert!(!app.reads.paste.is_empty());
     assert_eq!(app.input_box.buffer.value(), "");
 }
 
@@ -831,7 +832,7 @@ fn paste_loads_every_image_path_in_the_text() {
     app.update(Msg::Paste(
         "file:///tmp/one.png\nnot an image\nfile:///tmp/two.jpg".into(),
     ));
-    assert_eq!(app.paste_rx.len(), 2);
+    assert_eq!(app.reads.paste.len(), 2);
     assert_eq!(app.input_box.buffer.value(), "");
 }
 
@@ -840,11 +841,11 @@ fn paste_loads_every_image_path_in_the_text() {
 fn primary_selection_read_lands_on_tick(selection: Option<&str>, expected: &str) {
     let mut app = test_app();
     let (tx, rx) = oneshot::channel();
-    app.mouse_paste_rx.push(rx);
+    app.reads.mouse_paste.push(rx.shared());
     tx.send(selection.map(String::from)).unwrap();
     assert_eq!(app.tick(), Dirty::YES);
     assert_eq!(app.input_box.buffer.value(), expected);
-    assert!(app.mouse_paste_rx.is_empty());
+    assert!(app.reads.mouse_paste.is_empty());
 }
 
 #[test]
@@ -852,7 +853,7 @@ fn clipboard_text_lands_in_input_and_clears_flash() {
     let mut app = test_app();
     app.status_bar.flash(READING_CLIPBOARD_MSG.into());
     let (tx, rx) = oneshot::channel();
-    app.paste_rx.push(rx);
+    app.reads.paste.push(rx.shared());
     assert!(
         tx.send(Ok(PastedContent::Text(CLIPBOARD_TEXT.into())))
             .is_ok()
@@ -860,6 +861,58 @@ fn clipboard_text_lands_in_input_and_clears_flash() {
     let _ = app.tick();
     assert_eq!(app.input_box.buffer.value(), CLIPBOARD_TEXT);
     assert_eq!(app.status_bar.flash_text(), None);
+}
+
+fn to_the_next_session(app: &mut App, next: &mut App) {
+    app.awaits_next();
+    let actions = next.go_on_with(None, app.take_typed());
+    assert!(actions.is_empty());
+}
+
+fn to_the_next_host(app: &mut App, next: &mut App) {
+    next.take_over(app, Vec::new());
+}
+
+/// A clipboard owner can be slow, and the user goes on.
+#[test_case(to_the_next_session ; "with_a_new")]
+#[test_case(to_the_next_host ; "as_the_host_ended")]
+fn a_picture_still_being_read_lands_in_the_next_tab(goes: fn(&mut App, &mut App)) {
+    let (mut app, mut next) = (test_app(), test_app());
+    let (tx, rx) = oneshot::channel();
+    app.reads.paste.push(rx.shared());
+    let (text_tx, text_rx) = oneshot::channel();
+    app.reads.mouse_paste.push(text_rx.shared());
+
+    goes(&mut app, &mut next);
+    let picture = ImageSource::new(ImageMediaType::Png, Arc::from(CLIPBOARD_TEXT));
+    assert!(tx.send(Ok(PastedContent::Image(picture))).is_ok());
+    text_tx.send(Some(PRIMARY_TEXT.into())).unwrap();
+    for app in [&mut app, &mut next] {
+        let _ = app.poll_paste();
+        let _ = app.poll_mouse_paste();
+    }
+
+    assert!(app.input_box.is_empty());
+    assert!(next.input_box.has_images());
+    assert_eq!(next.input_box.buffer.value(), PRIMARY_TEXT);
+}
+
+/// It would go out with a prompt that was sent before it was there.
+#[test]
+fn a_picture_behind_the_enter_stays_unsent() {
+    let (mut app, mut next) = (test_app(), test_app());
+    app.awaits_next();
+    type_and_submit(&mut app, CLIPBOARD_TEXT);
+    let (tx, rx) = oneshot::channel();
+    app.reads.paste.push(rx.shared());
+    let picture = ImageSource::new(ImageMediaType::Png, Arc::from(CLIPBOARD_TEXT));
+    assert!(tx.send(Ok(PastedContent::Image(picture))).is_ok());
+    let _ = app.poll_paste();
+
+    assert!(next.go_on_with(None, app.take_typed()).is_empty());
+
+    assert!(next.input_box.has_images());
+    assert_eq!(next.input_box.buffer.value(), CLIPBOARD_TEXT);
 }
 
 #[test]
@@ -7788,7 +7841,7 @@ fn a_primary_paste_waits_behind_held_keys(paste_bound: bool) {
     let tab = press_bound(&mut app, &probe, KeyCode::Tab);
     type_keys(&mut app, TYPED);
     let (tx, rx) = oneshot::channel();
-    app.mouse_paste_rx.push(rx);
+    app.reads.mouse_paste.push(rx.shared());
     tx.send(Some(PRIMARY_TEXT.into())).unwrap();
     // The poll alone, since a full tick lets a hold older than the slow
     // handler warning go, which a loaded machine can reach.

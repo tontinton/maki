@@ -17,7 +17,6 @@ use maki_protocol::{
     UiInput, is_unanswered,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
-#[cfg(test)]
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use tracing::{debug, warn};
@@ -31,6 +30,9 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// How long a tab that goes waits for the answers to what it posted. Many round trips to
 /// a far host, and short enough for a user who quits.
 const LEAVE_WAIT: Duration = Duration::from_secs(3);
+/// How much the app may have to work off as it reads on. A moment's work, and what a model says
+/// in some minutes.
+const HELD_MAX: usize = 4096;
 const LEFT: &str = "the tab left before the host confirmed it";
 const CLOSED: &str = "another client closed it";
 pub(super) const DELETED: &str = "another client deleted it";
@@ -99,9 +101,12 @@ pub(super) struct TabTask {
     gives_up: Option<Instant>,
     /// The host ends next, so the tab goes without a word to it.
     host_ends: bool,
+    /// The app reads nothing for now, and was told so much since.
+    held: Option<usize>,
+    /// That is more than it can work off, so a fold comes in place of the rest.
+    is_behind: bool,
     pub(super) over: Arc<OnceLock<Over>>,
     pub(super) unanswered: Arc<Unanswered>,
-    #[cfg(test)]
     when_heard: Option<oneshot::Sender<()>>,
 }
 
@@ -131,9 +136,10 @@ impl TabTask {
             ended: None,
             gives_up: None,
             host_ends: false,
+            held: None,
+            is_behind: false,
             over: Arc::default(),
             unanswered: Arc::default(),
-            #[cfg(test)]
             when_heard: None,
         }
     }
@@ -151,15 +157,17 @@ impl TabTask {
         let mut again = Fuse::terminated();
         let mut waits_since = None;
         loop {
+            if self.is_behind && self.held.is_none() && again.is_terminated() {
+                again = self.subscribe_again().fuse();
+            }
             let is_reading = again.is_terminated();
             // The host tells what a command caused before it answers. So an answer counts only
             // once nothing is left to read, and a catch-up is still on its way for a while.
-            let is_current = is_reading && !self.tab.is_catching_up();
+            let is_current = is_reading && !self.tab.is_catching_up() && !self.is_behind;
             let is_heard = self.outbox.waiting() == 0;
             let waits = !is_heard || !is_reading;
             waits_since = waits.then(|| waits_since.unwrap_or_else(Instant::now));
             self.unanswered.note(waits_since);
-            #[cfg(test)]
             if is_heard && let Some(told) = self.when_heard.take() {
                 let _ = told.send(());
             }
@@ -217,8 +225,8 @@ impl TabTask {
                 let gives_up = || Instant::now() + LEAVE_WAIT;
                 self.gives_up.get_or_insert_with(gives_up);
             }
-            #[cfg(test)]
             Word::WhenHeard(told) => self.when_heard = Some(told),
+            Word::Reads(on) => self.held = (!on).then_some(0),
         }
     }
 
@@ -232,6 +240,13 @@ impl TabTask {
             if *reason == EndReason::Shutdown {
                 return;
             }
+        }
+        if let Some(held) = &mut self.held {
+            *held += 1;
+            self.is_behind |= *held > HELD_MAX;
+        }
+        if self.is_behind {
+            return self.tab.skip(told);
         }
         let seq = told.seq;
         self.tab.hear(told);
@@ -262,11 +277,12 @@ impl TabTask {
 
     /// Takes for as long as the host is out of reach, and fails only if the tab never hears of
     /// the session again. So it does for one whose host ended, as the next one has a log of its
-    /// own.
+    /// own. An app that is behind gets a fold, and not all that it missed.
     fn subscribe_again(&self) -> BoxFuture<'static, Result<Subscription, ApiError>> {
         let (host, link) = (Arc::clone(&self.host), Arc::clone(&self.link));
         let (resume, rebind) = (self.resume.clone(), self.subscription.clone());
-        let request = request(&self.session, Some(resume), Some(rebind));
+        let resume = (!self.is_behind).then_some(resume);
+        let request = request(&self.session, resume, Some(rebind));
         async move {
             loop {
                 let error = match host.subscribe(request.clone()).await {
@@ -289,6 +305,7 @@ impl TabTask {
         let over = match subscribed {
             Ok(subscription) if subscription.epoch == self.resume.epoch => {
                 self.ended = None;
+                self.is_behind = false;
                 self.subscription = subscription.id.clone();
                 self.tab.rebound(&subscription);
                 self.outbox.subscribed(&subscription);
@@ -410,8 +427,8 @@ mod tests {
     use async_trait::async_trait;
     use futures::stream;
     use maki_protocol::{
-        CommandAck, CommandKey, Cursor, CursorSide, Draft, HostInfo, ListFilter, LogEpoch,
-        MessageId, OpenSession, SameProcess, SessionInfo, SessionSummary, SessionTotals,
+        CommandAck, CommandKey, Cursor, CursorSide, Draft, DropReason, HostInfo, ListFilter,
+        LogEpoch, MessageId, OpenSession, SameProcess, SessionInfo, SessionSummary, SessionTotals,
         SessionView,
     };
     use test_case::test_case;
@@ -430,13 +447,16 @@ mod tests {
     const OTHER: &str = "sub-other";
     const KEPT: &str = "m-kept";
     const SAID: &str = "a notice";
+    const TITLE: &str = "fix the build";
     const PROMPT: &str = "run the tests";
+    const WHY: &str = "a plugin said no";
     /// What the tab read as it attached.
     const ATTACHED_AT: u64 = 7;
     /// Where the host's log stands when the tab resubscribes.
     const HEAD: u64 = 20;
     const TOLD_TWICE: &str = "the tab hears each event once";
     const GOES_ON: &str = "the tab is still on its session";
+    const NOT_A_FOLD: &str = "updates are not the fold, the lost prompt and the notice";
 
     /// Tells the tab one stream after the other, then that it does not know the session.
     #[derive(Default)]
@@ -463,8 +483,8 @@ mod tests {
         }
 
         async fn subscribe(&self, request: SubscribeRequest) -> Result<Subscription, ApiError> {
-            let resume = request.resume.unwrap();
-            self.resumed.lock().unwrap().push(resume.seq.0);
+            let from = request.resume.map(|resume| resume.seq.0);
+            self.resumed.lock().unwrap().extend(from);
             let next = self.streams.lock().unwrap().pop_front();
             next.ok_or(ApiError::Ended {
                 session: request.session,
@@ -584,6 +604,16 @@ mod tests {
         }
     }
 
+    fn prompt() -> QueuedInput {
+        QueuedInput {
+            work: Work::Prompt(QueuedMessage {
+                text: PROMPT.into(),
+                images: Vec::new(),
+            }),
+            drawn: false,
+        }
+    }
+
     fn back_to_a_prompt() -> Cursor {
         Cursor {
             message: MessageId(KEPT.into()),
@@ -679,13 +709,6 @@ mod tests {
     #[tokio::test]
     async fn what_the_user_does_at_once_goes_out_in_order() {
         let mut tab = Tab::new([]);
-        let prompt = || QueuedInput {
-            work: Work::Prompt(QueuedMessage {
-                text: PROMPT.into(),
-                images: Vec::new(),
-            }),
-            drawn: false,
-        };
         tab.queue.push(prompt());
         tab.queue.rewind(back_to_a_prompt());
         tab.queue.push(prompt());
@@ -700,6 +723,72 @@ mod tests {
                 Command::Prompt { .. }
             ]
         ));
+    }
+
+    /// The user is in his editor for an hour. He comes back to where the session is by now, and
+    /// still hears that a prompt of his never ran.
+    #[tokio::test]
+    async fn an_app_far_behind_gets_a_fold_and_what_that_does_not_say() {
+        let titled = at(
+            HEAD,
+            SessionEvent::Title {
+                title: TITLE.into(),
+            },
+        );
+        let mut tab = Tab::new([streamed(OWN, false, vec![titled, caught_up(HEAD)])]);
+        let item = tab.queue.push(prompt()).unwrap();
+        let reason = DropReason::Failed {
+            message: WHY.into(),
+        };
+        let dropped = at(ATTACHED_AT, SessionEvent::ItemDropped { item, reason });
+        let stale = SessionEvent::Title { title: SAID.into() };
+        let missed = iter::repeat_n(at(ATTACHED_AT, stale), 2 * HELD_MAX);
+        let missed = missed.chain([dropped, notice(ATTACHED_AT)]);
+        tab.queue.reads(false);
+        let back = tab.queue.clone();
+        let comes_back = stream::poll_fn(move |_| {
+            back.reads(true);
+            Poll::<Option<Sequenced>>::Pending
+        });
+        let events = stream::iter(missed).chain(comes_back);
+
+        assert!(!tab.task.listen(events.boxed()).await);
+
+        let told = iter::from_fn(|| tab.updates.try_recv().ok()).skip(HELD_MAX);
+        let told: Vec<_> = told.collect();
+        let [
+            HostUpdate::Resync(fold),
+            HostUpdate::ItemGone {
+                note: Some(note), ..
+            },
+            HostUpdate::Session(last),
+        ] = &told[..]
+        else {
+            panic!("{} {NOT_A_FOLD}", told.len());
+        };
+        assert_eq!(fold.view.title.as_deref(), Some(TITLE));
+        assert!(note.contains(PROMPT) && note.contains(WHY), "{note}");
+        assert_eq!(**last, notice(ATTACHED_AT));
+    }
+
+    /// Another client closed the session, and the tab is about to hear of that.
+    #[tokio::test]
+    async fn a_prompt_behind_the_last_word_of_a_tab_is_kept() {
+        let Tab { task, queue, .. } = Tab::new([]);
+        let ended = SessionEvent::SessionEnded {
+            reason: EndReason::Closed,
+            failure: None,
+            totals: SessionTotals::default(),
+        };
+        let events = stream::iter([at(ATTACHED_AT + 1, ended)]).boxed();
+        assert!(!task.run(events).await);
+
+        let item = queue.push(prompt()).unwrap();
+
+        let kept = queue.take_undelivered().into_iter();
+        let kept: Vec<_> = kept.map(|(item, message)| (item, message.text)).collect();
+        assert_eq!(kept, [(item, PROMPT.to_owned())]);
+        assert!(queue.take_unrun(false).is_empty());
     }
 
     /// The host let go of a tab that was gone for too long, and of its hold with it.

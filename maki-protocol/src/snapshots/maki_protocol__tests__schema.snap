@@ -201,6 +201,9 @@ expression: catalog()
       "type": "failed"
     }
   ],
+  "Bytes": [
+    "aGVsbG8="
+  ],
   "CancelTarget": [
     {
       "run": "r-1",
@@ -1134,6 +1137,16 @@ expression: catalog()
       },
       "source": "3n1JkqdKt4wRBXkNUyC5Ev",
       "type": "fork"
+    }
+  ],
+  "OpenTerminal": [
+    {
+      "program": "shell",
+      "size": {
+        "columns": 120,
+        "rows": 40
+      },
+      "term": "xterm-256color"
     }
   ],
   "OpenWindow": [
@@ -2918,6 +2931,29 @@ expression: catalog()
     "failed",
     "cancelled",
     "lost"
+  ],
+  "TerminalInput": [
+    {
+      "keys": "aGVsbG8=",
+      "type": "keys"
+    },
+    {
+      "size": {
+        "columns": 120,
+        "rows": 40
+      },
+      "type": "size"
+    }
+  ],
+  "TerminalProgram": [
+    "shell",
+    "login"
+  ],
+  "TerminalSize": [
+    {
+      "columns": 120,
+      "rows": 40
+    }
   ],
   "TextOutput": [
     {

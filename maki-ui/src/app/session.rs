@@ -143,6 +143,7 @@ impl App {
     /// Tells the host what only the tab knows, right before the tab lets go of the
     /// session. The host stores it at once and may still work on it for a while.
     pub(crate) fn leave(&mut self) {
+        self.gather_drafts();
         self.sync_host_now();
         // What is queued stays that of the session.
         self.queue.tab.close();

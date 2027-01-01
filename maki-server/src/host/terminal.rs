@@ -175,7 +175,8 @@ mod pty {
             let host = signs_in.then(|| Arc::downgrade(&self.0));
             let starting = started(&hung_up, move || start(&programs, &open, &folder));
             let (pty, child) = starting.await?;
-            let pty = AsyncFd::new(pty).map_err(|e| internal(&e))?;
+            // SAFETY: an `OwnedFd` is open and the same one for as long as it lives.
+            let pty = unsafe { AsyncFd::register(pty) }.map_err(|e| internal(&e))?;
             let (terminal, end) = Terminal::pair();
             tokio::spawn(async move {
                 serve(pty, child, end, hung_up, host).await;

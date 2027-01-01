@@ -6,14 +6,15 @@
 use std::fmt::Display;
 use std::path::Path;
 use std::str::FromStr;
+use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Report, eyre};
 use maki_agent::session::StoredSession;
 use maki_otel::emit::{START_CONTINUE, START_FRESH, START_RESUME};
 use maki_protocol::{
-    ApiError, HostInfo, ListFilter, OpenSession as HostOpen, Policy, RejectCode, SessionApi,
-    SessionId, SessionInfo, StartConfig, plain_line,
+    ApiError, HostInfo, HostLink, LinkState, ListFilter, OpenSession as HostOpen, Policy,
+    RejectCode, SessionApi, SessionId, SessionInfo, StartConfig, plain_line,
 };
 use maki_server::LocalHost;
 use maki_storage::StateDir;
@@ -21,6 +22,7 @@ use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::SessionError;
 use maki_ui::{OpenedTab, TabLeft, tab_policy};
 use thiserror::Error;
+use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::cli::Cli;
@@ -35,6 +37,10 @@ const STARTS_OVER: &str = "cannot be opened, so this is a new one:";
 /// The same for a tab that is opened again.
 const LOST_SESSION: &str = "A tab could not go on with its session";
 const INPUT_STAYS: &str = "so it has a new one, with what was in its input:";
+/// How often a tab asks for its session over a link that drops each time. Each of them waits
+/// until that is up again.
+const REOPEN_TRIES: u32 = 10;
+const REOPEN_PAUSE: Duration = Duration::from_secs(1);
 const PICKER_NEEDS_ID: &str = "-r/--resume needs a session id with --print or --fork-session";
 const ID_IN_USE: &str = "--session-id names a session that already exists";
 const ID_IN_USE_HINT: &str = "pass -r/--resume to continue it, or --fork-session to copy it";
@@ -255,20 +261,34 @@ async fn why_here(refused: Report, storage: &StateDir) -> Report {
     eyre!(ways_out(&why, there.as_deref()))
 }
 
-/// Opens a tab again that the last UI left to `host`, which was asked for its session by
-/// [`TabLeft::resume`]. That comes from the writer of the process if no disk has all of it yet,
-/// else from its file. Without either it never had a message, and starts anew under its id.
+/// Opens a tab again that the last UI left to `host`, which `resume` asks for its session by
+/// [`TabLeft::resume`], and again if the `link` there drops. That comes from the writer of the
+/// process if no disk has all of it yet, else from its file. Without either it never had a
+/// message, and starts anew under its id.
 ///
 /// If nobody held the session meanwhile, another maki can have it by now. Then the tab gets a
 /// new one. Returns what the user has to hear of that, and of a setting that is gone.
-pub async fn reopen(
+pub async fn reopen<R: Future<Output = Result<SessionInfo, ApiError>>>(
     host: &dyn SessionApi,
+    link: &dyn HostLink,
     left: &TabLeft,
-    resuming: impl Future<Output = Result<SessionInfo, ApiError>>,
+    resume: impl Fn() -> R,
 ) -> Result<(OpenedTab, Option<String>)> {
-    let error = match left.reopened(host, resuming.await).await {
-        Ok(opened) => return Ok(opened),
-        Err(error) => error,
+    let mut tries = 0;
+    let error = loop {
+        let error = match left.reopened(host, resume().await).await {
+            Ok(opened) => return Ok(opened),
+            Err(error) => error,
+        };
+        let is_gone = matches!(*link.state().borrow(), LinkState::Gone(_));
+        if is_gone || !matches!(error, ApiError::Transport { .. }) {
+            break error;
+        }
+        tries += 1;
+        if tries == REOPEN_TRIES {
+            return Err(Report::new(error));
+        }
+        sleep(REOPEN_PAUSE).await;
     };
     warn!(%error, session_id = %left.id, "a tab lost its session between two UIs");
     let notice = plain_line(&format!(
@@ -376,7 +396,7 @@ mod tests {
     use clap::Parser;
     use maki_protocol::{
         BackgroundMode, Command, CommandAck, CommandKey, Draft, ExcludedTools, HostInfo,
-        QuestionMode, SessionSummary, SessionTotals, SubscribeRequest, Subscription,
+        QuestionMode, SameProcess, SessionSummary, SessionTotals, SubscribeRequest, Subscription,
         SubscriptionId,
     };
     use maki_providers::{Message, TokenUsage};
@@ -412,6 +432,7 @@ mod tests {
     const NOTHING_OPENED: &str = "the run opened nothing";
     const NOT_USED: &str = "not used by an open";
     const OPENS: &str = "the run opens a session";
+    const LINK_DROPPED: &str = "the link dropped";
     const MINTED_ID: &str = "minted-by-the-host";
     const OLDER_ID: &str = "CNK1hV6GWoysH3KQMm5wv";
     const NEWEST_ID: &str = "CNK1hV6GWoysH3KQMm5ww";
@@ -718,7 +739,8 @@ mod tests {
         };
 
         let host = host(&storage);
-        let reopened = reopen(&host, &left, host.open_again(left.resume())).await;
+        let resume = || host.open_again(left.resume());
+        let reopened = reopen(&host, &SameProcess, &left, resume).await;
         let (tab, notice) = reopened.expect(OPENS);
 
         assert_eq!(tab.session.id.0 != left.id.to_string(), has_messages);
@@ -730,6 +752,8 @@ mod tests {
     struct Recorder {
         stored: Vec<SessionSummary>,
         busy: Option<SessionId>,
+        /// So often the link drops before it answers an open.
+        drops: Mutex<u32>,
         opened: Mutex<Vec<HostOpen>>,
     }
 
@@ -738,6 +762,7 @@ mod tests {
             Self {
                 stored,
                 busy: None,
+                drops: Mutex::default(),
                 opened: Mutex::default(),
             }
         }
@@ -755,6 +780,12 @@ mod tests {
                 HostOpen::Resume { id, .. } => Some(id.clone()),
             };
             self.opened.lock().unwrap().push(req);
+            let drops = *self.drops.lock().unwrap();
+            if drops > 0 {
+                *self.drops.lock().unwrap() = drops - 1;
+                let message = LINK_DROPPED.into();
+                return Err(ApiError::Transport { message });
+            }
             if let Some(session) = self.busy.clone() {
                 return Err(ApiError::AlreadyOpen { session });
             }
@@ -802,6 +833,37 @@ mod tests {
         fn info(&self) -> HostInfo {
             HostInfo::default()
         }
+    }
+
+    /// The chat is still there, and a new session in its place would hide that.
+    #[test_case(1, true ; "once_more")]
+    #[test_case(u32::MAX, false ; "each_time")]
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_drops_as_a_tab_comes_back_costs_no_session(drops: u32, is_back: bool) {
+        let host = Recorder {
+            drops: Mutex::new(drops),
+            ..Recorder::listing(Vec::new())
+        };
+        let left = TabLeft {
+            id: HEX_SESSION_ID.parse().expect(ID_PARSES),
+            cwd: RESUME_CWD.into(),
+            config: StartConfig::default(),
+            draft: Draft::default(),
+            input: None,
+            has_messages: true,
+            is_worth_a_return: true,
+        };
+
+        let resume = || host.open(left.resume());
+        let reopened = reopen(&host, &SameProcess, &left, resume).await;
+
+        let reopened = reopened
+            .map(|(tab, notice)| (tab.session.id.0, notice))
+            .ok();
+        assert_eq!(reopened, is_back.then(|| (left.id.to_string(), None)));
+        let opened = host.opened.lock().unwrap();
+        let is_asked = |opened: &HostOpen| matches!(opened, HostOpen::Resume { .. });
+        assert!(opened.iter().all(is_asked));
     }
 
     fn policy() -> Policy {

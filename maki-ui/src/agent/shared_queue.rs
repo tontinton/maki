@@ -117,8 +117,9 @@ pub(crate) enum Word {
     /// The tab goes and posts no prompt any more.
     Leave,
     /// To be told once the host answered all so far.
-    #[cfg(test)]
     WhenHeard(oneshot::Sender<()>),
+    /// Whether the app reads what it is told. It does not while an editor has the terminal.
+    Reads(bool),
 }
 
 /// What a refusal undoes.
@@ -313,7 +314,7 @@ struct Entries {
     listed: Vec<QueueItemId>,
     /// A run ended, and the tab has yet to hear that nothing is left.
     ended: bool,
-    /// The prompts that never got to the host, as the way there is gone.
+    /// The prompts that never got to the host, as the way there is gone or the session over.
     undelivered: Vec<(QueueItemId, QueuedMessage)>,
 }
 
@@ -409,6 +410,15 @@ impl Entries {
         for entry in &mut self.sent {
             entry.is_over |= items.contains(&entry.item);
         }
+    }
+
+    /// `item` never got to the host. A prompt that the user still wants is kept.
+    fn undeliver(&mut self, item: &QueueItemId) {
+        let lost = self.waiting().find(|entry| entry.item == *item);
+        let lost = lost.and_then(|entry| entry.queued.message()).cloned();
+        let lost = lost.map(|message| (item.clone(), message));
+        self.undelivered.extend(lost);
+        self.end(slice::from_ref(item));
     }
 
     /// The open run has `items`.
@@ -522,7 +532,9 @@ impl TabQueue {
         let command = queued.command();
         let mut entries = self.shared.entries();
         let item = entries.list(&key, queued)?;
-        self.ask(key, command, Asked::Item(item.clone()));
+        if !self.ask(key, command, Asked::Item(item.clone())) {
+            entries.undeliver(&item);
+        }
         Some(item)
     }
 
@@ -719,8 +731,9 @@ impl TabQueue {
     }
 
     /// The host ended. Hands over the prompts that no run is known to have, oldest first, but
-    /// for what the user took back. If the session `is_blank` the model read none yet, and no
-    /// file has the one whose run began.
+    /// for what the user took back. The last are those that came too late for the task of the
+    /// tab. If the session `is_blank` the model read none yet, and no file has the one whose run
+    /// began.
     pub(crate) fn take_unrun(&self, is_blank: bool) -> Vec<(QueueItemId, QueuedMessage)> {
         let mut entries = self.shared.entries();
         if is_blank {
@@ -734,7 +747,9 @@ impl TabQueue {
             Work::Prompt(message) => Some((item, message)),
             Work::Compact(_) => None,
         });
-        prompts.collect()
+        let prompts: Vec<_> = prompts.collect();
+        let late = mem::take(&mut entries.undelivered);
+        prompts.into_iter().chain(late).collect()
     }
 
     /// Whether [`Self::take_undelivered`] has `item`.
@@ -743,7 +758,8 @@ impl TabQueue {
         entries.undelivered.iter().any(|(lost, _)| lost == item)
     }
 
-    /// The way to the host is gone. Hands over the prompts that never got there, oldest first.
+    /// The way to the host is gone, or the session over. Hands over the prompts that never got
+    /// there, oldest first.
     pub(crate) fn take_undelivered(&self) -> Vec<(QueueItemId, QueuedMessage)> {
         mem::take(&mut self.shared.entries().undelivered)
     }
@@ -796,7 +812,9 @@ impl TabQueue {
         let is_for_a_plugin = input.is_for_a_plugin();
         let command = Command::Ui(input);
         match is_for_a_plugin {
-            true => self.ask(key.clone(), command, Asked::Ui(key.clone())),
+            true => {
+                self.ask(key.clone(), command, Asked::Ui(key.clone()));
+            }
             false => self.post(command),
         }
         key
@@ -853,18 +871,36 @@ impl TabQueue {
     }
 
     /// For a command the tab shows as done already: its refusal comes back
-    /// as what it undoes, see [`super::HostUpdate`].
-    fn ask(&self, key: CommandKey, command: Command, asked: Asked) {
+    /// as what it undoes, see [`super::HostUpdate`]. Returns what [`Self::tell`] does.
+    fn ask(&self, key: CommandKey, command: Command, asked: Asked) -> bool {
         self.tell(Word::Send {
             key,
             command,
             asked,
-        });
+        })
     }
 
-    /// Nobody listens once the tab hears no more of its session.
-    fn tell(&self, word: Word) {
-        let _ = self.words.send(word);
+    /// `false` if nobody listens, as the tab hears no more of its session.
+    fn tell(&self, word: Word) -> bool {
+        self.words.send(word).is_ok()
+    }
+
+    /// The app reads nothing that the host tells while not `on`.
+    pub(crate) fn reads(&self, on: bool) {
+        self.tell(Word::Reads(on));
+    }
+
+    /// Resolves once the host has all that the tab posted so far, or never will.
+    fn when_heard(&self) -> oneshot::Receiver<()> {
+        let (told, heard) = oneshot::channel();
+        self.tell(Word::WhenHeard(told));
+        heard
+    }
+
+    /// The same, if the host may have yet to hear of a setting the user picked.
+    pub(crate) fn when_settings_heard(&self) -> Option<oneshot::Receiver<()>> {
+        let is_pending = lock(&self.shared.settings).is_pending();
+        is_pending.then(|| self.when_heard())
     }
 
     /// A change that leaves what the tab shows as it is, like connecting
@@ -891,6 +927,11 @@ impl TabQueue {
         if let Some(command) = news {
             self.post(command);
         }
+    }
+
+    /// Whether the host has the draft of another client in place of that of the tab.
+    pub(super) fn is_draft_overwritten(&self) -> bool {
+        lock(&self.shared.said).is_overwritten()
     }
 
     /// Tells the host to start no run by itself while `on`, or that it may again. Told
@@ -1025,6 +1066,11 @@ impl QueueFeed {
         lock(&self.shared.settings).announced(config);
     }
 
+    /// The draft of the session as the host told it.
+    pub(super) fn drafted(&self, text: &str) {
+        lock(&self.shared.said).heard(text);
+    }
+
     /// The host answered the setting change `key`. `true` when it was still
     /// pending, so what the tab shows may change.
     pub(super) fn settled(&self, key: &CommandKey) -> bool {
@@ -1094,14 +1140,7 @@ impl QueueFeed {
     /// The way to the host refused `item`, which never got there. The tab keeps a prompt the
     /// user still wants, see [`TabQueue::take_undelivered`].
     pub(super) fn undelivered(&self, item: &QueueItemId) -> bool {
-        {
-            let mut entries = self.shared.entries();
-            let lost = entries.waiting().find(|entry| entry.item == *item);
-            let lost = lost.and_then(|entry| entry.queued.message()).cloned();
-            entries
-                .undelivered
-                .extend(lost.map(|message| (item.clone(), message)));
-        }
+        self.shared.entries().undeliver(item);
         self.dropped(item, &DropReason::Removed)
     }
 
@@ -1246,8 +1285,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn detached() -> (TabQueue, QueueFeed) {
-        let (tx, feed, _) = queue_alone();
+    /// For a test that answers for the host itself.
+    pub(crate) fn detached() -> (TabQueue, QueueFeed) {
+        let (tx, feed, takes) = queue_alone();
+        // Or the tab would know that nobody listens.
+        Box::leak(Box::new(takes));
         (tx, feed)
     }
 
@@ -1679,9 +1721,7 @@ pub(crate) mod tests {
         }
 
         pub(in crate::agent) async fn until_heard(&self) {
-            let (told, heard) = oneshot::channel();
-            self.tell(Word::WhenHeard(told));
-            let _ = heard.await;
+            let _ = self.when_heard().await;
         }
 
         /// The rows of the panel the tab sent itself.

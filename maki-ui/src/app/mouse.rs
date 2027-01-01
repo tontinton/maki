@@ -8,6 +8,7 @@ use crate::selection::{
     SelectionZone,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use futures::FutureExt;
 use ratatui::layout::{Position, Rect};
 
 use crate::components::input::InputAction;
@@ -28,13 +29,14 @@ impl App {
             // plain button event, so the selection is read back and routed
             // like a bracketed paste.
             MouseEventKind::Down(MouseButton::Middle) => {
-                self.mouse_paste_rx
-                    .push(spawn_read(clipboard::read_primary_selection));
+                let reading = spawn_read(clipboard::read_primary_selection);
+                self.reads.mouse_paste.push(reading.shared());
             }
             // Windows consoles paste on right-click, but mouse capture eats
             // that click, so we read the clipboard ourselves.
             MouseEventKind::Down(MouseButton::Right) if cfg!(windows) => {
-                self.mouse_paste_rx.push(spawn_read(clipboard::read_text));
+                let reading = spawn_read(clipboard::read_text);
+                self.reads.mouse_paste.push(reading.shared());
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 // tmux keeps the release when it lands on another pane, so an
@@ -193,7 +195,7 @@ impl App {
     /// now and waits behind any keys still held, like one from the terminal.
     pub fn poll_mouse_paste(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
-        while let Some(selection) = take_ready(&mut self.mouse_paste_rx) {
+        while let Some(selection) = take_ready(&mut self.reads.mouse_paste) {
             dirty = Dirty::YES;
             if let Some(text) = selection.filter(|text| !text.is_empty()) {
                 let actions = self.update(Msg::Paste(text));

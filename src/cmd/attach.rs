@@ -675,7 +675,9 @@ impl Rounds {
         let (tabs, focused) = match &self.left {
             Some(left) => {
                 let tabs = left.tabs.iter();
-                let opening = tabs.map(|tab| resume::reopen(&*host, tab, host.open(tab.resume())));
+                let there = &*host;
+                let opening = tabs
+                    .map(|tab| resume::reopen(there, there, tab, move || there.open(tab.resume())));
                 let opened = try_join_all(opening).await.with_context(failed)?;
                 let (tabs, lost): (Vec<_>, Vec<_>) = opened.into_iter().unzip();
                 alerts.extend(left.unsent.iter().cloned());

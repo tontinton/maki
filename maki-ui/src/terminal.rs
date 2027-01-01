@@ -3,7 +3,7 @@ use std::env;
 use std::io::{self, Write, stdout};
 use std::panic;
 use std::path::Path;
-use std::process::{self, Stdio};
+use std::process::{self, Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::thread;
@@ -25,6 +25,7 @@ use crossterm::event::{DisableFocusChange, EnableFocusChange};
 use crossterm::terminal::{
     self, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use maki_agent::CancelToken;
 use maki_config::{AgentConfig, NotificationMethod};
 use maki_lua::{CursorShape, CursorStyle, GRAMMAR_THREAD_NAME};
 use maki_storage::id::MakiId;
@@ -48,6 +49,10 @@ const POP_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[23;2t";
 /// Raw mode is already on when the tmux query runs, so a wedged tmux server
 /// must not be able to hang startup with Ctrl-C disabled.
 const TMUX_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
+/// An editor in the terminal goes with that, and one with a window of its own stays for good.
+/// Much shorter than what a TUI that is signalled gets to store its sessions.
+const EDITOR_LEAVES: Duration = Duration::from_secs(5);
+const EDITOR_POLL: Duration = Duration::from_millis(20);
 const PROGRAM_STATUS_APP: &str = "maki";
 const PROGRAM_STATUS_TITLE_MAX_BYTES: usize = 192;
 const PROGRAM_STATUS_MSG_MAX_BYTES: usize = 2048;
@@ -1040,7 +1045,11 @@ pub(crate) fn ctrl_h_is_backspace() -> bool {
     CTRL_H_IS_BACKSPACE.get().copied().unwrap_or(false)
 }
 
-pub(crate) fn edit_temp_content(content: &str, terminal: &mut Tui) -> Result<String, String> {
+pub(crate) fn edit_temp_content(
+    content: &str,
+    terminal: &mut Tui,
+    stop: &CancelToken,
+) -> Result<String, String> {
     let tmp = tempfile::Builder::new()
         .prefix("maki-input-")
         .suffix(".md")
@@ -1049,12 +1058,31 @@ pub(crate) fn edit_temp_content(content: &str, terminal: &mut Tui) -> Result<Str
 
     std::fs::write(tmp.path(), content).map_err(|e| format!("Failed to write temp file: {e}"))?;
 
-    open_in_editor(tmp.path(), terminal)?;
+    open_in_editor(tmp.path(), terminal, stop)?;
 
     std::fs::read_to_string(tmp.path()).map_err(|e| format!("Failed to read edited content: {e}"))
 }
 
-pub(crate) fn open_in_editor(path: &Path, terminal: &mut Tui) -> Result<i32, String> {
+/// The exit code of `editor`, or `-1`. Waits for it no longer than `leaves` once maki has to
+/// `stop`, and goes on with what it saved by then.
+fn wait_for(editor: &mut Child, stop: &CancelToken, leaves: Duration) -> io::Result<i32> {
+    let mut stopped_at: Option<Instant> = None;
+    loop {
+        if let Some(status) = editor.try_wait()? {
+            return Ok(status.code().unwrap_or(-1));
+        }
+        if stop.is_cancelled() && stopped_at.get_or_insert_with(Instant::now).elapsed() >= leaves {
+            return Ok(-1);
+        }
+        thread::sleep(EDITOR_POLL);
+    }
+}
+
+pub(crate) fn open_in_editor(
+    path: &Path,
+    terminal: &mut Tui,
+    stop: &CancelToken,
+) -> Result<i32, String> {
     let editor = env::var("VISUAL")
         .or_else(|_| env::var("EDITOR"))
         .map_err(|_| "Set $VISUAL or $EDITOR to open files".to_string())?;
@@ -1073,16 +1101,12 @@ pub(crate) fn open_in_editor(path: &Path, terminal: &mut Tui) -> Result<i32, Str
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(stderr::terminal())
-        .status();
+        .spawn()
+        .and_then(|mut editor| wait_for(&mut editor, stop, EDITOR_LEAVES));
 
     resume(terminal);
 
-    match result {
-        Ok(status) => Ok(status.code().unwrap_or(-1)),
-        Err(e) => Err(format!(
-            "Failed to open {editor}: {e} - set $VISUAL or $EDITOR"
-        )),
-    }
+    result.map_err(|e| format!("Failed to open {editor}: {e} - set $VISUAL or $EDITOR"))
 }
 
 pub(crate) fn copy_to_clipboard(text: &str) -> Result<(), String> {
@@ -1565,6 +1589,24 @@ mod tests {
     fn screen_wrap_survives_screen_passthrough_parser() {
         let wrapped = TerminalMux::Screen.wrap_for_mux(OSC52_WITH_ST.to_string());
         assert_eq!(parse_dcs_passthrough(&wrapped, "\u{1b}P"), OSC52_WITH_ST);
+    }
+
+    /// One with a window of its own hears nothing of the terminal that went.
+    #[cfg(unix)]
+    #[test_case("60", true, -1 ; "one_that_stays_holds_up_no_end")]
+    #[test_case("0", false, 0 ; "one_that_is_closed_says_how")]
+    fn an_editor_is_waited_for(seconds: &str, is_stopped: bool, code: i32) {
+        let (trigger, stop) = CancelToken::new();
+        if is_stopped {
+            trigger.cancel();
+        }
+        let mut editor = std::process::Command::new("sleep");
+        let mut editor = editor.arg(seconds).spawn().unwrap();
+
+        assert_eq!(wait_for(&mut editor, &stop, Duration::ZERO).unwrap(), code);
+
+        let _ = editor.kill();
+        let _ = editor.wait();
     }
 
     // Multiple interior ESC bytes: if any gets left undoubled, the first

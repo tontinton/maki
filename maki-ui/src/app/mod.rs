@@ -92,6 +92,7 @@ use maki_storage::state_writer::StateWriter;
 
 use ratatui::layout::{Position, Rect};
 use strum::{EnumIter, IntoEnumIterator};
+#[cfg(test)]
 use tokio::sync::oneshot;
 
 pub(crate) use crate::agent::QueuedMessage;
@@ -103,13 +104,13 @@ use host::{Link, PluginEnds};
 use host_lists::HostLists;
 use host_windows::HostWindows;
 pub(crate) use host_windows::clean;
-use image_paste::PastedContent;
+use image_paste::Reads;
 #[cfg(test)]
-use image_paste::READING_CLIPBOARD_MSG;
+use image_paste::{PastedContent, READING_CLIPBOARD_MSG};
 pub(crate) use mode::Mode;
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
-use next::Next;
+use next::{Next, STILL_OPENING_MSG};
 #[cfg(test)]
 use plan_form::PlanAction;
 use plan_form::{Implement, PlanAnswers};
@@ -673,8 +674,7 @@ pub struct App {
     pub(crate) storage: StateDir,
     /// The side question the modal shows, and where its answer goes.
     pub(crate) btw: Option<(BtwId, UnboundedSender<BtwEvent>)>,
-    pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
-    pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
+    reads: Reads,
     link: Link,
     /// Only if the host of the session is in this process, see [`Self::meets`].
     pub(crate) own_host: Option<Arc<OwnHost>>,
@@ -801,8 +801,7 @@ impl App {
             alone: None,
             storage,
             btw: None,
-            paste_rx: vec![],
-            mouse_paste_rx: vec![],
+            reads: Reads::default(),
             link: Link::new(host, link, unanswered),
             own_host,
             next: None,
@@ -1096,6 +1095,10 @@ impl App {
             return Err(SUBMIT_NOT_LIVE_ERR.to_string());
         }
         self.check_input_version(req.version)?;
+        // What stands in the box is for a session that is yet to come.
+        if self.is_awaiting_next() {
+            return Err(STILL_OPENING_MSG.to_owned());
+        }
         let sight = Sight::default();
         let caller = Some(&req.caller);
         match self.dispatch_command_palette(KeyEvent::from(KeyCode::Enter), sight, caller) {
@@ -1168,6 +1171,7 @@ impl App {
 
     /// The only path that can name a writer, see [`InputWriter`].
     fn input_changed(&mut self, writer: InputWriter) {
+        self.typed_on();
         self.input_writer = mem::take(&mut self.input_writer).merge(writer);
     }
 
@@ -1304,7 +1308,7 @@ impl App {
             Msg::Key(key) => self.handle_key(key, sight, turn),
             Msg::Paste(text) => {
                 if text.is_empty() {
-                    if self.input_focused() && self.paste_rx.is_empty() {
+                    if self.input_focused() && self.reads.paste.is_empty() {
                         self.start_clipboard_paste();
                     }
                 } else if !self.keeps_from_prompt(self.keyboard_owner(), sight) {
@@ -2327,7 +2331,7 @@ impl App {
                 return self.run_builtin(BuiltinAction::Search);
             } else if key::FILE_PICKER.matches(key) {
                 return self.run_builtin(BuiltinAction::FilePicker);
-            } else if key::PASTE.matches(key) && self.paste_rx.is_empty() {
+            } else if key::PASTE.matches(key) && self.reads.paste.is_empty() {
                 self.start_clipboard_paste();
             } else if let InputAction::Changed = self.input_box.handle_key(key, mode) {
                 self.input_changed(InputWriter::Anyone);
@@ -2595,6 +2599,11 @@ impl App {
         let sending = self.sending(&sub.text, !sub.images.is_empty());
         let mut actions = self.retry_auth();
         actions.extend(match sending {
+            // The prompt maki started with. An Enter sends none of the box.
+            Sending::AuthRetry if !sub.text.is_empty() => {
+                self.keep_draft(&sub.text);
+                vec![]
+            }
             Sending::AuthRetry | Sending::Nothing => vec![],
             Sending::Exit => self.quit(),
             Sending::Shell(prefix) => self.run_shell_line(prefix),

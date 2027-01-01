@@ -149,7 +149,9 @@ mod unix {
     /// does not even start there then.
     fn keyboard() -> Result<AsyncFd<OwnedFd>, String> {
         let tty = tty_probe::tty().ok_or(NO_TERMINAL)?;
-        AsyncFd::with_interest(tty, Interest::READABLE).map_err(|_| NOT_WATCHED.into())
+        // SAFETY: an `OwnedFd` is open and the same one for as long as it lives.
+        let keyboard = unsafe { AsyncFd::register_with_interest(tty, Interest::READABLE) };
+        keyboard.map_err(|_| NOT_WATCHED.into())
     }
 
     /// One line, which says what became of it.

@@ -54,13 +54,14 @@ use tokio::sync::watch;
 use tokio::time::sleep;
 
 use super::Step::{
-    self, Away, Call, Cancel, Censors, Cut, Draft, EndWork, Fail, Finish, Form, Hear, HearAll,
-    Overload, Pass, PhoneCancelAll, PhoneCancelRun, PhoneDraft, PhonePlan, PhonePrompt,
-    PhoneRemove, PhoneReopens, PhoneRewind, PhoneThinking, PickThinking, PlugIn, Remove, Rest,
-    Restart, Rewind, Run, RunAll, Say, Tick, TogglePlan, Type, TypeCompact, Unplug, Wait,
+    self, Away, Call, Cancel, Censors, Cut, Draft, DraftAside, EndWork, Erase, Fail, Finish, Form,
+    Hear, HearAll, Overload, Pass, PhoneCancelAll, PhoneCancelRun, PhoneDraft, PhonePlan,
+    PhonePrompt, PhoneRemove, PhoneReopens, PhoneRewind, PhoneThinking, PickThinking, PlugIn,
+    Remove, Rest, Restart, Rewind, Run, RunAll, Say, Tick, TogglePlan, Type, TypeCompact, Unplug,
+    Wait,
 };
 use super::desk::{
-    A_TICK, A_WHILE, Desk, Fate, HOST_STILL_RUNS, MAX_ROUNDS, MAY_HAVE_RUN, NEVER_WOKEN,
+    A_TICK, A_WHILE, DRAFT_KEY, Desk, Fate, HOST_STILL_RUNS, MAX_ROUNDS, MAY_HAVE_RUN, NEVER_WOKEN,
     OWN_PROMPT, PANEL_NOT_EMPTY, Phone, Prompt, WOKEN_UNDER_A_HOLD, Words, open_run,
     transcript_words, words_of,
 };
@@ -103,6 +104,7 @@ const NOT_CONNECTED: &str = "the tab reaches its host";
 const NOT_OPENED: &str = "the host opens a session";
 const NEVER_NOTICED: &str = "the tab takes the next host for the last one";
 const NOT_IN_ONE_PLACE: &str = "times in the chat and the input";
+const ERASED_IS_BACK: &str = "stands in the input, though the user has no such draft";
 const RUNS_BY_ITSELF: &str = "the next host runs by itself what waited";
 const NEVER_RESTS: &str = "it never comes to rest";
 const OUT_OF_TURN: &str = "the prompts ran in another order than they were typed";
@@ -123,6 +125,8 @@ fn any_step() -> impl Strategy<Value = Step> {
         5 => Just(Cancel),
         2 => PICKS.prop_map(Rewind),
         2 => Just(Draft),
+        1 => Just(Erase),
+        1 => Just(DraftAside),
         1 => PICKS.prop_map(PickThinking),
         2 => Just(TogglePlan),
         2 => Just(Form),
@@ -371,6 +375,7 @@ impl Wire {
         ensure(before.is_finished() && before.starts_over(), || {
             NEVER_NOTICED.into()
         })?;
+        let aside = self.tab.aside();
         let app = &mut self.tab.app;
         app.awaits_reopen();
         let had: Words = boxed(app).collect();
@@ -390,13 +395,14 @@ impl Wire {
         let client = self.laptop.client(self.remote.link());
         let (app, tab) = first.take_over(client, app, &before);
         self.tab.go_on_in(app, tab);
-        self.check_box(&had)?;
+        self.check_box(&had, &aside)?;
         self.follow_reopened().await;
         Ok(())
     }
 
-    /// Nobody pressed Enter yet. The input `had` some of it before.
-    fn check_box(&self, had: &Words) -> Checked {
+    /// Nobody pressed Enter yet. The input `had` some of it before, and has what was typed
+    /// `aside` too.
+    fn check_box(&self, had: &Words, aside: &Words) -> Checked {
         let app = &self.tab.app;
         let view = app.told();
         let mut causes = view.root.runs.iter().map(|record| &record.cause);
@@ -411,7 +417,20 @@ impl Wire {
             let is_fine = times < 2 || self.tab.rewound || had.contains(text);
             ensure(is_fine, || format!("{text} is {times} {NOT_IN_ONE_PLACE}"))?;
         }
-        Ok(())
+        let there: Words = boxed(app).collect();
+        for word in aside {
+            let times = there.iter().filter(|it| *it == word).count();
+            ensure(times == 1, || {
+                format!("{word} is {times} {NOT_IN_ONE_PLACE}")
+            })?;
+        }
+        let mut new = there.iter().filter(|word| !had.contains(word));
+        // Behind a draft that he never heard of himself the host can have put what waited.
+        let has_waited = new.clone().any(|word| word.starts_with(OWN_PROMPT));
+        let back = new.find(|word| word.chars().all(|key| key == DRAFT_KEY));
+        ensure(has_waited || back.is_none(), || {
+            format!("{back:?} {ERASED_IS_BACK}: {there:?}")
+        })
     }
 
     async fn follow_reopened(&mut self) {
@@ -725,6 +744,9 @@ fn a_remote_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[Type, Rest, Censors, Type, Call(MovedTask), Rest] ; "a_prompt_a_plugin_dropped_whose_run_goes_on")]
 #[test_case(Feed::Kept, &[Type, Rest, Censors, Type, Call(Quick), Rest, Restart] ; "a_restart_behind_a_prompt_a_plugin_dropped")]
 #[test_case(Feed::Kept, &[Type, Restart, PhonePrompt, Rest, Rewind(0)] ; "a_rewind_over_a_prompt_a_restart_left_in_the_box")]
+#[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, Draft, Draft, Rest, Unplug, Erase, Restart] ; "a_draft_edited_as_the_host_restarts")]
+#[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, Draft, Rest, Unplug, Erase, Restart] ; "a_draft_taken_out_as_the_host_restarts")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(MovedTask), Rest, DraftAside, Draft, Restart] ; "a_word_to_a_subagent_as_the_host_restarts")]
 fn a_remote_tab_stays_in_step(feed: Feed, steps: &[Step]) {
     for latency in [NO_LATENCY, REMOTE_LATENCY] {
         if let Err(why) = play(feed, latency, steps) {
@@ -997,7 +1019,7 @@ fn a_tab_that_leaves_waits_for_what_it_sent() {
         async |mut wire| {
             let sent = wire.tab.prompts[1].text.clone();
             wire.tab.queue.close();
-            let Left { notes, is_told } = wire.tab.take_tab().leave().await;
+            let Left { notes, is_told, .. } = wire.tab.take_tab().leave().await;
             ensure(notes.is_empty() && is_told, || {
                 format!("the user is told {notes:?}")
             })?;
@@ -1024,7 +1046,7 @@ fn a_tab_that_leaves_offline_says_what_never_went_out(away: Duration) {
         sleep(away).await;
         wire.take(Type).await?;
         let lost = wire.tab.prompts[1].text.clone();
-        let Left { notes, is_told } = wire.tab.take_tab().leave().await;
+        let Left { notes, is_told, .. } = wire.tab.take_tab().leave().await;
         ensure(!is_told, || "nothing got there".into())?;
         ensure(notes.iter().any(|note| note.contains(&lost)), || {
             format!("{lost} is lost, and the user is told {notes:?}")
@@ -1170,7 +1192,7 @@ fn a_tab_that_leaves_a_host_that_restarted_says_what_went_with_it() {
         wire.hear_for(A_REST).await;
         ensure(wire.tab.is_finished(), || NEVER_NOTICED.into())?;
         let queued = wire.tab.prompts[2].text.clone();
-        let Left { notes, is_told } = wire.tab.take_tab().leave().await;
+        let Left { notes, is_told, .. } = wire.tab.take_tab().leave().await;
         ensure(!is_told, || "the host has none of it any more".into())?;
         let told = notes.iter().filter(|note| note.contains(&queued)).count();
         ensure(told == 1, || format!("the user is told {notes:?}"))
