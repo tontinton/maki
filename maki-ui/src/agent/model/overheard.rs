@@ -364,6 +364,9 @@ impl Overheard {
     /// gone.
     pub(super) fn is_back(&mut self, session: &AppSession) {
         let kept = kept_in(session).chain(&session.meta.pending_background);
+        // A result lists its task by itself, also if the file never got the call.
+        let answered = session.messages().iter().filter_map(Message::answered);
+        let kept = kept.chain(answered.map(|settled| &settled.task));
         let kept: HashSet<&String> = kept.collect();
         self.gone.cut.retain(|id| !kept.contains(id));
         let marked = &session.meta.forgotten_tasks;

@@ -1050,8 +1050,8 @@ then waits until the editor closes.
 Use `"SessionEnd"` to clean up. It fires before the session's jobs are
 killed, so handlers can still inspect them. `data.reason` is one of:
 
-- `"reset"`: `/new` in the TUI.
-- `"load"`: the tab opened another session.
+- `"reset"`: the TUI left the session for another one, with `/new` or a pick.
+- `"load"`: no longer used. A tab that opens another session says `"reset"`.
 - `"delete"`: the tab was closed, or an ACP client closed the session.
 - `"replaced"`: an ACP client loaded the open session again.
 - `"reload"`: `/reload` restarts the plugins, and the session goes on.
@@ -1061,7 +1061,7 @@ killed, so handlers can still inspect them. `data.reason` is one of:
 For the last four, the UI is already gone, so `maki.fn` calls that need it
 fail. All handlers share one grace period, and `data.deadline_ms` is what
 is left of it. Save your state with `maki.fs` right away and do not wait
-for anything else. For the other reasons `data.deadline_ms` is nil.
+for anything else.
 
 A job started in a callback is killed when the callback returns. To avoid
 that, wait for it with `jobwait` or start it with

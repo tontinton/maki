@@ -702,9 +702,9 @@ struct HostAutocmd {
 pub struct EndSession {
     pub session: MakiId,
     pub reason: SessionEndReason,
-    /// Set on the paths that wait for the dispatch: the instant the caller
-    /// stops waiting, and where to answer it. Absent on the queued paths.
-    pub wait: Option<(Instant, oneshot::Sender<()>)>,
+    /// When the caller stops waiting for the dispatch.
+    pub deadline: Instant,
+    pub reply: oneshot::Sender<()>,
 }
 
 pub struct RestoreItem {
@@ -2904,16 +2904,13 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
         HostHook::EndSession { end, snapshot } => {
             // Measured at dispatch, not when the request was queued, so a
             // handler is told what is left rather than what was promised.
-            let deadline_ms = end
-                .wait
-                .as_ref()
-                .map(|(at, _)| at.saturating_duration_since(Instant::now()).as_millis() as u64);
+            let left = end.deadline.saturating_duration_since(Instant::now());
             // Handlers may still inspect or stop the jobs, so the event fires
             // before the reap.
             let reason = end.reason.to_string();
             let event = HostEvent::SessionEnd {
                 reason: &reason,
-                deadline_ms,
+                deadline_ms: left.as_millis() as u64,
             };
             let data =
                 json_to_lua(lua, &event.payload(Some(&end.session))).unwrap_or(LuaValue::Nil);
@@ -2937,9 +2934,7 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
             clear_session_rows(lua, &end.session.to_string());
             clear_session_hints(lua, end.session);
             close_session_windows(lua, end.session);
-            if let Some((_, reply)) = end.wait {
-                let _ = reply.send(());
-            }
+            let _ = end.reply.send(());
         }
         HostHook::Flush(reply) => {
             let _ = reply.send(());

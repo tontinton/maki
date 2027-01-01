@@ -18,7 +18,7 @@ use maki_agent::{
     McpSnapshotReader, SessionDefaults,
 };
 use maki_protocol::CommandInfo;
-use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::task::spawn_blocking;
 use tracing::warn;
 
 const COMPACT_HINT: &str = "optional guidance";
@@ -76,32 +76,9 @@ impl SessionCommands {
         Self::new(custom, prompts)
     }
 
-    /// The full list, since each update replaces whatever the frontend had,
-    /// and the MCP generation it was read at, for [`Self::watch`].
-    pub fn list(&self) -> (Vec<CommandInfo>, u64) {
-        let snapshot = self.prompts.load_full();
-        (
-            available(&self.custom, &snapshot.prompts),
-            snapshot.generation,
-        )
-    }
-
-    /// Hands `notify` the list again once `mcp` is up, if its prompts moved
-    /// since generation `seen`.
-    pub fn watch(
-        &self,
-        mcp: McpHandle,
-        seen: u64,
-        notify: impl FnOnce(Vec<CommandInfo>) + Send + 'static,
-    ) -> JoinHandle<()> {
-        let custom = Arc::clone(&self.custom);
-        tokio::spawn(async move {
-            mcp.ready().await;
-            let snapshot = mcp.reader().load_full();
-            if snapshot.generation != seen {
-                notify(available(&custom, &snapshot.prompts));
-            }
-        })
+    /// The full list, since each update replaces whatever a client had.
+    pub fn list(&self) -> Vec<CommandInfo> {
+        available(&self.custom, &self.prompts.load_full().prompts)
     }
 
     /// How a prompt whose text is `text` queues. `Err` is the usage line of a

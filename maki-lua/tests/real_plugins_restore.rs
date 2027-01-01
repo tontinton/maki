@@ -12,8 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use maki_agent::agent::publish_live_history;
-use maki_agent::session::{StoredSession, store_new};
+use maki_agent::agent::publish_live_session;
+use maki_agent::session::{SessionHeader, StoredSession, store_new};
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
 use maki_agent::{
     AgentEvent, BufferSnapshot, EventSender, HistorySnapshot, SharedBuf, SharedMessages, SpanStyle,
@@ -1078,7 +1078,9 @@ impl TodoPanel {
 fn live_transcript(session: MakiId, messages: Vec<Message>) -> SharedMessages {
     let transcript: SharedMessages =
         Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(messages)));
-    publish_live_history(session, &transcript);
+    let stored = StoredSession::new("", "");
+    let header = Arc::new(ArcSwap::from_pointee(SessionHeader::of(&stored)));
+    publish_live_session(session, &transcript, &header);
     transcript
 }
 

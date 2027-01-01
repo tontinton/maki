@@ -94,7 +94,7 @@ impl QueuedInput {
 
     /// What the session file keeps of it. `None` for a compaction, and for images alone,
     /// which the file has no place for.
-    fn prompt(&self) -> Option<String> {
+    pub(super) fn prompt(&self) -> Option<String> {
         let text = &self.message()?.text;
         Some(text.clone()).filter(|text| !text.is_empty())
     }
@@ -1072,6 +1072,13 @@ impl QueueFeed {
             entries.forget_resend(item);
         }
         entries.drained()
+    }
+
+    /// The cut is there, so what still waits or runs by now was not in it.
+    pub(super) fn was_cut(&self) {
+        let mut entries = self.shared.entries();
+        let Entries { resend, sent, .. } = &mut *entries;
+        resend.retain(|(waited, _)| sent.iter().all(|entry| entry.item != *waited));
     }
 
     /// What the tab still waited to run as `item`, unless the user took it back.

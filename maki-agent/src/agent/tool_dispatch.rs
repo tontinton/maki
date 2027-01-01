@@ -2694,7 +2694,7 @@ mod tests {
         let chat = MakiId::generate();
         let mailbox = SessionMailbox::register(chat);
         let seed = mailbox.publish_seed(stub_seed(chat));
-        seed.set_chat_settings(Default::default(), &chat_mode);
+        seed.chat.set(Default::default(), &chat_mode);
         let mut ctx = build_ctx();
         ctx.registry = registered(Arc::new(HookMock(None)));
         ctx.background_for = BackgroundFor::Chat(chat);
@@ -2842,7 +2842,7 @@ mod tests {
 
     fn yolo_ctx() -> ToolContext {
         let ctx = rules_ctx(&AgentMode::Build, Vec::new());
-        ctx.permissions.toggle_yolo();
+        ctx.permissions.set_session_yolo(Some(true));
         ctx
     }
 

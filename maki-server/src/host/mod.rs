@@ -46,9 +46,7 @@ use futures::future::join;
 use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
-use maki_agent::{
-    AgentMode, History, SessionDefaults, SessionEndReason, cut_size, owe_cut_answers,
-};
+use maki_agent::{AgentMode, History, SessionEndReason, cut_size, owe_cut_answers};
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_lua::{UiAction, sanitize_message};
 use maki_protocol::{
@@ -58,8 +56,8 @@ use maki_protocol::{
     SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
     SubscriptionId, UiAnswer, UiAsk, UiCallId,
 };
+use maki_providers::Message;
 use maki_providers::model::Model;
-use maki_providers::{Message, RequestOptions, ThinkingConfig};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::plans::new_plan_path;
@@ -941,10 +939,24 @@ impl LocalHost {
         let wakes = matches!(policy.background, BackgroundMode::Wake);
         let registry = Arc::clone(&setup.registry);
         let tool_output_lines = setup.tool_output_lines;
+        let is_stored = stored.is_some();
+        let is_served = settings.folder.is_some();
+        // Nobody over a wire gets the rights that somebody else gave the session.
+        let restores_rights = self.params.is_tui && !is_served;
+        // All of it ahead of the start, or a plugin that hears of the session could work with
+        // rights it does not have.
+        let permissions = setup.take_up_permissions();
+        if let Some(stored) = stored.as_ref().filter(|_| restores_rights) {
+            permissions.load_session_rules(rules_from_stored(&stored.meta.session_rules));
+            permissions.set_session_yolo(stored.meta.yolo);
+        }
+        if let Some(on) = yolo {
+            permissions.set_session_yolo(Some(on));
+        }
         let (runtime, events) = SessionRuntime::spawn(RuntimeParams {
             setup,
             policy,
-            mode: start_mode.clone(),
+            mode: start_mode,
             lua: self.params.lua.clone(),
             connector: self.params.factory.connector(),
             usage: Some(usage),
@@ -954,15 +966,6 @@ impl LocalHost {
         // The agent reads the cap of a stored session itself, and no other.
         runtime.cap_context(context_cap);
         let writer = self.writer();
-        let is_stored = stored.is_some();
-        let is_served = settings.folder.is_some();
-        // Nobody over a wire gets the rights that somebody else gave the session.
-        let restores_rights = self.params.is_tui && !is_served;
-        if let Some(stored) = stored.as_ref().filter(|_| restores_rights) {
-            let permissions = runtime.permissions();
-            permissions.load_session_rules(rules_from_stored(&stored.meta.session_rules));
-            permissions.set_session_yolo(stored.meta.yolo);
-        }
         let (recorder, unpriced) = Recorder::open(Recording {
             is_lasting: self.params.is_tui || is_served,
             restores_rights,
@@ -973,7 +976,7 @@ impl LocalHost {
             model: model.clone(),
             transcript: Arc::clone(runtime.transcript()),
             mailbox: runtime.mailbox().clone(),
-            permissions: Arc::clone(runtime.permissions()),
+            permissions,
             spend: runtime.spend().clone(),
             writer: Arc::downgrade(&writer),
         });
@@ -1028,14 +1031,6 @@ impl LocalHost {
             recorder,
             writer: self.params.writer.is_none().then_some(writer),
         };
-        // The spawn mode only reaches plugins. A background wake runs in the
-        // agent's own mode, which only a switch sets.
-        if matches!(start_mode, AgentMode::Plan(_)) {
-            runtime.switch_mode(start_mode);
-        }
-        if let Some(on) = yolo {
-            runtime.permissions().set_session_yolo(Some(on));
-        }
         let (requests, inbox) = unbounded_channel();
         let registration = Registration {
             registry: Arc::downgrade(&self.registry),
@@ -1603,18 +1598,6 @@ fn model_now(spec: &str, policy: &ModelPolicy) -> Result<Model, ApiError> {
 /// project by what `cwd` holds then.
 fn usage_log(storage: &StateDir, id: MakiId, cwd: Arc<ArcSwap<String>>) -> Arc<UsageLog> {
     Arc::new(UsageLog::new(storage.path().join(SESSIONS_DIR), id, cwd))
-}
-
-/// What background work thinks with, from the session's settings.
-fn chat_options(defaults: &SessionDefaults) -> RequestOptions {
-    RequestOptions {
-        thinking: defaults
-            .thinking
-            .map(ThinkingConfig::from)
-            .unwrap_or_default(),
-        fast: defaults.fast,
-        ..RequestOptions::default()
-    }
 }
 
 fn parse_thinking(setting: &str) -> Result<StoredThinking, ApiError> {

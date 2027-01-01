@@ -98,7 +98,7 @@ pub enum HostEvent<'a> {
     SessionRewound {},
     SessionEnd {
         reason: &'a str,
-        deadline_ms: Option<u64>,
+        deadline_ms: u64,
     },
     SessionFocusChanged {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -697,7 +697,7 @@ mod tests {
             HostEventKind::SessionRewound => HostEvent::SessionRewound {},
             HostEventKind::SessionEnd => HostEvent::SessionEnd {
                 reason: SAMPLE_TEXT,
-                deadline_ms: Some(0),
+                deadline_ms: 0,
             },
             HostEventKind::SessionFocusChanged => HostEvent::SessionFocusChanged {
                 previous_session_id: Some(SAMPLE_TEXT.into()),

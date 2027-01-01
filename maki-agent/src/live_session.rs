@@ -18,7 +18,10 @@ use crate::mcp::McpSession;
 use crate::permissions::PermissionManager;
 use crate::tools::registry::HeaderFuture;
 use crate::tools::{BackgroundFor, FileAccess, ToolContext, ToolRegistry, interpreter_ctx};
-use crate::{AgentConfig, AgentMode, Cutter, EventSender, ModelSlot, RunLedger, ToolOutputLines};
+use crate::{
+    AgentConfig, AgentMode, Cutter, EventSender, ModelSlot, RunLedger, SessionDefaults,
+    ToolOutputLines,
+};
 
 pub const BACKGROUND_PLAN_WRITE_DENIED: &str =
     "the chat is in plan mode, so background sessions can't change files";
@@ -76,6 +79,8 @@ struct Mailbox {
     delivering: Vec<String>,
     /// No run reads it again, so it takes no new receipts.
     closed: bool,
+    /// Counts the sessions that opened it, see [`SessionMailbox::reopen`].
+    opening: u64,
 }
 
 struct Queued {
@@ -410,6 +415,58 @@ pub enum MailboxError {
 pub struct SessionMailbox {
     session_id: MakiId,
     live: Arc<LiveSession>,
+    /// The session this one is of, by [`Mailbox::opening`].
+    opening: u64,
+}
+
+/// The chat's thinking and whether it plans, as the user has them right now, for the work
+/// plugins start beside it. So that work never thinks harder than the user asked. We keep a
+/// bool and not the mode on purpose. Handed to a background run, the mode would bring the plan
+/// prompt along, plus a free pass to write the plan file.
+///
+/// It is there from before the session starts, and the host and the seed share it. So no work
+/// finds a seed that has yet to hear of a switch.
+#[derive(Default)]
+pub struct ChatSettings(Mutex<(RequestOptions, bool)>);
+
+/// What a session with these defaults asks of its model.
+pub fn chat_options(defaults: &SessionDefaults) -> RequestOptions {
+    RequestOptions {
+        thinking: defaults.thinking.into(),
+        fast: defaults.fast,
+        ..RequestOptions::default()
+    }
+}
+
+impl ChatSettings {
+    pub fn new(opts: RequestOptions, mode: &AgentMode) -> Self {
+        Self(Mutex::new((opts, is_planning(mode))))
+    }
+
+    pub fn set(&self, opts: RequestOptions, mode: &AgentMode) {
+        *lock(&self.0) = (opts, is_planning(mode));
+    }
+
+    /// A thinking or fast switch leaves the mode as the last switch set it.
+    pub fn set_opts(&self, opts: RequestOptions) {
+        lock(&self.0).0 = opts;
+    }
+
+    pub fn set_mode(&self, mode: &AgentMode) {
+        lock(&self.0).1 = is_planning(mode);
+    }
+
+    pub fn opts(&self) -> RequestOptions {
+        lock(&self.0).0
+    }
+
+    fn plans(&self) -> bool {
+        lock(&self.0).1
+    }
+}
+
+fn is_planning(mode: &AgentMode) -> bool {
+    mode.plan_path().is_some()
 }
 
 /// A plugin that starts a subagent outside of any tool call has no context
@@ -437,12 +494,7 @@ pub struct AgentSeed {
     pub apart: Arc<RunLedger>,
     /// The session's, which those sessions share.
     pub call_ids: CallIds,
-    /// The chat's thinking and whether it plans, as the user has them right
-    /// now. The UI keeps them fresh even before the first message, so
-    /// background work never thinks harder than the user asked. We keep a bool
-    /// and not the mode on purpose. Handed to a background run, the mode would
-    /// bring the plan prompt along, plus a free pass to write the plan file.
-    chat_settings: Mutex<(RequestOptions, bool)>,
+    pub chat: Arc<ChatSettings>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -464,12 +516,21 @@ impl SessionMailbox {
     pub fn register(session_id: MakiId) -> Self {
         let mut sessions = lock(&LIVE_SESSIONS);
         if let Some(live) = sessions.get(&session_id).and_then(Weak::upgrade) {
-            return Self { session_id, live };
+            return Self::of(session_id, live);
         }
 
         let live = Arc::new(LiveSession::default());
         sessions.insert(session_id, Arc::downgrade(&live));
-        Self { session_id, live }
+        Self::of(session_id, live)
+    }
+
+    fn of(session_id: MakiId, live: Arc<LiveSession>) -> Self {
+        let opening = lock(&live.mailbox).opening;
+        Self {
+            session_id,
+            live,
+            opening,
+        }
     }
 
     /// `display` becomes the observation's transcript line, shown and saved
@@ -557,14 +618,14 @@ impl SessionMailbox {
     /// Takes the pending compaction request. One taker wins, so a host and
     /// a run cannot compact twice.
     pub fn take_compact(&self) -> Option<CompactRequest> {
-        lock(&self.live.mailbox).compact.take()
+        self.own()?.compact.take()
     }
 
     /// The last thing a session asks before it ends: under one lock, takes the
     /// queued request or closes the mailbox, so a request made after this
     /// fails with [`MailboxError::Session`] instead of vanishing.
     pub fn take_compact_or_close(&self) -> Option<CompactRequest> {
-        let mut mailbox = lock(&self.live.mailbox);
+        let mut mailbox = self.own()?;
         let request = mailbox.compact.take();
         mailbox.closed |= request.is_none();
         request
@@ -597,8 +658,8 @@ impl SessionMailbox {
 
     /// Whether a wake or a compaction is queued, which starts a run of an idle session.
     pub fn is_due(&self) -> bool {
-        let mailbox = lock(&self.live.mailbox);
-        mailbox.compact.is_some() || mailbox.wakes()
+        self.own()
+            .is_some_and(|mailbox| mailbox.compact.is_some() || mailbox.wakes())
     }
 
     /// Waits until something [is due](Self::is_due), and takes nothing.
@@ -619,7 +680,7 @@ impl SessionMailbox {
             sessions.remove(&session_id);
             return Err(MailboxError::Session(session_id));
         };
-        Ok(Self { session_id, live })
+        Ok(Self::of(session_id, live))
     }
 
     pub fn session_id(&self) -> MakiId {
@@ -627,39 +688,45 @@ impl SessionMailbox {
     }
 
     pub fn drain(&self) -> Vec<Message> {
-        lock(&self.live.mailbox).take()
+        self.own()
+            .map(|mut mailbox| mailbox.take())
+            .unwrap_or_default()
     }
 
     /// Whether a notice waits to start a run, asked by who then sends that run. Each
     /// one wakes once. They stay in here until the run lands them, so a rewind on the
     /// way there still takes out those it cuts, and a run that never starts loses none.
     pub fn claim_wake(&self) -> bool {
-        lock(&self.live.mailbox).claim_wake()
+        self.own().is_some_and(|mut mailbox| mailbox.claim_wake())
     }
 
     /// The session ends. If the run that [`Self::claim_wake`] was asked for is still on
     /// its way, what it never lands starts one again for whoever takes the mailbox over.
     pub fn give_back_wake(&self) {
-        self.change(|state| {
-            for queued in &mut state.pending {
+        if let Some(mut mailbox) = self.own() {
+            for queued in &mut mailbox.pending {
                 queued.wake |= mem::take(&mut queued.claimed);
             }
-        });
+        }
+        self.live.changed.notify_waiters();
     }
 
     /// The run that [`Self::claim_wake`] was asked for is over, or its user stopped it.
     /// What it did not land waits for his next prompt, and nobody gives that wake back.
     pub fn end_wake(&self) {
-        let mut mailbox = lock(&self.live.mailbox);
-        for queued in &mut mailbox.pending {
-            queued.claimed = false;
+        if let Some(mut mailbox) = self.own() {
+            for queued in &mut mailbox.pending {
+                queued.claimed = false;
+            }
         }
     }
 
     /// The user stopped what [is due](Self::is_due), or the run on its way to it. The
     /// notices wait for his next prompt, and nothing compacts.
     pub fn drop_due(&self) {
-        let mut mailbox = lock(&self.live.mailbox);
+        let Some(mut mailbox) = self.own() else {
+            return;
+        };
         mailbox.compact = None;
         for queued in &mut mailbox.pending {
             queued.wake = false;
@@ -674,21 +741,34 @@ impl SessionMailbox {
     /// The model holds a receipt for `id` and waits for its result. `false`
     /// once [`Self::close`]d: nobody would read the result.
     pub fn track(&self, id: &str) -> bool {
-        self.change(|state| {
-            if !state.closed && !state.tracks(id) {
-                state.outstanding.push(id.to_owned());
-            }
-            !state.closed
-        })
+        let Some(mut mailbox) = self.own().filter(|mailbox| !mailbox.closed) else {
+            return false;
+        };
+        if !mailbox.tracks(id) {
+            mailbox.outstanding.push(id.to_owned());
+        }
+        true
     }
 
     pub fn close(&self) {
-        lock(&self.live.mailbox).closed = true;
+        if let Some(mut mailbox) = self.own() {
+            mailbox.closed = true;
+        }
     }
 
-    /// The next session under this id takes the mailbox over from one that closed it.
-    pub fn reopen(&self) {
-        lock(&self.live.mailbox).closed = false;
+    /// The next session under this id takes the mailbox over, from one that closed it or from
+    /// one that hangs. That one may go on, and from here on it takes nothing and ends nothing.
+    pub fn reopen(&mut self) {
+        let mut mailbox = lock(&self.live.mailbox);
+        mailbox.closed = false;
+        mailbox.opening += 1;
+        self.opening = mailbox.opening;
+    }
+
+    /// For what only the session itself does. `None` once the next one has the mailbox.
+    fn own(&self) -> Option<MutexGuard<'_, Mailbox>> {
+        let mailbox = lock(&self.live.mailbox);
+        (mailbox.opening == self.opening).then_some(mailbox)
     }
 
     /// The work behind `id` ended. `None` when the model already has the
@@ -956,24 +1036,17 @@ impl SessionMailbox {
     }
 
     /// The registry only keeps a weak link, so the caller has to hold on to
-    /// the seed. A rewind publishes a new seed, and it starts with the old chat
-    /// settings, so background work never sees the defaults in the short gap
-    /// before the UI sends them again. The file locks carry over too, because
-    /// background sessions opened before the rewind still edit through the old
-    /// ones, and their edits have to keep taking turns with the new loop's.
+    /// the seed. The file locks carry over from a session before that hangs, because
+    /// background sessions opened there still edit through the old ones, and their edits
+    /// have to keep taking turns with the new loop's.
     pub fn publish_seed(&self, mut seed: AgentSeed) -> Arc<AgentSeed> {
         let mut published = lock(&self.live.seed);
         if let Some(previous) = published.upgrade() {
-            *lock(&seed.chat_settings) = *lock(&previous.chat_settings);
             seed.file_access = previous.file_access.sharing_locks();
         }
         let seed = Arc::new(seed);
         *published = Arc::downgrade(&seed);
         seed
-    }
-
-    pub fn seed(&self) -> Option<Arc<AgentSeed>> {
-        lock(&self.live.seed).upgrade()
     }
 }
 
@@ -1031,6 +1104,7 @@ impl AgentSeed {
         events: EventSender,
         apart: Arc<RunLedger>,
         call_ids: CallIds,
+        chat: Arc<ChatSettings>,
     ) -> Self {
         Self {
             session_id,
@@ -1045,7 +1119,7 @@ impl AgentSeed {
             events,
             apart,
             call_ids,
-            chat_settings: Mutex::default(),
+            chat,
             instruction_files: ArcSwap::from_pointee(default_instruction_files()),
         }
     }
@@ -1055,19 +1129,6 @@ impl AgentSeed {
     pub fn live(session_id: MakiId) -> Option<Arc<Self>> {
         let live = lock(&LIVE_SESSIONS).get(&session_id)?.upgrade()?;
         lock(&live.seed).upgrade()
-    }
-
-    pub fn set_chat_settings(&self, opts: RequestOptions, mode: &AgentMode) {
-        *lock(&self.chat_settings) = (opts, mode.plan_path().is_some());
-    }
-
-    /// A thinking or fast switch leaves the mode as the last switch set it.
-    pub fn set_chat_opts(&self, opts: RequestOptions) {
-        lock(&self.chat_settings).0 = opts;
-    }
-
-    pub fn chat_opts(&self) -> RequestOptions {
-        lock(&self.chat_settings).0
     }
 
     /// Why background work for `chat` may not change a file right now.
@@ -1080,8 +1141,9 @@ impl AgentSeed {
         let Some(seed) = Self::live(chat) else {
             return Some(MailboxError::Session(chat).to_string());
         };
-        let (_, planning) = *lock(&seed.chat_settings);
-        planning.then(|| BACKGROUND_PLAN_WRITE_DENIED.to_owned())
+        seed.chat
+            .plans()
+            .then(|| BACKGROUND_PLAN_WRITE_DENIED.to_owned())
     }
 
     /// No chat shows this work, so its events go to a channel nobody reads.
@@ -1099,7 +1161,7 @@ impl AgentSeed {
             config: self.config.clone(),
             tool_output_lines: self.tool_output_lines,
             timeouts: self.timeouts,
-            opts: self.chat_opts(),
+            opts: self.chat.opts(),
             model_policy: Arc::clone(&self.model_policy),
             instruction_files: self.instruction_files.load_full(),
             ledger: Arc::clone(&self.apart),
@@ -1273,10 +1335,7 @@ mod tests {
     fn stale_drop_does_not_remove_a_replacement() {
         let id = MakiId::generate();
         let stale = SessionMailbox::register(id);
-        let replacement = SessionMailbox {
-            session_id: id,
-            live: Arc::default(),
-        };
+        let replacement = SessionMailbox::of(id, Arc::new(LiveSession::default()));
         lock(&LIVE_SESSIONS).insert(id, Arc::downgrade(&replacement.live));
 
         drop(stale);
@@ -1307,6 +1366,36 @@ mod tests {
     const TAKEN_OWED: &str = "an answer no history has yet is still owed";
     const LANDED_PAID: &str = "an answer in the history is owed no more";
     const ANSWERED_LOST: &str = "a task whose answer the model read is not lost";
+
+    /// A session that hangs goes on once the next one has its mailbox.
+    #[test]
+    fn a_session_takes_and_ends_nothing_of_the_next_one() {
+        let id = MakiId::generate();
+        let mut old = SessionMailbox::register(id);
+        old.reopen();
+        let mut new = old.clone();
+        new.reopen();
+        assert!(new.track(TASK_ID));
+        new.settle(TASK_ID, result(true));
+        SessionMailbox::request_compact(id, None).unwrap();
+
+        assert!(!old.is_due());
+        assert!(!old.claim_wake());
+        assert!(old.take_compact_or_close().is_none());
+        assert!(old.drain().is_empty());
+        old.drop_due();
+        old.close();
+        assert!(!old.track(KEPT_TASK_ID));
+        assert!(new.track(OTHER_TASK_ID));
+        assert!(new.take_compact().is_some());
+
+        assert!(new.claim_wake());
+        old.give_back_wake();
+        assert!(!new.claim_wake());
+        old.end_wake();
+        new.give_back_wake();
+        assert!(new.claim_wake());
+    }
 
     fn result(wake: bool) -> Option<BackgroundNotice<'static>> {
         Some(BackgroundNotice {
@@ -1987,14 +2076,17 @@ mod tests {
         assert!(mailbox.claim_wake());
     }
 
+    /// The last one hangs and has the settings its user left behind.
     #[test]
-    fn respawned_seed_wins_and_keeps_the_chat_settings() {
+    fn respawned_seed_wins_with_its_own_chat_settings() {
         let id = MakiId::generate();
         let mailbox = SessionMailbox::register(id);
         let old = mailbox.publish_seed(stub_seed(id));
-        old.set_chat_settings(CHAT_OPTS, &AgentMode::Plan(PLAN_FILE.into()));
 
-        let new = mailbox.publish_seed(stub_seed(id));
+        let new = stub_seed(id);
+        new.chat.set(CHAT_OPTS, &AgentMode::Plan(PLAN_FILE.into()));
+        let new = mailbox.publish_seed(new);
+        old.chat.set(RequestOptions::default(), &AgentMode::Build);
         drop(old);
 
         let live = AgentSeed::live(id).unwrap();

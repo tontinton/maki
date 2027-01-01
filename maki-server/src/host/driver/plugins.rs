@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use maki_agent::agent::{SessionExport, live_snapshot};
+use maki_agent::chat_options;
 use maki_agent::session::{SessionHeader, StoredSession};
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_lua::session_snapshot::{
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 
 use super::Driver;
 use crate::host::news::{Status, owner_name};
-use crate::host::{MS_PER_SECOND, chat_options, session_ref};
+use crate::host::{MS_PER_SECOND, session_ref};
 
 const MAIN_CHAT: &str = "Main";
 const NOT_STORED: &str = "the session is on its way out";

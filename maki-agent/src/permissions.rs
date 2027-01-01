@@ -676,14 +676,6 @@ impl PermissionManager {
         }
     }
 
-    /// The explicit toggle, so it also claims the session's intent: `/yolo` off
-    /// under `--yolo` genuinely turns the session off and is remembered.
-    pub fn toggle_yolo(&self) -> bool {
-        let enabled = !self.yolo.fetch_xor(true, Ordering::Relaxed);
-        self.yolo_explicit.store(true, Ordering::Relaxed);
-        enabled
-    }
-
     /// Replaces whatever this session was running with: `Some` is the user's
     /// stored intent, `None` means they never expressed one and the seed
     /// applies again.
@@ -2685,7 +2677,7 @@ mod tests {
     #[test]
     fn yolo_mode_allows_but_deny_still_blocks() {
         let mgr = mgr_with(make_config(vec![deny_rule("rm *")]), PathBuf::from("/tmp"));
-        mgr.toggle_yolo();
+        mgr.set_session_yolo(Some(true));
         assert!(mgr.is_yolo());
         assert!(matches!(
             mgr.check(&ToolKey::native("bash"), "cargo test", None),
@@ -2723,7 +2715,7 @@ mod tests {
     async fn a_deny_scope_blocks_under_yolo() {
         let rule = deny_rule("rm *");
         let mgr = mgr_with(make_config(vec![rule.clone()]), PathBuf::from("/tmp"));
-        mgr.toggle_yolo();
+        mgr.set_session_yolo(Some(true));
         let (event_tx, _events) = unbounded_channel();
         let scopes = PermissionScopes {
             deny_scopes: vec!["rm -rf y".to_owned()],
@@ -2799,16 +2791,6 @@ mod tests {
     ) -> (bool, Option<bool>) {
         let mgr = seeded_mgr(seed);
         mgr.set_session_yolo(stored);
-        yolo_state(&mgr)
-    }
-
-    /// `/yolo` always drives the effective state, so under `--yolo` it can turn
-    /// the session off, and either way the session now owns the answer.
-    #[test_case(false => (true,  Some(true))  ; "toggling_on_claims_the_session")]
-    #[test_case(true  => (false, Some(false)) ; "toggling_off_under_the_flag_claims_the_session")]
-    fn toggling_yolo_records_the_intent(seed: bool) -> (bool, Option<bool>) {
-        let mgr = seeded_mgr(seed);
-        assert_eq!(mgr.toggle_yolo(), !seed);
         yolo_state(&mgr)
     }
 

@@ -16,8 +16,8 @@ use arc_swap::ArcSwap;
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_providers::model::Model;
 use maki_providers::provider::{self, BoxFuture, Provider};
-use maki_providers::{Message, RequestOptions, Timeouts};
-use maki_storage::id::{MakiId, SessionRef};
+use maki_providers::{Message, Timeouts};
+use maki_storage::id::SessionRef;
 use maki_storage::usage::UsageLog;
 use maki_storage::{blocking, eprintln};
 use serde_json::Value;
@@ -41,10 +41,10 @@ use crate::tools::{
 use crate::types::EventSender;
 use crate::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentSeed,
-    CompactRequest, DoneReason, EarlierInput, EventStreamGuard, InputId, InputSource,
+    ChatSettings, CompactRequest, DoneReason, EarlierInput, EventStreamGuard, InputId, InputSource,
     InterruptSource, McpHandle, McpSession, ModelSlot, PermissionsConfig, RunOrigin, RunTotals,
     SessionEvents, SessionMailbox, SessionSpend, SharedMessages, ToolDeferral, ToolOutputLines,
-    event_stream,
+    chat_options, event_stream,
 };
 
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -83,7 +83,7 @@ impl BackgroundMode {
 /// unsettled come back as lost notices that run reads. Somebody may have held it since
 /// the last session under this id, and then what waits in there does too.
 fn open_mailbox(resumed: &Resumed) -> SessionMailbox {
-    let mailbox = SessionMailbox::register(resumed.id.id());
+    let mut mailbox = SessionMailbox::register(resumed.id.id());
     mailbox.reopen();
     if let Some(session) = &resumed.session {
         mailbox.restore_lost(&session.meta.pending_background, &resumed.history);
@@ -99,19 +99,6 @@ fn publish_seed(
     seed: impl FnOnce() -> AgentSeed,
 ) -> Option<Arc<AgentSeed>> {
     background.seeded().then(|| mailbox.publish_seed(seed()))
-}
-
-/// Background work reads the chat's thinking and mode from the seed, and a
-/// run's input is the chat's latest word on both.
-fn adopt_chat_settings(seed: Option<&AgentSeed>, input: &AgentInput) {
-    if let Some(seed) = seed {
-        let opts = RequestOptions {
-            thinking: input.thinking,
-            fast: input.fast,
-            ..Default::default()
-        };
-        seed.set_chat_settings(opts, &input.mode);
-    }
 }
 
 fn warn_unreported(unreported: usize, cause: &str) {
@@ -643,10 +630,31 @@ pub struct SessionSetup {
     pub stop: CancelToken,
 }
 
+impl SessionSetup {
+    /// Makes them if the session has none of its own yet. A host asks ahead of the start, as
+    /// it knows more of them than the config and plugins may work as soon as it started.
+    pub fn take_up_permissions(&mut self) -> Arc<PermissionManager> {
+        let permissions = self.permissions.get_or_insert_with(|| {
+            let mut config = self.permissions_config.clone();
+            config.yolo |= self.yolo;
+            Arc::new(PermissionManager::new(
+                config,
+                self.initial_wd.clone(),
+                self.project_config.clone(),
+                Arc::clone(&self.plugin_rules),
+            ))
+        });
+        Arc::clone(permissions)
+    }
+}
+
 /// The low-level session `maki_server::SessionRuntime` drives: the runtime
 /// turns its policy into the fields beside [`Self::setup`].
 pub struct InteractiveParams {
     pub setup: SessionSetup,
+    /// The mode it opens in, for the work plugins start ahead of a prompt. A prompt says its
+    /// own.
+    pub mode: AgentMode,
     /// Tool keys, spelled as in config, left out of the session's tool set.
     pub excluded_tools: Vec<String>,
     /// Asked before every run, so plugins answer for the session as it is
@@ -659,8 +667,8 @@ pub struct InteractiveParams {
     /// `None` builds providers from the process's registry.
     pub connector: Option<Arc<dyn Connector>>,
     /// What a run in flight may take at a turn boundary, out of the host's
-    /// queue. `None` for a host that queues nothing behind a run.
-    pub interrupts: Option<Arc<dyn InterruptSource>>,
+    /// queue.
+    pub interrupts: Arc<dyn InterruptSource>,
     /// Where every round the session pays for is recorded, its subagents' and
     /// compactions' too. `None` records nothing.
     pub usage: Option<Arc<UsageLog>>,
@@ -668,35 +676,6 @@ pub struct InteractiveParams {
     /// host whose user cannot switch to another. Any other session stays up, and a notice
     /// and each run say why.
     pub ends_without_model: bool,
-}
-
-/// A host's way to end its session, for a host whose stop is not a signal
-/// (an ACP close). Dropping it stops the session too.
-pub struct SessionStop {
-    trigger: CancelTrigger,
-    session_id: MakiId,
-}
-
-impl SessionStop {
-    /// The token goes in [`SessionSetup::stop`], and {parent} fires it too.
-    pub fn under(parent: &CancelToken, session_id: MakiId) -> (Self, CancelToken) {
-        let (trigger, token) = parent.child();
-        let stop = Self {
-            trigger,
-            session_id,
-        };
-        (stop, token)
-    }
-
-    /// Closes the mailbox before the cancel. A `request_compact` made once
-    /// this returns is refused, and the session checks its stop before its
-    /// queue, so no requested compaction starts after a stop.
-    pub fn stop(self) {
-        if let Ok(mailbox) = SessionMailbox::open(self.session_id) {
-            mailbox.close();
-        }
-        self.trigger.cancel();
-    }
 }
 
 /// What a host asks of its session. One channel carries all of it, so it
@@ -900,6 +879,9 @@ pub struct InteractiveHandle {
     pub context_cap: watch::Sender<Option<u32>>,
     /// Send through [`Self::switch_mode`], which also tells background work.
     pub mode_tx: UnboundedSender<AgentMode>,
+    /// Background work reads the chat's thinking and mode from here. A run does not say them:
+    /// its prompt may have waited since before the last switch.
+    pub chat: Arc<ChatSettings>,
     pub session_id: SessionRef,
     pub permissions: Arc<PermissionManager>,
     pub task: SessionTask,
@@ -925,9 +907,7 @@ impl InteractiveHandle {
     /// to plan mode blocks its next write, and a turn that work wakes once
     /// the input ended runs in the new mode.
     pub fn switch_mode(&self, mode: AgentMode) {
-        if let Some(seed) = AgentSeed::live(self.session_id.id()) {
-            seed.set_chat_settings(seed.chat_opts(), &mode);
-        }
+        self.chat.set_mode(&mode);
         let _ = self.mode_tx.send(mode);
     }
 }
@@ -942,7 +922,8 @@ async fn spawn_with_vars(
     read_vars: ReadVars,
 ) -> (InteractiveHandle, SessionEvents) {
     let InteractiveParams {
-        setup: params,
+        setup: mut params,
+        mode,
         excluded_tools,
         prompt_slots,
         background,
@@ -951,6 +932,7 @@ async fn spawn_with_vars(
         usage,
         ends_without_model,
     } = params;
+    let permissions = params.take_up_permissions();
     let spec = ContextSpec {
         host_prompt: params.host_prompt,
         background: background.seeded(),
@@ -998,22 +980,11 @@ async fn spawn_with_vars(
     let mailbox = open_mailbox(&params.resumed);
 
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
-    let permissions = match params.permissions {
-        Some(permissions) => permissions,
-        None => {
-            let mut permissions_config = params.permissions_config;
-            permissions_config.yolo |= params.yolo;
-            Arc::new(PermissionManager::new(
-                permissions_config,
-                params.initial_wd,
-                params.project_config,
-                Arc::clone(&params.plugin_rules),
-            ))
-        }
-    };
+    let chat = Arc::new(ChatSettings::new(chat_options(&params.defaults), &mode));
 
     let session_ref_clone = session_ref.clone();
     let task_permissions = Arc::clone(&permissions);
+    let seed_chat = Arc::clone(&chat);
     let subagent_cancels = Arc::new(CancelMap::new());
     let session_subagents = Arc::clone(&subagent_cancels);
     let handle_mailbox = mailbox.clone();
@@ -1049,6 +1020,7 @@ async fn spawn_with_vars(
                 base_tx.clone(),
                 apart,
                 track.call_ids().clone(),
+                seed_chat,
             )
         });
         let file_access = seed
@@ -1111,6 +1083,7 @@ async fn spawn_with_vars(
             model_tx,
             context_cap: context_cap_tx,
             mode_tx,
+            chat,
             session_id: session_ref,
             permissions,
             task: AbortOnDropHandle::new(task),
@@ -1388,7 +1361,7 @@ struct Driver {
     mailbox: SessionMailbox,
     mcp: Option<McpSession>,
     answers: Arc<Mutex<UnboundedReceiver<String>>>,
-    interrupts: Option<Arc<dyn InterruptSource>>,
+    interrupts: Arc<dyn InterruptSource>,
     /// Where a host stops a subagent by its call id, emptied as each run ends.
     subagent_cancels: Arc<CancelMap<String>>,
     config: AgentConfig,
@@ -1484,7 +1457,6 @@ impl Driver {
             while answers.try_recv().is_ok() {}
         }
 
-        adopt_chat_settings(self.seed.as_deref(), &input);
         self.inputs.keep_alive.follow(&input);
 
         // Outlives `agent` and drops at the end, so readers hear of the whole
@@ -1521,10 +1493,8 @@ impl Driver {
         .with_mcp(self.mcp.clone())
         .with_user_response_rx(Arc::clone(&self.answers))
         .with_model_sync(Arc::clone(&self.models.slot))
-        .with_prompt_key(key);
-        if let Some(interrupts) = &self.interrupts {
-            agent = agent.with_interrupt_source(Arc::clone(interrupts));
-        }
+        .with_prompt_key(key)
+        .with_interrupt_source(Arc::clone(&self.interrupts));
 
         let preamble = match &input.prompt {
             Some(prompt) => McpHandle::prompt_preamble(self.mcp.as_deref(), prompt).await,
@@ -1711,6 +1681,7 @@ mod tests {
     use futures::FutureExt;
     use maki_config::project::{self, TrustMode};
     use maki_config::providers::Protocol;
+    use maki_providers::RequestOptions;
     use maki_providers::model::ModelTier;
     use maki_providers::model_registry;
     use maki_providers::plugin::{
@@ -1721,6 +1692,8 @@ mod tests {
     use maki_providers::{
         AgentError, ContentBlock, ModelInfo, ProviderEvent, Role, StopReason, StreamResponse,
     };
+    use maki_storage::id::MakiId;
+    use maki_storage::sessions::StoredThinking;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedSender;
@@ -1738,7 +1711,8 @@ mod tests {
     use crate::tools::test_support::{mock_tool, stub_seed};
     use crate::tools::{DescriptionContext, ParseError, Tool, ToolInvocation, ToolSource};
     use crate::{
-        BackgroundNotice, Envelope, ImageMediaType, ImageSource, InputSource, RunTracker, TaskEnd,
+        BackgroundNotice, Envelope, ExtractedCommand, ImageMediaType, ImageSource, InputSource,
+        RunTracker, TaskEnd,
     };
 
     const RUN_ID: u64 = 7;
@@ -1798,6 +1772,7 @@ mod tests {
     const LISTING_DUE: &str = "a switch and a cancelled wait must each list before the turn";
     const TURN_ENDS: &str = "a turn must end by itself or on a cancel";
     const SEED_PUBLISHED: &str = "a detached session publishes its seed";
+    const NO_SEED_YET: &str = "the switch must come ahead of the seed";
     const DISCOVERY_HEALS: &str =
         "discovery that lands after a failed listing reaches the next turn";
     const COMPACTING_SLUG: &str = "compacting";
@@ -2181,13 +2156,22 @@ mod tests {
                 local_tools: LocalTools::default(),
                 stop: CancelToken::none(),
             },
+            mode: AgentMode::Build,
             excluded_tools: Vec::new(),
             prompt_slots: no_prompt_slots(),
             background,
             connector: None,
-            interrupts: None,
+            interrupts: Arc::new(NothingWaits),
             usage: None,
             ends_without_model: true,
+        }
+    }
+
+    struct NothingWaits;
+
+    impl InterruptSource for NothingWaits {
+        fn poll(&self) -> Option<ExtractedCommand> {
+            None
         }
     }
 
@@ -2301,6 +2285,73 @@ mod tests {
             .await
             .expect(TURN_ENDS)
             .expect(TURN_ENDS)
+    }
+
+    const THINKS: SessionDefaults = SessionDefaults {
+        thinking: Some(StoredThinking::Adaptive),
+        fast: true,
+        workflow: false,
+    };
+
+    /// A session plugins may work in, and its seed.
+    async fn seeded(
+        tmp: &TempDir,
+        model: &GatedModel,
+        mode: AgentMode,
+        switch: Option<AgentMode>,
+    ) -> (InteractiveHandle, SessionEvents, Arc<AgentSeed>) {
+        let mut params = InteractiveParams {
+            background: BackgroundMode::Hosted,
+            mode,
+            ..gated_params(tmp, model)
+        };
+        params.setup.defaults = THINKS;
+        let (mut handle, events) = spawn_interactive(params).await;
+        let id = handle.session_id.id();
+        assert!(AgentSeed::live(id).is_none(), "{NO_SEED_YET}");
+        if let Some(mode) = switch {
+            handle.switch_mode(mode);
+        }
+        let connected = handle.connection.wait_for(Option::is_some);
+        drop(timeout(RELAY_WAIT, connected).await.unwrap().unwrap());
+        let seed = AgentSeed::live(id).expect(SEED_PUBLISHED);
+        (handle, events, seed)
+    }
+
+    /// A plugin starts work of its own as soon as the session exists, ahead of any prompt.
+    #[test_case(plan_mode(), None, true ; "opened_to_plan")]
+    #[test_case(AgentMode::Build, Some(plan_mode()), true ; "switched_ahead_of_the_connect")]
+    #[test_case(plan_mode(), Some(AgentMode::Build), false ; "switched_back")]
+    #[tokio::test]
+    async fn work_of_a_plugin_has_the_settings_of_the_chat_from_the_start(
+        opened: AgentMode,
+        switch: Option<AgentMode>,
+        plans: bool,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let (model, ..) = GatedModel::new();
+        let (handle, _events, seed) = seeded(&tmp, &model, opened, switch).await;
+
+        let blocked = AgentSeed::background_write_block(handle.session_id.id());
+        let denied = plans.then_some(BACKGROUND_PLAN_WRITE_DENIED);
+        assert_eq!(blocked.as_deref(), denied);
+        assert_eq!(seed.chat.opts(), chat_options(&THINKS));
+    }
+
+    /// The user went to plan mode while it waited.
+    #[tokio::test]
+    async fn a_prompt_that_waited_lets_no_work_write_again() {
+        let tmp = TempDir::new().unwrap();
+        let (model, _requests, _) = GatedModel::new();
+        model.answers.add_permits(1);
+        let (handle, mut events, _seed) = seeded(&tmp, &model, AgentMode::Build, None).await;
+
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        handle.switch_mode(plan_mode());
+        next_done(&mut events).await;
+
+        let blocked = AgentSeed::background_write_block(handle.session_id.id());
+        assert_eq!(blocked.as_deref(), Some(BACKGROUND_PLAN_WRITE_DENIED));
     }
 
     /// A host's session can live for days. The date it opened with stays in its
@@ -3494,15 +3545,12 @@ mod tests {
         assert_eq!(woken.preamble[0].first_text_content(), Some(NOTICE_BODY));
     }
 
-    /// The host switched to plan mode after its last prompt, then ended its
-    /// input. The woken turn must run in plan mode, and adopting its settings
-    /// must leave background work blocked from writing.
+    /// The host switched to plan mode after its last prompt, then ended its input.
     #[tokio::test]
     async fn a_woken_turn_runs_in_the_mode_switched_to_after_the_last_prompt() {
         let id = MakiId::generate();
         let mailbox = SessionMailbox::register(id);
         let background = BackgroundMode::KeepAlive(LONG_WAIT);
-        let seed = publish_seed(&mailbox, &background, || stub_seed(id));
         let (mut inputs, prompt_tx, mode_tx) =
             inputs_for(&mailbox, background, CancelToken::none());
         mailbox.track(TASK_ID);
@@ -3515,7 +3563,6 @@ mod tests {
                 .expect(PROMPT_ARRIVES)
                 .into_run()
                 .into_input();
-            adopt_chat_settings(seed.as_deref(), &prompt);
             inputs.keep_alive.follow(&prompt);
 
             mode_tx.send(plan_mode()).unwrap();
@@ -3529,14 +3576,8 @@ mod tests {
                 .into_input()
         }
         .await;
-        adopt_chat_settings(seed.as_deref(), &woken);
 
         assert_eq!(woken.mode, plan_mode(), "{RUNS_IN_CURRENT_MODE}");
-        assert_eq!(
-            AgentSeed::background_write_block(id).as_deref(),
-            Some(BACKGROUND_PLAN_WRITE_DENIED),
-            "{RUNS_IN_CURRENT_MODE}"
-        );
     }
 
     /// `-p` is this with one prompt. A failed run is never woken again, so

@@ -14,14 +14,14 @@ use std::time::Duration;
 use futures::FutureExt;
 use maki_agent::headless::{
     self, BackgroundMode as AgentBackground, BatchKey, Canceller, Connector, InteractiveHandle,
-    InteractiveParams, SessionClosed, SessionInput, SessionSetup, SessionStop, no_prompt_slots,
+    InteractiveParams, SessionClosed, SessionInput, SessionSetup, no_prompt_slots,
 };
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentInput, AgentMode, Envelope, ExtractedCommand, InputId, InterruptInput, InterruptSource,
-    ModelSlot, RunTracker, SessionEndReason, SessionEvents, SessionMailbox, SessionSpend,
-    SharedMessages,
+    AgentInput, AgentMode, CancelTrigger, Envelope, ExtractedCommand, InputId, InterruptInput,
+    InterruptSource, ModelSlot, RunTracker, SessionEndReason, SessionEvents, SessionMailbox,
+    SessionSpend, SharedMessages,
 };
 use maki_protocol::{
     BackgroundMode, DropReason, Policy, QuestionMode, QueueItemId, SubscriptionId,
@@ -65,7 +65,7 @@ pub(crate) struct SessionRuntime {
     handle: InteractiveHandle,
     /// Stops the session on close. The stop the frontend handed in
     /// [`SessionSetup::stop`] still stops it too.
-    stop: SessionStop,
+    stop: CancelTrigger,
     /// The newest input whose run ended, published by the reader.
     answered: watch::Receiver<InputId>,
     /// The runtime reads the events itself, so plugins hear every one and
@@ -222,10 +222,11 @@ impl SessionRuntime {
                 &mode,
             )
         });
-        let (stop, token) = SessionStop::under(&setup.stop, setup.resumed.id.id());
+        let (stop, token) = setup.stop.child();
         setup.stop = token;
         let steering = Arc::<Steering>::default();
         let (handle, events) = headless::spawn_interactive(InteractiveParams {
+            mode,
             excluded_tools: excluded_tools(&policy),
             prompt_slots: lua
                 .as_ref()
@@ -233,7 +234,7 @@ impl SessionRuntime {
             background: agent_background(&policy.background),
             setup,
             connector,
-            interrupts: Some(Arc::clone(&steering) as Arc<dyn InterruptSource>),
+            interrupts: Arc::clone(&steering) as Arc<dyn InterruptSource>,
             usage,
             ends_without_model,
         })
@@ -339,12 +340,9 @@ impl SessionRuntime {
         self.handle.context_cap.send_replace(cap);
     }
 
-    /// What background work started off the seed thinks with. A run's own
-    /// input says it again for that run.
+    /// What background work started off the seed thinks with.
     pub(crate) fn set_chat_opts(&self, opts: RequestOptions) {
-        if let Some(seed) = self.handle.mailbox.seed() {
-            seed.set_chat_opts(opts);
-        }
+        self.handle.chat.set_opts(opts);
     }
 
     /// The model and provider the session runs on now, `None` until its
@@ -399,7 +397,9 @@ impl SessionRuntime {
             () = self.end_input() => None,
         };
         let Self {
-            handle: InteractiveHandle { mut task, .. },
+            handle: InteractiveHandle {
+                mut task, mailbox, ..
+            },
             stop: session_stop,
             reader,
             lua,
@@ -422,7 +422,10 @@ impl SessionRuntime {
                 (torn_down.catch_unwind().await, SessionEndReason::Completed)
             }
             Err(reason) => {
-                session_stop.stop();
+                // Closed ahead of the cancel, so no compaction a plugin asks for from here
+                // on is queued, and the session checks its stop before its queue.
+                mailbox.close();
+                session_stop.cancel();
                 // Returns once the task ended, an aborted one too, so nothing
                 // is added to the transcript any more.
                 let stopped = AssertUnwindSafe(headless::await_stopped(task, CLOSE_GRACE));

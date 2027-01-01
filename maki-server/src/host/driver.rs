@@ -22,7 +22,7 @@ use maki_agent::mcp::McpHandle;
 use maki_agent::{
     AgentEvent, AgentInput, AgentMode, CompactTrigger, Cutter, Delivery, EndReason as ControlEnd,
     Envelope, InputId, InputSource, McpCommand, RunTotals, SessionDefaults, SessionEndReason,
-    SessionSpend, SubagentInfo,
+    SessionSpend, SubagentInfo, chat_options,
 };
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, BackgroundTask, BtwId, BtwUpdate, CancelTarget,
@@ -59,8 +59,8 @@ use super::rules::{Rules, Work};
 use super::shell::Shells;
 use super::ui::Windows;
 use super::{
-    HostSettings, LiveSummary, Registration, Request, Transcript, agent_mode, chat_options, cut_at,
-    ended, internal, looked_up, mint, not_subscribed, parse_thinking, rejected, runnable_mode,
+    HostSettings, LiveSummary, Registration, Request, Transcript, agent_mode, cut_at, ended,
+    internal, looked_up, mint, not_subscribed, parse_thinking, rejected, runnable_mode,
     session_ref, unsupported, with_plan_file,
 };
 use crate::asks::{AskRouter, RaisedQuestion, Waiter};
@@ -2552,7 +2552,7 @@ fn attended(log: &EventLog, waiter: &Waiter) -> bool {
 
 /// What a client can type.
 fn offered(commands: &SessionCommands, ui: Option<&Windows>) -> Vec<CommandInfo> {
-    let hosted = commands.list().0;
+    let hosted = commands.list();
     match ui {
         Some(ui) => ui.beside(hosted),
         None => hosted,

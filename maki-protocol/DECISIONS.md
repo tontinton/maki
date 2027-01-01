@@ -1841,7 +1841,12 @@ a tab.
   session no disk took yet opens from that writer on the next host, and not from its file, which is
   older or not there. `LocalHost::shutdown` gives back the mailboxes, since a result no run read is
   only in there. A session that hangs at its limit is written as it is and sealed, so the next
-  host can open it.
+  host can open it. From then on the mailbox is the next session's. The one that hung may go on,
+  but it takes nothing out of it, closes it no more and gives no wake back.
+- **Work that plugins start beside a chat** has the mode and the level of the session from before it
+  starts (`ChatSettings`), and its rules and yolo too. Only the session's config changes them. A
+  prompt that waited since before a switch to plan mode runs in its own mode, and that work still
+  writes nothing.
 - **A session that ends** waits at most 30 s for its last write, and is named on stderr if that
   is still owed. Only that end waits. `maki serve stop` and `maki acp` give a process 10 s more than
   that before they kill it.

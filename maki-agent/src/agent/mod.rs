@@ -17,8 +17,7 @@ pub use frame::{HostPrompt, RunContext, RunContextBuilder, base_tools, plan_mode
 pub use history::{
     Cutter, History, HistorySnapshot, SharedHeader, SharedMessages, UNAVAILABLE_RESULT,
     USER_CANCEL_MARKER, close_dangling_tool_calls, cut_size, live_header, live_history,
-    live_snapshot, publish_live_history, publish_live_session, retitle_live, told_mode,
-    unbind_thinking,
+    live_snapshot, publish_live_session, retitle_live, told_mode, unbind_thinking,
 };
 pub use hook::{
     AgentCall, AgentHook, AgentHooks, AgentSlot, CompactAnswer, CompactJob, CompactLink,

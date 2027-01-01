@@ -1426,8 +1426,7 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use maki_agent::agent::{
-        History, HistorySnapshot, SharedHeader, SharedMessages, publish_live_history,
-        publish_live_session,
+        History, HistorySnapshot, SharedHeader, SharedMessages, publish_live_session,
     };
     use maki_agent::session::{NOTHING_TO_STORE, SessionHeader};
     use maki_providers::{ImageMediaType, ImageSource, MessageKind, Role};
@@ -1828,9 +1827,7 @@ mod tests {
 
     /// Keep the returned history alive for as long as the session should be.
     fn live(id: MakiId, messages: Vec<Message>) -> History {
-        let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
-        publish_live_history(id, &mirror);
-        History::new(messages).with_mirror(mirror)
+        live_unsaved(id, messages).0
     }
 
     #[tokio::test]

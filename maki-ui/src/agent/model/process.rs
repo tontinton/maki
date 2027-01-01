@@ -424,6 +424,11 @@ impl World {
     async fn quit(&mut self, end: End, plugins: SessionEndReason) -> Result<Gone, String> {
         let gone = self.shut_down(end, plugins).await?;
         self.disk.flush().await;
+        // What the tabs say as they go.
+        for prompt in self.tabs_mut().flat_map(|tab| &mut tab.desk.prompts) {
+            let is_named = |note: &String| note.ends_with(&format!(": {}", prompt.text));
+            prompt.told |= gone.unsent.iter().any(is_named);
+        }
         let hears_all = end == End::InTime && self.feed == Feed::Kept;
         for tab in self.tabs_mut().filter(|tab| tab.sealed.is_none()) {
             // The other client of one that the user left is gone.

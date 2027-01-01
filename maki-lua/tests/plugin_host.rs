@@ -9778,7 +9778,7 @@ fn background_prompt_is_capped_by_the_chat_settings_of_that_moment() {
         model: seed.model_slot.load().model.clone(),
         provider: Arc::new(OptsRecorder(opts_tx)),
     }));
-    seed.set_chat_settings(OPENED_UNDER, &AgentMode::Build);
+    seed.chat.set(OPENED_UNDER, &AgentMode::Build);
     host.load_source(
         BACKGROUND_PLUGIN,
         &background_monitor_src(&session.to_string()),
@@ -9789,7 +9789,7 @@ fn background_prompt_is_capped_by_the_chat_settings_of_that_moment() {
         "nil"
     );
 
-    seed.set_chat_settings(LOWERED_TO, &AgentMode::Build);
+    seed.chat.set(LOWERED_TO, &AgentMode::Build);
     exec_tool(&reg, "prompt_background", json!({})).unwrap();
 
     assert_eq!(opts_rx.try_recv(), Ok(LOWERED_TO));
@@ -9937,7 +9937,8 @@ fn background_session_never_plans_and_cannot_write_while_the_chat_does() {
         SCRIBBLE_TOOL,
         json!({ "path": plan.display().to_string() }),
     );
-    seed.set_chat_settings(RequestOptions::default(), &AgentMode::Plan(plan.clone()));
+    seed.chat
+        .set(RequestOptions::default(), &AgentMode::Plan(plan.clone()));
     host.load_source(SCRIBBLE_PLUGIN, &scribbler_src(&session.to_string()))
         .unwrap();
 

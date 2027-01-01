@@ -164,9 +164,7 @@ impl Run {
                 ctx.registry = Arc::clone(&reg);
                 // A batch dispatches its children through the permission
                 // check, and this chat has nobody to answer a prompt.
-                if !ctx.permissions.is_yolo() {
-                    ctx.permissions.toggle_yolo();
-                }
+                ctx.permissions.set_session_yolo(Some(true));
                 let done = runtime().block_on(tool_dispatch::run(
                     call_id,
                     &tool,

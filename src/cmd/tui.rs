@@ -663,7 +663,7 @@ mod tests {
         let id = stored.id;
         let claim = process.claim(id);
         assert!(block(&log_in(process.dir.path(), id)), "{NOT_BLOCKED}");
-        process.writer.send(Arc::new(stored), claim);
+        process.writer.offer(Arc::new(stored), claim);
         assert_eq!(process.writer.flush().await, [id], "{NOT_BLOCKED}");
         let host = process.host();
 

@@ -1379,24 +1379,10 @@ impl EventHandle {
         });
     }
 
-    /// Queue the kill of session-owned jobs and the `SessionEnd` dispatch,
-    /// then return. Call from every session-end path so a Lua monitor can
-    /// stay a plugin. A caller that must not outrun the handlers wants
-    /// [`Self::end_sessions`].
-    ///
-    /// Nothing waits here, so handlers get no deadline and the UI is still
-    /// there to answer them.
-    pub fn end_session(&self, session: MakiId, reason: SessionEndReason) {
-        let _ = self.tx.send(Request::EndSession(EndSession {
-            session,
-            reason,
-            wait: None,
-        }));
-    }
-
-    /// [`Self::end_session`] for process exit and an ACP session close: wait
-    /// until the handlers ran and the jobs were reaped, so the `Shutdown`
-    /// that follows on the priority lane cannot skip ahead of them.
+    /// Fires `SessionEnd` and kills the jobs of each session. Call it from every
+    /// path that ends one, so a Lua monitor can stay a plugin. Waits until the
+    /// handlers ran and the jobs were reaped, so the `Shutdown` that follows on
+    /// the priority lane cannot skip ahead of them.
     ///
     /// Every session is queued first and the deadline is shared, so quitting
     /// with many tabs open costs one `TEARDOWN_TIMEOUT`, not one per tab.
@@ -1433,7 +1419,8 @@ impl EventHandle {
             .send(Request::EndSession(EndSession {
                 session,
                 reason,
-                wait: Some((deadline, reply_tx)),
+                deadline,
+                reply: reply_tx,
             }))
             .ok()?;
         Some(reply_rx)

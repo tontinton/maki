@@ -949,6 +949,7 @@ pub mod test_support {
             EventSender::new(unbounded_channel().0, 0),
             Arc::default(),
             CallIds::default(),
+            Arc::default(),
         )
     }
 

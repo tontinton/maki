@@ -834,7 +834,11 @@ impl TabHost {
             }
             event @ (SessionEvent::HistoryReset { .. } | SessionEvent::Notice { .. }) => {
                 let own = (self.own.as_slice(), self.replaying);
-                rewind_outcome(own, by, event).or_else(|| {
+                let outcome = rewind_outcome(own, by, event);
+                if matches!(outcome, Some(HostUpdate::Rewound)) {
+                    self.queue.was_cut();
+                }
+                outcome.or_else(|| {
                     let cut = matches!(event, SessionEvent::HistoryReset { messages, .. } if messages.is_empty());
                     (cut && !self.replaying).then_some(HostUpdate::CutElsewhere)
                 })

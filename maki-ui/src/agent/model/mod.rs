@@ -740,6 +740,10 @@ fn a_deleted_task_stays_away(kind: Kind, nth: u8, opens: &[Step]) {
 #[test_case(Feed::Kept, &[Type, Deafen, Rest, Call(Task), Rest, Cancel, ForgetTask(0), Rest] ; "a_deleted_task_that_ignores_the_stop")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Task), Rest, Deafen, New, Load(0)] ; "a_load_waits_for_a_tool_that_ignores_the_stop")]
 #[test_case(Feed::Kept, &[Censors, Type, PhonePrompt, Reload, Remove(0), RunAll, Allow(0), Run(1), HungReload] ; "a_prompt_taken_back_as_the_host_hangs")]
+#[test_case(Feed::Kept, &[Type, Rest, Type, Rest, Finish, Run(2), Rewind(0), RunAll, Reload] ; "a_reload_ahead_of_the_word_that_a_rewind_took_a_prompt")]
+#[test_case(Feed::Kept, &[Type, Rest, Type, Rest, Finish, Run(2), Rewind(0), RunAll, Type, Reload] ; "a_reload_behind_one_typed_since_that_rewind")]
+#[test_case(Feed::Kept, &[PhonePrompt, Rest, Call(MovedTask), Run(2), HungReload, Type, Wait, ForgetTask(0), HungReload] ; "a_task_of_the_last_process_deleted_as_the_host_hangs")]
+#[test_case(Feed::Kept, &[HungReload, Type, Wait, Wait, Call(Moved), Rewind(0)] ; "a_call_of_the_next_session_moves_as_the_last_one_ends")]
 fn what_hangs_costs_nothing(feed: Feed, steps: &[Step]) {
     replay(feed, steps);
 }

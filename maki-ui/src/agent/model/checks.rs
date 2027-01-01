@@ -323,8 +323,7 @@ impl World {
     }
 
     /// What the chat still waits for is with its mailbox. A result a wake took and never
-    /// told would be owed for good. An agent that outlived its host reads the same mailbox,
-    /// and only that host could have told what it took.
+    /// told would be owed for good. An agent that outlived its host takes none of them.
     fn check_results_wait(&self, tab: &Tab) -> Checked {
         let mailbox = SessionMailbox::open(tab.desk.id);
         let waiting = mailbox.map(|mailbox| mailbox.unsettled());
@@ -332,7 +331,7 @@ impl World {
         let stored = self.disk.document(tab.desk.id);
         let mut owed = stored.iter().flat_map(|it| &it.meta.pending_background);
         let lost = owed.find(|call| !waiting.contains(call));
-        check!(self.was_hung || lost.is_none(), "{RESULT_LOST} {lost:?}");
+        check!(lost.is_none(), "{RESULT_LOST} {lost:?}");
         Ok(())
     }
 

@@ -428,6 +428,28 @@ end }})"#
         hosts_go_on();
     }
 
+    /// Its driver goes on once the next host has the session.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_hung_ends_nothing_of_the_next_one() {
+        let process = Process::new();
+        let host = process.host(vec![Turn::Stall(PARTIAL)]);
+        let (session, watch) = open(&host, process.cwd.path(), BackgroundMode::Wake).await;
+        send(&host, &watch, prompt()).await;
+        hosts_fall_behind();
+        let left = host.shutdown(SessionEndReason::Reload, SHORT_LIMIT).await;
+        assert!(!left.all_ended, "{HANG_UNTOLD}");
+        let next = process.host(Vec::new());
+        next.open(resume(&session)).await.expect(NOT_KEPT);
+
+        hosts_go_on();
+        let gone = host.shutdown(SessionEndReason::Reload, SHUTDOWN_LIMIT);
+        assert!(gone.await.all_ended, "{NOT_ENDED}");
+
+        let id = session_ref(&session).unwrap().id();
+        let mailbox = SessionMailbox::open(id).unwrap();
+        assert!(mailbox.track(RECEIPT), "{CLOSED}");
+    }
+
     /// Whoever picks a session that he just left gets it whole.
     #[tokio::test(start_paused = true)]
     async fn an_open_waits_for_the_session_on_its_way_out() {

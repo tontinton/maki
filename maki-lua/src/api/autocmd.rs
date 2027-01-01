@@ -401,7 +401,7 @@ fn make_ev_table(
 /// For the last four, the UI is already gone, so `maki.fn` calls that need it
 /// fail. All handlers share one grace period, and `data.deadline_ms` is what
 /// is left of it. Save your state with `maki.fs` right away and do not wait
-/// for anything else. For the other reasons `data.deadline_ms` is nil.
+/// for anything else.
 ///
 /// A job started in a callback is killed when the callback returns. To avoid
 /// that, wait for it with `jobwait` or start it with

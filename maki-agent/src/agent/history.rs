@@ -91,16 +91,14 @@ impl Cutter {
 
 struct LiveEntry {
     history: Weak<ArcSwap<HistorySnapshot>>,
-    /// Only a driver whose settings live nowhere else publishes one: the TUI
-    /// answers for its tabs itself.
-    header: Option<Weak<ArcSwap<SessionHeader>>>,
+    header: Weak<ArcSwap<SessionHeader>>,
     /// One a client set, which whoever publishes the header does not hear of.
     title: Option<String>,
 }
 
 impl LiveEntry {
     fn header(&self) -> Option<Arc<SessionHeader>> {
-        let mut header = self.header.as_ref()?.upgrade()?.load_full();
+        let mut header = self.header.upgrade()?.load_full();
         if let Some(title) = &self.title {
             Arc::make_mut(&mut header).title.clone_from(title);
         }
@@ -118,26 +116,18 @@ fn live_entries() -> MutexGuard<'static, HashMap<MakiId, LiveEntry>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-fn publish(session: MakiId, mirror: &SharedMessages, header: Option<&SharedHeader>) {
+/// The transcript with the session's settings next to it, so a reader answers for a session
+/// nothing has saved yet without the disk. A second publish for the same id wins, which is
+/// what a session that opens again wants.
+pub fn publish_live_session(session: MakiId, mirror: &SharedMessages, header: &SharedHeader) {
     let mut live = live_entries();
     live.retain(|_, entry| entry.history.strong_count() > 0);
     let entry = LiveEntry {
         history: Arc::downgrade(mirror),
-        header: header.map(Arc::downgrade),
+        header: Arc::downgrade(header),
         title: None,
     };
     live.insert(session, entry);
-}
-
-/// A second publish for the same id wins, which is what a reloaded tab wants.
-pub fn publish_live_history(session: MakiId, mirror: &SharedMessages) {
-    publish(session, mirror, None);
-}
-
-/// [`publish_live_history`] with the session's settings next to it, so a
-/// reader answers for a session nothing has saved yet without the disk.
-pub fn publish_live_session(session: MakiId, mirror: &SharedMessages, header: &SharedHeader) {
-    publish(session, mirror, Some(header));
 }
 
 pub fn live_history(session: MakiId) -> Option<Arc<Vec<Message>>> {

@@ -897,6 +897,11 @@ impl Desk {
             | HostUpdate::RewindSkipped { .. }
             | HostUpdate::RewindLost { .. } => {
                 news.redraws = !matches!(update, HostUpdate::RewindSkipped { .. });
+                // The cut took what was on screen. Of a prompt that the link took the host
+                // may say so later.
+                if matches!(update, HostUpdate::Rewound) {
+                    self.waiting.retain(|item| !self.removed.contains(item));
+                }
                 for prompt in &mut self.prompts {
                     prompt.awaits_cut = false;
                 }

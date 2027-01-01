@@ -12,7 +12,7 @@ use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use jiff::SignedDuration;
 use maki_config_macro::{ConfigSection, Merge};
 use maki_storage::lock::{Lock, LockError};
-use maki_storage::sessions::{SessionMeta, StoredThinking, ThinkingParseError};
+use maki_storage::sessions::{StoredThinking, ThinkingParseError};
 use maki_storage::{StateDir, paths};
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -706,34 +706,14 @@ pub struct SessionDefaults {
 }
 
 impl SessionDefaults {
-    /// Seeds a session that has not spoken yet. An unset knob means "no
-    /// opinion" and leaves the session's own toggle alone, so a `/fast` from an
-    /// earlier run survives a config that never mentions it.
-    ///
-    /// `spec` picks the level `provider.models` pins for that model, which
-    /// beats `always_thinking` and the level a previous `/thinking` left.
-    /// `RequestOptions::clamped` stays the gate for what the model can honour,
-    /// and the model can still change after this runs.
-    ///
-    /// A level the user picked for the session beats all of it. Seeding can run
-    /// again on a tab that has not spoken yet, so that flag is what keeps a
-    /// config reload from putting an entry over a `/thinking`.
     /// The level a session on `spec` runs with, or `None` when nothing states
     /// one. Opening a session and switching the model mid-session both resolve
     /// through this, so the two cannot disagree about what the config asks for.
+    ///
+    /// The level `provider.models` pins for the model beats `always_thinking`.
+    /// `RequestOptions::clamped` stays the gate for what the model can honour.
     pub fn thinking_for(&self, spec: &str) -> Option<StoredThinking> {
         model_thinking_default(spec).or(self.thinking)
-    }
-
-    pub fn seed(self, meta: &mut SessionMeta, spec: &str) {
-        meta.fast |= self.fast;
-        meta.workflow |= self.workflow;
-        if meta.thinking_explicit {
-            return;
-        }
-        if let Some(thinking) = self.thinking_for(spec) {
-            meta.thinking = Some(thinking);
-        }
     }
 }
 
@@ -3603,8 +3583,7 @@ mod tests {
     const EXAMPLE_HOST: &str = "example.com";
     const PINNED_PORT: u16 = 7777;
     const OTHER_PORT: u16 = 8443;
-    const SEED_SPEC: &str = "test/seed-model";
-    const SEED_LEAVES_THE_PICK: &str = "a level the user picked beats what a config file states";
+    const PINNED_SPEC: &str = "test/pinned-model";
     const MODEL_KEY_IN_ERROR: &str = "anthropic/claude-opus-4-5";
     /// The model defaults table is process global, so the tests that install
     /// one hold this for the length of their assertions.
@@ -4339,36 +4318,6 @@ mod tests {
         assert!(raw.into_config(&[]).unwrap().session_defaults.workflow);
     }
 
-    /// `(fast, workflow, thinking)`, for both the config knobs and the session.
-    type Toggles = (bool, bool, Option<StoredThinking>);
-
-    const HIGH: Option<StoredThinking> = Some(StoredThinking::Effort {
-        level: Effort::High,
-    });
-
-    #[test_case((true, true, Some(StoredThinking::Adaptive)), (false, false, None)
-        => (true, true, Some(StoredThinking::Adaptive)) ; "blank_session_takes_every_knob")]
-    #[test_case((false, false, None), (true, true, HIGH)
-        => (true, true, HIGH) ; "silence_leaves_the_session_alone")]
-    #[test_case((false, false, Some(StoredThinking::Off)), (false, false, Some(StoredThinking::Adaptive))
-        => (false, false, Some(StoredThinking::Off)) ; "explicit_off_still_wins")]
-    fn seed_applies_only_the_knobs_config_sets(defaults: Toggles, session: Toggles) -> Toggles {
-        let mut meta = SessionMeta {
-            fast: session.0,
-            workflow: session.1,
-            thinking: session.2,
-            ..Default::default()
-        };
-        SessionDefaults {
-            fast: defaults.0,
-            workflow: defaults.1,
-            thinking: defaults.2,
-        }
-        .seed(&mut meta, SEED_SPEC);
-
-        (meta.fast, meta.workflow, meta.thinking)
-    }
-
     #[test_case(AlwaysThinking::Toggle(true), StoredThinking::Adaptive ; "toggle_true")]
     #[test_case(AlwaysThinking::Toggle(false), StoredThinking::Off ; "toggle_false")]
     #[test_case(AlwaysThinking::Budget(8192), StoredThinking::Budget { tokens: 8192 } ; "budget_number")]
@@ -4477,57 +4426,15 @@ mod tests {
         assert_eq!(model_thinking_default("zai/glm-4.6"), None);
     }
 
-    #[test]
-    fn seed_lets_a_model_entry_beat_always_thinking() {
-        let _guard = install_models(&[(SEED_SPEC, model_defaults(Some(StoredThinking::Off)))]);
-        let mut meta = SessionMeta {
+    #[test_case(Some(StoredThinking::Off), StoredThinking::Off ; "a_model_entry")]
+    #[test_case(None, StoredThinking::Adaptive ; "always_thinking_without_an_entry")]
+    fn a_session_thinks_as(entry: Option<StoredThinking>, level: StoredThinking) {
+        let _guard = install_models(&[(PINNED_SPEC, model_defaults(entry))]);
+        let defaults = SessionDefaults {
             thinking: Some(StoredThinking::Adaptive),
             ..Default::default()
         };
-        SessionDefaults {
-            thinking: Some(StoredThinking::Effort {
-                level: Effort::High,
-            }),
-            ..Default::default()
-        }
-        .seed(&mut meta, SEED_SPEC);
-        assert_eq!(meta.thinking, Some(StoredThinking::Off));
-    }
-
-    /// A level the user picked for the session beats what a config file states,
-    /// which is what keeps a re-seed from putting an entry over a `/thinking`.
-    #[test]
-    fn seed_leaves_a_level_the_user_picked_alone() {
-        let _guard = install_models(&[(SEED_SPEC, model_defaults(Some(StoredThinking::Off)))]);
-        let mut meta = SessionMeta {
-            thinking: Some(StoredThinking::Adaptive),
-            thinking_explicit: true,
-            ..Default::default()
-        };
-        SessionDefaults {
-            thinking: Some(StoredThinking::Effort {
-                level: Effort::High,
-            }),
-            ..Default::default()
-        }
-        .seed(&mut meta, SEED_SPEC);
-        assert_eq!(
-            meta.thinking,
-            Some(StoredThinking::Adaptive),
-            "{SEED_LEAVES_THE_PICK}"
-        );
-    }
-
-    #[test]
-    fn seed_falls_back_to_always_thinking_without_a_model_entry() {
-        let _guard = install_models(&[]);
-        let mut meta = SessionMeta::default();
-        SessionDefaults {
-            thinking: Some(StoredThinking::Adaptive),
-            ..Default::default()
-        }
-        .seed(&mut meta, SEED_SPEC);
-        assert_eq!(meta.thinking, Some(StoredThinking::Adaptive));
+        assert_eq!(defaults.thinking_for(PINNED_SPEC), Some(level));
     }
 
     #[test]

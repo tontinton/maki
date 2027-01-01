@@ -675,9 +675,9 @@ pub enum SteerKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
 #[strum(serialize_all = "snake_case")]
 pub enum SessionEndReason {
-    /// `/reset` cleared the transcript.
+    /// Every client left the session, as with `/new` or a pick of another one.
     Reset,
-    /// Another session was loaded into this tab.
+    /// Nothing says it any more. Plugins may still name it.
     Load,
     /// The tab was closed.
     Delete,

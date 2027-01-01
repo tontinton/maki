@@ -40,7 +40,6 @@ const PROBE_SCHEMA: &str = r#"{ type = "object", properties = {}, additionalProp
 /// Generous on purpose. A bound a slow machine can trip is a bound that fails
 /// for the wrong reason, and this one is only reached when something is stuck.
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
-const DISPATCH_POLL: Duration = Duration::from_millis(10);
 
 fn host() -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
@@ -610,6 +609,9 @@ end }})
         SessionEndReason::Shutdown,
         SessionEndReason::Replaced,
         SessionEndReason::Completed,
+        SessionEndReason::Reset,
+        SessionEndReason::Load,
+        SessionEndReason::Delete,
     ] {
         let session = MakiId::generate();
         runtime().block_on(host.event_handle().end_sessions([session], reason));
@@ -620,31 +622,6 @@ end }})
         expected.join(";"),
         "end_sessions must only return once the handler ran"
     );
-
-    for reason in [
-        SessionEndReason::Reset,
-        SessionEndReason::Load,
-        SessionEndReason::Delete,
-    ] {
-        let session = MakiId::generate();
-        host.event_handle().end_session(session, reason);
-        expected.push(format!("{session}|{reason}|nil"));
-    }
-
-    // Nobody waits on the queued paths, so the log fills in behind our back.
-    let expected = expected.join(";");
-    let give_up = Instant::now() + DISPATCH_TIMEOUT;
-    loop {
-        let seen = exec_tool(&reg, "probe_session_end");
-        if seen == expected {
-            return;
-        }
-        assert!(
-            Instant::now() < give_up,
-            "SessionEnd handler saw {seen}, expected {expected}"
-        );
-        std::thread::sleep(DISPATCH_POLL);
-    }
 }
 
 const PARK_POLL_MS: u64 = 1;

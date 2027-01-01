@@ -32,7 +32,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
-use super::host::{HostUpdate, TabHost};
+use super::host::{DROPPED, HostUpdate, TabHost};
 use super::port::{Acked, SessionPort};
 use super::settings::Said;
 use super::shared_queue::{Start, TabQueue, mint_key, queue};
@@ -306,6 +306,12 @@ impl RemoteTab {
         });
         let mut notes = Vec::new();
         while let Ok(update) = try_recv(&mut self.host_rx) {
+            if matches!(update, HostUpdate::Rewound) {
+                // The tab would have sent these again.
+                let cut = self.queue.take_resend().into_iter();
+                let cut = cut.filter_map(|(_, queued)| queued.prompt());
+                notes.extend(cut.map(|text| format!("{DROPPED}: {text}")));
+            }
             notes.extend(match update {
                 HostUpdate::ItemGone { note, .. } | HostUpdate::Config { note } => note,
                 HostUpdate::Refused { message }

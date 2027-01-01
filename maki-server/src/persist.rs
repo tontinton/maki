@@ -278,16 +278,11 @@ impl StorageWriter {
         Self { queue, wake }
     }
 
-    /// Writes the session at once.
-    pub fn send(&self, session: Arc<StoredSession>, claim: SessionClaim) {
-        self.save(Save::new(session, claim), Wake::Write);
-    }
-
     /// Writes the session once the disk had its rest from the last flush, or
     /// with the first flush before that. For a caller that comes back often, so
     /// a slow disk is not kept busy.
     pub fn offer(&self, session: Arc<StoredSession>, claim: SessionClaim) {
-        self.save(Save::new(session, claim), Wake::Offer);
+        self.save(Save::new(session, claim));
     }
 
     /// Writes at once what [`Self::offer`] left waiting.
@@ -295,7 +290,7 @@ impl StorageWriter {
         let _ = self.wake.send(Wake::Write);
     }
 
-    fn save(&self, mut save: Save, wake: Wake) {
+    fn save(&self, mut save: Save) {
         let id = save.session.id;
         {
             let mut queue = lock(&self.queue);
@@ -305,7 +300,7 @@ impl StorageWriter {
             }
             queue.pending.insert(id, Entry::Save(save));
         }
-        let _ = self.wake.send(wake);
+        let _ = self.wake.send(Wake::Offer);
     }
 
     /// Delete a session's files on the writer task; `done` fires there, so
@@ -824,6 +819,13 @@ mod tests {
     fn writer(dir: &StateDir) -> (StorageWriter, UnboundedReceiver<String>) {
         let (warn_tx, warn_rx) = unbounded_channel();
         (StorageWriter::new(dir.clone(), warn_tx), warn_rx)
+    }
+
+    impl StorageWriter {
+        fn send(&self, session: Arc<StoredSession>, claim: SessionClaim) {
+            self.offer(session, claim);
+            self.hurry();
+        }
     }
 
     async fn next_warning(warn_rx: &mut UnboundedReceiver<String>) -> String {

@@ -717,6 +717,7 @@ fn a_remote_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, Type, Rest, Draft, Type, PhonePrompt, Type, Rest, Restart] ; "the_prompts_of_two_clients_as_one_comes_back")]
 #[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, Type, Rest, Type, Type, Rest, PhoneReopens, Rest, Unplug, Type, Restart, Draft] ; "prompts_that_waited_over_two_restarts")]
 #[test_case(Feed::Kept, &[Type, RunAll, Call(MovedTask), Rest, PhoneCancelRun, Tick, EndWork(0), Run(1), PhoneCancelAll] ; "a_cancel_of_all_that_finds_a_woken_run")]
+#[test_case(Feed::Kept, &[PhonePrompt, Rest, Cancel, Wait, PhonePrompt, Draft, Type, Cut, Rewind(0)] ; "a_rewind_ahead_of_a_prompt_the_link_took")]
 #[test_case(Feed::Blind, &[Type, Rest, Call(Held), Cut, Cancel, Rest, Type, Call(Quick)] ; "every_event_drops_the_stream")]
 #[test_case(Feed::Kept, &[Type, Rest, Say, Type, TypeCompact, Rest, Unplug, Finish, RunAll, Finish, RunAll, Finish, RunAll, Restart] ; "a_restart_behind_a_summary_the_tab_did_not_hear_of")]
 #[test_case(Feed::Kept, &[Type, Rest, Say, TypeCompact, Rest, Finish, Rest, Finish, Rest, Restart] ; "a_restart_behind_a_summary")]

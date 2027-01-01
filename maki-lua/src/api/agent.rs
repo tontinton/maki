@@ -2346,7 +2346,7 @@ async fn prompt(
         s.opts = session_opts(
             background.thinking,
             background.fast,
-            seed.chat_opts(),
+            seed.chat.opts(),
             &chat_spec,
             &s.params.model,
         );
@@ -2692,9 +2692,10 @@ mod tests {
     use arc_swap::ArcSwap;
     use futures::FutureExt;
     use futures::future::select;
-    use maki_agent::agent::publish_live_history;
+    use maki_agent::agent::publish_live_session;
     use maki_agent::mcp::test_support::stub_session;
     use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
+    use maki_agent::session::{SessionHeader, StoredSession};
     use maki_agent::tools::test_support::{mock_tool, stub_ctx_with, stub_seed};
     use maki_agent::tools::{ToolAudience, ToolSource};
     use maki_agent::{
@@ -5586,7 +5587,9 @@ mod tests {
         fn publish(snapshot: HistorySnapshot) -> Self {
             let id = MakiId::generate();
             let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(snapshot));
-            publish_live_history(id, &mirror);
+            let session = StoredSession::new("", "");
+            let header = Arc::new(ArcSwap::from_pointee(SessionHeader::of(&session)));
+            publish_live_session(id, &mirror, &header);
             Self {
                 id,
                 snapshot: mirror.load_full(),
