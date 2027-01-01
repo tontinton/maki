@@ -51,7 +51,7 @@ impl Offer {
     pub(crate) fn new(view: &SessionView) -> Self {
         Self {
             current: view.config.as_ref().map(|config| config.model.clone()),
-            models: view.models.clone(),
+            models: view.models.models.clone(),
         }
     }
 
@@ -169,7 +169,7 @@ impl Pump {
             }
             _ if origin.is_some() => {}
             SessionEvent::Notice { text } => self.notify(notice(&text)),
-            SessionEvent::Models { models } => self.announce_models(models),
+            SessionEvent::Models(list) => self.announce_models(list.models),
             SessionEvent::Config { config } => {
                 lock(&self.params.offer).current = Some(config.model);
             }
@@ -380,6 +380,10 @@ impl Pump {
     /// meanwhile comes after.
     fn announce_models(&self, models: Vec<ModelInfo>) {
         let mut offer = lock(&self.params.offer);
+        // Only how the look for them goes is new.
+        if models == offer.models {
+            return;
+        }
         offer.models = models;
         let options = offer.options();
         if !options.is_empty() {

@@ -381,7 +381,6 @@ pub enum Action {
     },
     AssignTier(String, ModelTier),
     UnassignTier(String, ModelTier),
-    RefreshModels,
     Compact(Option<String>),
     /// A URL to open in the user's browser, e.g. a provider's keys page.
     OpenUrl(String),
@@ -433,7 +432,6 @@ impl Action {
             | Self::RefreshProvider { .. }
             | Self::AssignTier(..)
             | Self::UnassignTier(..)
-            | Self::RefreshModels
             | Self::OpenUrl(_)
             | Self::PreparePack(_) => Reach::NotYet,
         }

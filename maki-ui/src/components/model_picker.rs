@@ -1,24 +1,25 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 use std::sync::Arc;
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
 use maki_config::ModelPolicy;
+use maki_protocol::{ModelInfo, ModelList, ProviderState};
 use maki_providers::Model;
 use maki_providers::ModelTier;
 use maki_providers::model_registry;
-use maki_providers::models_cache::ModelList;
-use maki_providers::provider::ProviderStatus;
 use maki_providers::spec::ProviderRegistry;
 use maki_storage::model::with_recent;
 
 use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::question_form::one_line;
 use crate::components::scrollbar::ScrollOwner;
-use crate::repaint::{Cadence, Dirty, Watch};
+use crate::repaint::{Cadence, Dirty};
 
 const TITLE: &str = " Models ";
 const RECENT_SECTION: &str = "Recent";
@@ -68,13 +69,13 @@ fn provider_row(
     slug: String,
     display: String,
     count: usize,
-    status: Option<&ProviderStatus>,
+    state: Option<&ProviderState>,
 ) -> ModelEntry {
-    let (status, needs_setup) = match status {
-        Some(ProviderStatus::MissingKey) => (Some(NO_KEY_LABEL), true),
-        Some(ProviderStatus::Failed(_)) if count == 0 => (Some(OFFLINE_LABEL), true),
-        Some(ProviderStatus::Failed(_)) => (Some(FALLBACK_LABEL), false),
-        Some(ProviderStatus::Live) | None => (None, false),
+    let (label, needs_setup) = match state {
+        Some(ProviderState::NoKey) => (Some(NO_KEY_LABEL), true),
+        Some(ProviderState::Offline { .. }) if count == 0 => (Some(OFFLINE_LABEL), true),
+        Some(ProviderState::Offline { .. }) => (Some(FALLBACK_LABEL), false),
+        Some(ProviderState::Live) | None => (None, false),
     };
     let plural = if count == 1 { "model" } else { "models" };
     ModelEntry {
@@ -82,7 +83,7 @@ fn provider_row(
         id: display.clone(),
         provider: slug,
         provider_display: display,
-        suffix: status.map(str::to_string),
+        suffix: label.map(str::to_string),
         detail: format!("{count} {plural}"),
         override_tiers: Vec::new(),
         free: false,
@@ -185,12 +186,9 @@ impl PickerMemory {
 
 pub struct ModelPicker {
     picker: ListPicker<ModelEntry>,
-    models: Arc<ArcSwapOption<ModelList>>,
-    available: Watch<ModelList>,
+    /// As the host of the tab told it last.
+    list: ModelList,
     memory: Arc<PickerMemory>,
-    /// What another host calls its providers, by slug. `None` if they are those of this
-    /// machine.
-    told_names: Option<HashMap<String, String>>,
     current_spec: String,
     needs_rebuild: bool,
     /// Entry to restore on refresh: `(was_recent, spec)`. Seeded from the
@@ -200,13 +198,11 @@ pub struct ModelPicker {
 }
 
 impl ModelPicker {
-    pub fn new(models: Arc<ArcSwapOption<ModelList>>) -> Self {
+    pub fn new() -> Self {
         Self {
             picker: ListPicker::new(ScrollOwner::ModelPicker).with_footer(FOOTER),
-            models,
-            available: Watch::default(),
+            list: ModelList::default(),
             memory: Arc::default(),
-            told_names: None,
             current_spec: String::new(),
             needs_rebuild: false,
             anchor: None,
@@ -218,22 +214,11 @@ impl ModelPicker {
         self
     }
 
-    /// The models are those of another host, which calls its providers as `told`.
-    pub fn name_providers(&mut self, told: HashMap<String, String>) {
-        let told = Some(told);
-        self.needs_rebuild |= self.told_names != told;
-        self.told_names = told;
-    }
-
-    /// A provider that another host has no name for goes by its slug, also if this machine
-    /// calls it something else.
-    fn entry(&self, spec: &str) -> Option<ModelEntry> {
-        let Some(told) = &self.told_names else {
-            return parse_model_entry(spec);
-        };
-        let (slug, _) = spec.split_once('/')?;
-        let name = told.get(slug).map_or(slug, String::as_str);
-        model_entry(spec, name.to_owned())
+    pub fn show(&mut self, told: &ModelList) {
+        if self.list != *told {
+            self.list.clone_from(told);
+            self.needs_rebuild = true;
+        }
     }
 
     pub fn expanded_providers(&self) -> Arc<BTreeSet<String>> {
@@ -250,7 +235,6 @@ impl ModelPicker {
         self.current_spec = current_spec.to_owned();
         self.anchor = None;
         self.needs_rebuild = false;
-        let _ = self.available.poll(self.models.load_full());
         let entries = self.load_entries();
         self.picker.open(entries, TITLE);
         self.show_loading();
@@ -259,19 +243,11 @@ impl ModelPicker {
         }
     }
 
-    /// Providers fetch their model lists in the background and drop them into
-    /// a shared slot, which wakes nothing. An open picker has to notice on its
-    /// own, so `App::tick` polls this instead of [`Self::view`] reading the
-    /// slot mid render.
+    /// What [`Self::show`] and the keys changed, once per tick for all of it.
     pub fn refresh(&mut self) -> Dirty {
-        if !self.picker.is_open() {
+        if !self.picker.is_open() || !mem::take(&mut self.needs_rebuild) {
             return Dirty::NO;
         }
-        let arrived = self.available.poll(self.models.load_full());
-        if arrived == Dirty::NO && !self.needs_rebuild {
-            return Dirty::NO;
-        }
-        self.needs_rebuild = false;
         let entries = self.load_entries();
         self.picker.replace_items(entries);
         self.show_loading();
@@ -286,24 +262,29 @@ impl ModelPicker {
 
     /// A slow provider leaves a short list that looks final without this.
     fn show_loading(&mut self) {
-        let loading = self.available.get().is_some_and(|list| list.loading);
-        self.picker.set_notice(loading.then_some(LOADING_NOTICE));
+        let notice = self.list.is_loading.then_some(LOADING_NOTICE);
+        self.picker.set_notice(notice);
     }
 
     fn load_entries(&self) -> Vec<ModelEntry> {
-        let list = self.available.get();
+        let ModelList {
+            models,
+            providers,
+            is_loading,
+        } = &self.list;
+        let state_of = |slug: &str| {
+            let told = providers.iter().find(|told| told.provider == slug);
+            told.map(|told| &told.state)
+        };
         // A model the provider has retired must not linger in Recent. Only a
         // provider that answered live can say it is gone: a failed probe falls
         // back to a short static list, and snapshots taken while discovery is
         // still running are missing the providers that have yet to answer.
-        let retired = |spec: &String| {
-            list.is_some_and(|l| {
-                !l.loading
-                    && !l.specs.contains(spec)
-                    && spec.split_once('/').is_some_and(|(provider, _)| {
-                        l.providers.get(provider) == Some(&ProviderStatus::Live)
-                    })
-            })
+        let retired = |spec: &str| {
+            let provider = spec.split_once('/').map(|(provider, _)| provider);
+            !is_loading
+                && provider.and_then(state_of) == Some(&ProviderState::Live)
+                && !models.iter().any(|model| model.spec == spec)
         };
         let mut entries = Vec::new();
         for spec in self.memory.recents.load().iter() {
@@ -311,34 +292,30 @@ impl ModelPicker {
                 continue;
             }
             if let Some(mut e) = parse_model_entry(spec) {
-                e.suffix = Some(std::mem::take(&mut e.provider_display));
+                e.suffix = Some(mem::take(&mut e.provider_display));
                 e.provider_display = RECENT_SECTION.to_string();
                 entries.push(e);
             }
         }
         // Keyed by display name, then slug: the order the providers list in.
         let mut groups: BTreeMap<(String, String), Vec<ModelEntry>> = BTreeMap::new();
-        for entry in list
-            .iter()
-            .flat_map(|l| &l.specs)
-            .filter_map(|spec| self.entry(spec))
-        {
+        for entry in models.iter().filter_map(told_entry) {
             let key = (entry.provider_display.clone(), entry.provider.clone());
             groups.entry(key).or_default().push(entry);
         }
         // A provider with nothing to pick still lists when it needs fixing.
-        for (slug, status) in list.iter().flat_map(|l| &l.providers) {
-            if *status != ProviderStatus::Live
-                && let Some(display) = ProviderRegistry::display_name(slug)
-            {
-                groups.entry((display, slug.clone())).or_default();
+        for told in providers {
+            if told.state != ProviderState::Live {
+                let slug = told.provider.clone();
+                let display = shown_name(&slug, told.provider_name.as_deref());
+                groups.entry((display, slug)).or_default();
             }
         }
         let expanded = self.memory.expanded.load();
         for ((display, slug), mut models) in groups {
-            let status = list.and_then(|l| l.providers.get(&slug));
+            let state = state_of(&slug);
             let hidden = !expanded.contains(&slug);
-            entries.push(provider_row(slug, display, models.len(), status));
+            entries.push(provider_row(slug, display, models.len(), state));
             models.sort_by(|a, b| b.free.cmp(&a.free).then_with(|| a.id.cmp(&b.id)));
             entries.extend(
                 models
@@ -428,10 +405,8 @@ impl ModelPicker {
 
     fn toggle_all_folds(&mut self) -> ModelPickerAction {
         let expanded = if self.memory.expanded.load().is_empty() {
-            self.available
-                .get()
-                .iter()
-                .flat_map(|l| &l.specs)
+            let specs = self.list.models.iter().map(|model| &model.spec);
+            specs
                 .filter_map(|spec| spec.split_once('/'))
                 .map(|(slug, _)| slug.to_owned())
                 .collect()
@@ -523,6 +498,18 @@ fn format_pricing(model: &Model) -> Option<String> {
     })
 }
 
+/// A provider the host has no name for goes by its slug, also if this machine calls it
+/// something else.
+fn shown_name(slug: &str, told: Option<&str>) -> String {
+    told.map_or_else(|| slug.to_owned(), one_line)
+}
+
+fn told_entry(told: &ModelInfo) -> Option<ModelEntry> {
+    let (slug, _) = told.spec.split_once('/')?;
+    model_entry(&told.spec, shown_name(slug, told.provider_name.as_deref()))
+}
+
+/// One this machine remembers, by its own name for the provider.
 fn parse_model_entry(spec: &str) -> Option<ModelEntry> {
     let (slug, _) = spec.split_once('/')?;
     model_entry(spec, ProviderRegistry::display_name(slug)?)
@@ -573,12 +560,15 @@ fn model_entry(spec: &str, provider_display: String) -> Option<ModelEntry> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use crate::components::keybindings::key as kb;
     use crate::components::{buffer_text, key};
     use crossterm::event::{KeyCode, KeyEvent};
     use maki_config::providers::{ProviderDef, ProvidersConfig};
-    use maki_providers::ModelInfo;
+    use maki_protocol::ModelProvider;
+    use maki_providers::ModelInfo as Discovered;
     use maki_providers::ModelPricing;
     use maki_providers::test_support::isolated_home;
     use ratatui::Terminal;
@@ -595,15 +585,11 @@ mod tests {
     /// offering models that are gone.
     #[test]
     fn a_same_sized_model_list_owes_a_frame() {
-        let models = Arc::new(ArcSwapOption::empty());
-        models.store(Some(loaded(vec![
-            "anthropic/claude-sonnet-4-20250514".into(),
-        ])));
-        let mut p = unfolded(Arc::clone(&models));
+        let mut p = unfolded(loaded(vec!["anthropic/claude-sonnet-4-20250514".into()]));
         p.open("");
         assert_eq!(p.refresh(), Dirty::NO);
 
-        models.store(Some(loaded(vec![SWAPPED_SPEC.into()])));
+        p.show(&loaded(vec![SWAPPED_SPEC.into()]));
         assert_eq!(p.refresh(), Dirty::YES, "{SAME_SIZED_LIST}");
         assert_eq!(
             p.picker.selected_item().map(|e| e.spec.as_str()),
@@ -612,24 +598,54 @@ mod tests {
         );
     }
 
-    fn loaded(specs: Vec<String>) -> Arc<ModelList> {
-        let providers = specs
-            .iter()
-            .filter_map(|spec| spec.split_once('/'))
-            .map(|(provider, _)| (provider.to_string(), ProviderStatus::Live))
-            .collect();
-        Arc::new(ModelList {
-            specs,
-            providers,
-            loading: false,
-        })
+    fn model(spec: String) -> ModelInfo {
+        let (slug, _) = spec.split_once('/').unwrap();
+        ModelInfo {
+            provider_name: ProviderRegistry::display_name(slug),
+            spec,
+            ..ModelInfo::default()
+        }
+    }
+
+    fn provider(slug: &str, state: ProviderState) -> ModelProvider {
+        ModelProvider {
+            provider: slug.to_owned(),
+            provider_name: ProviderRegistry::display_name(slug),
+            state,
+        }
+    }
+
+    fn loaded(specs: Vec<String>) -> ModelList {
+        let slugs = specs.iter().filter_map(|spec| spec.split_once('/'));
+        let slugs: BTreeSet<&str> = slugs.map(|(slug, _)| slug).collect();
+        let live = |slug| provider(slug, ProviderState::Live);
+        ModelList {
+            providers: slugs.into_iter().map(live).collect(),
+            models: specs.into_iter().map(model).collect(),
+            is_loading: false,
+        }
+    }
+
+    /// No provider answered yet.
+    fn loading(specs: Vec<String>) -> ModelList {
+        ModelList {
+            providers: Vec::new(),
+            is_loading: true,
+            ..loaded(specs)
+        }
+    }
+
+    fn picker(list: ModelList) -> ModelPicker {
+        let mut picker = ModelPicker::new();
+        picker.show(&list);
+        picker
     }
 
     /// A picker with every test provider unfolded, for tests about which model
     /// the cursor lands on.
-    fn unfolded(models: Arc<ArcSwapOption<ModelList>>) -> ModelPicker {
+    fn unfolded(list: ModelList) -> ModelPicker {
         let expanded = BTreeSet::from([PROVIDER.to_owned(), ZAI.to_owned()]);
-        ModelPicker::new(models).sharing(Arc::new(PickerMemory::new(Vec::new(), expanded)))
+        picker(list).sharing(Arc::new(PickerMemory::new(Vec::new(), expanded)))
     }
 
     fn rendered(p: &mut ModelPicker) -> String {
@@ -641,29 +657,21 @@ mod tests {
     /// A slow provider must not look like a finished, short list.
     #[test]
     fn loading_row_shows_until_discovery_finishes() {
-        let models = Arc::new(ArcSwapOption::empty());
-        models.store(Some(Arc::new(ModelList {
-            specs: vec![SWAPPED_SPEC.into()],
-            providers: HashMap::new(),
-            loading: true,
-        })));
-        let mut p = ModelPicker::new(Arc::clone(&models));
+        let mut p = picker(loading(vec![SWAPPED_SPEC.into()]));
         p.open("");
         assert!(rendered(&mut p).contains(LOADING_NOTICE));
 
-        models.store(Some(loaded(vec![SWAPPED_SPEC.into()])));
+        p.show(&loaded(vec![SWAPPED_SPEC.into()]));
         assert_eq!(p.refresh(), Dirty::YES);
         assert!(!rendered(&mut p).contains(LOADING_NOTICE));
     }
 
-    fn test_models() -> Arc<ArcSwapOption<ModelList>> {
-        let models = Arc::new(ArcSwapOption::empty());
-        models.store(Some(loaded(vec![
+    fn test_models() -> ModelList {
+        loaded(vec![
             "anthropic/claude-sonnet-4-20250514".into(),
             "anthropic/claude-opus-4-6-20260101".into(),
             "zai/glm-5".into(),
-        ])));
-        models
+        ])
     }
 
     const FOLD_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
@@ -687,7 +695,7 @@ mod tests {
 
     #[test]
     fn providers_open_folded_but_search_still_finds_their_models() {
-        let mut p = ModelPicker::new(test_models());
+        let mut p = picker(test_models());
         p.open("");
         assert!(!lists_models_of(&p, PROVIDER));
         assert!(!lists_models_of(&p, ZAI));
@@ -700,7 +708,7 @@ mod tests {
     #[test_case(key(KeyCode::Char('%')) ; "the_fold_key")]
     #[test_case(key(KeyCode::Enter)     ; "enter")]
     fn a_provider_row_unfolds_and_folds_again(toggle: KeyEvent) {
-        let mut p = ModelPicker::new(test_models());
+        let mut p = picker(test_models());
         p.open("");
         select_provider(&mut p, PROVIDER);
 
@@ -739,7 +747,7 @@ mod tests {
 
     #[test]
     fn the_fold_all_key_unfolds_everything_then_folds_it_back() {
-        let mut p = ModelPicker::new(test_models());
+        let mut p = picker(test_models());
         p.open("");
 
         assert!(matches!(
@@ -782,33 +790,38 @@ mod tests {
         lists_change: fn(&ModelPicker) -> bool,
     ) {
         let memory = Arc::<PickerMemory>::default();
-        let mut first = ModelPicker::new(test_models()).sharing(Arc::clone(&memory));
-        let mut second = ModelPicker::new(test_models()).sharing(memory);
+        let mut first = picker(test_models()).sharing(Arc::clone(&memory));
+        let mut second = picker(test_models()).sharing(memory);
 
         change(&mut first);
         second.open("");
         assert!(lists_change(&second), "{SHARED_BY_TABS}");
     }
 
-    fn reported(specs: &[&str], status: ProviderStatus) -> Arc<ArcSwapOption<ModelList>> {
-        Arc::new(ArcSwapOption::from_pointee(ModelList {
-            specs: specs.iter().map(ToString::to_string).collect(),
-            providers: HashMap::from([(PROVIDER.to_owned(), status)]),
-            loading: false,
-        }))
+    fn reported(specs: &[&str], state: ProviderState) -> ModelList {
+        ModelList {
+            providers: vec![provider(PROVIDER, state)],
+            ..loaded(specs.iter().map(ToString::to_string).collect())
+        }
     }
 
-    #[test_case(ProviderStatus::MissingKey,          &[],        Some(NO_KEY_LABEL),   true  ; "no_key")]
-    #[test_case(ProviderStatus::Failed(String::new()), &[],        Some(OFFLINE_LABEL),  true  ; "offline")]
-    #[test_case(ProviderStatus::Failed(String::new()), &[FOLD_SPEC], Some(FALLBACK_LABEL), false ; "fallback")]
-    #[test_case(ProviderStatus::Live,                &[FOLD_SPEC], None,                 false ; "live")]
+    fn offline() -> ProviderState {
+        ProviderState::Offline {
+            reason: String::new(),
+        }
+    }
+
+    #[test_case(ProviderState::NoKey, &[],          Some(NO_KEY_LABEL),   true  ; "no_key")]
+    #[test_case(offline(),            &[],          Some(OFFLINE_LABEL),  true  ; "offline")]
+    #[test_case(offline(),            &[FOLD_SPEC], Some(FALLBACK_LABEL), false ; "fallback")]
+    #[test_case(ProviderState::Live,  &[FOLD_SPEC], None,                 false ; "live")]
     fn a_provider_row_shows_what_discovery_said(
-        status: ProviderStatus,
+        state: ProviderState,
         specs: &[&str],
         label: Option<&str>,
         opens_setup: bool,
     ) {
-        let mut p = ModelPicker::new(reported(specs, status));
+        let mut p = picker(reported(specs, state));
         p.open("");
         select_provider(&mut p, PROVIDER);
         assert_eq!(p.picker.selected_item().unwrap().suffix(), label);
@@ -825,14 +838,14 @@ mod tests {
     /// and a row for it would only be noise.
     #[test]
     fn a_live_provider_with_no_models_has_no_row() {
-        let mut p = ModelPicker::new(reported(&[], ProviderStatus::Live));
+        let mut p = picker(reported(&[], ProviderState::Live));
         p.open("");
         assert!(p.load_entries().is_empty());
     }
 
     #[test]
     fn the_current_model_is_marked() {
-        let mut p = ModelPicker::new(test_models());
+        let mut p = picker(test_models());
         p.set_recents(vec![FOLD_SPEC.into()]);
         p.open(FOLD_SPEC);
         let marked: Vec<String> = p
@@ -851,7 +864,7 @@ mod tests {
     #[test_case(key(KeyCode::Esc)          ; "esc_closes")]
     #[test_case(kb::QUIT.to_key_event()    ; "ctrl_c_closes")]
     fn close_keys(cancel_key: KeyEvent) {
-        let mut p = ModelPicker::new(test_models());
+        let mut p = picker(test_models());
         p.open("");
         let action = p.handle_key(cancel_key);
         assert!(matches!(action, ModelPickerAction::Close));
@@ -860,19 +873,15 @@ mod tests {
 
     #[test]
     fn refresh_updates_items_and_preserves_search() {
-        let models = Arc::new(ArcSwapOption::empty());
-        models.store(Some(loaded(vec![
-            "anthropic/claude-sonnet-4-20250514".into(),
-        ])));
-        let mut p = ModelPicker::new(models.clone());
+        let mut p = picker(loaded(vec!["anthropic/claude-sonnet-4-20250514".into()]));
         p.open("");
 
         p.handle_paste("opus");
 
-        models.store(Some(loaded(vec![
+        p.show(&loaded(vec![
             "anthropic/claude-sonnet-4-20250514".into(),
             "anthropic/claude-opus-4-6-20260101".into(),
-        ])));
+        ]));
         let _ = p.refresh();
 
         let action = p.handle_key(key(KeyCode::Enter));
@@ -976,15 +985,14 @@ mod tests {
 
     #[test]
     fn refresh_preserves_selection_for_current_model() {
-        let models = Arc::new(ArcSwapOption::empty());
-        let mut p = unfolded(models.clone());
+        let mut p = unfolded(ModelList::default());
         p.open("anthropic/claude-opus-4-6-20260101");
 
-        models.store(Some(loaded(vec![
+        p.show(&loaded(vec![
             "anthropic/claude-sonnet-4-20250514".into(),
             "anthropic/claude-opus-4-6-20260101".into(),
             "zai/glm-5".into(),
-        ])));
+        ]));
         let _ = p.refresh();
 
         let action = p.handle_key(key(KeyCode::Enter));
@@ -998,9 +1006,7 @@ mod tests {
     fn refresh_keeps_the_model_a_scrollbar_drag_landed_on() {
         let specs: Vec<String> = (0..40).map(|i| format!("{ZAI}/model-{i:02}")).collect();
         let current = specs[0].clone();
-        let models = Arc::new(ArcSwapOption::empty());
-        models.store(Some(loaded(specs)));
-        let mut p = unfolded(models);
+        let mut p = unfolded(loaded(specs));
         p.open(&current);
         rendered(&mut p);
 
@@ -1015,8 +1021,7 @@ mod tests {
 
     #[test]
     fn recents_include_current_model_preselected() {
-        let models = test_models();
-        let mut p = unfolded(models);
+        let mut p = unfolded(test_models());
         p.set_recents(vec![
             "zai/glm-5".into(),
             "anthropic/claude-sonnet-4-20250514".into(),
@@ -1044,8 +1049,7 @@ mod tests {
 
     #[test]
     fn reopen_preselects_current_model_in_provider_section() {
-        let models = test_models();
-        let mut p = unfolded(models);
+        let mut p = unfolded(test_models());
         p.set_recents(vec![
             "zai/glm-5".into(),
             "anthropic/claude-sonnet-4-20250514".into(),
@@ -1073,8 +1077,7 @@ mod tests {
 
     #[test]
     fn refresh_keeps_selection_on_provider_entry() {
-        let models = test_models();
-        let mut p = unfolded(models);
+        let mut p = unfolded(test_models());
         p.set_recents(vec![
             "zai/glm-5".into(),
             "anthropic/claude-sonnet-4-20250514".into(),
@@ -1097,25 +1100,24 @@ mod tests {
 
     #[test]
     fn refresh_after_collapse_anchors_to_provider_entry() {
-        let models = test_models();
-        let mut p = unfolded(models.clone());
+        let mut p = unfolded(test_models());
         p.set_recents(vec![
             "zai/glm-5".into(),
             "anthropic/claude-sonnet-4-20250514".into(),
         ]);
         p.open("anthropic/claude-sonnet-4-20250514");
 
-        models.store(None);
+        p.show(&ModelList::default());
         let _ = p.refresh();
         let entry = p.picker.selected_item().expect("selection during collapse");
         assert_eq!(entry.spec, "anthropic/claude-sonnet-4-20250514");
         assert_eq!(entry.section(), Some("Recent"));
 
-        models.store(Some(loaded(vec![
+        p.show(&loaded(vec![
             "anthropic/claude-sonnet-4-20250514".into(),
             "anthropic/claude-opus-4-6-20260101".into(),
             "zai/glm-5".into(),
-        ])));
+        ]));
         let _ = p.refresh();
 
         let entry = p.picker.selected_item().expect("selection after arrival");
@@ -1129,8 +1131,7 @@ mod tests {
 
     #[test]
     fn arrival_keeps_the_entry_preselected_at_open() {
-        let models = Arc::new(ArcSwapOption::empty());
-        let mut p = unfolded(models.clone());
+        let mut p = unfolded(ModelList::default());
         p.set_recents(vec![
             "zai/glm-5".into(),
             "anthropic/claude-sonnet-4-20250514".into(),
@@ -1144,11 +1145,11 @@ mod tests {
             "only recents are listed before the background fetch finishes",
         );
 
-        models.store(Some(loaded(vec![
+        p.show(&loaded(vec![
             "anthropic/claude-sonnet-4-20250514".into(),
             "anthropic/claude-opus-4-6-20260101".into(),
             "zai/glm-5".into(),
-        ])));
+        ]));
         let _ = p.refresh();
 
         let entry = p.picker.selected_item().expect("selection after arrival");
@@ -1162,15 +1163,14 @@ mod tests {
 
     #[test]
     fn arrival_selects_current_model_missing_from_recents() {
-        let models = Arc::new(ArcSwapOption::empty());
-        let mut p = unfolded(models.clone());
+        let mut p = unfolded(ModelList::default());
         p.set_recents(vec!["zai/glm-5".into()]);
         p.open("anthropic/claude-opus-4-6-20260101");
 
-        models.store(Some(loaded(vec![
+        p.show(&loaded(vec![
             "anthropic/claude-opus-4-6-20260101".into(),
             "zai/glm-5".into(),
-        ])));
+        ]));
         let _ = p.refresh();
 
         let entry = p.picker.selected_item().expect("selection after arrival");
@@ -1181,8 +1181,7 @@ mod tests {
     /// has to survive every intermediate list, not just the finished one.
     #[test]
     fn progressive_arrival_keeps_the_entry_preselected_at_open() {
-        let models = Arc::new(ArcSwapOption::empty());
-        let mut p = unfolded(models.clone());
+        let mut p = unfolded(ModelList::default());
         p.set_recents(vec!["anthropic/claude-sonnet-4-20250514".into()]);
         p.open("anthropic/claude-sonnet-4-20250514");
 
@@ -1193,11 +1192,7 @@ mod tests {
                 "zai/glm-5".to_string(),
             ],
         ] {
-            models.store(Some(Arc::new(ModelList {
-                specs,
-                providers: HashMap::new(),
-                loading: true,
-            })));
+            p.show(&loading(specs));
             let _ = p.refresh();
             let entry = p.picker.selected_item().expect("selection after a batch");
             assert_eq!(
@@ -1210,19 +1205,16 @@ mod tests {
 
     #[test]
     fn recents_drop_models_the_provider_no_longer_lists() {
-        let models = Arc::new(ArcSwapOption::empty());
-        let mut p = unfolded(models.clone());
+        let mut p = unfolded(ModelList::default());
         p.set_recents(vec![RETIRED_SPEC.into(), SWAPPED_SPEC.into()]);
         p.open(SWAPPED_SPEC);
 
-        models.store(Some(Arc::new(ModelList {
-            specs: vec![SWAPPED_SPEC.into()],
-            providers: HashMap::from([
-                ("anthropic".into(), ProviderStatus::Live),
-                ("zai".into(), ProviderStatus::Live),
-            ]),
-            loading: false,
-        })));
+        p.show(&ModelList {
+            providers: [PROVIDER, ZAI]
+                .map(|slug| provider(slug, ProviderState::Live))
+                .into(),
+            ..loaded(vec![SWAPPED_SPEC.into()])
+        });
         let _ = p.refresh();
 
         let entries = p.load_entries();
@@ -1234,12 +1226,11 @@ mod tests {
     /// outside that short list is missing without being retired.
     #[test]
     fn recents_survive_a_failed_probe() {
-        let models = Arc::new(ArcSwapOption::empty());
-        let mut p = unfolded(models.clone());
+        let mut p = unfolded(ModelList::default());
         p.set_recents(vec![RETIRED_SPEC.into()]);
         p.open(RETIRED_SPEC);
 
-        models.store(Some(loaded(vec![SWAPPED_SPEC.into()])));
+        p.show(&loaded(vec![SWAPPED_SPEC.into()]));
         let _ = p.refresh();
 
         assert!(p.load_entries().iter().any(|e| e.spec == RETIRED_SPEC));
@@ -1249,16 +1240,11 @@ mod tests {
     /// recent absent from it may simply not have answered yet.
     #[test]
     fn recents_survive_an_incomplete_list() {
-        let models = Arc::new(ArcSwapOption::empty());
-        let mut p = unfolded(models.clone());
+        let mut p = unfolded(ModelList::default());
         p.set_recents(vec![RETIRED_SPEC.into()]);
         p.open(RETIRED_SPEC);
 
-        models.store(Some(Arc::new(ModelList {
-            specs: vec![SWAPPED_SPEC.into()],
-            providers: HashMap::new(),
-            loading: true,
-        })));
+        p.show(&loading(vec![SWAPPED_SPEC.into()]));
         let _ = p.refresh();
 
         assert!(p.load_entries().iter().any(|e| e.spec == RETIRED_SPEC));
@@ -1266,22 +1252,21 @@ mod tests {
 
     #[test]
     fn refresh_preserves_navigation_to_recent_entry() {
-        let models = test_models();
-        let mut p = unfolded(models.clone());
+        let mut p = unfolded(test_models());
         p.set_recents(vec![
             "zai/glm-5".into(),
             "anthropic/claude-sonnet-4-20250514".into(),
         ]);
         p.open("anthropic/claude-sonnet-4-20250514");
-        models.store(None);
+        p.show(&ModelList::default());
         let _ = p.refresh();
         p.handle_key(key(KeyCode::Down));
 
-        models.store(Some(loaded(vec![
+        p.show(&loaded(vec![
             "anthropic/claude-sonnet-4-20250514".into(),
             "anthropic/claude-opus-4-6-20260101".into(),
             "zai/glm-5".into(),
-        ])));
+        ]));
         let _ = p.refresh();
 
         let entry = p.picker.selected_item().expect("selection after arrival");
@@ -1303,8 +1288,7 @@ mod tests {
     )]
     #[test_case(|p: &mut ModelPicker| p.handle_paste(GLM_FILTER) ; "pasted")]
     fn refresh_preserves_selection_with_active_search(filter: fn(&mut ModelPicker)) {
-        let models = test_models();
-        let mut p = unfolded(models.clone());
+        let mut p = unfolded(test_models());
         p.set_recents(vec![
             "zai/glm-5".into(),
             "anthropic/claude-sonnet-4-20250514".into(),
@@ -1312,13 +1296,13 @@ mod tests {
         p.open("anthropic/claude-sonnet-4-20250514");
         filter(&mut p);
 
-        models.store(None);
+        p.show(&ModelList::default());
         let _ = p.refresh();
-        models.store(Some(loaded(vec![
+        p.show(&loaded(vec![
             "anthropic/claude-sonnet-4-20250514".into(),
             "anthropic/claude-opus-4-6-20260101".into(),
             "zai/glm-5".into(),
-        ])));
+        ]));
         let _ = p.refresh();
 
         let entry = p.picker.selected_item().expect("selection after refresh");
@@ -1326,10 +1310,10 @@ mod tests {
         assert_eq!(entry.section(), Some("Z.AI"));
     }
 
-    fn discovered(id: &str, pricing: ModelPricing) -> ModelInfo {
-        ModelInfo {
+    fn discovered(id: &str, pricing: ModelPricing) -> Discovered {
+        Discovered {
             pricing: Some(pricing),
-            ..ModelInfo::id_only(id.into())
+            ..Discovered::id_only(id.into())
         }
     }
 
@@ -1377,12 +1361,7 @@ mod tests {
     #[test]
     fn free_models_sort_before_paid_within_a_provider() {
         register_discovered_models();
-        let models = Arc::new(ArcSwapOption::empty());
-        models.store(Some(loaded(vec![
-            format!("ollama/{PAID_ID}"),
-            OX_SPEC.into(),
-        ])));
-        let mut p = unfolded(models);
+        let mut p = unfolded(loaded(vec![format!("ollama/{PAID_ID}"), OX_SPEC.into()]));
         p.open("");
         let entries = p.load_entries();
         let ids: Vec<&str> = entries

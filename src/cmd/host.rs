@@ -8,7 +8,7 @@ use std::sync::Arc;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 use maki_acp::daemon::{IDLE_LIMIT, Listening, Place, say_started, use_lent_agent};
-use maki_server::services::models;
+use maki_server::services::models::Models;
 use maki_server::{LocalHost, PluginUi};
 
 use super::acp::host_params;
@@ -35,7 +35,7 @@ pub async fn run(cli: Cli, socket: PathBuf, folder: PathBuf) -> Result<()> {
     } = Bootstrap::start(cli, Mode::Host).await?;
     let interrupt = interrupt.expect("a host catches signals at startup");
     let mut params = host_params(&stack, &launch);
-    params.models = models::discover(params.factory.model_policy());
+    params.models = Models::discover(params.factory.model_policy());
     params.settings.folder = Some(folder);
     params.settings.has_plugin_ui = true;
     params.ui = PluginUi::of(&mut stack.plugin_host, None);

@@ -1020,8 +1020,10 @@ impl TabHost {
                 Some(HostUpdate::Config { note })
             }
             // The status bar says that the link is lost, and the user can ask again.
-            Asked::Quota if is_lost => None,
-            Asked::McpToggle | Asked::Rules | Asked::Quota => Some(HostUpdate::Refused { message }),
+            Asked::Quota | Asked::Models if is_lost => None,
+            Asked::McpToggle | Asked::Rules | Asked::Quota | Asked::Models => {
+                Some(HostUpdate::Refused { message })
+            }
             Asked::Plan(PlanAct::Dismiss) => None,
             Asked::Plan(_) => {
                 let message = if is_lost { message } else { refusal(error) };

@@ -132,6 +132,8 @@ pub(crate) enum Asked {
     Rules,
     /// What is left of the quota, which the tab only shows.
     Quota,
+    /// A look for models, which the tab only shows too.
+    Models,
     /// A rewind, which the tab applies only once the host cut, by its command's
     /// key.
     Rewind(CommandKey),
@@ -989,6 +991,12 @@ impl TabQueue {
     /// of their answers.
     pub(crate) fn read_quota(&self) {
         self.ask(mint_key(), Command::ReadQuota, Asked::Quota);
+    }
+
+    /// Has the host ask its providers for their models again. It takes the command ahead of
+    /// their answers.
+    pub(crate) fn read_models(&self) {
+        self.ask(mint_key(), Command::ReadModels, Asked::Models);
     }
 
     /// Has the host remove `rule`, which it told in every field like this.

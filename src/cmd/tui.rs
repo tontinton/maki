@@ -13,6 +13,7 @@ use maki_agent::command::{self, CustomCommand};
 use maki_agent::mcp;
 use maki_agent::permissions::PermissionManager;
 use maki_server::persist::Pen;
+use maki_server::services::models::Models;
 use maki_server::{AttachedStack, AttachingHost, HostParams, PluginUi};
 use maki_storage::eprintln;
 use maki_ui::{OpenSession, RunOutcome};
@@ -182,7 +183,9 @@ async fn run_ui(
         // the models, the MCP servers and the commands typed with `!`. A
         // reload builds the next one from the rebuilt stack.
         let (mcp, mcp_errors) = mcp::start(&launch.cwd, trust.project_config.clone()).await;
+        let model_policy = Arc::new(stack.config.provider.model_policy.clone());
         let mut params = HostParams::attached(launch.storage.clone());
+        params.models = Models::discover_later(Arc::clone(&model_policy));
         // It answers plugins too, but for what is about the input box and the terminal.
         let (direct, ui_action_rx) = unbounded_channel();
         params.settings.has_plugin_ui = true;
@@ -202,7 +205,7 @@ async fn run_ui(
                 mcp,
                 mcp_error: (!mcp_errors.is_empty()).then(|| mcp_errors.to_string()),
                 timeouts: stack.timeouts(),
-                model_policy: Arc::new(stack.config.provider.model_policy.clone()),
+                model_policy,
                 defaults: stack.config.session_defaults,
                 host_prompt: launch.cli.host_prompt(),
                 commands: discover_commands(launch.cli.no_commands, &launch.cwd),

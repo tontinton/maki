@@ -10,13 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use maki_protocol::{
-    CallBody, CallState, CommandKey, CommittedMessage, CompactionStage, EndReason, Origin,
-    PromptInput, QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView,
-    Subagent, SubagentEnd, SubscriptionId, ThreadView, ToolBodyPatch, ToolCall, ToolCallId,
-    ToolStatus,
+    CallBody, CallState, CommandKey, CommittedMessage, CompactionStage, EndReason, ModelProvider,
+    Origin, PromptInput, ProviderState, QueueItemId, Sequenced, SessionEvent, SessionId,
+    SessionTotals, SessionView, Subagent, SubagentEnd, SubscriptionId, ThreadView, ToolBodyPatch,
+    ToolCall, ToolCallId, ToolStatus,
 };
 use maki_providers::{ContentBlock, TokenUsage};
 
+use super::elsewhere::as_told;
 use super::session::cut_calls;
 use super::shell::{show_again, with_shells};
 use super::tasks::{TaskOutcome, TaskParent, tool_owner};
@@ -26,6 +27,7 @@ use crate::chat::{
     Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT, cap_error_text, history_to_display,
 };
 use crate::components::messages::CallRow;
+use crate::components::question_form::one_line;
 use crate::components::usage_modal::billed;
 use crate::components::{
     BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, RetryInfo, Status,
@@ -160,6 +162,9 @@ impl App {
         if is_root && !cut {
             heard(&told.event);
         }
+        if let SessionEvent::Models(list) = &told.event {
+            self.warn_of_offline(&list.providers);
+        }
         let left = self.about_to_replace(&told);
         self.view.apply(&told);
         self.note_told(&told);
@@ -191,10 +196,8 @@ impl App {
                         item: Some(item), ..
                     } => self.queue.stop_awaiting(slice::from_ref(item)),
                     SessionEvent::ItemDropped { .. } => self.settle_status(),
-                    // Plan mode names the file too.
-                    SessionEvent::PlanFile { .. } | SessionEvent::Config { .. } => {
-                        self.follow_plan_file();
-                    }
+                    SessionEvent::Models(_) => self.show_models(),
+                    SessionEvent::PlanFile { .. } => self.follow_plan_file(),
                     SessionEvent::PlanOffer { .. } => self.follow_plan_offer(),
                     SessionEvent::RunEnded { run, .. } => {
                         let mut newest_first = self.view.root.runs.iter().rev();
@@ -212,6 +215,26 @@ impl App {
             }
             Some(origin) => self.follow_child(&origin, event, left),
         }
+    }
+
+    /// Each of `providers` that was not offline as the host told last.
+    fn warn_of_offline(&mut self, providers: &[ModelProvider]) {
+        let known = &self.view.models.providers;
+        let news = providers.iter().filter(|told| !known.contains(told));
+        let mut reasons = news.filter_map(|told| match &told.state {
+            ProviderState::Offline { reason } => Some(one_line(reason)),
+            ProviderState::Live | ProviderState::NoKey => None,
+        });
+        if let Some(reason) = reasons.next_back() {
+            self.flash(reason);
+        }
+    }
+
+    /// The host can know more of the model the tab shows by now too, like its window.
+    fn show_models(&mut self) {
+        self.model_picker.show(&self.view.models);
+        let model = as_told(self.state.catalog_model().clone(), &self.view);
+        self.state.update_model(&model);
     }
 
     /// Whether the tab was told of every run end that plugins heard of, which is ahead
@@ -763,6 +786,7 @@ impl App {
         }
         self.mcp_picker.show(&self.view);
         self.offer_commands();
+        self.show_models();
         if attached {
             self.show_spend();
             self.follow_plan_file();

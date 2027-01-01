@@ -30,7 +30,7 @@ use maki_protocol::{
     TokenUsage,
 };
 use maki_providers::Message;
-use maki_server::services::models;
+use maki_server::services::models::Models;
 use maki_server::{HostParams, LocalHost};
 use maki_storage::{paths, stdin};
 use serde_json::Value;
@@ -219,7 +219,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         stop,
     } = params;
     let host = HostParams {
-        models: models::discover(host.factory.model_policy()),
+        models: Models::discover(host.factory.model_policy()),
         ..host
     };
     let host = Arc::new(LocalHost::new(host));
@@ -746,11 +746,10 @@ mod tests {
     use async_trait::async_trait;
     use maki_protocol::testing::FakeHost;
     use maki_protocol::{
-        AskAnswer, HostInfo, Mode, ModelInfo, PermissionAnswer, PromptInput, Seq, Sequenced,
-        SessionConfig,
+        AskAnswer, HostInfo, Mode, ModelInfo, ModelList, PermissionAnswer, PromptInput, Seq,
+        Sequenced, SessionConfig,
     };
     use maki_server::HostSettings;
-    use maki_server::services::models::ModelCatalog;
     use maki_server::testing::{
         self, EXCLUDED_MODEL, ScriptedProvider, ScriptedStack, Turn, Watch, guarded_call,
     };
@@ -1053,7 +1052,7 @@ mod tests {
     type Hosting = (Arc<LocalHost>, TempDir, TempDir);
 
     /// It runs nothing and offers `models`.
-    fn offering(models: watch::Receiver<ModelCatalog>) -> Hosting {
+    fn offering(models: Models) -> Hosting {
         let state = TempDir::new().unwrap();
         let storage = StateDir::from_path(state.path().to_path_buf());
         let stack = ScriptedStack::new(ScriptedProvider::new(Vec::new()));
@@ -1062,6 +1061,13 @@ mod tests {
             ..HostParams::new(Arc::new(stack), storage)
         });
         (Arc::new(host), TempDir::new().unwrap(), state)
+    }
+
+    fn model(spec: &str) -> ModelInfo {
+        ModelInfo {
+            spec: spec.into(),
+            ..ModelInfo::default()
+        }
     }
 
     fn offered(options: &Value) -> Vec<&str> {
@@ -1333,7 +1339,11 @@ mod tests {
     #[test_case(true ; "in_another_process")]
     #[tokio::test]
     async fn a_client_is_offered_the_models_of_the_host(attached: bool) {
-        let (models, known) = watch::channel(ModelCatalog::new(vec![OFFERED.into()]));
+        let (models, known) = watch::channel(ModelList {
+            models: vec![model(OFFERED)],
+            ..ModelList::default()
+        });
+        let known = Models::new(known);
         let mut agent = if attached {
             Agent::attached_to(offering(known)).await
         } else {
@@ -1347,12 +1357,14 @@ mod tests {
         let opened = answer(&seen);
         assert!(offered(&opened["result"]).contains(&OFFERED), "{opened}");
 
-        models.send_modify(|catalog| assert!(catalog.merge(vec![FOUND_LATER.into()])));
+        models.send_modify(|list| list.models.push(model(FOUND_LATER)));
         let grown = agent.peer.recv().await;
         assert_eq!(grown.pointer(UPDATE_KIND), Some(&json!(CONFIG_UPDATE)));
         let found = offered(&grown["params"]["update"]).contains(&FOUND_LATER);
         assert!(found, "{grown}");
 
+        // How the look for them goes is nothing to offer.
+        models.send_modify(|list| list.is_loading = true);
         let params = json!({
             "sessionId": opened.pointer(RESULT_SESSION),
             "configId": methods::MODEL_CONFIG_ID,
@@ -1412,12 +1424,11 @@ mod tests {
             .call(CONFIG_ID, SESSION_SET_CONFIG_OPTION, params)
             .await;
 
-        let models = [OFFERED, SWITCHED_TO].map(|spec| ModelInfo {
-            spec: spec.into(),
-            ..ModelInfo::default()
-        });
-        let models = models.into();
-        host.push(told(2, SessionEvent::Models { models }));
+        let models = ModelList {
+            models: [OFFERED, SWITCHED_TO].map(model).into(),
+            ..ModelList::default()
+        };
+        host.push(told(2, SessionEvent::Models(models)));
 
         let grown = agent.peer.recv().await;
         assert_eq!(grown.pointer(UPDATE_KIND), Some(&json!(CONFIG_UPDATE)));

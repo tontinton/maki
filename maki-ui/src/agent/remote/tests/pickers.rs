@@ -1,4 +1,4 @@
-//! The files behind an `@`, the quota and the names of providers in a tab on another host.
+//! The files behind an `@`, the quota, and how the providers are in a tab on another host.
 
 use std::path::Path;
 use std::thread;
@@ -6,12 +6,15 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_protocol::{
-    Command, FoundFiles, LinkState, ModelInfo, ProviderQuota, QuotaLimit, QuotaState, SessionEvent,
-    SessionTotals, SessionView, SpentOn,
+    Command, FoundFiles, LinkState, ModelInfo, ModelList, ModelProvider, ProviderQuota,
+    ProviderState, QuotaLimit, QuotaState, SessionEvent, SessionTotals, SessionView, SpentOn,
 };
 use test_case::test_case;
 
-use super::{DRAFT, KNOWN_MODEL, LINE, PROMPT, REASON, There, ago, config, type_text, view_with};
+use super::{
+    CWD, DRAFT, KNOWN_MODEL, LINE, PROMPT, REASON, There, ago, config, list_of, model_named,
+    type_text, view_with,
+};
 use crate::app::Msg;
 use crate::app::host_lists::NOTHING_TO_PICK_MSG;
 use crate::components::{Action, Reply, key};
@@ -27,6 +30,9 @@ const SLOW: &str = "slow-gateway";
 const HELPER: &str = "helper-1";
 const HELPER_SPEC: &str = "hosts-plugin/helper-1";
 const HERE: &str = "Anthropic";
+const NO_KEY: &str = "no key";
+const OFFLINE: &str = "offline";
+const LOADING: &str = "loading models...";
 const NOT_ASKED: &str = "the tab asks its host";
 const NEVER_SHOWN: &str = "the picker never got there";
 
@@ -41,6 +47,13 @@ impl There {
 
     fn input(&self) -> &str {
         self.app.input_box.buffer.value()
+    }
+
+    fn lose_the_link(&self) {
+        self.link.send_replace(LinkState::Down {
+            since: ago(Duration::ZERO),
+            why: None,
+        });
     }
 
     /// The search the file picker asked for last, and where the answer goes. It waits a moment
@@ -279,15 +292,71 @@ fn usage_lists_each_model_of_a_remote_session(open: fn(SessionView) -> There) {
 #[test]
 fn a_host_out_of_reach_is_not_asked_for_its_quota() {
     let mut there = There::open(view_with(config()));
-    there.link.send_replace(LinkState::Down {
-        since: ago(Duration::ZERO),
-        why: None,
-    });
+    there.lose_the_link();
     assert!(there.run("/usage", "").is_empty());
     assert_eq!(there.posts(), []);
     assert!(there.flash().contains("offline"), "{}", there.flash());
     let screen = there.screen();
     assert!(screen.contains("Session total"), "{screen}");
+}
+
+/// The list from before is as good as any, so nobody has to be told.
+#[test]
+fn a_host_out_of_reach_is_not_asked_for_its_models() {
+    let mut there = There::open(SessionView {
+        models: list_of(vec![model_named(KNOWN_MODEL)]),
+        ..view_with(config())
+    });
+    there.lose_the_link();
+    there.run("/model", "");
+    assert_eq!(there.posts(), []);
+    assert_eq!(there.flash(), "");
+    let screen = there.screen();
+    assert!(screen.contains("anthropic"), "{screen}");
+}
+
+fn provider_of(provider: &str, name: Option<&str>, state: ProviderState) -> ModelProvider {
+    ModelProvider {
+        provider: provider.into(),
+        provider_name: name.map(str::to_owned),
+        state,
+    }
+}
+
+/// Each tab has the host ask again as the picker opens, and shows what that says.
+#[test_case(There::open ; "of_another_host")]
+#[test_case(There::here ; "of_this_process")]
+fn a_provider_without_a_key_says_so_on_a_remote_tab(open: fn(SessionView) -> There) {
+    let mut there = open(view_with(config()));
+    there.run("/model", "");
+    assert_eq!(there.posts(), [Command::ReadModels]);
+
+    let keyless = provider_of(GATEWAY, Some(GATEWAY_NAME), ProviderState::NoKey);
+    let mut list = ModelList {
+        providers: vec![keyless],
+        is_loading: true,
+        ..ModelList::default()
+    };
+    there.tell(SessionEvent::Models(list.clone()));
+    let _ = there.app.tick();
+    let screen = there.screen();
+    for shown in [GATEWAY_NAME, NO_KEY, LOADING] {
+        assert!(screen.contains(shown), "{shown}: {screen}");
+    }
+    assert_eq!(there.flash(), "");
+
+    let reason = REASON.into();
+    let offline = provider_of(SLOW, None, ProviderState::Offline { reason });
+    list.providers.push(offline);
+    list.is_loading = false;
+    there.tell(SessionEvent::Models(list));
+    assert_eq!(there.flash(), REASON);
+    let _ = there.app.tick();
+    let screen = there.screen();
+    for shown in [NO_KEY, SLOW, OFFLINE] {
+        assert!(screen.contains(shown), "{shown}: {screen}");
+    }
+    assert!(!screen.contains(LOADING), "{screen}");
 }
 
 /// The line break shows as a space, so it is not only ratatui that cleans it.
@@ -312,24 +381,22 @@ fn what_the_host_says_of_a_quota_is_one_clean_line() {
 #[test]
 fn a_provider_goes_by_the_name_its_host_has() {
     let models = |name: Option<&str>| {
-        vec![ModelInfo {
-            spec: KNOWN_MODEL.into(),
+        list_of(vec![ModelInfo {
             provider_name: name.map(str::to_owned),
-            ..ModelInfo::default()
-        }]
+            ..model_named(KNOWN_MODEL)
+        }])
     };
     let mut there = There::open(SessionView {
         models: models(None),
         ..view_with(config())
     });
     there.run("/model", "");
+    assert_eq!(there.posts(), [Command::ReadModels]);
     let screen = there.screen();
     assert!(screen.contains("anthropic"), "{screen}");
     assert!(!screen.contains(HERE), "{screen}");
 
-    there.tell(SessionEvent::Models {
-        models: models(Some(GATEWAY_NAME)),
-    });
+    there.tell(SessionEvent::Models(models(Some(GATEWAY_NAME))));
     assert_eq!(there.posts(), []);
     let screen = there.screen();
     assert!(screen.contains(GATEWAY_NAME), "{screen}");

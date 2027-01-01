@@ -28,14 +28,12 @@ use maki_config::project::TrustState;
 use maki_lua::EventHandle;
 use maki_protocol::{Mode, SessionApi, SessionConfig, SessionId, Subscriber, Subscription};
 use maki_providers::model::Model;
-use maki_providers::models_cache::{ModelList, fetch_all_models_cached};
 use maki_providers::provider::Provider;
 use maki_providers::{ContextGauge, Timeouts};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, StoredThinking};
 use tokio::sync::mpsc::unbounded_channel;
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -57,7 +55,6 @@ use crate::lua::{LuaHost, LuaSession, PluginFeed};
 use crate::persist::{Keep, Recorder, Recording, StorageWriter, WeakRecorder};
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
-use crate::services::models::ModelCatalog;
 use crate::services::quota::{self, Quotas};
 use crate::services::trust;
 
@@ -134,8 +131,6 @@ pub struct Attached {
 pub struct AttachingHost {
     host: Arc<LocalHost>,
     stack: AttachedStack,
-    /// What the sessions tell and plugins read, as [`Self::fetch_models`] finds it.
-    models: watch::Sender<ModelCatalog>,
     /// The recorder of each session attached here, by its id.
     recorders: Mutex<Vec<(MakiId, WeakRecorder)>>,
     /// See [`Self::overhear`].
@@ -155,9 +150,7 @@ impl Drop for AbortOnDrop {
 
 impl AttachingHost {
     /// Spawns the host's tasks, so it needs a runtime.
-    pub fn new(mut params: HostParams, stack: AttachedStack) -> Self {
-        let (models, known) = watch::channel(ModelCatalog::default());
-        params.models = known;
+    pub fn new(params: HostParams, stack: AttachedStack) -> Self {
         let mcp_logins = stack
             .mcp
             .clone()
@@ -168,7 +161,6 @@ impl AttachingHost {
         Self {
             host,
             stack,
-            models,
             recorders: Mutex::default(),
             #[cfg(any(test, feature = "testing"))]
             observer: Mutex::default(),
@@ -440,18 +432,6 @@ impl AttachingHost {
     /// What the process runs every session here with.
     pub fn config(&self) -> &AgentConfig {
         &self.stack.config
-    }
-
-    /// The catalog a model picker lists, under the host's model policy: the
-    /// cached one first, then each time a provider answers, with a warning
-    /// for one that could not list its models.
-    pub async fn fetch_models(&self, mut on_update: impl FnMut(ModelList, Option<String>)) {
-        let tell = |list: ModelList, warning| {
-            self.models
-                .send_replace(ModelCatalog::new(list.specs.clone()));
-            on_update(list, warning);
-        };
-        fetch_all_models_cached(&self.stack.model_policy, tell).await;
     }
 
     pub fn mcp_reader(&self) -> McpSnapshotReader {

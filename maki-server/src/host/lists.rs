@@ -9,10 +9,10 @@ use tokio::sync::watch;
 
 use super::log::EventLog;
 use crate::services::mcp;
-use crate::services::models::ModelCatalog;
+use crate::services::models::Models;
 
 pub(super) struct Lists {
-    models: watch::Receiver<ModelCatalog>,
+    models: Models,
     mcp: Option<Mcp>,
     mcp_error: Option<String>,
 }
@@ -23,11 +23,7 @@ struct Mcp {
 }
 
 impl Lists {
-    pub(super) fn new(
-        models: watch::Receiver<ModelCatalog>,
-        mcp: Option<McpHandle>,
-        mcp_error: Option<String>,
-    ) -> Self {
+    pub(super) fn new(models: Models, mcp: Option<McpHandle>, mcp_error: Option<String>) -> Self {
         let mcp = mcp.map(|handle| Mcp {
             changes: handle.changes(),
             handle,
@@ -49,18 +45,23 @@ impl Lists {
             }
         };
         tokio::select! {
-            Ok(()) = self.models.changed() => {}
+            Ok(()) = self.models.known.changed() => {}
             true = servers => {}
             else => pending().await,
         }
     }
 
+    /// What the providers say by now comes as any other change.
+    pub(super) fn look_for_models(&self) {
+        self.models.look_again();
+    }
+
     /// Each list replaces the last one, so one that is as it was told says
     /// nothing.
     pub(super) fn tell(&mut self, log: &mut EventLog) {
-        let models = self.models.borrow_and_update().models().to_vec();
+        let models = self.models.known.borrow_and_update().clone();
         if models != log.view.models {
-            log.publish(None, None, SessionEvent::Models { models });
+            log.publish(None, None, SessionEvent::Models(models));
         }
         let servers = self.mcp.as_mut().map_or_else(Vec::new, |mcp| {
             // Ahead of the load, so a change in between is heard again.
@@ -87,11 +88,12 @@ mod tests {
     use maki_config::project::{TrustMode, resolve_noninteractive};
     use maki_protocol::{
         ApiError, AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey,
-        ExcludedTools, McpStatus, OpenSession, Policy, QuestionMode, Sequenced, SessionApi,
-        SessionId, SessionView, StartConfig, Subscriber,
+        ExcludedTools, McpStatus, ModelInfo, ModelList, OpenSession, Policy, QuestionMode,
+        Sequenced, SessionApi, SessionId, SessionView, StartConfig, Subscriber,
     };
     use maki_storage::StateDir;
     use tempfile::TempDir;
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::host::{HostParams, LocalHost, SessionFactory, SetupRequest, mint};
@@ -146,7 +148,8 @@ command = ["/nonexistent/mcp-server"]
     struct Rig {
         host: LocalHost,
         session: SessionId,
-        models: watch::Sender<ModelCatalog>,
+        models: watch::Sender<ModelList>,
+        asked: Arc<Notify>,
         mcp: Option<Arc<McpHandle>>,
         _cwd: TempDir,
         _state: TempDir,
@@ -166,7 +169,12 @@ command = ["/nonexistent/mcp-server"]
                 mcp: mcp.clone(),
                 mcp_error,
             };
-            let (models, known) = watch::channel(ModelCatalog::new(vec![MODEL.into()]));
+            let (models, known) = watch::channel(ModelList {
+                models: vec![model(MODEL)],
+                ..ModelList::default()
+            });
+            let known = Models::new(known);
+            let asked = Arc::clone(&known.asked);
             let storage = StateDir::from_path(state.path().to_path_buf());
             let host = LocalHost::new(HostParams {
                 models: known,
@@ -177,6 +185,7 @@ command = ["/nonexistent/mcp-server"]
                 host,
                 session,
                 models,
+                asked,
                 mcp,
                 _cwd: cwd,
                 _state: state,
@@ -244,20 +253,23 @@ command = ["/nonexistent/mcp-server"]
         }
     }
 
+    fn model(spec: &str) -> ModelInfo {
+        ModelInfo {
+            spec: spec.into(),
+            ..ModelInfo::default()
+        }
+    }
+
     fn specs(view: &SessionView) -> Vec<&str> {
-        view.models.iter().map(|model| &*model.spec).collect()
+        let models = view.models.models.iter();
+        models.map(|model| &*model.spec).collect()
     }
 
     fn lists(events: &[Sequenced]) -> Vec<&SessionEvent> {
         events
             .iter()
             .map(|told| &told.event)
-            .filter(|event| {
-                matches!(
-                    event,
-                    SessionEvent::Models { .. } | SessionEvent::Mcp { .. }
-                )
-            })
+            .filter(|event| matches!(event, SessionEvent::Models(_) | SessionEvent::Mcp { .. }))
             .collect()
     }
 
@@ -269,8 +281,8 @@ command = ["/nonexistent/mcp-server"]
         assert_eq!(specs(&first.view), [MODEL]);
 
         rig.models
-            .send_modify(|catalog| assert!(catalog.merge(vec![LATER_MODEL.into()])));
-        until(&mut first, |view| view.models.len() > 1).await;
+            .send_modify(|list| list.models.push(model(LATER_MODEL)));
+        until(&mut first, |view| specs(view).len() > 1).await;
         let late = rig.watch().await;
 
         assert_eq!(specs(&late.view), [MODEL, LATER_MODEL]);
@@ -284,6 +296,18 @@ command = ["/nonexistent/mcp-server"]
                 .all(|server| server.transport.as_deref() == Some(STDIO))
         );
         assert_eq!(late.view.mcp_error, None);
+    }
+
+    /// A login on its machine is no news to a client, so it has to ask.
+    #[tokio::test]
+    async fn a_client_has_the_host_ask_for_models_again() {
+        let rig = Rig::new(SERVERS).await;
+        let watch = rig.watch().await;
+        assert_eq!(rig.asked.notified().now_or_never(), None);
+
+        rig.send(&watch, Command::ReadModels).await;
+
+        assert_eq!(rig.asked.notified().now_or_never(), Some(()));
     }
 
     #[tokio::test]
@@ -349,8 +373,7 @@ command = ["/nonexistent/mcp-server"]
 
     #[tokio::test]
     async fn a_host_that_keeps_neither_list_is_never_woken() {
-        let models = watch::channel(ModelCatalog::default()).1;
-        let mut lists = Lists::new(models, None, None);
+        let mut lists = Lists::new(Models::default(), None, None);
         assert_eq!(lists.changed().now_or_never(), None);
     }
 }

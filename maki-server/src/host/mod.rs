@@ -93,7 +93,7 @@ use crate::persist::{
 };
 use crate::runtime::{RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
-use crate::services::models::ModelCatalog;
+use crate::services::models::Models;
 use crate::services::quota::Quotas;
 use crate::services::rules::SavedRules;
 use crate::services::{mcp, trust};
@@ -172,9 +172,8 @@ pub struct HostParams {
     pub settings: HostSettings,
     /// Whose sessions these are, which says what they store.
     pub keep: Keep,
-    /// What `SessionEvent::Models` tells, as it grows. The default is empty for
-    /// good and tells nothing, since finding models takes requests.
-    pub models: watch::Receiver<ModelCatalog>,
+    /// What `SessionEvent::Models` tells, as it grows.
+    pub models: Models,
 }
 
 impl HostParams {
@@ -188,7 +187,7 @@ impl HostParams {
             ui: None,
             settings: HostSettings::default(),
             keep: Keep::Headless,
-            models: watch::channel(ModelCatalog::default()).1,
+            models: Models::default(),
         }
     }
 

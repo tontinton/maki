@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use crossterm::event::KeyCode;
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::ToolRegistry;
@@ -397,7 +397,6 @@ impl World {
             &model,
             session,
             storage.clone(),
-            Arc::new(ArcSwapOption::empty()),
             Arc::default(),
             LuaCommandReader::empty(),
             KeymapReader::empty(),

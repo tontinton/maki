@@ -70,7 +70,6 @@ pub fn app(storage: StateDir) -> App {
         session,
         storage,
         Arc::default(),
-        Arc::default(),
         LuaCommandReader::empty(),
         KeymapReader::empty(),
         InputRulesReader::empty(),

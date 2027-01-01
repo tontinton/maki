@@ -33,11 +33,12 @@ pub use command::{
 pub use event::{
     AttachedClient, BackgroundTask, BtwUpdate, ChunkKind, CommandInfo, CommittedMessage,
     CompactionStage, DoneReason, DropReason, EndReason, Failure, FailureKind, Location, McpServer,
-    McpStatus, ModelInfo, ModelSpend, Origin, PermissionRule, PermissionRules, PlanOffer,
-    ProviderQuota, QueueItem, QueuedWork, QuotaLimit, QuotaState, RuleEffect, RuleLayer, RunCause,
-    RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SpentOn, SteerKind,
-    StopReason, SubagentEnd, SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall,
-    ToolInfo, ToolPart, ToolStatus, Unread, splice_lines,
+    McpStatus, ModelInfo, ModelList, ModelProvider, ModelSpend, Origin, PermissionRule,
+    PermissionRules, PlanOffer, ProviderQuota, ProviderState, QueueItem, QueuedWork, QuotaLimit,
+    QuotaState, RuleEffect, RuleLayer, RunCause, RunOutcome, Sequenced, SessionConfig,
+    SessionEvent, ShellEnd, ShellUpdate, SpentOn, SteerKind, StopReason, SubagentEnd,
+    SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall, ToolInfo, ToolPart,
+    ToolStatus, Unread, splice_lines,
 };
 pub use ids::{
     AskId, BtwId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId,
@@ -502,6 +503,22 @@ mod tests {
             levels: Some(vec![TEXT.into()]),
             fast: Some(true),
             images: Some(false),
+        }
+    }
+
+    fn model_provider() -> ModelProvider {
+        ModelProvider {
+            provider: LOGIN_PROVIDER.into(),
+            provider_name: Some(TEXT.into()),
+            state: ProviderState::NoKey,
+        }
+    }
+
+    fn model_list() -> ModelList {
+        ModelList {
+            models: vec![model_info()],
+            providers: vec![model_provider()],
+            is_loading: true,
         }
     }
 
@@ -1088,6 +1105,7 @@ mod tests {
                 shell_command(),
                 Command::Shell { command: TEXT.into(), hide_from_model: false },
                 Command::ReadQuota,
+                Command::ReadModels,
                 Command::ReadPermissionRules,
                 Command::RemovePermissionRule { rule: Box::new(permission_rule()) },
                 Command::McpToggle { server: PLUGIN.into(), enabled: false },
@@ -1228,7 +1246,7 @@ mod tests {
                 SessionEvent::Quota { providers: vec![provider_quota()] },
                 SessionEvent::PermissionRules(permission_rules()),
                 SessionEvent::Clients { clients: vec![attached_client()] },
-                SessionEvent::Models { models: vec![model_info()] },
+                SessionEvent::Models(model_list()),
                 SessionEvent::Tools { tools: vec![ToolInfo { name: TOOL.into() }] },
                 subagent(),
                 SessionEvent::Compaction { stage: CompactionStage::Started { auto: true } },
@@ -1408,6 +1426,11 @@ mod tests {
                 QuotaState::Unsupported,
                 QuotaState::Failed { message: TEXT.into() },
             ],
+            ProviderState as "provider_state" => [
+                ProviderState::Live,
+                ProviderState::NoKey,
+                ProviderState::Offline { reason: TEXT.into() },
+            ],
             RuleLayer as "rule_layer" => [RuleLayer::Session, RuleLayer::Project, RuleLayer::Global],
             RuleEffect as "rule_effect" => [RuleEffect::Allow, RuleEffect::Deny],
             SubagentStatus as "subagent_status" => [
@@ -1484,6 +1507,11 @@ mod tests {
             ModelInfo => [
                 model_info(),
                 ModelInfo { spec: MODEL.into(), ..ModelInfo::default() },
+            ],
+            ModelList => [model_list(), ModelList { models: vec![model_info()], ..ModelList::default() }],
+            ModelProvider => [
+                model_provider(),
+                ModelProvider { provider_name: None, ..model_provider() },
             ],
             ToolInfo => [ToolInfo { name: TOOL.into() }],
             CommandInfo => [
@@ -1599,6 +1627,7 @@ mod tests {
     #[test_case(|| reads_without(&mcp_server(), &["transport"]) ; "mcp_server")]
     #[test_case(|| reads_without(&mcp_servers(), &["error"]) ; "mcp")]
     #[test_case(|| reads_without(&shell_command(), &["hide_from_model"]) ; "shell")]
+    #[test_case(|| reads_without(&model_list(), &["providers", "is_loading"]) ; "model_list")]
     fn an_older_host_leaves_added_fields_out(check: fn()) {
         check();
     }

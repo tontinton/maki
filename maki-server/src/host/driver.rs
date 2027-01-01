@@ -1786,6 +1786,10 @@ impl Driver {
                 hide_from_model,
             } => self.run_shell(key, command, hide_from_model, by),
             Command::ReadQuota => self.read_quota(by),
+            Command::ReadModels => {
+                self.lists.look_for_models();
+                Ok(CommandAck::Accepted)
+            }
             Command::ReadPermissionRules => Err(unsupported(feature::READ_PERMISSION_RULES)),
             Command::RemovePermissionRule { rule } => {
                 self.rules.remove_own(&rule, by, &mut self.log)

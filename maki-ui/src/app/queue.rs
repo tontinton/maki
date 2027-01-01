@@ -538,6 +538,13 @@ impl MessageQueue {
         }
     }
 
+    /// See [`TabQueue::read_models`].
+    pub(super) fn read_models(&self) {
+        if let Some(shared) = &self.shared {
+            shared.read_models();
+        }
+    }
+
     /// See [`TabQueue::remove_permission_rule`].
     pub(super) fn remove_permission_rule(&self, rule: PermissionRule) {
         if let Some(shared) = &self.shared {

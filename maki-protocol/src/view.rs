@@ -13,7 +13,7 @@ use crate::ask::Ask;
 use crate::command::{DraftWriters, Mode};
 use crate::event::{
     AttachedClient, BackgroundTask, ChunkKind, CommandInfo, CommittedMessage, CompactionStage,
-    Location, McpServer, ModelInfo, Origin, PermissionRules, PlanOffer, ProviderQuota, QueueItem,
+    Location, McpServer, ModelList, Origin, PermissionRules, PlanOffer, ProviderQuota, QueueItem,
     RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SpentOn,
     SubagentEnd, SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, Unread,
     splice_lines,
@@ -83,7 +83,7 @@ pub struct SessionView {
     /// `None` until a client asked.
     pub permission_rules: Option<PermissionRules>,
     pub clients: Vec<AttachedClient>,
-    pub models: Vec<ModelInfo>,
+    pub models: ModelList,
     pub tools: Vec<ToolInfo>,
     /// The open windows of plugins, in the order they opened, those for other
     /// clients too (`OpenWindow::to`). None is left once the session ended.
@@ -556,7 +556,7 @@ impl SessionView {
             SessionEvent::Quota { providers } => self.quota.clone_from(providers),
             SessionEvent::PermissionRules(rules) => self.permission_rules = Some(rules.clone()),
             SessionEvent::Clients { clients } => self.clients.clone_from(clients),
-            SessionEvent::Models { models } => self.models.clone_from(models),
+            SessionEvent::Models(models) => self.models.clone_from(models),
             SessionEvent::Tools { tools } => self.tools.clone_from(tools),
             SessionEvent::Ui(event) => self.apply_ui(event),
             _ => {}

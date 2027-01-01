@@ -133,6 +133,8 @@ A session never asks about trust once it runs, and neither does a reconnect. Whe
 
 `/usage` shows the tokens and the cost of the session by model, and what is left of your plans. The host asks the providers for that with its own login. Providers go by the names that the `providers.toml` of the host [gives them](/docs/providers/).
 
+`/model` lists the models of the host, and marks [a provider without a key or offline](/docs/providers/#missing-keys-and-offline-providers). The host asks its providers again each time you open it.
+
 When the agent finished a plan, every terminal on the session shows it and asks what to do. The first answer counts for all of them. `Ctrl+O` opens the plan in the editor of this machine, as a copy. Maki writes it back only if the file on the host is still the one you opened. A plan over 256 kB is not offered.
 
 A `!` or `!!` command runs on the host, as the user of the host, in the folder of the session. It gets the env of the host and not that of your terminal here, without the API keys of the providers. Maki asks for no permission, since you typed the command. Every terminal on the session shows it with its output. `Esc Esc` during a run stops it too. If you quit, it goes on, and it ends by itself after 5 minutes. When the session ends, as with `maki serve stop`, the command ends with it.

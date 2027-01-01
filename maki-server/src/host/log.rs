@@ -19,10 +19,10 @@ use std::vec;
 
 use futures::Stream;
 use maki_protocol::{
-    AttachedClient, CallBody, CommittedMessage, ContextFill, EndReason, LogEpoch, Origin, PlanFile,
-    PlanOffer, ResumePoint, Seq, Sequenced, SessionEvent, SessionTotals, SessionView, ShellRun,
-    ShellUpdate, Subscriber, Subscription, SubscriptionId, ThreadView, ToolBodyPatch, UiEvent,
-    UiLists, moves_tasks,
+    AttachedClient, CallBody, CommittedMessage, ContextFill, EndReason, LogEpoch, ModelList,
+    Origin, PlanFile, PlanOffer, ResumePoint, Seq, Sequenced, SessionEvent, SessionTotals,
+    SessionView, ShellRun, ShellUpdate, Subscriber, Subscription, SubscriptionId, ThreadView,
+    ToolBodyPatch, UiEvent, UiLists, moves_tasks,
 };
 use serde::Serialize;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
@@ -546,7 +546,9 @@ fn prefix_in(piece_bytes: usize, view: &SessionView, seq: Seq) -> Vec<Sequenced>
             },
         );
     }
-    prefix.replace(&view.models, |models| SessionEvent::Models { models });
+    if view.models != ModelList::default() {
+        prefix.push(None, SessionEvent::Models(view.models.clone()));
+    }
     prefix.replace(&view.tools, |tools| SessionEvent::Tools { tools });
     prefix.replace(&view.commands, |commands| SessionEvent::Commands {
         commands,
@@ -1261,6 +1263,7 @@ mod tests {
     #[test_case(SessionEvent::Mcp { servers: vec![mcp_server()], error: None } ; "mcp_servers")]
     #[test_case(SessionEvent::Mcp { servers: Vec::new(), error: Some(TITLE.into()) } ; "mcp_error_alone")]
     #[test_case(SessionEvent::Spend { models: vec![SpentOn { model: TITLE.into(), spent: SessionTotals::default() }] } ; "spend")]
+    #[test_case(SessionEvent::Models(ModelList { is_loading: true, ..ModelList::default() }) ; "models_to_come")]
     #[test_case(SessionEvent::Inbox { messages: vec![Unread { id: QueueItemId(CALL.into()), text: TITLE.into() }] } ; "inbox")]
     #[test_case(SessionEvent::Quota { providers: vec![ProviderQuota { provider: TITLE.into(), provider_name: None, state: QuotaState::Loading }] } ; "quota")]
     #[test_case(SessionEvent::PermissionRules(PermissionRules { rules: Vec::new(), project_read_only: false, error: None }) ; "no_permission_rules")]

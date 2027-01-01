@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_agent::permissions::PermissionManager;
 use maki_config::project::ProjectConfig;
@@ -24,8 +23,6 @@ use maki_protocol::{
     SessionId, SessionTotals, SessionView, StartConfig,
 };
 use maki_providers::model::FastSupport;
-use maki_providers::models_cache::ModelList;
-use maki_providers::provider::ProviderStatus;
 use maki_providers::{
     FactSources, Message, Model, ModelFamily, ModelPricing, ModelTier, ThinkingSupport,
 };
@@ -35,7 +32,6 @@ use maki_storage::input_history::InputHistory;
 use maki_storage::sessions::{StoredWriters, THINKING_OFF};
 use tokio::sync::watch;
 
-use super::host_lists::provider_names;
 use super::plan_form::Implement;
 use super::session::{FORK_EMPTY_MSG, turn_writers};
 use super::{AUTH_EXPIRED_MSG, App, MAIN_CHAT, Msg, Status, session_has_content};
@@ -89,8 +85,6 @@ pub(crate) struct Client {
 pub(crate) struct Elsewhere {
     /// The fold moved on from the session made of it.
     is_stale: bool,
-    /// The host's models, for the picker.
-    models: Arc<ArcSwapOption<ModelList>>,
     host: Arc<str>,
     link: watch::Receiver<LinkState>,
     unanswered: Arc<Unanswered>,
@@ -188,7 +182,7 @@ pub(crate) fn unknown_model(spec: &str) -> Model {
 /// `model` with what the host says of it over what this build knows.
 pub(super) fn as_told(mut model: Model, view: &SessionView) -> Model {
     let spec = model.spec();
-    let Some(told) = view.models.iter().find(|told| told.spec == spec) else {
+    let Some(told) = view.models.models.iter().find(|told| told.spec == spec) else {
         return model;
     };
     if let Some(window) = told.context_window {
@@ -207,22 +201,6 @@ pub(super) fn as_told(mut model: Model, view: &SessionView) -> Model {
     }
     model.supports_vision_override = told.images.or(model.supports_vision_override);
     model
-}
-
-/// The host's list, which is whole: a provider that is not in there serves nothing.
-fn model_list(view: &SessionView) -> ModelList {
-    let specs = view.models.iter().map(|model| model.spec.clone());
-    let specs: Vec<String> = specs.collect();
-    let slugs = specs
-        .iter()
-        .filter_map(|spec| spec.split_once(SPEC_SEPARATOR));
-    ModelList {
-        providers: slugs
-            .map(|(slug, _)| (slug.to_owned(), ProviderStatus::Live))
-            .collect(),
-        specs,
-        loading: false,
-    }
 }
 
 /// Under the name the host cuts by.
@@ -260,12 +238,10 @@ impl App {
             ProjectConfig::discover(Path::new("")),
             Arc::default(),
         );
-        let models = Arc::new(ArcSwapOption::empty());
         let mut app = Self::new(
             &unknown_model(""),
             blank,
             storage,
-            Arc::clone(&models),
             Arc::default(),
             LuaCommandReader::empty(),
             KeymapReader::empty(),
@@ -283,7 +259,6 @@ impl App {
         app.main_chat().show_tips_for_another_host();
         app.elsewhere = Some(Elsewhere {
             is_stale: false,
-            models,
             host,
             link,
             unanswered,
@@ -341,8 +316,7 @@ impl App {
             | SessionEvent::HistoryReset { .. }
             | SessionEvent::Title { .. }
             | SessionEvent::Cwd { .. }
-            | SessionEvent::Config { .. }
-            | SessionEvent::Models { .. } => elsewhere.is_stale = true,
+            | SessionEvent::Config { .. } => elsewhere.is_stale = true,
             _ => {}
         }
     }
@@ -362,19 +336,6 @@ impl App {
         };
         elsewhere.is_stale = false;
         let view = &self.view;
-        // More of them can be known by now, like the window.
-        let model = as_told(self.state.catalog_model().clone(), view);
-        self.state.update_model(&model);
-        let names = provider_names(&view.models);
-        self.model_picker.name_providers(names);
-        if elsewhere
-            .models
-            .load()
-            .as_ref()
-            .is_none_or(|list| !list.specs.iter().eq(view.models.iter().map(|it| &it.spec)))
-        {
-            elsewhere.models.store(Some(Arc::new(model_list(view))));
-        }
         let messages = view.root.transcript.iter().map(message_of);
         let session = Arc::make_mut(&mut self.state.session);
         session.replace_messages(messages.collect());

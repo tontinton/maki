@@ -1882,8 +1882,10 @@ and none has asked for it.
   hide_from_model, after }`, `Output { delta }` and `Ended { status, message }`.
   `CancelTarget::Shell { id }` stops it.
 - `Command::ReadQuota`, told as `SessionEvent::Quota { providers }`.
-- `provider_name` on `ProviderQuota` and `ModelInfo`, what the host calls the provider. It is
-  there only if that is not the slug, and a client shows the slug without it.
+- `Command::ReadModels`, told as `SessionEvent::Models { models, providers, is_loading }`. Each
+  provider is `live`, `no_key` or `offline` with the reason.
+- `provider_name` on `ProviderQuota`, `ModelInfo` and `ModelProvider`, what the host calls the
+  provider. It is there only if that is not the slug, and a client shows the slug without it.
 - `Command::ReadPermissionRules` and `Command::RemovePermissionRule { rule }`, told as
   `SessionEvent::PermissionRules { rules, project_read_only, error }`.
 - `error` on `SessionEvent::Mcp`, `transport` on `McpServer`, `prompts` on
@@ -2039,11 +2041,13 @@ session is the wrong machine.
   that got only some could not remove the others.
 - **Who tells `Models` and `Mcp`.** A host says each as a session opens and when it changed, and
   nothing when it is as it was. `Mcp` comes from every host. `Models` comes from the one that looks
-  for models anyway, `maki acp` and a host with a socket. `-p`, the SDK and the
-  TUI tell none, so they ask no provider for more than today. An ACP client is
-  offered what the session's host told. The ack of `McpToggle` does not wait for the server, and
-  the `Mcp` that follows names no sender. A session on its way out says nothing of the servers it
-  shuts down.
+  for models anyway: `maki acp`, a host with a socket and the TUI. `-p` and the SDK tell none, so
+  they ask no provider for more than today. An ACP client is offered what the session's host told.
+  The ack of `McpToggle` does not wait for the server, and the `Mcp` that follows names no sender.
+  A session on its way out says nothing of the servers it shuts down.
+- **A look for models is one for all sessions of a host.** `ReadModels` starts it over, since a
+  login can be new. What a provider said stands until it answers again, so no list shrinks under
+  a user who picks from it. The ack comes ahead of all that, also from a host that looks for none.
 - **Sessions share MCP servers** when their configs name the same ones, so a toggle counts for all
   of them, as for the tabs of a TUI. The last session to end shuts them down. One that joins has the
   servers that are down started again.

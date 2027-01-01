@@ -72,7 +72,6 @@ use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::terminal::ctrl_h_is_backspace;
 use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
-use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::PermissionManager;
 #[cfg(test)]
@@ -91,7 +90,6 @@ use maki_protocol::{
     AskAnswer, AskId, BtwId, CommandKey, ConfigChange, Cursor, PlanAct, SessionId, SessionView,
     ShellId, ToolCallId,
 };
-use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model};
 use maki_server::PluginFeed;
 use maki_storage::StateDir;
@@ -736,7 +734,6 @@ impl App {
         model: &Model,
         session: AppSession,
         storage: StateDir,
-        available_models: Arc<ArcSwapOption<ModelList>>,
         picker_memory: Arc<PickerMemory>,
         lua_command_reader: LuaCommandReader,
         keymap_reader: KeymapReader,
@@ -769,7 +766,7 @@ impl App {
             input_box,
             command_palette: CommandPalette::new(lua_command_reader),
             theme_picker: ThemePicker::new(),
-            model_picker: ModelPicker::new(available_models).sharing(picker_memory),
+            model_picker: ModelPicker::new().sharing(picker_memory),
             login_picker: LoginPicker::new(),
             mcp_picker: McpPicker::new(),
             rewind_picker: RewindPicker::new(),
@@ -1755,11 +1752,12 @@ impl App {
                     vec![]
                 };
                 actions.push(Action::ChangeModel(model_spec));
-                actions.push(Action::RefreshModels);
+                self.look_for_models();
                 actions
             }
             LoginPickerAction::Configured { slug } => {
-                vec![Action::RefreshProvider { slug }, Action::RefreshModels]
+                self.look_for_models();
+                vec![Action::RefreshProvider { slug }]
             }
         }
     }
@@ -1908,10 +1906,8 @@ impl App {
             }
             BuiltinAction::ModelPicker => {
                 self.model_picker.open(&self.state.model.spec());
-                // Another host tells its models by itself.
-                let is_here = self.elsewhere.is_none();
-                let refresh = is_here.then_some(Action::RefreshModels);
-                return (true, refresh.into_iter().collect());
+                self.look_for_models();
+                true
             }
             BuiltinAction::InputRaw => {
                 self.input_box.buffer.toggle_raw();

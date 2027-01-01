@@ -674,10 +674,11 @@ mod tests {
     use maki_protocol::{
         Ask, AskAnswer, AskId, BackgroundTask, CallState, CancelTarget, CommandInfo,
         CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, Location,
-        MessageId, Mode, ModelInfo, OpenSession, PermissionAsk, PermissionRule, PermissionRules,
-        PlanAct, PlanFile, ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId,
-        QueuedWork, RejectCode, RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId,
-        ShellUpdate, StartConfig, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus, UiCallId,
+        MessageId, Mode, ModelInfo, ModelList, OpenSession, PermissionAsk, PermissionRule,
+        PermissionRules, PlanAct, PlanFile, ProjectAnswers, Question, QuestionOption, QueueItem,
+        QueueItemId, QueuedWork, RejectCode, RuleEffect, RuleLayer, SessionConfig, ShellEnd,
+        ShellId, ShellUpdate, StartConfig, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
+        UiCallId,
     };
     use maki_providers::{ContentBlock, Message, Model, ModelTier};
     use maki_storage::StateDir;
@@ -943,6 +944,7 @@ mod tests {
 
         fn pick_the_hosts_model(&mut self) {
             self.run("/model", "");
+            assert_eq!(self.posts(), [Command::ReadModels]);
             for typed in "secret".chars() {
                 self.app.update(Msg::Key(key(KeyCode::Char(typed))));
             }
@@ -1026,7 +1028,6 @@ mod tests {
             | Action::RefreshProvider { .. }
             | Action::AssignTier(..)
             | Action::UnassignTier(..)
-            | Action::RefreshModels
             | Action::OpenUrl(_)
             | Action::PreparePack(_) => true,
             // The editor gets the text of the input box, which is of this machine, or a copy.
@@ -1048,6 +1049,21 @@ mod tests {
             | Action::Compact(_)
             | Action::Btw(_)
             | Action::Suspend => false,
+        }
+    }
+
+    fn model_named(spec: &str) -> ModelInfo {
+        ModelInfo {
+            spec: spec.into(),
+            ..ModelInfo::default()
+        }
+    }
+
+    /// As its host tells them once every provider answered.
+    fn list_of(models: Vec<ModelInfo>) -> ModelList {
+        ModelList {
+            models,
+            ..ModelList::default()
         }
     }
 
@@ -1115,14 +1131,14 @@ mod tests {
         const LOW: &str = "low";
         settings_of_this_machine();
         let mut there = There::open(SessionView {
-            models: vec![ModelInfo {
+            models: list_of(vec![ModelInfo {
                 spec: KNOWN_MODEL.into(),
                 context_window: Some(WINDOW),
                 levels: Some(vec![LOW.into(), HIGH.into()]),
                 fast: Some(true),
                 images: Some(false),
                 ..ModelInfo::default()
-            }],
+            }]),
             ..view_with(config())
         });
         let model = KNOWN_MODEL.to_owned();
@@ -1139,16 +1155,12 @@ mod tests {
     fn a_picked_model_brings_no_level_of_this_machine() {
         settings_of_this_machine();
         let view = SessionView {
-            models: [HOSTS_MODEL, KNOWN_MODEL]
-                .map(|spec| ModelInfo {
-                    spec: spec.into(),
-                    ..ModelInfo::default()
-                })
-                .into(),
+            models: list_of([HOSTS_MODEL, KNOWN_MODEL].map(model_named).into()),
             ..view_with(config())
         };
         let mut there = There::open(view);
         assert!(there.run("/model", "").is_empty());
+        assert_eq!(there.posts(), [Command::ReadModels]);
         let screen = there.screen();
         assert!(screen.contains("hosts-plugin "), "{screen}");
         for typed in "sonnet".chars() {
@@ -1179,12 +1191,8 @@ mod tests {
     #[test_case(|it| it.app.set_fast(false).unwrap(), ConfigChange::Fast { on: false } ; "fast")]
     #[test_case(|it| it.app.set_mode(AppMode::Build), ConfigChange::Mode { mode: Mode::Build } ; "mode")]
     fn what_the_user_sets_again_goes_to_the_host_too(set: fn(&mut There), change: ConfigChange) {
-        let spec = HOSTS_MODEL.into();
         let mut there = There::open(SessionView {
-            models: vec![ModelInfo {
-                spec,
-                ..ModelInfo::default()
-            }],
+            models: list_of(vec![model_named(HOSTS_MODEL)]),
             ..view_with(config())
         });
         set(&mut there);
@@ -1394,10 +1402,7 @@ mod tests {
             .flat_map(|code| modifiers.map(|modifier| (*code, modifier)))
         {
             let mut there = There::open(SessionView {
-                models: vec![ModelInfo {
-                    spec: KNOWN_MODEL.into(),
-                    ..ModelInfo::default()
-                }],
+                models: list_of(vec![model_named(KNOWN_MODEL)]),
                 ..view_with(config())
             });
             if let Some(command) = opens {
@@ -1942,7 +1947,6 @@ mod tests {
             Action::RefreshProvider { slug: name() },
             Action::AssignTier(name(), tier),
             Action::UnassignTier(name(), tier),
-            Action::RefreshModels,
             Action::Compact(None),
             Action::OpenUrl(name()),
             Action::EditInputInEditor,

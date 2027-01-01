@@ -4,7 +4,6 @@
 use std::mem;
 use std::sync::Arc;
 
-use arc_swap::ArcSwapOption;
 use maki_agent::channel::try_recv;
 use maki_agent::{RunTracker, SessionMailbox};
 use maki_config::UiConfig;
@@ -63,7 +62,6 @@ pub(super) fn open_tab(
         &test_model(),
         session,
         disk.storage.clone(),
-        Arc::new(ArcSwapOption::empty()),
         Arc::default(),
         LuaCommandReader::empty(),
         KeymapReader::empty(),

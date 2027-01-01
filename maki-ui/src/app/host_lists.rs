@@ -1,18 +1,16 @@
-//! The files behind Ctrl+S and an `@`, and what only the host of a session knows of its
-//! providers: their names, and what is left of the quota.
+//! The files behind Ctrl+S and an `@`, and what only the host of a session can ask its
+//! providers: their models, and what is left of the quota.
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::FileIndex;
-use maki_protocol::{FileSearch, FoundFiles, ModelInfo};
+use maki_protocol::{FileSearch, FoundFiles};
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 
 use super::{App, InputWriter};
 use crate::components::input::InputAction;
-use crate::components::question_form::one_line;
 use crate::components::{Action, Reply};
 use crate::repaint::Dirty;
 
@@ -77,16 +75,6 @@ impl Default for HostLists {
             is_mention: false,
         }
     }
-}
-
-/// What the host calls its providers, by slug, without those it has no name for.
-pub(super) fn provider_names(models: &[ModelInfo]) -> HashMap<String, String> {
-    let named = models.iter().filter_map(|model| {
-        let (slug, _) = model.spec.split_once('/')?;
-        let name = model.provider_name.as_deref()?;
-        Some((slug.to_owned(), one_line(name)))
-    });
-    named.collect()
 }
 
 impl App {
@@ -162,13 +150,25 @@ impl App {
         format!("{path}{MENTION_END}")
     }
 
+    /// Why the host can look nothing up now. A question it never gets would hold up a quit.
+    fn cannot_ask(&self) -> Option<&'static str> {
+        let over = self.is_over().then(|| self.why_over());
+        over.or_else(|| self.out_of_reach())
+    }
+
     /// The host asks its providers itself, since the plan is on its login. The tab shows
     /// each answer as it comes and waits for none.
     pub(super) fn refresh_usage(&mut self) {
-        let over = self.is_over().then(|| self.why_over());
-        match over.or_else(|| self.out_of_reach()) {
+        match self.cannot_ask() {
             Some(why) => self.flash(why.into()),
             None => self.queue.read_quota(),
+        }
+    }
+
+    /// The same for the models. Without the host the picker has those it told last.
+    pub(crate) fn look_for_models(&self) {
+        if self.cannot_ask().is_none() {
+            self.queue.read_models();
         }
     }
 

@@ -62,12 +62,11 @@ use maki_lua::{
 use maki_protocol::{
     Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CommandInfo, CommandKey, CommittedMessage,
     Cursor, CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, MessageId,
-    Mode as SessionMode, PermissionAsk, PlanAct, PlanOffer, ProjectAnswers, Question, QueueItemId,
-    RunCause, RunId, RunOutcome, Seq, Sequenced, SessionEvent, SessionTotals, SessionView,
-    ShellEnd, ShellUpdate, SpentOn, TaskOwner, ToolCallId, ToolStatus as WireToolStatus, UiEvent,
-    UiKey, WinId,
+    Mode as SessionMode, ModelInfo, ModelList, ModelProvider, PermissionAsk, PlanAct, PlanOffer,
+    ProjectAnswers, ProviderState, Question, QueueItemId, RunCause, RunId, RunOutcome, Seq,
+    Sequenced, SessionEvent, SessionTotals, SessionView, ShellEnd, ShellUpdate, SpentOn, TaskOwner,
+    ToolCallId, ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
 };
-use maki_providers::provider::ProviderStatus;
 use maki_providers::{
     ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, TaskAnswer,
     TaskSettled, ThinkingConfig, ThinkingSupport, TokenUsage,
@@ -235,7 +234,6 @@ fn build_app_with_session(
         &model,
         session,
         dir,
-        Arc::new(ArcSwapOption::empty()),
         Arc::default(),
         lua_commands,
         KeymapReader::empty(),
@@ -301,13 +299,14 @@ fn app_without_splash() -> App {
     app
 }
 
-/// Hands back the slot providers publish their model lists into, since the app
-/// keeps no handle to it once the picker owns it.
-fn app_with_model_slot() -> (App, Arc<ArcSwapOption<ModelList>>) {
-    let models = Arc::new(ArcSwapOption::empty());
-    let mut app = test_app();
-    app.model_picker = ModelPicker::new(Arc::clone(&models));
-    (app, models)
+fn tell_models(app: &mut App, models: ModelList) {
+    let event = Sequenced {
+        seq: Seq(1),
+        origin: None,
+        by: None,
+        event: SessionEvent::Models(models),
+    };
+    app.follow(Told { event, run: None }, |_| {});
 }
 
 fn tempdir_app() -> (TempDir, StateDir, Arc<StorageWriter>, App) {
@@ -3167,22 +3166,26 @@ fn assert_owes_one_frame(app: &mut App, arrival: impl FnOnce()) {
     assert_eq!(app.tick(), Dirty::NO, "{QUIET}");
 }
 
-/// Providers publish their model list into a shared slot that wakes nothing,
-/// so an open picker keeps showing the stale list until the user happens to
+/// Or an open picker keeps showing the stale list until the user happens to
 /// press a key.
 #[test]
 fn model_list_arriving_in_the_background_owes_a_frame() {
-    let (mut app, models) = app_with_model_slot();
+    let mut app = test_app();
     app.execute_command(cmd("/model"));
     assert!(app.model_picker.is_open());
 
-    assert_owes_one_frame(&mut app, || {
-        models.store(Some(Arc::new(ModelList {
-            specs: vec![LATE_MODEL_SPEC.into()],
-            providers: HashMap::new(),
-            loading: false,
-        })));
-    });
+    assert_eq!(app.tick(), Dirty::NO, "{QUIET}");
+    let late = ModelInfo {
+        spec: LATE_MODEL_SPEC.into(),
+        ..ModelInfo::default()
+    };
+    let list = ModelList {
+        models: vec![late],
+        ..ModelList::default()
+    };
+    tell_models(&mut app, list);
+    assert_eq!(app.tick(), Dirty::YES, "{OWED}");
+    assert_eq!(app.tick(), Dirty::NO, "{QUIET}");
 }
 
 /// Tool output streams into a subagent's chat while the parent chat is the one
@@ -12543,23 +12546,27 @@ fn run_builtin_file_picker_opens_modal() {
 }
 
 #[test]
-fn run_builtin_model_picker_opens_and_refreshes() {
+fn run_builtin_model_picker_opens_modal() {
     let mut app = test_app();
-    let actions = app.run_builtin(BuiltinAction::ModelPicker);
+    assert!(app.run_builtin(BuiltinAction::ModelPicker).is_empty());
     assert!(app.model_picker.is_open());
-    assert!(matches!(&actions[..], [Action::RefreshModels]));
 }
 
 /// A provider row that cannot serve models hands Enter to its login, and the
 /// keys page goes out as an `Action` so a test never opens a browser.
 #[test]
 fn enter_on_a_keyless_provider_row_opens_its_login() {
-    let (mut app, models) = app_with_model_slot();
-    models.store(Some(Arc::new(ModelList {
-        specs: Vec::new(),
-        providers: HashMap::from([("anthropic".into(), ProviderStatus::MissingKey)]),
-        loading: false,
-    })));
+    let mut app = test_app();
+    let keyless = ModelProvider {
+        provider: "anthropic".into(),
+        provider_name: None,
+        state: ProviderState::NoKey,
+    };
+    let list = ModelList {
+        providers: vec![keyless],
+        ..ModelList::default()
+    };
+    tell_models(&mut app, list);
     app.run_builtin(BuiltinAction::ModelPicker);
 
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));

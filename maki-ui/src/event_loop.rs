@@ -16,7 +16,6 @@ use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 
@@ -37,7 +36,6 @@ use maki_protocol::{
     StartConfig, UiAnswer, UiCallId,
 };
 use maki_providers::model_registry;
-use maki_providers::models_cache::ModelList;
 use maki_providers::provider::login_model;
 use maki_providers::{Model, ModelError, ModelTier, Role};
 use maki_server::AttachingHost;
@@ -49,7 +47,7 @@ use maki_storage::paths::project_root;
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 use tokio::task::coop::unconstrained;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::timeout;
@@ -742,7 +740,6 @@ struct SpawnCtx {
     keymap_reader: KeymapReader,
     input_rules_reader: InputRulesReader,
     lua_event_handle: EventHandle,
-    available_models: Arc<ArcSwapOption<ModelList>>,
     picker_memory: Arc<PickerMemory>,
     storage_writer: Arc<StorageWriter>,
     trust: TrustState,
@@ -777,7 +774,6 @@ impl SpawnCtx {
             model,
             session,
             self.storage.clone(),
-            Arc::clone(&self.available_models),
             Arc::clone(&self.picker_memory),
             self.lua_command_reader.clone(),
             self.keymap_reader.clone(),
@@ -861,7 +857,6 @@ pub(crate) struct EventLoop<'t> {
     input: InputReader,
     warn_rx: UnboundedReceiver<String>,
     warn_tx: UnboundedSender<String>,
-    models_fetched: Arc<Notify>,
     ui_action_rx: UnboundedReceiver<UiAction>,
     ui_waker: UiWaker,
     /// One package command at a time. The work runs as its own task, so a
@@ -882,7 +877,6 @@ pub(crate) struct EventLoop<'t> {
     left: Vec<JoinHandle<Vec<String>>>,
     /// Quits as the user does.
     stop: CancelToken,
-    _model_fetch_task: Option<AbortOnDropHandle<()>>,
 }
 
 type OpenedThere = Result<(RemoteTab, SessionView, SessionInfo), ApiError>;
@@ -928,7 +922,6 @@ enum Wake {
     SessionOpened(Option<Box<OpenedSession>>),
     /// The model a login in this tab lands on.
     LoggedIn(usize, Result<String, ModelError>),
-    ModelsDiscovered,
     /// The way to the other host changed.
     Link,
     /// `None` when the task panicked.
@@ -1079,56 +1072,6 @@ async fn session_wake(sessions: &mut [SessionTab]) -> Wake {
     select_all(waits).await.0
 }
 
-struct BackgroundModels {
-    available: Arc<ArcSwapOption<ModelList>>,
-    warn_rx: UnboundedReceiver<String>,
-    warn_tx: UnboundedSender<String>,
-    models_fetched: Arc<Notify>,
-    task: AbortOnDropHandle<()>,
-}
-
-/// The one way discovery starts, so startup and `/models refresh` cannot drift
-/// apart. It only reports that it finished and leaves rebuilding to the UI
-/// thread, over a `Notify` so the loop wakes on it instead of noticing at the
-/// next tick. It keeps one permit, which collapses overlapping fetches into a
-/// single rebuild.
-fn fetch_models(
-    available: Arc<ArcSwapOption<ModelList>>,
-    host: Arc<AttachingHost>,
-    warn_tx: UnboundedSender<String>,
-    models_fetched: Arc<Notify>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        host.fetch_models(|list, warning| {
-            if let Some(warning) = warning {
-                let _ = warn_tx.send(warning);
-            }
-            available.store(Some(Arc::new(list)));
-        })
-        .await;
-        models_fetched.notify_one();
-    })
-}
-
-fn spawn_model_fetch(host: Arc<AttachingHost>) -> BackgroundModels {
-    let available: Arc<ArcSwapOption<ModelList>> = Arc::new(ArcSwapOption::empty());
-    let (warn_tx, warn_rx) = unbounded_channel::<String>();
-    let models_fetched = Arc::new(Notify::new());
-    let task = AbortOnDropHandle::new(fetch_models(
-        Arc::clone(&available),
-        host,
-        warn_tx.clone(),
-        Arc::clone(&models_fetched),
-    ));
-    BackgroundModels {
-        available,
-        warn_rx,
-        warn_tx,
-        models_fetched,
-        task,
-    }
-}
-
 /// Applies the config theme before the warmup thread spawns, or warmup could bake the syntax
 /// palette from the old theme. It is not persisted, so the user's saved pick survives.
 fn apply_theme(ui_config: &UiConfig, warnings: &mut Vec<String>) {
@@ -1158,11 +1101,9 @@ fn warm_up() {
 struct Sources {
     warn_rx: UnboundedReceiver<String>,
     warn_tx: UnboundedSender<String>,
-    models_fetched: Arc<Notify>,
     ui_action_rx: UnboundedReceiver<UiAction>,
     ui_waker: UiWaker,
     stop: CancelToken,
-    model_fetch_task: Option<AbortOnDropHandle<()>>,
 }
 
 impl<'t> EventLoop<'t> {
@@ -1197,8 +1138,8 @@ impl<'t> EventLoop<'t> {
         warm_up();
 
         let model_policy = Arc::clone(host.model_policy());
-        let bg = spawn_model_fetch(Arc::clone(&host));
-        let writer = StorageWriter::with_pen(pen, storage.clone(), bg.warn_tx.clone());
+        let (warn_tx, warn_rx) = unbounded_channel();
+        let writer = StorageWriter::with_pen(pen, storage.clone(), warn_tx.clone());
         let storage_writer = Arc::new(writer);
         host.save_through(&storage_writer);
 
@@ -1218,7 +1159,6 @@ impl<'t> EventLoop<'t> {
             keymap_reader,
             input_rules_reader,
             lua_event_handle,
-            available_models: bg.available,
             picker_memory: Arc::new(picker_memory),
             storage_writer,
             trust,
@@ -1269,13 +1209,11 @@ impl<'t> EventLoop<'t> {
         }
 
         let sources = Sources {
-            warn_rx: bg.warn_rx,
-            warn_tx: bg.warn_tx,
-            models_fetched: bg.models_fetched,
+            warn_rx,
+            warn_tx,
             ui_action_rx,
             ui_waker,
             stop: CancelToken::none(),
-            model_fetch_task: Some(bg.task),
         };
         Self::on(terminal, ctx, runtimes, focused, sources).await
     }
@@ -1322,7 +1260,6 @@ impl<'t> EventLoop<'t> {
             keymap_reader: KeymapReader::empty(),
             input_rules_reader: InputRulesReader::empty(),
             lua_event_handle: EventHandle::detached(),
-            available_models: Arc::default(),
             picker_memory: Arc::default(),
             storage_writer: Arc::new(writer),
             trust: TrustState::Inert,
@@ -1341,11 +1278,9 @@ impl<'t> EventLoop<'t> {
         let sources = Sources {
             warn_rx,
             warn_tx,
-            models_fetched: Arc::default(),
             ui_action_rx: unbounded_channel().1,
             ui_waker: UiWaker::default(),
             stop,
-            model_fetch_task: None,
         };
         Self::on(terminal, ctx, vec![rt], 0, sources).await
     }
@@ -1365,11 +1300,9 @@ impl<'t> EventLoop<'t> {
         let Sources {
             warn_rx,
             warn_tx,
-            models_fetched,
             ui_action_rx,
             ui_waker,
             stop,
-            model_fetch_task,
         } = sources;
         let ui_config = &ctx.ui_config;
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications).await;
@@ -1393,7 +1326,6 @@ impl<'t> EventLoop<'t> {
             input: InputReader::new().context("watch terminal input")?,
             warn_rx,
             warn_tx,
-            models_fetched,
             ui_action_rx,
             ui_waker,
             pack: None,
@@ -1403,7 +1335,6 @@ impl<'t> EventLoop<'t> {
             opening_there: None,
             left: Vec::new(),
             stop,
-            _model_fetch_task: model_fetch_task,
         })
     }
 
@@ -1572,7 +1503,6 @@ impl<'t> EventLoop<'t> {
             Some(warning) = self.warn_rx.recv() => Wake::Warn(warning),
             preparation = pack_done(&mut self.pack) => Wake::Pack(Box::new(preparation)),
             answer = answered(&mut self.opening) => Wake::SessionOpened(answer),
-            () = self.models_fetched.notified() => Wake::ModelsDiscovered,
             () = link_changed(&mut self.ctx.backend) => Wake::Link,
             opened = opened_there(&mut self.opening_there) => Wake::OpenedThere(Box::new(opened)),
             () = self.stop.cancelled() => Wake::Stop,
@@ -1592,7 +1522,6 @@ impl<'t> EventLoop<'t> {
             Wake::SessionOpened(answer) => self.finish_open(answer),
             Wake::LoggedIn(i, Ok(spec)) => self.change_model(i, spec),
             Wake::LoggedIn(_, Err(error)) => self.focused_app().flash(error.to_string()),
-            Wake::ModelsDiscovered => self.rebuild_models(),
             Wake::Link => self.note_link(),
             Wake::OpenedThere(opened) => self.finish_open_there(*opened),
             Wake::Stop => {
@@ -2274,15 +2203,6 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Discovery landed, so each tab reads its model off the catalog again:
-    /// its window and prices may only be known now. The host reads them
-    /// again itself as each run starts.
-    fn rebuild_models(&mut self) {
-        for idx in 0..self.sessions.len() {
-            self.reread_model(idx);
-        }
-    }
-
     fn reread_model(&mut self, idx: usize) {
         let spec = self.sessions[idx].app.state.model.spec();
         if let Ok(model) = resolve_model(&self.ctx.model_policy, &spec) {
@@ -2376,7 +2296,11 @@ impl<'t> EventLoop<'t> {
                 self.ask_host(reply, |host| async move { host.files(search).await });
             }
             Action::ChangeModel(spec) => self.change_model(self.focused, spec),
-            Action::RebuildModel => self.reconnect_models(None),
+            Action::RebuildModel => {
+                self.reconnect_models(None);
+                // The list has the window of each.
+                self.sessions[idx].app.look_for_models();
+            }
             Action::RefreshProvider { slug } => self.refresh_provider(slug),
             Action::AssignTier(spec, tier) => {
                 self.persist_tiers(model_registry::set(spec, tier));
@@ -2449,7 +2373,6 @@ impl<'t> EventLoop<'t> {
                     reporter.repeat();
                 }
             }
-            Action::RefreshModels => self.refresh_models(),
             Action::ManualExit => self.sessions[idx].notifications.on_manual_exit(),
         }
     }
@@ -2503,18 +2426,6 @@ impl<'t> EventLoop<'t> {
     fn finish_pack(&mut self, preparation: PackPreparation) {
         let actions = self.focused_app().handle_pack_preparation(preparation);
         self.dispatch(self.focused, actions);
-    }
-
-    fn refresh_models(&self) {
-        let Some(host) = self.ctx.here() else {
-            return;
-        };
-        fetch_models(
-            Arc::clone(&self.ctx.available_models),
-            Arc::clone(host),
-            self.warn_tx.clone(),
-            Arc::clone(&self.models_fetched),
-        );
     }
 
     /// Re-login reconnects every tab on the provider, not just the focused

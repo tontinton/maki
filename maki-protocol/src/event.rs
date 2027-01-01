@@ -285,9 +285,7 @@ pub enum SessionEvent {
     },
     /// The models the session can switch to, replacing the last list. It grows
     /// while the host still asks providers for theirs.
-    Models {
-        models: Vec<ModelInfo>,
-    },
+    Models(ModelList),
     /// The frame's tool set. Sent as a frame starts and fixed until the next
     /// one (decision 6).
     Tools {
@@ -684,6 +682,39 @@ pub struct SpentOn {
 pub struct AttachedClient {
     pub subscription: SubscriptionId,
     pub subscriber: Subscriber,
+}
+
+/// The models a host offers, and how asking its providers for them went.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelList {
+    pub models: Vec<ModelInfo>,
+    /// Those that answered, each once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<ModelProvider>,
+    /// Some have yet to answer. Until one does, what it said last stands.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub is_loading: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelProvider {
+    /// As in `provider/model`.
+    pub provider: String,
+    /// What the host calls it, if not `provider`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
+    pub state: ProviderState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProviderState {
+    /// It named its models, so one that is not in the list is gone.
+    Live,
+    /// The host has no key for it.
+    NoKey,
+    /// It did not list its models. Those in the list are what the host knows by itself.
+    Offline { reason: String },
 }
 
 /// What a host offers of a model, by its own catalog and settings. A fact it leaves out

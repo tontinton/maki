@@ -184,6 +184,10 @@ pub enum Command {
     /// Asks the providers the session used what is left of the user's quota.
     /// Every client is told, as `SessionEvent::Quota`.
     ReadQuota,
+    /// Asks the providers of the host for their models again, like after a login. What
+    /// each says is told to every client, as `SessionEvent::Models`. The ack comes ahead
+    /// of it, also from a host that looks for none.
+    ReadModels,
     /// Lists the rules the session goes by, for `/permissions`. Every client is told, as
     /// `SessionEvent::PermissionRules`, and told again when they change. It changes none,
     /// whatever the files say by now.
