@@ -663,6 +663,7 @@ fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
 #[test_case(Feed::Kept, &[Type, Rest, Call(Held), Crash(None), PhoneCompact] ; "a_compaction_right_after_a_crash")]
 #[test_case(Feed::Kept, &[BlockDisk, PhonePrompt, Rest, New, UnblockDisk, Reload] ; "a_session_left_as_the_disk_failed")]
 #[test_case(Feed::Kept, &[ShowPlan, HearAll, RunAll, Reload] ; "a_plan_offered_as_the_tab_reloads")]
+#[test_case(Feed::Kept, &[TypeInPlanMode, ShowPlan, HearAll, New] ; "a_plan_toggled_back_ahead_of_a_new_session")]
 #[test_case(Feed::Kept, &[Type, Rest, ShowPlan, HearAll, RunAll, New] ; "a_plan_offered_as_the_tab_leaves")]
 #[test_case(Feed::Kept, &[ShowPlan, RunAll, Type, HearAll, Reload] ; "a_plan_offered_ahead_of_the_next_word_of_the_tab")]
 #[test_case(Feed::Blind, &[TypeInPlanMode, HearAll, Reload] ; "a_plan_file_a_reload_did_not_hear_of")]

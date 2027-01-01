@@ -690,9 +690,7 @@ impl TabQueue {
     /// ahead of it is in `told`.
     pub(crate) fn answered(&self, asked: &Asked, acked: &Acked, told: &SessionView) {
         match (asked, acked) {
-            (Asked::Change(key), _) => {
-                lock(&self.shared.settings).settled(key);
-            }
+            (Asked::Change(key), _) => lock(&self.shared.settings).settled(key),
             (Asked::Item(item), Ok(_)) => self.shared.entries().took(item, told),
             (Asked::Item(item), Err(error)) => self.shared.entries().refused(item, error, told),
             _ => {}

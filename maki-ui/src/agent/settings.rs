@@ -97,7 +97,7 @@ struct Pending {
 pub(super) struct Settings {
     /// What the host announced last.
     host: SessionConfig,
-    /// The latest change of each setting.
+    /// Oldest first, so the last one of a setting is what the tab shows.
     pending: Vec<Pending>,
 }
 
@@ -111,29 +111,31 @@ impl Settings {
 
     /// The tab sends `change` as the command `key`.
     pub(super) fn sent(&mut self, change: &ConfigChange, key: &CommandKey) {
-        self.pending
-            .retain(|pending| !same_setting(&pending.change, change));
         self.pending.push(Pending {
             change: change.clone(),
             key: key.clone(),
         });
     }
 
-    /// The host's settings, whoever changed them.
+    /// The host's settings, whoever changed them. It takes the changes of a setting in order, so
+    /// they can show only the oldest one of each. A user who toggles one back and forth has the
+    /// same change on its way twice.
     pub(super) fn announced(&mut self, config: SessionConfig) {
-        self.pending
-            .retain(|pending| !shows(&config, &pending.change));
+        let mut settings = Vec::new();
+        self.pending.retain(|Pending { change, .. }| {
+            let setting = mem::discriminant(change);
+            let is_oldest = !settings.contains(&setting);
+            settings.push(setting);
+            !(is_oldest && shows(&config, change))
+        });
         self.host = config;
     }
 
     /// The host answered the command `key`. Its change is no longer pending
     /// either way: the host announces what a command changed before it
-    /// answers, so an accepted one is in `host` already. `false` when the host
-    /// showed it before, or the tab changed the setting again.
-    pub(super) fn settled(&mut self, key: &CommandKey) -> bool {
-        let before = self.pending.len();
+    /// answers, so an accepted one is in `host` already.
+    pub(super) fn settled(&mut self, key: &CommandKey) {
         self.pending.retain(|pending| pending.key != *key);
-        self.pending.len() < before
     }
 
     pub(super) fn is_pending(&self) -> bool {
@@ -148,10 +150,6 @@ impl Settings {
         }
         shown
     }
-}
-
-fn same_setting(one: &ConfigChange, other: &ConfigChange) -> bool {
-    mem::discriminant(one) == mem::discriminant(other)
 }
 
 fn shows(config: &SessionConfig, change: &ConfigChange) -> bool {
@@ -199,6 +197,7 @@ mod tests {
     const CAP: u32 = 50_000;
     const FIRST: &str = "first";
     const SECOND: &str = "second";
+    const THIRD: &str = "third";
     const NOT_A_DRAFT: &str = "nothing but the draft changed";
 
     fn start() -> SessionConfig {
@@ -351,7 +350,7 @@ mod tests {
             ..start()
         });
 
-        assert!(settings.settled(&key(FIRST)));
+        settings.settled(&key(FIRST));
 
         assert_eq!(
             settings.shown(),
@@ -376,7 +375,31 @@ mod tests {
         settings.announced(start());
 
         assert_eq!(settings.shown(), start());
-        assert!(!settings.settled(&key(FIRST)));
+        settings.settled(&key(FIRST));
+        assert_eq!(settings.shown(), start());
+    }
+
+    /// The host is two changes behind the user, and its word of the first is not that of the
+    /// last one.
+    #[test]
+    fn a_setting_toggled_back_and_forth_stays_as_the_user_left_it() {
+        let mut settings = Settings::new(start());
+        let toggles = [(true, FIRST), (false, SECOND), (true, THIRD)];
+        for (on, name) in toggles {
+            settings.sent(&fast(on), &key(name));
+        }
+        for (on, name) in toggles {
+            settings.announced(SessionConfig {
+                fast: on,
+                ..start()
+            });
+            assert!(settings.shown().fast, "{name}");
+        }
+        for (_, name) in toggles {
+            settings.settled(&key(name));
+            assert!(settings.shown().fast, "{name}");
+        }
+        assert!(!settings.is_pending());
     }
 
     /// A newer edit of the same setting is the pending one, so the answer to
@@ -387,7 +410,8 @@ mod tests {
         settings.sent(&fast(true), &key(FIRST));
         settings.sent(&fast(false), &key(SECOND));
 
-        assert!(!settings.settled(&key(FIRST)));
+        settings.settled(&key(FIRST));
+        assert_eq!(settings.shown(), start());
         settings.announced(SessionConfig {
             fast: true,
             ..start()
