@@ -8488,10 +8488,11 @@ key:
 | `"undo"`, `"redo"` | Undoes or redoes one input edit | nothing to undo or redo |
 | `"history_prev"`, `"history_next"` | Recalls the previous or next prompt | at either end of the history |
 | `"newline"` | Inserts a new line | |
+| `"completion_accept"` | Inserts the highlighted row of the `@` popup, like `Enter` | no popup is up |
 | `"background"` | Moves running calls to the background, like `Ctrl+B` | no call is running |
 
-`"undo"`, `"redo"`, `"history_prev"`, `"history_next"` and `"newline"`
-edit the chat input, also in normal mode. They need the `input`, `agent`
+`"undo"`, `"redo"`, `"history_prev"`, `"history_next"`, `"newline"` and
+`"completion_accept"` edit the chat input, also in normal mode. They need the `input`, `agent`
 and `session_write` permissions, see [chat input](#chat-input), and throw
 without them like any gated call. They return `false` in a finished subagent's chat, which has
 no input. `"pop_queue"` needs `session_write`, because it throws away a

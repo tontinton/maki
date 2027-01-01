@@ -176,6 +176,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     env:
       NEXTEST_PROFILE: ci
+      # As an argument, since a CARGO_* variable is part of the key of the cache.
+      NO_DEBUG_INFO: --config profile.dev.debug=0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -192,11 +194,11 @@ jobs:
         run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
       - if: runner.os == 'macOS'
         run: brew install ripgrep
-      - run: just test
+      - run: just test $NO_DEBUG_INFO
       - name: Stamp used artifacts
         if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
         shell: bash
-        run: just test --no-run --cargo-message-format json | .github/scripts/stamp-used-artifacts.sh
+        run: just test $NO_DEBUG_INFO --no-run --cargo-message-format json | .github/scripts/stamp-used-artifacts.sh
 
   machete:
     name: Unused deps

@@ -13,7 +13,7 @@ const NEW_NAME: &str = "only asks where the host is. Do without it, or list it f
 /// Our crates in `[dependencies]`, and how many names of each the product has. In how many files
 /// does not matter, or nobody could split one.
 const CRATES: &[(&str, usize)] = &[
-    ("maki-agent", 58),
+    ("maki-agent", 55),
     ("maki-config", 28),
     ("maki-highlight", 22),
     ("maki-lua", 70),

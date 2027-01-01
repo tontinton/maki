@@ -794,8 +794,10 @@ mod tests {
         let over = tab.task.over.get();
         assert!(matches!(over, Some(Over::Session(why)) if why == CLOSED));
         let told: Vec<_> = iter::from_fn(|| tab.updates.try_recv().ok()).collect();
-        let last = told.last();
-        assert!(matches!(last, Some(HostUpdate::Session(last)) if **last == ended));
+        assert!(matches!(
+            &told[..],
+            [.., HostUpdate::Session(last), HostUpdate::Over(End::Session)] if **last == ended
+        ));
     }
 
     /// Another client closed the session, and the tab is about to hear of that.

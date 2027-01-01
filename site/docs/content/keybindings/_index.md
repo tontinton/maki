@@ -167,13 +167,15 @@ end)
 
 `ghost.accept` stands for another plugin's action. An action returns `true` when it handled the key. If its plugin is not installed or is disabled, it returns `nil` and the binding moves on.
 
-`completion.accept` writes file paths into the input, so calling it needs `fs_read`, `input` and `session_read` in `~/.config/maki/plugin.toml` (see [plugin permissions](/docs/lua-api/#plugin-permissions)):
+`completion.accept` writes file paths into the input that Enter then sends, so calling it needs these permissions in `~/.config/maki/plugin.toml` (see [plugin permissions](/docs/lua-api/#plugin-permissions)):
 
 ```toml
 [permissions]
 fs_read = true
 input = true
 session_read = true
+agent = true
+session_write = true
 ```
 
 Without them the action returns `nil`, `Tab` switches between plan and build, and the status bar names the missing permission.
