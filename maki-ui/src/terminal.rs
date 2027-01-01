@@ -843,6 +843,20 @@ pub(crate) fn teardown() {
     stdout().flush().ok();
 }
 
+/// [`teardown`] for a terminal of the host, which sets titles of its own. The one from before maki
+/// is saved once more until [`take_back`].
+#[cfg(unix)]
+pub(crate) fn lend() {
+    teardown();
+    write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
+}
+
+#[cfg(unix)]
+pub(crate) fn take_back(terminal: &mut Tui) {
+    write_mux_sequence(POP_WINDOW_TITLE_SEQUENCE);
+    resume(terminal);
+}
+
 /// Set once a shape was sent. xterm takes the reset for a blinking block, so
 /// a terminal nobody changed the shape of must not be sent one on exit.
 static CURSOR_STYLED: AtomicBool = AtomicBool::new(false);

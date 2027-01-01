@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maki_protocol::{
-    ApiError, Bytes, OpenTerminal, RunOutcome, SessionApi, Terminal, TerminalInput, TerminalOutput,
-    TerminalProgram, TerminalSize,
+    ApiError, Bytes, OpenTerminal, RunOutcome, SessionApi, SessionId, SubscribeRequest,
+    Subscription, Terminal, TerminalInput, TerminalOutput, TerminalProgram, TerminalSize,
 };
 use maki_server::testing::{ScriptedProvider, ScriptedStack, Turn, Watch};
 use maki_server::{HostParams, LocalHost, TerminalPrograms};
@@ -16,7 +16,10 @@ use tempfile::TempDir;
 use tokio::task::yield_now;
 use tokio::time::timeout;
 
-use super::{FIRST, OPEN_FAILED, REPLY, key, new_session, prompt, remote_host, subscriber};
+use super::{
+    FIRST, OPEN_FAILED, REPLY, SUBSCRIBE_FAILED, key, new_session, prompt, remote_host,
+    subscribe_request, subscriber,
+};
 use crate::remote_host::RemoteHost;
 use crate::testing::{NO_LATENCY, Pipes};
 
@@ -42,6 +45,7 @@ struct Rig {
     host: Arc<LocalHost>,
     pipes: Arc<Pipes>,
     remote: RemoteHost,
+    session: SessionId,
     watch: Watch,
     _dirs: [TempDir; 2],
 }
@@ -70,6 +74,7 @@ impl Rig {
             host,
             pipes,
             remote,
+            session,
             watch,
             _dirs: [cwd, state],
         }
@@ -86,6 +91,15 @@ impl Rig {
         };
         let opened = self.remote.terminal(&self.watch.id, open).await;
         opened.expect(OPEN_FAILED)
+    }
+
+    /// The client takes its subscription over on the link of `remote`.
+    async fn is_back_on(&self, remote: &RemoteHost) -> Subscription {
+        let request = SubscribeRequest {
+            rebind: Some(self.watch.id.clone()),
+            ..subscribe_request(&self.session)
+        };
+        remote.subscribe(request).await.expect(SUBSCRIBE_FAILED)
     }
 
     /// An open terminal is the only work there is.
@@ -188,4 +202,33 @@ async fn a_lost_link_ends_the_terminal_on_both_sides() {
     let is_lost = matches!(ended, Some(Err(ApiError::Transport { .. })));
     assert!(is_lost, "{ended:?}");
     rig.has_no_terminal().await;
+}
+
+/// The first link froze, so the host hears of no end of it. Nothing tells it from one on which
+/// the client only is silent.
+#[tokio::test]
+async fn a_client_that_is_back_on_another_link_has_no_terminal_on_the_last() {
+    let rig = Rig::new(ECHOES).await;
+    let mut terminal = rig.terminal().await;
+    read(&mut terminal, READY.len()).await;
+
+    let next = remote_host(&rig.pipes).await;
+    let _back = rig.is_back_on(&next).await;
+
+    rig.has_no_terminal().await;
+}
+
+/// As after it fell behind, and his shell has nothing to do with that.
+#[tokio::test]
+async fn a_client_that_subscribes_again_on_its_link_keeps_its_terminal() {
+    let rig = Rig::new(ECHOES).await;
+    let mut terminal = rig.terminal().await;
+    read(&mut terminal, READY.len()).await;
+
+    let _back = rig.is_back_on(&rig.remote).await;
+
+    let keys = Bytes(READY.into());
+    let typed = terminal.input.send(TerminalInput::Keys { keys });
+    typed.await.expect(HUNG);
+    assert_eq!(read(&mut terminal, READY.len()).await, READY.as_bytes());
 }

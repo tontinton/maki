@@ -6,12 +6,17 @@ use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use maki_agent::CancelTrigger;
 use maki_protocol::SubscriptionId;
 use tokio::sync::Semaphore;
+use tokio::time::timeout;
 
 const MAX_OPEN: u32 = 64;
+/// Longer than a hangup with its kill takes. Not even a kill ends a process that waits for a dead
+/// disk.
+const END_LIMIT: Duration = Duration::from_secs(3);
 const SHELL_VAR: &str = "SHELL";
 /// As a login without a shell of its own gets it.
 const FALLBACK_SHELL: &str = "/bin/sh";
@@ -38,7 +43,7 @@ impl TerminalPrograms {
 pub(super) struct Terminals {
     /// Dropping one hangs the terminal of that client up. It stays here after its shell.
     open: Mutex<HashMap<SubscriptionId, CancelTrigger>>,
-    /// Each holds a place until its processes are gone.
+    /// Each holds a place until it was hung up and its shell is gone.
     places: Arc<Semaphore>,
 }
 
@@ -64,10 +69,10 @@ impl Terminals {
         self.places.available_permits() < MAX_OPEN as usize
     }
 
-    /// Hangs all up, and waits until nothing of them runs.
+    /// Hangs all up, and waits until each is, up to [`END_LIMIT`].
     pub(super) async fn end(&self) {
         self.open().clear();
-        let _ = self.places.acquire_many(MAX_OPEN).await;
+        let _ = timeout(END_LIMIT, self.places.acquire_many(MAX_OPEN)).await;
     }
 }
 
@@ -81,6 +86,7 @@ mod pty {
     use std::sync::{Arc, Weak};
     use std::time::Duration;
 
+    use futures::future::join_all;
     use maki_agent::{CancelToken, ChildGuard};
     use maki_protocol::{
         ApiError, Bytes, Command as HostCommand, CommandKey, ConfigChange, OpenTerminal,
@@ -106,8 +112,8 @@ mod pty {
     use super::TerminalPrograms;
     use crate::host::driver::Driver;
     use crate::host::{
-        Hosting, LocalHost, Registry, blocking, internal, mint, not_subscribed, rejected,
-        unsupported,
+        Hosted, Hosting, LocalHost, Registry, Request, blocking, internal, mint, not_subscribed,
+        post, rejected, resolve_model, unsupported,
     };
 
     const LOGIN_SHELL: &[&str] = &["-l"];
@@ -124,6 +130,8 @@ mod pty {
     /// For an editor to save its swap file.
     const HANGUP_GRACE: Duration = Duration::from_secs(1);
     const HANGUP_POLL: Duration = Duration::from_millis(20);
+    /// For the sessions to hear of a login, which its user waits for.
+    const LOGIN_LIMIT: Duration = Duration::from_secs(5);
     /// What a shell adds to the number of a signal.
     const SIGNAL_BASE: i32 = 128;
 
@@ -156,16 +164,17 @@ mod pty {
             let programs = self.params.terminals.clone();
             let programs = programs.ok_or_else(|| unsupported(feature::TERMINAL))?;
             // A host that leaves lets none in, as with a command.
-            let _on_its_way = self.commands.acquire().await;
+            let on_its_way = self.commands.acquire().await;
             let session = self.subscription(client)?;
             let hosted = self.hosted(&session).await?;
             let folder = hosted.look(&session, Driver::folder).await?;
             let (hung_up, place) = self.registry.admit(client)?;
+            // Its place has the host stay from here on.
+            drop(on_its_way);
             let signs_in = open.program == TerminalProgram::Login;
             let host = signs_in.then(|| Arc::downgrade(&self.0));
-            // A profile or a folder can lie on a disk that never answers.
-            let started = blocking(move || start(&programs, &open, &folder)).await?;
-            let (pty, child) = started.map_err(|e| internal(&e))?;
+            let starting = started(&hung_up, move || start(&programs, &open, &folder));
+            let (pty, child) = starting.await?;
             let pty = AsyncFd::new(pty).map_err(|e| internal(&e))?;
             let (terminal, end) = Terminal::pair();
             tokio::spawn(async move {
@@ -176,26 +185,59 @@ mod pty {
         }
 
         /// Somebody signed in here. Each session connects to its model again at its next run, or
-        /// to the one the host found only now.
-        async fn signed_in(&self) {
+        /// to the one the host found only now. One that hangs holds up no other, and the user
+        /// only for a moment.
+        pub(super) async fn signed_in(&self) {
             self.params.models.look_again();
             let sessions = self.registry.sessions().clone();
-            for hosted in sessions.values() {
-                let name = &hosted.name;
-                let model = |driver: &Driver| Some(driver.view().config.as_ref()?.model.clone());
-                let Ok(Some(model)) = hosted.look(name, model).await else {
-                    continue;
-                };
-                let model = self.params.factory.after_login(model).await;
-                let change = HostCommand::Config {
-                    change: ConfigChange::Model { model },
-                };
-                let (by, key) = (SubscriptionId::plugins(), CommandKey(mint()));
-                // The ack can wait, as every later prompt is behind it.
-                if let Err(error) = hosted.take(name, by, key, change).await {
-                    warn!(session = %name, %error, "a login did not reach a session");
+            let connecting = sessions.values().map(|hosted| async move {
+                if let Err(error) = self.connect_again(hosted).await {
+                    warn!(session = %hosted.name, %error, "a login did not reach a session");
                 }
+            });
+            if timeout(LOGIN_LIMIT, join_all(connecting)).await.is_err() {
+                warn!(limit = ?LOGIN_LIMIT, "a login did not reach every session in time");
             }
+        }
+
+        async fn connect_again(&self, hosted: &Hosted) -> Result<(), ApiError> {
+            let model = |driver: &Driver| Some(driver.view().config.as_ref()?.model.clone());
+            let name = &hosted.name;
+            let Some(had) = hosted.look(name, model).await? else {
+                return Ok(());
+            };
+            let spec = self.params.factory.after_login(had.clone()).await;
+            let resolved = resolve_model(&spec, &hosted.model_policy).await?;
+            // No other command gets between this look and the change, so a model that somebody
+            // picked meanwhile stays. The session connects to that one anyway.
+            let _in_order = hosted.sends.lock().await;
+            if hosted.look(name, model).await? != Some(had) {
+                return Ok(());
+            }
+            // Nobody waits for the ack, as every later prompt is behind it.
+            let sent = post(&hosted.requests, name, |reply| Request::Command {
+                by: SubscriptionId::plugins(),
+                key: CommandKey(mint()),
+                command: HostCommand::Config {
+                    change: ConfigChange::Model { model: spec },
+                },
+                model: Some(Box::new(resolved)),
+                path: None,
+                reply,
+            });
+            sent.map(drop)
+        }
+    }
+
+    /// What `start` made, unless the client is gone first. A profile or a folder can lie on a disk
+    /// that never answers. What starts after all is killed, as its guard is dropped.
+    pub(super) async fn started<T: Send + 'static>(
+        hung_up: &CancelToken,
+        start: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        tokio::select! {
+            started = blocking(start) => started?.map_err(|e| internal(&e)),
+            () = hung_up.cancelled() => Err(Terminal::hung_up()),
         }
     }
 
@@ -215,7 +257,12 @@ mod pty {
         open: &OpenTerminal,
         folder: &Path,
     ) -> io::Result<(OwnedFd, ChildGuard)> {
-        let pty = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY;
+        // Or a tool that another thread starts right now would have the terminal too. macOS has
+        // no such flag and our spawns share no lock, so there that moment remains.
+        #[cfg(target_os = "linux")]
+        let flags = flags | OpenptFlags::CLOEXEC;
+        let pty = openpt(flags)?;
         fcntl_setfd(&pty, FdFlags::CLOEXEC)?;
         grantpt(&pty)?;
         unlockpt(&pty)?;
@@ -355,8 +402,9 @@ mod pty {
         Ok(())
     }
 
-    /// As when a real terminal closes. A shell passes that on to its jobs. Whoever is still there
-    /// after a moment is killed: the shell, and the job in front, which has a group of its own.
+    /// As when a real terminal closes. A shell passes that on to its jobs. The shell and the job in
+    /// front, which has a group of its own, are killed if they are still there after a moment.
+    /// A job in the background that takes no hangup runs on, as `nohup` promises.
     async fn hang_up(pty: &OwnedFd, child: &mut ChildGuard) {
         let shell = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
         let front = tcgetpgrp(pty).ok().filter(|front| Some(*front) != shell);
@@ -386,26 +434,31 @@ mod pty {
 mod tests {
     use std::fs::{self, Permissions};
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
+    use std::sync::{OnceLock, Weak, mpsc};
 
     use async_trait::async_trait;
+    use futures::future::pending;
+    use maki_agent::CancelToken;
     use maki_agent::headless::{Connector, SessionSetup};
     use maki_config::ModelPolicy;
     use maki_protocol::{
         ApiError, AskKinds, BackgroundMode, Bytes, ClientInfo, ClientKind, Command, CommandKey,
-        ExcludedTools, OpenSession, OpenTerminal, Policy, PromptInput, QuestionMode, RunOutcome,
-        SessionApi, SessionId, StartConfig, Subscriber, Terminal, TerminalInput, TerminalOutput,
-        TerminalProgram, TerminalSize, feature,
+        ConfigChange, ExcludedTools, OpenSession, OpenTerminal, Policy, PromptInput, QuestionMode,
+        RunOutcome, SessionApi, SessionId, StartConfig, Subscriber, Terminal, TerminalInput,
+        TerminalOutput, TerminalProgram, TerminalSize, feature,
     };
     use maki_storage::StateDir;
     use rustix::io::Errno;
     use rustix::process::{Pid, test_kill_process};
     use tempfile::TempDir;
     use test_case::test_case;
-    use tokio::time::timeout;
+    use tokio::time::pause;
 
     use super::*;
-    use crate::host::{HostParams, LocalHost, SessionFactory, SetupRequest, mint, unsupported};
+    use crate::host::driver::Driver;
+    use crate::host::{
+        HostParams, Hosting, LocalHost, SessionFactory, SetupRequest, mint, unsupported,
+    };
     use crate::testing::{ScriptedProvider, ScriptedStack, Turn, Watch};
 
     const CLIENT: &str = "terminal-tests";
@@ -413,6 +466,7 @@ mod tests {
     const REPLY: &str = "done";
     const PROMPT: &str = "go";
     const FOUND: &str = "anthropic/claude-sonnet-4-5";
+    const PICKED: &str = "anthropic/claude-sonnet-4-20250514";
     const SIGNED_IN: &str = "signed-in";
     const EXECUTABLE: u32 = 0o755;
     const ENTER: &str = "\n";
@@ -423,11 +477,21 @@ mod tests {
     const OUTLIVED: &str = "the shell outlived what it belongs to";
     const NO_PID: &str = "the shell did not name its process";
     const TAKEN: &str = "a host without terminals opened one";
+    const SET_TWICE: &str = "one thing happens during a login";
+
+    /// What happens while the host looks for the model of a login.
+    enum During {
+        /// It never finds any.
+        Hangs,
+        /// The user picks another one.
+        Picks(Weak<Hosting>, SubscriptionId),
+    }
 
     /// Finds a model once the login left its mark.
     struct SignsIn {
         stack: ScriptedStack,
         folder: PathBuf,
+        during: OnceLock<During>,
     }
 
     #[async_trait]
@@ -445,6 +509,18 @@ mod tests {
         }
 
         async fn after_login(&self, model: String) -> String {
+            match self.during.get() {
+                Some(During::Hangs) => pending::<()>().await,
+                Some(During::Picks(host, client)) => {
+                    let host = LocalHost(host.upgrade().expect(HUNG));
+                    let change = ConfigChange::Model {
+                        model: PICKED.into(),
+                    };
+                    let pick = Command::Config { change };
+                    host.send(client, CommandKey(mint()), pick).await.unwrap();
+                }
+                None => {}
+            }
             match self.folder.join(SIGNED_IN).exists() {
                 true => FOUND.into(),
                 false => model,
@@ -454,6 +530,7 @@ mod tests {
 
     struct Rig {
         host: LocalHost,
+        factory: Arc<SignsIn>,
         session: SessionId,
         watch: Watch,
         cwd: TempDir,
@@ -483,13 +560,14 @@ mod tests {
         async fn with(terminals: Option<TerminalPrograms>, state: TempDir) -> Self {
             let cwd = TempDir::new().unwrap();
             let storage = StateDir::from_path(state.path().to_path_buf());
-            let factory = SignsIn {
+            let factory = Arc::new(SignsIn {
                 stack: ScriptedStack::new(ScriptedProvider::new(vec![Turn::Text(REPLY)])),
                 folder: cwd.path().to_path_buf(),
-            };
+                during: OnceLock::new(),
+            });
             let host = LocalHost::new(HostParams {
                 terminals,
-                ..HostParams::new(Arc::new(factory), storage)
+                ..HostParams::new(factory.clone(), storage)
             });
             let open = OpenSession::New {
                 id: None,
@@ -506,6 +584,7 @@ mod tests {
             let watch = attach(&host, &session).await;
             Self {
                 host,
+                factory,
                 session,
                 watch,
                 cwd,
@@ -520,6 +599,10 @@ mod tests {
                 size: size(24, 80),
             };
             self.host.terminal(&self.watch.id, open).await
+        }
+
+        fn during_a_login(&self, during: During) {
+            assert!(self.factory.during.set(during).is_ok(), "{SET_TWICE}");
         }
 
         async fn shell(&self) -> Terminal {
@@ -701,6 +784,24 @@ mod tests {
         rig.is_rid_of_all().await;
     }
 
+    /// Nothing else would ever end the wait for a disk that is gone.
+    #[tokio::test]
+    async fn a_terminal_that_never_starts_is_hung_up() {
+        let (trigger, hung_up) = CancelToken::new();
+        let (_answer, dead_disk) = mpsc::channel::<()>();
+        drop(trigger);
+        let starting = pty::started(&hung_up, move || Ok(dead_disk.recv().is_ok()));
+        let started = timeout(HANG_GUARD, starting).await.expect(HUNG);
+        assert_eq!(started, Err(Terminal::hung_up()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_process_that_nothing_ends_does_not_keep_the_host() {
+        let terminals = Terminals::default();
+        let _stuck = terminals.places.try_acquire().unwrap();
+        timeout(HANG_GUARD, terminals.end()).await.expect(HUNG);
+    }
+
     #[tokio::test]
     async fn a_host_of_no_tui_opens_no_terminal() {
         let rig = Rig::with(None, TempDir::new().unwrap()).await;
@@ -731,5 +832,29 @@ mod tests {
         assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
         let config = rig.watch.view.config.as_ref();
         assert_eq!(config.map(|config| &*config.model), Some(FOUND));
+    }
+
+    #[tokio::test]
+    async fn a_login_undoes_no_switch_made_meanwhile() {
+        let rig = Rig::new("exit 0").await;
+        let host = Arc::downgrade(&rig.host.0);
+        rig.during_a_login(During::Picks(host, rig.watch.id.clone()));
+
+        let mut terminal = rig.open(TerminalProgram::Login).await.unwrap();
+        assert_eq!(rest(&mut terminal).await.1, Some(Ok(0)));
+
+        let hosted = rig.host.hosted(&rig.session).await.unwrap();
+        let model = |driver: &Driver| Some(driver.view().config.as_ref()?.model.clone());
+        let model = hosted.look(&rig.session, model).await.unwrap();
+        assert_eq!(model.as_deref(), Some(PICKED));
+    }
+
+    #[tokio::test]
+    async fn a_session_that_hangs_does_not_keep_the_user_after_a_login() {
+        let rig = Rig::new("exit 0").await;
+        rig.during_a_login(During::Hangs);
+        pause();
+        let told = timeout(HANG_GUARD, rig.host.signed_in());
+        told.await.expect(HUNG);
     }
 }

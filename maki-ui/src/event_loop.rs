@@ -1722,13 +1722,13 @@ impl<'t> EventLoop<'t> {
         by_user: ByUser,
     ) {
         self.clear_program_status();
-        self.focused_app().forget_typeahead();
         let is_login = program == TerminalProgram::Login;
         let ended = {
             let _pause = self.input.pause();
             let (host, stop) = (&*self.ctx.api, &self.stop);
             remote_terminal::show(self.terminal, host, client, program, by_user, stop).await
         };
+        self.focused_app().back_from_terminal();
         self.focus.on_resume();
         if let Some(reporter) = &mut self.program_resume {
             reporter.repeat();

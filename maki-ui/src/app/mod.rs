@@ -1789,11 +1789,12 @@ impl App {
                 if !cmd.args.is_empty() {
                     self.input_box.remember(cmd.line());
                 }
+                let is_his = caller.is_none() && self.input_box.buffer.writers().is_empty();
                 self.input_box.discard();
                 self.set_active_chat(MAIN_CHAT);
-                PaletteKey::Handled(match caller {
-                    Some(_) => self.execute_submitted(cmd),
-                    None => self.execute_command(cmd),
+                PaletteKey::Handled(match is_his {
+                    true => self.execute_command(cmd),
+                    false => self.execute_submitted(cmd),
                 })
             }
             CommandAction::Complete(text) => {
@@ -2246,9 +2247,9 @@ impl App {
             .adopt(mem::take(&mut self.typeahead), focus, input);
     }
 
-    /// Drops the keys that were held behind a `/terminal`, as they were for the shell.
-    pub(crate) fn forget_typeahead(&mut self) {
-        self.typeahead = Typeahead::default();
+    /// The chat is on the screen again, see [`Typeahead::behind_a_terminal`].
+    pub(crate) fn back_from_terminal(&mut self) {
+        self.typeahead = Typeahead::behind_a_terminal();
     }
 
     fn tick_typeahead(&mut self) -> Dirty {

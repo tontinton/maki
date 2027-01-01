@@ -15,6 +15,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::ptr;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use maki_acp::daemon::Place;
 use maki_storage::StateDir;
@@ -90,6 +91,10 @@ const NOT_RELOADED: &str = "Not reloaded, as the host still works";
 const CONNECT_AGAIN: &str = "Enter: connect again";
 const TERMINAL_LINE: &str = "/terminal\r";
 const LEAVE_SHELL: &str = "exit\r";
+const FAIL_SHELL: &str = "exit 3\r";
+const FAILED: &str = "ended with code 3";
+/// When somebody presses Enter again that did nothing.
+const NEXT_TRY: Duration = Duration::from_millis(200);
 /// The shell works it out, so its echo does not have it.
 const SUM: &str = "echo $((6 * 7))-there\r";
 const SUMMED: &str = "42-there";
@@ -271,7 +276,7 @@ fn sequence_len(text: &str) -> Option<usize> {
                 ends
             })?
         }
-        '(' | ')' => chars.next()?,
+        '(' | ')' | '*' | '+' => chars.next()?,
         _ => return Some(ESCAPE.len_utf8() + kind.len_utf8()),
     };
     Some(end.0 + end.1.len_utf8())
@@ -339,6 +344,27 @@ impl Tui {
 
     fn shows(&self, text: &str) -> String {
         self.until(text, |screen| screen.text().contains(text))
+    }
+
+    /// Presses Enter until one does it, as some may not count yet.
+    fn enters_until(&mut self, what: &str, is: impl Fn(&Screen) -> bool) {
+        let started = Instant::now();
+        loop {
+            self.types(ENTER);
+            let (screen, changed) = &*self.shown;
+            let screen = screen.lock().unwrap_or_else(PoisonError::into_inner);
+            let (screen, waited) = changed
+                .wait_timeout_while(screen, NEXT_TRY, |screen| !is(screen))
+                .unwrap_or_else(PoisonError::into_inner);
+            if !waited.timed_out() {
+                return;
+            }
+            let text = screen.text();
+            assert!(
+                started.elapsed() < HANG_GUARD,
+                "{NEVER_SHOWN} {what}:\n{text}"
+            );
+        }
     }
 
     fn modes(&self) -> BTreeSet<String> {
@@ -1199,8 +1225,11 @@ fn a_shell_of_the_host_answers_and_the_chat_comes_back() {
     far.shows(FIRST_ANSWER);
     far.shows(READY);
     assert_eq!(far.modes(), modes, "{LEFT_ON}");
-    far.types(&format!("{SECOND}{ENTER}"));
-    far.shows(SECOND_ANSWER);
+    far.types(SECOND);
+    // One right behind the shell may still be for that, so it sends nothing.
+    far.enters_until(SECOND_ANSWER, |screen| {
+        screen.text().contains(SECOND_ANSWER)
+    });
     far.types(EXIT_LINE);
     let (left, status) = far.exits();
     assert!(status.success(), "{status}: {left}");
@@ -1208,6 +1237,28 @@ fn a_shell_of_the_host_answers_and_the_chat_comes_back() {
     assert_eq!(requests.len(), 2);
     let asked = requests[1].to_string();
     assert!(!asked.contains(SUMMED), "{LEAKED}: {asked}");
+}
+
+/// He types on as his shell ends by itself, here a password and its Enter.
+#[test]
+fn what_he_types_as_his_shell_ends_never_reaches_the_chat() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut far = answered(remote.command(&sandbox, &provider));
+    let modes = far.modes();
+    far.types(TERMINAL_LINE);
+    far.shows(COMES_BACK);
+
+    far.types(FAIL_SHELL);
+    far.shows(FAILED);
+    far.types(&format!("{TYPED_AHEAD}{ENTER}"));
+
+    far.enters_until("the chat", |screen| screen.modes == modes);
+    far.shows(FIRST_ANSWER);
+    let text = far.shows(READY);
+    assert!(!text.contains(TYPED_AHEAD), "{LEAKED}: {text}");
+    assert_eq!(provider.requests().len(), 1, "{LEAKED}");
 }
 
 /// The window of the user closes, or its maki is killed, with the shell still at its prompt.

@@ -18,6 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::unconstrained;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use super::terminal::{self, Inlet};
@@ -57,7 +58,7 @@ pub(crate) fn frontend(
         conn,
         writes,
         link: Link {
-            lanes: Arc::default(),
+            seat: Seat::default(),
             seats,
         },
         subscribing: Arc::default(),
@@ -92,14 +93,29 @@ type Lanes = Arc<Mutex<HashMap<SubscriptionId, VecDeque<Queued>>>>;
 /// up none, see [`send_apart`].
 type Queued = (SendParams, Responder);
 
-/// The lanes of the connection that has each subscription, for all the connections of one
-/// host. A link that died unnoticed stays open here, and its client may be back on another.
-pub(crate) type Seats = Arc<Mutex<HashMap<SubscriptionId, Lanes>>>;
+/// The connection that has each subscription, for all the connections of one host. A link that
+/// died unnoticed stays open here, and its client may be back on another.
+pub(crate) type Seats = Arc<Mutex<HashMap<SubscriptionId, Seat>>>;
+
+/// One connection, of one client.
+#[derive(Clone, Default)]
+pub(crate) struct Seat {
+    lanes: Lanes,
+    /// Fires once the client is back on another one. Nothing else would end the terminal it
+    /// had here, as this link may look alive for hours.
+    left: CancellationToken,
+}
+
+impl Seat {
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.lanes, &other.lanes)
+    }
+}
 
 /// What one connection has of the [`Seats`]. No lane is locked under those.
 #[derive(Clone)]
 struct Link {
-    lanes: Lanes,
+    seat: Seat,
     seats: Seats,
 }
 
@@ -107,11 +123,12 @@ impl Link {
     /// The client has `subscription` here from now on. What still waits where it had it
     /// before is refused, as if that connection had closed.
     fn take_over(&self, subscription: &SubscriptionId) {
-        let last = lock(&self.seats).insert(subscription.clone(), Arc::clone(&self.lanes));
-        let Some(last) = last.filter(|last| !Arc::ptr_eq(last, &self.lanes)) else {
+        let last = lock(&self.seats).insert(subscription.clone(), self.seat.clone());
+        let Some(last) = last.filter(|last| !last.is(&self.seat)) else {
             return;
         };
-        let waiting = lock(&last).get_mut(subscription).map(mem::take);
+        last.left.cancel();
+        let waiting = lock(&last.lanes).get_mut(subscription).map(mem::take);
         waiting.into_iter().flatten().for_each(refuse);
     }
 
@@ -120,11 +137,11 @@ impl Link {
     fn is_left(&self, subscription: &SubscriptionId) -> bool {
         let seats = lock(&self.seats);
         let seat = seats.get(subscription);
-        seat.is_some_and(|lanes| !Arc::ptr_eq(lanes, &self.lanes))
+        seat.is_some_and(|seat| !seat.is(&self.seat))
     }
 
     fn leave(&self) {
-        lock(&self.seats).retain(|_, lanes| !Arc::ptr_eq(lanes, &self.lanes));
+        lock(&self.seats).retain(|_, seat| !seat.is(&self.seat));
     }
 }
 
@@ -188,7 +205,8 @@ impl Handler for Native {
             SUBSCRIBE => self.subscribe(request),
             TERMINAL => {
                 let host = Arc::clone(&self.host);
-                terminal::open(host, self.conn.clone(), &self.typed, request);
+                let left = &self.link.seat.left;
+                terminal::open(host, self.conn.clone(), &self.typed, left, request);
             }
             TERMINAL_INPUT => self.typed.take(request),
             OPEN | LIST | DETACH | CLOSE | DELETE | FILES | TRUST => self.call(request),
@@ -212,7 +230,7 @@ impl Handler for Native {
     /// sends again. Every subscribe still waiting is given up. The lock keeps a stream
     /// from attaching after the hangup cleared them all.
     fn output_ended(&self) {
-        let waiting = mem::take(&mut *lock(&self.link.lanes));
+        let waiting = mem::take(&mut *lock(&self.link.seat.lanes));
         waiting.into_values().flatten().for_each(refuse);
         let mut subscribing = lock(&self.subscribing);
         subscribing.clear();
@@ -231,7 +249,7 @@ impl Native {
             Err(e) => return responder.respond(Err(e)),
         };
         let lane = sent.subscription.clone();
-        let mut lanes = lock(&self.link.lanes);
+        let mut lanes = lock(&self.link.seat.lanes);
         // Under the lock, so whoever takes over finds all that came in before.
         if self.link.is_left(&lane) {
             drop(lanes);
@@ -245,7 +263,7 @@ impl Native {
                 tokio::spawn(run_lane(
                     Arc::clone(&self.host),
                     self.writes.clone(),
-                    Arc::clone(&self.link.lanes),
+                    Arc::clone(&self.link.seat.lanes),
                     lane,
                     (sent, responder),
                 ));

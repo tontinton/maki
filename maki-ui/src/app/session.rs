@@ -301,9 +301,14 @@ impl App {
         self.plan_answers.abandon();
     }
 
-    /// Puts what the host kept of the box back into it.
+    /// Puts what the host kept of the box back into it. A host elsewhere may have written it
+    /// itself, or had it of another client, so a command in there is not one the user typed. He
+    /// types those again that only he may run, and all else goes out as always.
     pub(super) fn restore_draft(&mut self) {
         let Draft { text, writers } = told_draft(&self.view);
+        let is_command = sent_text(&text).starts_with(COMMAND_PREFIX);
+        let is_from_afar = self.own_host.is_none() && is_command;
+        let writers = writers.or(is_from_afar.then_some(StoredWriters::Agent));
         if !text.is_empty() {
             self.restore_input(&text, writers);
         }
@@ -516,10 +521,11 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use crate::app::tests::test_app;
-    use crate::app::{App, FAST_OFF_MSG, FAST_PENDING_MSG, Mode};
+    use crate::app::tests::{plugin_writes, test_app};
+    use crate::app::{App, FAST_OFF_MSG, FAST_PENDING_MSG, Mode, Msg};
     use crate::components::Action;
     use crate::components::command::ParsedCommand;
+    use crossterm::event::KeyCode;
     use maki_protocol::{
         ConfigChange, Mode as SessionMode, OpenSession, PermissionRule, PermissionRules,
         RuleEffect, RuleLayer,
@@ -532,6 +538,42 @@ mod tests {
     const TOOL: &str = "bash";
     const NO_REQUEST: &str = "/new asks the host for one session";
     const NOT_ITS_OWN: &str = "a yolo of this run of maki is no setting of the session";
+
+    fn drafted_from_afar(app: &mut App, draft: &str) {
+        app.view.draft = draft.into();
+        app.restore_draft();
+    }
+
+    /// Enter on what stands in the box of a tab on another host.
+    fn enter_on(write: fn(&mut App, &str), text: &str) -> (App, Vec<Action>) {
+        let mut app = test_app();
+        app.own_host = None;
+        write(&mut app, text);
+        let actions = app.update(Msg::Key(KeyCode::Enter.into()));
+        (app, actions)
+    }
+
+    /// Somebody who wants him to run it, like a hostile host or another client of the session,
+    /// needs no more than that he presses Enter.
+    #[test_case("/terminal", true ; "a_shell")]
+    #[test_case(" /term", true ; "the_start_of_a_name")]
+    #[test_case("/trust", true ; "trust")]
+    #[test_case("/yolo", true ; "yolo")]
+    #[test_case("/permissions", true ; "permissions")]
+    #[test_case("say hi", false ; "a_prompt")]
+    fn a_draft_from_afar_runs_no_command_of_the_user(draft: &str, stays: bool) {
+        let (app, actions) = enter_on(drafted_from_afar, draft);
+        assert_eq!(app.input_box.buffer.value() == draft, stays);
+        assert_eq!(actions.is_empty(), stays);
+    }
+
+    /// A plugin may run `/login`, which only opens a picker on the host of this process.
+    #[test_case(drafted_from_afar ; "a_host")]
+    #[test_case(plugin_writes ; "a_plugin")]
+    fn nobody_else_has_him_sign_in_there(write: fn(&mut App, &str)) {
+        let (_, actions) = enter_on(write, "/login");
+        assert!(actions.is_empty());
+    }
 
     /// Its host told `rules`.
     fn hear_rules(app: &mut App, rules: Vec<PermissionRule>) {

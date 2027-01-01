@@ -19,6 +19,9 @@ use maki_protocol::{CommandKey, UiKey};
 use super::Msg;
 use super::host_windows::SILENT_AFTER;
 
+/// Nobody saw the chat yet that came back this moment.
+const LOOK: Duration = Duration::from_secs(1);
+
 /// Where the keys go. A handler that opens a picker may not return until the
 /// user closes it, so when the keyboard moves away from where the held keys
 /// were typed, they stop waiting and follow it.
@@ -46,7 +49,8 @@ pub(super) struct Prompts {
 pub(super) struct Sight {
     /// The input changed or the keyboard moved while the key waited behind a
     /// handler, so the user never saw what it would send. Such a send is
-    /// dropped, and so is such a key where a prompt would take it.
+    /// dropped, and so is such a key where a prompt would take it. So was one typed right as
+    /// the chat came back from a `/terminal`.
     pub blind: bool,
     /// The user typed it at a window of the host that closed. An `Esc` or a
     /// `Ctrl+C` was to leave that window, so the chat ignores both.
@@ -221,9 +225,20 @@ impl Hold {
 pub(super) struct Typeahead {
     hold: Option<Hold>,
     queue: VecDeque<(Msg, Sight)>,
+    /// When the chat came back from a `/terminal`.
+    back_at: Option<Instant>,
 }
 
 impl Typeahead {
+    /// Of a chat that comes back from a `/terminal`. What was held ahead of that is gone, as it
+    /// was for the shell.
+    pub fn behind_a_terminal() -> Self {
+        Self {
+            back_at: Some(Instant::now()),
+            ..Self::default()
+        }
+    }
+
     pub fn holding(&self) -> bool {
         self.hold.is_some()
     }
@@ -243,15 +258,20 @@ impl Typeahead {
 
     /// Keeps {msg} while a handler runs or keys before it still wait.
     pub fn defer(&mut self, msg: Msg) -> Option<(Msg, Sight, Turn)> {
+        let is_early = self.back_at.is_some_and(|back| back.elapsed() < LOOK);
         if (self.hold.is_none() && self.queue.is_empty()) || !waits(&msg) {
             let for_window = self.holds_for_window();
             let sight = Sight {
-                blind: for_window,
+                blind: for_window || is_early,
                 for_window,
             };
             return Some((msg, sight, Turn(())));
         }
-        self.queue.push_back((msg, Sight::default()));
+        let sight = Sight {
+            blind: is_early,
+            for_window: false,
+        };
+        self.queue.push_back((msg, sight));
         None
     }
 
@@ -511,8 +531,28 @@ mod tests {
                     anchor: None,
                 },
             }),
-            queue: VecDeque::new(),
+            ..Typeahead::default()
         }
+    }
+
+    /// A key behind the `exit` of a shell can still be meant for that, also if a plugin holds it
+    /// up first.
+    #[test_case(Typeahead::default, Duration::ZERO => false ; "in_the_chat")]
+    #[test_case(Typeahead::behind_a_terminal, Duration::ZERO => true ; "as_the_chat_comes_back")]
+    #[test_case(Typeahead::behind_a_terminal, LOOK => false ; "once_he_saw_it")]
+    fn a_key_typed_behind_a_terminal_is_blind(chat: fn() -> Typeahead, later: Duration) -> bool {
+        let mut chat = chat();
+        chat.back_at = chat.back_at.and_then(|back| back.checked_sub(later));
+        let key = || Msg::Key(Key::parse("y").unwrap().into());
+        let (_, sight, _) = chat.defer(key()).unwrap();
+
+        chat.hold = held_since(Instant::now()).hold;
+        assert!(chat.defer(key()).is_none());
+        chat.hold = None;
+        let (_, held, _) = chat.next().unwrap();
+
+        assert_eq!(held.blind, sight.blind);
+        sight.blind
     }
 
     #[test_case(Duration::ZERO => false ; "a_handler_at_work_keeps_holding")]

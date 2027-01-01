@@ -2294,12 +2294,23 @@ for the password again, and a port has no ssh.
 - **Only the user opens one.** The bytes reach his terminal raw, as with ssh. The UI needs a
   `ByUser` for it, which only a command that he typed or picked has. ACP, the SDK and `-p` have no
   terminals to give (`HostParams::terminals`).
+- **A command in a draft of a host elsewhere is nobody's.** The host or another client may have
+  written it, so the user types again what only he may run, `/trust` and `/yolo` too.
 - **It is no event.** Nothing of it is in the log or the view, nobody else sees it, and nothing is
-  told again. After a lost link it is over.
+  told again. After a lost link it is over. Maki gives none of it to the model, but a command that
+  the model runs is of the same user and can open the pty.
 - **Its life is that of one request** (`maki/terminal`), answered with the exit code. A cancel, a
-  lost link, the end of the subscription, of the session or of the host hangs it up, with a kill
-  after a second. A client has one at a time.
+  lost link, the same client on another link, the end of the subscription, of the session or of the
+  host hangs it up. The shell and its job in front are killed a second later. A client has one at a
+  time.
 - **Each piece is a request too**, answered once it was taken, with 8 ahead at most. So a side that
-  does not read stops the other one, and no event waits behind more than 32 KiB of output.
+  does not read stops the other one, and no event waits behind more than 32 KiB of output. One that
+  sends more is hung up on.
+- **No key for it reaches the chat.** Unless the user left by himself with code 0, the client says
+  why it ended and drops all until an Enter that stands alone. Behind a code 0 the keys of the
+  first second answer no prompt and send nothing.
+- **The client has the way out**, `~.` behind an Enter by the rules of ssh. So no host that hangs
+  keeps him.
 - **A host without a login starts** and says so in each session. After `/login` every session
-  connects to its model again, or to the one that was found only then.
+  connects to its model again, or to the one that was found only then. One that was switched
+  meanwhile keeps the switch, and one that hangs keeps the user for five seconds at most.

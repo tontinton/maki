@@ -62,7 +62,7 @@ impl App {
         self.execute_at(cmd, 0, Some(ByUser(())))
     }
 
-    /// A plugin pressed Enter on it.
+    /// A plugin pressed Enter on it, or it was not the user alone who wrote it.
     pub(super) fn execute_submitted(&mut self, cmd: ParsedCommand) -> Vec<Action> {
         self.execute_at(cmd, 0, None)
     }

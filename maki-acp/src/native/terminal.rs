@@ -1,22 +1,23 @@
 //! The one terminal of a client on the native wire. It lives as long as the request that opened
 //! it, which is answered with the exit code. So whatever ends that request hangs the terminal up:
-//! a client that cancels it, a lost link, or the end of the host.
+//! a client that cancels it or is back on another link, a lost link, or the end of the host.
 //!
 //! Every piece is a request too, answered once the other end took it, and only a few go ahead of
 //! their answers. So an end that does not read stops the other one, and the events of the
 //! sessions never wait behind more than those few.
 
 use std::collections::VecDeque;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
-use futures::future::join;
 use maki_protocol::{
     ApiError, Bytes, OpenTerminal, SessionApi, SubscriptionId, Terminal, TerminalEnd,
     TerminalInput, TerminalOutput,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio_util::sync::CancellationToken;
 
 use super::{Done, StreamTag, TERMINAL, TERMINAL_INPUT, TERMINAL_OUTPUT, rpc_error};
@@ -51,8 +52,9 @@ pub(crate) struct Exited {
 
 type Arrived<T> = (T, Responder);
 
-/// Where the pieces of the terminal of a connection arrive. Any for another one are refused.
-pub(crate) struct Inlet<T>(Mutex<Option<(StreamTag, UnboundedSender<Arrived<T>>)>>);
+/// Where the pieces of the terminal of a connection arrive. Any for another one are refused. So
+/// are all from the first on that was sent without waiting, and the terminal is over.
+pub(crate) struct Inlet<T>(Mutex<Option<(StreamTag, Sender<Arrived<T>>)>>);
 
 impl<T> Default for Inlet<T> {
     fn default() -> Self {
@@ -62,8 +64,8 @@ impl<T> Default for Inlet<T> {
 
 impl<T: DeserializeOwned> Inlet<T> {
     /// In place of the terminal before, whose pieces end.
-    fn open(&self, terminal: StreamTag) -> UnboundedReceiver<Arrived<T>> {
-        let (pieces, arrived) = unbounded_channel();
+    fn open(&self, terminal: StreamTag) -> Receiver<Arrived<T>> {
+        let (pieces, arrived) = channel(PIECES_AHEAD);
         *lock(&self.0) = Some((terminal, pieces));
         arrived
     }
@@ -82,10 +84,12 @@ impl<T: DeserializeOwned> Inlet<T> {
             Ok(piece) => piece,
             Err(e) => return responder.respond(Err(e)),
         };
-        if let Some((open, pieces)) = &*lock(&self.0)
-            && *open == terminal
+        let mut open = lock(&self.0);
+        if let Some((tag, pieces)) = &*open
+            && *tag == terminal
+            && let Err(TrySendError::Full(_)) = pieces.try_send((piece, responder))
         {
-            let _ = pieces.send((piece, responder));
+            *open = None;
         }
     }
 }
@@ -121,12 +125,13 @@ impl<'a> Outlet<'a> {
     }
 }
 
-/// On a host. Runs on the connection's reader, so the input has its place ahead of the next
-/// message.
+/// On a host, until the client `left` the connection at the latest. Runs on the connection's
+/// reader, so the input has its place ahead of the next message.
 pub(super) fn open(
     host: Arc<dyn SessionApi>,
     conn: Connection,
     inlet: &Inlet<TerminalInput>,
+    left: &CancellationToken,
     request: Request,
 ) {
     let Request {
@@ -137,7 +142,7 @@ pub(super) fn open(
         Err(e) => return responder.respond(Err(e)),
     };
     let typed = inlet.open(opening.terminal);
-    let gone = CancellationToken::new();
+    let gone = left.child_token();
     let cancelled = gone.clone();
     responder.on_cancel(move || cancelled.cancel());
     tokio::spawn(async move {
@@ -156,7 +161,7 @@ async fn relay(
     host: &dyn SessionApi,
     conn: &Connection,
     opening: Opening,
-    mut typed: UnboundedReceiver<Arrived<TerminalInput>>,
+    mut typed: Receiver<Arrived<TerminalInput>>,
 ) -> Result<i32, ApiError> {
     let Opening {
         terminal,
@@ -183,7 +188,7 @@ async fn relay(
     };
     tokio::select! {
         ended = printing => ended,
-        // The client opened another one.
+        // The client opened another one, or sent more at once than it may.
         () = typing => Err(Terminal::hung_up()),
     }
 }
@@ -209,11 +214,21 @@ pub(crate) async fn follow(
         inlet.close(terminal);
         ended.map(|Exited { code }| code)
     };
-    let printing = async {
+    let mut printing = pin!(async {
         while let Some((bytes, taken)) = printed.recv().await {
             if output.send(TerminalOutput::Printed(bytes)).await.is_ok() {
                 taken.respond(encode(Done {}));
             }
+        }
+    });
+    let showing = async {
+        tokio::select! {
+            ended = ending => {
+                printing.as_mut().await;
+                ended
+            }
+            // The host sent more at once than it may.
+            () = printing.as_mut() => Err(Terminal::hung_up()),
         }
     };
     let typing = async {
@@ -223,11 +238,88 @@ pub(crate) async fn follow(
         }
     };
     tokio::select! {
-        (ended, ()) = join(ending, printing) => {
+        ended = showing => {
             let _ = output.send(TerminalOutput::Ended(ended)).await;
         }
         () = typing => inlet.close(terminal),
         // The input can wait for a shell that reads nothing.
         () = output.closed() => inlet.close(terminal),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use maki_protocol::{TerminalProgram, TerminalSize};
+    use serde_json::json;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::connection::{ERROR, Handler, METHOD};
+    use crate::testing::{connect, request as request_line};
+
+    const NAME: &str = "terminal-tests";
+    const TAG: StreamTag = 1;
+    const PRINTED: &[u8] = b"x";
+    /// What the terminal, its follower and the inlet hold together is less.
+    const FLOOD: usize = 4 * PIECES_AHEAD;
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+    const HUNG: &str = "a terminal of a host that floods it goes on";
+
+    struct Takes(Arc<Inlet<Bytes>>);
+
+    impl Handler for Takes {
+        fn request(&self, request: Request) -> Option<Request> {
+            self.0.take(request);
+            None
+        }
+    }
+
+    /// The host may be no maki at all. This one waits for no answer, and nobody reads here yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_sends_without_waiting_is_hung_up_on() {
+        let inlet = Arc::new(Inlet::default());
+        let takes = Takes(Arc::clone(&inlet));
+        let (conn, mut host) = connect(|_| takes);
+        let opening = Opening {
+            terminal: TAG,
+            subscription: SubscriptionId(NAME.into()),
+            open: OpenTerminal {
+                program: TerminalProgram::Shell,
+                term: NAME.into(),
+                size: TerminalSize {
+                    rows: 1,
+                    columns: 1,
+                },
+            },
+        };
+        let (mut terminal, end) = Terminal::pair();
+        tokio::spawn(follow(conn, inlet, opening, end));
+        assert_eq!(host.recv().await[METHOD], TERMINAL);
+
+        for id in 0..FLOOD {
+            let piece = Piece {
+                terminal: TAG,
+                piece: Bytes(PRINTED.into()),
+            };
+            let piece = encode(piece).unwrap();
+            let sent = request_line(json!(id), TERMINAL_OUTPUT, piece);
+            host.send(&sent).await;
+        }
+        // The first refusal. The first answers can come ahead of it.
+        let refused = async { while host.recv().await.get(ERROR).is_none() {} };
+        timeout(HANG_GUARD, refused).await.expect(HUNG);
+
+        let ended = async {
+            loop {
+                match terminal.output.recv().await {
+                    Some(TerminalOutput::Printed(_)) => {}
+                    end => return end,
+                }
+            }
+        };
+        let ended = timeout(HANG_GUARD, ended).await.expect(HUNG);
+        assert_eq!(ended, Some(TerminalOutput::Ended(Err(Terminal::hung_up()))));
     }
 }
