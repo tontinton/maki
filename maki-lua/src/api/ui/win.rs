@@ -69,10 +69,14 @@ impl WinHandle {
         let _ = self.cmd_tx.send(WinCommand::Close);
     }
 
+    /// To a window that the host closed it goes nowhere. What the user did last can still wait
+    /// for `recv`, which hears of the end behind that.
     fn send(&self, cmd: WinCommand) {
-        if self.cmd_tx.send(cmd).is_err() {
-            self.closed.store(true, Relaxed);
-        }
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    fn is_open(&self) -> bool {
+        !self.closed.load(Relaxed) && !self.cmd_tx.is_closed()
     }
 }
 
@@ -354,10 +358,7 @@ fn close(_lua: &Lua, this: &WinHandle) -> LuaResult<()> {
 /// end
 #[lua_fn]
 fn is_open(_lua: &Lua, this: &WinHandle) -> LuaResult<bool> {
-    if !this.closed.load(Relaxed) && this.cmd_tx.is_closed() {
-        this.closed.store(true, Relaxed);
-    }
-    Ok(!this.closed.load(Relaxed))
+    Ok(this.is_open())
 }
 
 /// Makes the window visible again after it was hidden with `hide()`.
@@ -401,10 +402,7 @@ fn hide(_lua: &Lua, this: &WinHandle) -> LuaResult<()> {
 /// @return (boolean) true if visible.
 #[lua_fn]
 fn is_visible(_lua: &Lua, this: &WinHandle) -> LuaResult<bool> {
-    if !this.closed.load(Relaxed) && this.cmd_tx.is_closed() {
-        this.closed.store(true, Relaxed);
-    }
-    Ok(this.visible.load(Relaxed) && !this.closed.load(Relaxed))
+    Ok(this.visible.load(Relaxed) && this.is_open())
 }
 
 fn win_fields<F: mlua::UserDataFields<WinHandle>>(fields: &mut F) {
@@ -485,13 +483,27 @@ mod tests {
         drop(event_tx);
     }
 
-    #[test]
-    fn send_detects_disconnect() {
-        let (_event_tx, cmd_rx, handle) = make_channels();
-        drop(cmd_rx);
-        assert!(!handle.closed.load(Relaxed));
-        handle.send(WinCommand::SetVisible(true));
-        assert!(handle.closed.load(Relaxed));
+    /// The user picked a row while the plugin was about to update the list.
+    #[tokio::test]
+    async fn what_the_user_did_last_outlives_a_write_to_the_closed_window() {
+        let lua = mlua::Lua::new();
+        let (event_tx, cmd_rx, handle) = make_channels();
+        lua.globals().set("win", handle).unwrap();
+        event_tx
+            .send(WinEvent::Pick(pressed(Some(picked_row()), None)))
+            .unwrap();
+        drop((event_tx, cmd_rx));
+
+        let got: (bool, String, bool) = lua
+            .load(
+                "win:set_pick({ title = 't' })\n\
+                 return win:is_open(), win:recv(1000).row.key, win:recv(1000) == nil",
+            )
+            .eval_async()
+            .await
+            .unwrap();
+
+        assert_eq!(got, (false, picked_row().key, true));
     }
 
     #[tokio::test]
