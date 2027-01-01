@@ -24,6 +24,7 @@ maki.api.register_tool({
     type = "object",
     properties = {
       { name = "path", type = "string", description = "Absolute path to the directory", required = true },
+      { name = "sizes", type = "boolean", description = "Add each file's size in bytes" },
     },
   },
 
