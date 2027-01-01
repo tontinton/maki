@@ -17,11 +17,11 @@ const CRATES: &[(&str, usize)] = &[
     ("maki-highlight", 8),
     ("maki-lua", 35),
     ("maki-markdown", 6),
-    ("maki-otel", 2),
-    ("maki-protocol", 36),
+    ("maki-otel", 1),
+    ("maki-protocol", 35),
     ("maki-providers", 26),
     ("maki-server", 11),
-    ("maki-storage", 23),
+    ("maki-storage", 22),
 ];
 
 /// How often product code tells a host in this process from another one: the variants, fields
@@ -29,16 +29,14 @@ const CRATES: &[(&str, usize)] = &[
 /// it would have to hold. Not seen are a flag copied into a local, and a bool from outside.
 /// `Reach::` alone may grow, by one for a command that comes with a merge of main.
 const WHERE_THE_HOST_IS: &[(&str, usize)] = &[
-    ("Here(", 17),
+    ("Here(", 15),
     ("There(", 20),
     ("Reach::", 32),
     ("RemoteHost", 2),
     ("RemoteTab", 11),
-    (".elsewhere", 24),
+    (".elsewhere", 15),
     (".cannot_open(", 3),
-    (".here(", 7),
-    (".here_mut(", 1),
-    (".is_awaiting_next(", 3),
+    (".here(", 4),
     (".is_over(", 12),
     (".why_over(", 8),
 ];

@@ -32,7 +32,6 @@ use maki_protocol::{
     ShellRun, SteerKind, Subagent, TaskEnd, ToolBodyPatch, ToolCall, Unread,
 };
 use maki_providers::{ContentBlock, ImageSource, Message, RequestOptions, Role, format_tokens};
-use maki_storage::id::MakiId;
 use maki_storage::sessions::StoredThinking;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -129,14 +128,9 @@ impl Chat {
     /// A chat belongs to one session for life: every path that changes
     /// `App::state.id` rebuilds the chats after the swap. `task_id` is
     /// `None` for the main chat, the subagent's `tool_use_id` otherwise.
-    pub fn new(
-        session_id: MakiId,
-        task_id: Option<&str>,
-        name: String,
-        ui_config: UiConfig,
-    ) -> Self {
+    pub fn new(task_id: Option<&str>, name: String, ui_config: UiConfig) -> Self {
         let mut messages_panel = MessagesPanel::new(ui_config);
-        messages_panel.set_chat(session_id, task_id.map(Arc::from));
+        messages_panel.set_task(task_id.map(Arc::from));
         Self {
             name,
             plugin: None,
@@ -194,10 +188,9 @@ impl Chat {
 
     /// A plugin task that still answers to its plugin. Its session lives in
     /// the Lua host, so neither a rewind nor a reload of the chrome ends it.
-    pub(crate) fn is_live_plugin_task_of(&self, session: MakiId) -> bool {
-        self.plugin.is_some()
-            && !self.is_finished()
-            && self.messages_panel.session_id() == Some(session)
+    #[cfg(test)]
+    pub(crate) fn is_live_plugin_task(&self) -> bool {
+        self.plugin.is_some() && !self.is_finished()
     }
 
     /// An ending said already what nobody read.
@@ -1163,6 +1156,7 @@ mod tests {
     use maki_providers::{ImageMediaType, TaskAnswer, TaskEnd, TaskSettled};
     use maki_server::projection::{Child, Input, Projected, Projection};
     use maki_server::testing::stored_view;
+    use maki_storage::id::MakiId;
     use serde_json::{Value, json};
     use std::ops::{Deref, DerefMut};
     use test_case::test_case;
@@ -1352,12 +1346,7 @@ mod tests {
         fn new(task_id: Option<&str>, name: &str, stamp: Option<SubagentInfo>) -> Self {
             let mint: fn() -> String = || MakiId::generate().to_string();
             Self {
-                chat: Chat::new(
-                    MakiId::generate(),
-                    task_id,
-                    name.into(),
-                    UiConfig::default(),
-                ),
+                chat: Chat::new(task_id, name.into(), UiConfig::default()),
                 stamp,
                 projection: Projection::new(mint, SessionTotals::default()),
             }

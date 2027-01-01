@@ -93,7 +93,7 @@ Type what you want done, press Enter, watch it work. Worth knowing on day one:
 - **Permissions.** File edits inside the repo run freely. `bash` and web tools ask first: `y` allows once, `s` for the session, `a` for the project. Deny rules always win, and `/yolo` skips the prompts. Details in [Permissions](/docs/permissions/).
 - **Plan mode.** `Tab` toggles it. The agent may only write the plan file. When a turn ends with a changed plan, you review it, and approving goes back to build mode. `Ctrl+T` reopens the review.
 - **Models.** `/model` switches mid-session.
-- **Sessions.** `/sessions` switches between sessions, and `Ctrl+N` in that list starts another while the first keeps working. `/new` replaces the current one. Tomorrow, `maki --continue` resumes where you left off.
+- **Sessions.** `/sessions` switches between sessions, and `Ctrl+N` in that list starts another while the first keeps working. `/new` replaces the current one, unless it still works. Then that one goes on behind the new one. Tomorrow, `maki --continue` resumes where you left off.
 - **Slow commands.** `Ctrl+B` moves a running build or subagent to the background and the agent carries on. In tmux, press it twice. See [Background Tasks](/docs/background-tasks/).
 - **Your shell.** Prefix input with `!` to run a command yourself (`!cargo test`). `!!` hides command and output from the agent.
 - **Escape hatch.** `Esc Esc` cancels a streaming response. When idle, it rewinds instead.

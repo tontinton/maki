@@ -1,7 +1,7 @@
 //! Multi-session supervisor: every session owns an `App` + `TabSession` and
 //! keeps draining agent events while backgrounded; only the focused session
 //! renders and receives input. `SpawnCtx` carries the shared resources needed
-//! to spawn session runtimes at any point.
+//! to put a tab on a session at any point.
 //!
 //! The loop is async and selects over every event source at once (terminal
 //! input through [`InputReader`], plugin actions, agent events, timers), so
@@ -22,18 +22,19 @@ use color_eyre::eyre::{Context, eyre};
 use crossterm::event::{
     Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
 };
-use futures::future::{LocalBoxFuture, join_all, select_all};
+use futures::future::{LocalBoxFuture, join_all, join3, select_all};
 use maki_agent::{CancelToken, SessionMailbox, UiWaker};
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, UiConfig};
+use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
     EventHandle, InputMode, InputRequest, InputRulesReader, Key, KeymapReader, LuaCommandReader,
     PackCommand, PackPreparation, SessionEndReason, UiAction, UiReply,
 };
 use maki_protocol::{
     ApiError, CompactionStage, ConfigChange, HostLink, LinkState, OpenSession as HostedSession,
-    RunCause, RunOutcome, SessionApi, SessionEvent, SessionId, SessionInfo, SessionView,
-    StartConfig, UiAnswer, UiCallId,
+    RunCause, RunOutcome, SameProcess, SessionApi, SessionEvent, SessionId, SessionInfo,
+    SessionView, StartConfig, UiAnswer, UiCallId,
 };
 use maki_providers::model_registry;
 use maki_providers::provider::login_model;
@@ -73,7 +74,7 @@ use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
 use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
-use crate::{LeftRemote, OpenSession, RemoteParams, TabLeft};
+use crate::{AppSession, LeftRemote, OpenSession, RemoteParams, TabLeft};
 
 use crate::storage_writer::{Recorder, StorageWriter};
 use crate::terminal::{
@@ -84,8 +85,8 @@ use crate::terminal_image;
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
 const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(test)]
 const NOT_LIVE_ERR: &str = "session not live";
-const NO_TAB_BEHIND: &str = "a tab on another host opens only on screen";
 const SESSIONS_COMMAND: &str = "/sessions";
 /// Read by `plugins/sessions`.
 const SESSIONS_ON_LATEST: &str = "latest";
@@ -95,9 +96,6 @@ const PACK_PANIC_ERR: &str = "the package command stopped unexpectedly";
 /// How long what plugins ask for waits for a tab that is behind what they heard. That
 /// takes a moment, but a host that hangs must not hold up the plugins of every tab.
 const PLUGINS_WAIT: Duration = Duration::from_secs(1);
-const LEAVING_MSG: &str = "That session is still ending, waiting for it...";
-/// Short enough that the flash stays up until the wait is over.
-const LEAVING_MSG_EVERY: Duration = Duration::from_secs(1);
 const FORKED_MSG: &str = "Forked, {key} to switch back";
 const OPENING_MSG: &str = "Opening a session...";
 const BACK_ON: &str = "Back on";
@@ -457,7 +455,8 @@ fn parse_session_id(id: &str) -> Result<MakiId, String> {
     id.parse().map_err(|e: MakiIdParseError| e.to_string())
 }
 
-/// A tab's end of its session, by where that runs.
+/// A tab's end of its session: attached as maki started, or opened by a request on
+/// whichever host.
 pub(crate) enum TabEnd {
     Here(TabSession),
     There(RemoteTab),
@@ -493,6 +492,7 @@ impl TabEnd {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn here_mut(&mut self) -> Option<&mut TabSession> {
         match self {
             Self::Here(session) => Some(session),
@@ -615,6 +615,7 @@ impl SessionTab {
 
     /// The tab swapped another session in, which the host runs from here. See
     /// [`TabSession::attach_for`] for `asked`.
+    #[cfg(test)]
     pub(crate) fn attach(&mut self, open: OpenSession, asked: Option<UiCallId>) {
         self.reset_run_notifications();
         if let TabEnd::Here(session) = &mut self.end {
@@ -708,7 +709,6 @@ enum Backend {
 
 /// Another host, over the one connection all tabs share.
 struct There {
-    way: Arc<dyn HostLink>,
     name: Arc<str>,
     link: watch::Receiver<LinkState>,
     /// The user was told that it is out of reach.
@@ -743,8 +743,10 @@ struct SpawnCtx {
     picker_memory: Arc<PickerMemory>,
     storage_writer: Arc<StorageWriter>,
     trust: TrustState,
-    /// The host of all tabs, for what is of no session.
+    /// The host of all tabs, for what is of no session and to open another one.
     api: Arc<dyn SessionApi>,
+    /// The way to it.
+    way: Arc<dyn HostLink>,
     backend: Backend,
     model_policy: Arc<ModelPolicy>,
     /// What a session comes up on when its own model will not resolve.
@@ -761,17 +763,13 @@ impl SpawnCtx {
         }
     }
 
-    fn spawn_runtime(
-        &self,
-        host: &Arc<AttachingHost>,
-        mut open: OpenSession,
-        model: &Model,
-    ) -> SessionTab {
-        let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(&open.session.cwd));
+    /// The app of a tab on `session` of this process.
+    fn app_here(&self, host: &AttachingHost, session: &mut AppSession, model: &Model) -> App {
+        let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(&session.cwd));
         let project = project_root(&folder);
         let mut app = App::new(
             model,
-            &mut open.session,
+            session,
             self.storage.clone(),
             Arc::clone(&self.picker_memory),
             self.lua_command_reader.clone(),
@@ -784,6 +782,16 @@ impl SpawnCtx {
             self.lua_event_handle.clone(),
         );
         app.trust = self.trust.clone();
+        app
+    }
+
+    fn spawn_runtime(
+        &self,
+        host: &Arc<AttachingHost>,
+        mut open: OpenSession,
+        model: &Model,
+    ) -> SessionTab {
+        let mut app = self.app_here(host, &mut open.session, model);
         let mut session = TabSession::open(
             TabStart::of(&app, open),
             self.lua_event_handle.clone(),
@@ -800,21 +808,30 @@ impl SpawnCtx {
         SessionTab::new(app, session)
     }
 
-    /// A tab on a session of the other host, which runs it in `cwd`.
-    fn tab_there(&self, tab: RemoteTab, view: SessionView, cwd: &Path) -> Result<SessionTab> {
-        let Backend::There(there) = &self.backend else {
-            return Err(eyre!(NOT_LIVE_ERR));
+    /// A tab on a session that a request opened, which its host runs in `cwd`.
+    fn tab_on(&self, tab: RemoteTab, view: SessionView, cwd: &Path) -> SessionTab {
+        let app = match &self.backend {
+            Backend::Here(host) => {
+                let mut blank = AppSession::new("", &cwd.to_string_lossy());
+                blank.id = tab.session();
+                let app = self.app_here(host, &mut blank, &unknown_model(""));
+                tab.shown_in(app, view)
+            }
+            Backend::There(there) => {
+                let client = Client {
+                    storage: self.storage.clone(),
+                    storage_writer: Arc::clone(&self.storage_writer),
+                    ui_config: self.ui_config.clone(),
+                    input_history_size: self.input_history_size,
+                    host: Arc::clone(&there.name),
+                    link: there.link.clone(),
+                };
+                tab.app(cwd, view, client)
+            }
         };
-        let client = Client {
-            storage: self.storage.clone(),
-            storage_writer: Arc::clone(&self.storage_writer),
-            ui_config: self.ui_config.clone(),
-            input_history_size: self.input_history_size,
-            host: Arc::clone(&there.name),
-            link: there.link.clone(),
-        };
-        let app = tab.app(cwd, view, client);
-        Ok(SessionTab::on(app, TabEnd::There(tab)))
+        // A yolo goes along to the next session only if none of them is a deny.
+        tab.queue.read_permission_rules();
+        SessionTab::on(app, TabEnd::There(tab))
     }
 
     /// A session always comes up: on its own model, or on the one the
@@ -862,17 +879,13 @@ pub(crate) struct EventLoop<'t> {
     /// second `/packupdate` would otherwise race the first over the same clones
     /// and locks.
     pack: Option<JoinHandle<PackPreparation>>,
-    /// The stored session a focus is reading. One at a time, with later
-    /// requests in `queued_focus`, so they land in the order they were made,
-    /// as they did when each one read inline.
-    opening: Option<AbortOnDropHandle<Box<OpenedSession>>>,
-    queued_focus: VecDeque<(MakiId, Asker)>,
+    /// The sessions the host opens for the tabs. They come up in the order they were asked
+    /// for.
+    openings: VecDeque<Opening>,
     /// Whether the cwd was gone last frame, so the flash shows once per loss.
     cwd_lost: bool,
-    /// The session another host opens for the tab of `/new` or `/fork`.
-    opening_there: Option<OpeningThere>,
-    /// The sessions of another host the tabs left, each until its host heard of that.
-    /// They end with what the user has to hear.
+    /// The sessions the tabs left, each until its host heard of that. They end with what the
+    /// user has to hear.
     left: Vec<JoinHandle<Vec<String>>>,
     /// Quits as the user does.
     stop: CancelToken,
@@ -880,28 +893,50 @@ pub(crate) struct EventLoop<'t> {
 
 type OpenedThere = Result<(RemoteTab, SessionView, SessionInfo), ApiError>;
 
-struct OpeningThere {
+struct Opening {
+    /// The tab that asked.
     from: MakiId,
-    /// The session of a fork runs beside the one it came from. A new one takes its place.
-    is_fork: bool,
+    place: Place,
     draft: Option<String>,
-    /// The plugin that wants the user there.
-    asker: Option<Asker>,
+    /// A plugin wants the user there, and waits to hear how that went.
+    call: Option<UiCallId>,
     task: Option<AbortOnDropHandle<OpenedThere>>,
 }
 
-/// A plugin that asked for another session, and waits to hear how that went.
-#[derive(Clone)]
-struct Asker {
-    /// The tab it asked, the only one the session may take over.
-    from: MakiId,
-    call: UiCallId,
-    /// The session goes on screen, or else into a tab behind that.
-    focus: bool,
+/// Where a session comes up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Place {
+    /// In place of one that is done.
+    New,
+    /// Beside the one it came from.
+    Fork,
+    /// In place of a blank one, as the user picked it.
+    Picked,
+    /// In a tab behind the one on screen.
+    Behind,
 }
 
-/// A stored session a focus read off the loop, for the loop to bring up.
-struct OpenedSession(Asker, Result<OpenSession, String>);
+impl Place {
+    fn of(request: &HostedSession, focus: bool) -> Self {
+        match request {
+            _ if !focus => Self::Behind,
+            HostedSession::New { .. } => Self::New,
+            HostedSession::Fork { .. } => Self::Fork,
+            HostedSession::Resume { .. } => Self::Picked,
+        }
+    }
+
+    /// Whether the tab of `app` goes for the session. One that works always stays, as nothing
+    /// may run where nobody sees it.
+    fn takes(self, app: &App) -> bool {
+        let is_idle = SessionStatus::of(app) == SessionStatus::Idle;
+        match self {
+            Self::New => is_idle,
+            Self::Picked => is_idle && app.is_blank(),
+            Self::Fork | Self::Behind => false,
+        }
+    }
+}
 
 /// One item from any of the event loop's sources; `None` from `next_wake`
 /// means the wait timed out (animation/idle tick).
@@ -917,8 +952,6 @@ enum Wake {
     Host(usize, HostUpdate),
     Warn(String),
     Pack(Box<PackPreparation>),
-    /// `None` when the read panicked, which dropped its reply.
-    SessionOpened(Option<Box<OpenedSession>>),
     /// The model a login in this tab lands on.
     LoggedIn(usize, Result<String, ModelError>),
     /// The way to the other host changed.
@@ -967,9 +1000,9 @@ async fn answered<T>(task: &mut Option<AbortOnDropHandle<T>>) -> Option<T> {
     answer
 }
 
-/// The session another host opened, or never, while none is asked for.
-async fn opened_there(opening: &mut Option<OpeningThere>) -> Option<OpenedThere> {
-    match opening {
+/// The oldest session the host opens, or never, while none is asked for.
+async fn opened_there(openings: &mut VecDeque<Opening>) -> Option<OpenedThere> {
+    match openings.front_mut() {
         Some(opening) => answered(&mut opening.task).await,
         None => pending().await,
     }
@@ -1013,33 +1046,6 @@ fn leave_there(
         let draft = draft.map(|draft| format!("{UNSENT_DRAFT}: {draft}"));
         shown.chain(notes).chain(draft).collect()
     }
-}
-
-/// The host of a session a tab left holds it until its end is on disk, for
-/// seconds when a call ignores the stop. Resolves once it let go, and tells the
-/// user what the wait is for.
-async fn until_let_go(left: Option<CancelToken>, tell: UnboundedSender<String>) {
-    let Some(left) = left else {
-        return;
-    };
-    while timeout(LEAVING_MSG_EVERY, left.cancelled()).await.is_err() {
-        let _ = tell.send(LEAVING_MSG.into());
-    }
-}
-
-/// A session another maki owns is refused here, where it costs a flash, rather
-/// than at the first write, after a whole conversation.
-async fn open_stored(
-    id: MakiId,
-    storage: StateDir,
-    let_go: impl Future<Output = ()>,
-) -> Result<OpenSession, String> {
-    let_go.await;
-    let mut open = OpenSession::load_async(id, storage)
-        .await
-        .map_err(|e| format!("Failed to load session: {e}"))?;
-    open.hold_queued_prompts();
-    Ok(open)
 }
 
 /// The session of a tab is written no more, and is free for whoever opens it next. Its host
@@ -1158,6 +1164,7 @@ impl<'t> EventLoop<'t> {
         let picker_memory = PickerMemory::new(recent_models, read_expanded_providers(&storage));
         let ctx = SpawnCtx {
             api: host.shared_api(),
+            way: Arc::new(SameProcess),
             backend: Backend::Here(Arc::clone(&host)),
             model_policy,
             storage,
@@ -1254,11 +1261,11 @@ impl<'t> EventLoop<'t> {
         let writer = StorageWriter::new(storage.clone(), warn_tx.clone());
         let there = There {
             link: host.link(),
-            way: Arc::clone(&host) as _,
             name: name.into(),
             is_away: false,
         };
         let ctx = SpawnCtx {
+            way: Arc::clone(&host) as _,
             api: host,
             backend: Backend::There(there),
             model_policy: Arc::default(),
@@ -1274,7 +1281,7 @@ impl<'t> EventLoop<'t> {
             trust: TrustState::Inert,
             startup_model: unknown_model(""),
         };
-        let mut rt = ctx.tab_there(tab, view, &session.cwd)?;
+        let mut rt = ctx.tab_on(tab, view, &session.cwd);
         if asked_yolo {
             rt.app.check_yolo_taken();
         }
@@ -1341,10 +1348,8 @@ impl<'t> EventLoop<'t> {
             ui_action_rx,
             ui_waker,
             pack: None,
-            opening: None,
-            queued_focus: VecDeque::new(),
+            openings: VecDeque::new(),
             cwd_lost: false,
-            opening_there: None,
             left: Vec::new(),
             stop,
         })
@@ -1514,9 +1519,8 @@ impl<'t> EventLoop<'t> {
             () = decor_worker::wakes().woken() => Wake::Decor,
             Some(warning) = self.warn_rx.recv() => Wake::Warn(warning),
             preparation = pack_done(&mut self.pack) => Wake::Pack(Box::new(preparation)),
-            answer = answered(&mut self.opening) => Wake::SessionOpened(answer),
             () = link_changed(&mut self.ctx.backend) => Wake::Link,
-            opened = opened_there(&mut self.opening_there) => Wake::OpenedThere(Box::new(opened)),
+            opened = opened_there(&mut self.openings) => Wake::OpenedThere(Box::new(opened)),
             () = self.stop.cancelled() => Wake::Stop,
             wake = session_wake(&mut self.sessions) => wake,
         }
@@ -1531,7 +1535,6 @@ impl<'t> EventLoop<'t> {
             Wake::Host(i, update) => self.handle_host(i, update),
             Wake::Warn(warning) => self.focused_app().flash(warning),
             Wake::Pack(preparation) => self.finish_pack(*preparation),
-            Wake::SessionOpened(answer) => self.finish_open(answer),
             Wake::LoggedIn(i, Ok(spec)) => self.change_model(i, spec),
             Wake::LoggedIn(_, Err(error)) => self.focused_app().flash(error.to_string()),
             Wake::Link => self.note_link(),
@@ -1862,12 +1865,6 @@ impl<'t> EventLoop<'t> {
         size_of(self.terminal)
     }
 
-    fn until_let_go(&self, id: MakiId) -> impl Future<Output = ()> + Send + use<> {
-        let mut here = self.sessions.iter().filter_map(|rt| rt.end.here());
-        let left = here.find_map(|session| session.leaving(id));
-        until_let_go(left, self.warn_tx.clone())
-    }
-
     fn position(&self, id: MakiId) -> Option<usize> {
         self.sessions.iter().position(|rt| rt.id() == id)
     }
@@ -1904,148 +1901,24 @@ impl<'t> EventLoop<'t> {
         self.sessions.len() - 1
     }
 
-    /// Goes to a live session, or reads a stored one off the loop and brings it up
-    /// once [`Wake::SessionOpened`] lands, see [`Self::show_opened`].
-    fn focus_session(&mut self, id: MakiId, asker: Asker) {
-        if self.opening.is_some() {
-            self.queued_focus.push_back((id, asker));
-            return;
-        }
-        if let Some(i) = self.position(id) {
-            self.answer_asker(&asker, UiAnswer::Done);
-            if asker.focus {
-                self.set_focused(i);
-            }
-            return self.opening_is_over(&asker);
-        }
-        if asker.focus
-            && let Some(from) = self.position(asker.from)
-        {
-            let app = &mut self.sessions[from].app;
-            app.awaits_opening(asker.call.clone());
-        }
-        let opened = open_stored(id, self.ctx.storage.clone(), self.until_let_go(id));
-        self.opening = Some(AbortOnDropHandle::new(tokio::spawn(async move {
-            Box::new(OpenedSession(asker, opened.await))
-        })));
-    }
-
-    /// On the session that asked, so ahead of leaving it.
-    fn answer_asker(&mut self, asker: &Asker, answer: UiAnswer) {
-        if answer == UiAnswer::Done {
-            self.looks_away(asker);
-        }
-        if let Some(from) = self.position(asker.from) {
-            let app = &mut self.sessions[from].app;
-            app.answer_call(asker.call.clone(), answer);
-        }
-    }
-
-    /// The user goes from the session that asked to the one it asked for.
-    fn looks_away(&mut self, asker: &Asker) {
-        if let Some(from) = self.position(asker.from).filter(|_| asker.focus) {
-            self.sessions[from].app.looks_at(None);
-        }
-    }
-
-    /// What was typed meanwhile goes on, in whichever tab has the keyboard by now.
-    fn opening_is_over(&mut self, asker: &Asker) {
-        for rt in &mut self.sessions {
-            rt.app.opening_is_over(&asker.call);
-        }
-    }
-
-    fn finish_open(&mut self, answer: Option<Box<OpenedSession>>) {
-        match answer.map(|answer| *answer) {
-            Some(OpenedSession(asker, Ok(open))) => {
-                let (model, fallback) = self.ctx.session_model(&open.session.model);
-                self.show_opened(open, &asker, &model, fallback);
-                self.opening_is_over(&asker);
-            }
-            Some(OpenedSession(asker, Err(why))) => {
-                self.answer_asker(&asker, UiAnswer::Refused { why });
-                self.opening_is_over(&asker);
-            }
-            None => {}
-        }
-        self.next_focus();
-    }
-
-    /// The focus requests that queued behind a read go next, up to the next
-    /// one that has to wait for one too.
-    fn next_focus(&mut self) {
-        while self.opening.is_none()
-            && let Some((id, asker)) = self.queued_focus.pop_front()
-        {
-            self.focus_session(id, asker);
-        }
-    }
-
-    /// In place of the tab the focus was asked from, while it is still focused
-    /// and a blank idle one (nothing worth keeping), otherwise as a new runtime
-    /// so the session you came from stays live. Decided now rather than at the
-    /// request, since the read and the build may have taken a while.
-    ///
-    /// The host may prompt the session as soon as it hears the answer, so that goes out once
-    /// it has it.
-    fn show_opened(
-        &mut self,
-        open: OpenSession,
-        asker: &Asker,
-        model: &Model,
-        fallback: Option<String>,
-    ) {
-        self.looks_away(asker);
-        let focused = &self.sessions[self.focused];
-        let idx = if asker.focus
-            && focused.id() == asker.from
-            && SessionStatus::of(&focused.app) == SessionStatus::Idle
-            && focused.app.is_blank()
-        {
-            let idx = self.focused;
-            let app = &mut self.sessions[idx].app;
-            let open = app.apply_loaded_session(open, model);
-            self.sessions[idx].attach(open, Some(asker.call.clone()));
-            idx
-        } else if let Some(host) = self.ctx.here() {
-            focused.app.save_input_history();
-            let idx = self.push_runtime(self.ctx.spawn_runtime(host, open, model));
-            self.answer_asker(asker, UiAnswer::Done);
-            if asker.focus {
-                self.set_focused(idx);
-            }
-            idx
-        } else {
-            return;
-        };
-        if let Some(reason) = fallback {
-            self.sessions[idx].app.flash(reason);
-        }
-    }
-
-    /// Goes where a plugin wants the user, on whichever host that is.
+    /// Goes where a plugin wants the user, or has the session in a tab behind.
     fn open_for_plugin(&mut self, idx: usize, call: UiCallId, session: SessionId, focus: bool) {
-        let from = self.sessions[idx].id();
-        let asker = Asker { from, call, focus };
+        let app = &mut self.sessions[idx].app;
         let id = match parse_session_id(&session.0) {
             Ok(id) => id,
-            Err(why) => return self.answer_asker(&asker, UiAnswer::Refused { why }),
+            Err(why) => return app.answer_call(call, UiAnswer::Refused { why }),
         };
-        if self.ctx.here().is_some() {
-            return self.focus_session(id, asker);
+        if let Some(at) = self.position(id) {
+            self.answer_opened(idx, call, focus);
+            if focus {
+                self.set_focused(at);
+            }
+            return;
         }
-        let is_known = self.position(id).is_some();
-        if !focus {
-            let why = NO_TAB_BEHIND.to_owned();
-            let answer = match is_known {
-                true => UiAnswer::Done,
-                false => UiAnswer::Refused { why },
-            };
-            return self.answer_asker(&asker, answer);
-        }
-        if let Some(why) = self.sessions[idx].app.cannot_open().filter(|_| !is_known) {
+        let app = &mut self.sessions[idx].app;
+        if let Some(why) = app.cannot_open().filter(|_| focus) {
             let why = why.to_owned();
-            return self.answer_asker(&asker, UiAnswer::Refused { why });
+            return app.answer_call(call, UiAnswer::Refused { why });
         }
         let request = HostedSession::Resume {
             id: session,
@@ -2054,7 +1927,18 @@ impl<'t> EventLoop<'t> {
             config: StartConfig::default(),
             mcp_servers: Vec::new(),
         };
-        self.open_there(idx, request, None, Some(asker));
+        let place = Place::of(&request, focus);
+        self.open_there(idx, request, place, None, Some(call));
+    }
+
+    /// The session is there. The user goes to it from the one that asked, so that one hears
+    /// first that he looks away.
+    fn answer_opened(&mut self, from: usize, call: UiCallId, focus: bool) {
+        let app = &mut self.sessions[from].app;
+        if focus {
+            app.looks_at(None);
+        }
+        app.answer_call(call, UiAnswer::Done);
     }
 
     /// One the user deletes in `/sessions` while a tab in the background has it. The one in
@@ -2062,12 +1946,7 @@ impl<'t> EventLoop<'t> {
     fn close_deleted_sessions(&mut self) {
         for idx in (0..self.sessions.len()).rev() {
             if idx != self.focused && self.sessions[idx].app.is_deleted() {
-                let closed = self.remove_runtime(idx);
-                if let TabEnd::Here(closed) = closed.end
-                    && let Some(focused) = self.sessions[self.focused].end.here_mut()
-                {
-                    focused.take_leaving(closed);
-                }
+                drop(self.remove_runtime(idx));
             }
         }
     }
@@ -2221,30 +2100,14 @@ impl<'t> EventLoop<'t> {
     fn reconnect_models(&mut self, on_provider: Option<&str>) {
         for idx in 0..self.sessions.len() {
             let rt = &self.sessions[idx];
-            if on_provider.is_some_and(|slug| *rt.app.state.model.provider != *slug) {
+            let model = &rt.app.state.model;
+            if on_provider.is_some_and(|slug| *model.provider != *slug) {
                 continue;
             }
-            if let TabEnd::Here(session) = &rt.end {
-                session.reconnect(&rt.app);
-            }
+            let model = model.spec();
+            rt.end.queue().configure(ConfigChange::Model { model });
             self.reread_model(idx);
         }
-    }
-
-    /// The fork runs on the model of the session it came from.
-    fn open_fork(&mut self, idx: usize, open: OpenSession) {
-        let Some(host) = self.ctx.here() else {
-            return;
-        };
-        let app = &self.sessions[idx].app;
-        app.save_input_history();
-        let model = app.state.catalog_model().clone();
-        let fork = self.push_runtime(self.ctx.spawn_runtime(host, open, &model));
-        self.set_focused(fork);
-        let id = self.sessions[self.focused].id();
-        maki_otel::emit::session_started(maki_otel::emit::START_FRESH, Some(&id.to_string()));
-        self.focused_app()
-            .flash(FORKED_MSG.replace("{key}", key::SESSIONS.label));
     }
 
     /// Whether a tab on another host leaves `action` be, and the user heard why.
@@ -2283,12 +2146,11 @@ impl<'t> EventLoop<'t> {
             Action::AnswerForm { ask, answer } => {
                 self.sessions[idx].end.queue().answer_form(ask, answer);
             }
-            Action::NewSession(open) => self.sessions[idx].attach(*open, None),
             Action::Flash(text) => self.focused_app().flash(text),
             Action::StopTask(call) => self.sessions[idx].end.queue().stop_task(call),
-            Action::OpenFork(open) => self.open_fork(idx, *open),
             Action::OpenElsewhere { request, draft } => {
-                self.open_there(idx, *request, draft, None);
+                let place = Place::of(&request, true);
+                self.open_there(idx, *request, place, draft, None);
             }
             Action::OpenSession {
                 call,
@@ -2500,33 +2362,41 @@ impl<'t> EventLoop<'t> {
             true => SessionEndReason::Reload,
             false => SessionEndReason::Shutdown,
         };
-        let tabs = self.sessions.iter_mut();
+        // The host tells of the end of a session it opened itself.
+        let attached = self.sessions.iter_mut();
+        let attached = attached.filter(|rt| rt.end.here().is_some());
         self.ctx
             .lua_event_handle
-            .end_sessions(tabs.map(|rt| rt.app.silence_plugins()), reason)
+            .end_sessions(attached.map(|rt| rt.app.silence_plugins()), reason)
             .await;
         let session_end_ms = lap();
+        self.openings.clear();
         for rt in &mut self.sessions {
-            rt.app.leave();
-            if let TabEnd::Here(session) = &rt.end {
-                session.cancel_all();
+            rt.app.stay();
+            match &rt.end {
+                TabEnd::Here(session) => {
+                    rt.app.leave();
+                    session.cancel_all();
+                }
+                TabEnd::There(_) => rt.app.sync_host_now(),
             }
         }
         let mut stopping = Vec::with_capacity(self.sessions.len());
         let mut mailboxes = Vec::with_capacity(self.sessions.len());
         let mut agent_tasks = Vec::with_capacity(self.sessions.len());
-        for rt in self.sessions.drain(..) {
-            let SessionTab {
-                app,
-                end: TabEnd::Here(session),
-                ..
-            } = rt
-            else {
-                continue;
-            };
+        let mut opened = Vec::new();
+        for SessionTab { app, end, .. } in self.sessions.drain(..) {
             // `app` drops at the end of this iteration, closing the
             // channels the agent loop waits on, so `join_all` can finish.
-            stopping.push((app.tab_left(), app.saved.clone()));
+            let session = match end {
+                TabEnd::Here(session) => session,
+                TabEnd::There(tab) => {
+                    stopping.push((app.tab_left(), app.saved.clone(), app.has_content()));
+                    opened.push(tab);
+                    continue;
+                }
+            };
+            stopping.push((app.tab_left(), app.saved.clone(), false));
             let mailbox = session.mailbox();
             info!(
                 session = %mailbox.session_id(),
@@ -2537,21 +2407,31 @@ impl<'t> EventLoop<'t> {
             agent_tasks.push(session.into_task());
         }
         let save_sessions_ms = lap();
-        crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT).await;
+        let waits_since = Instant::now();
+        let _ = join3(
+            crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT),
+            timeout(AGENT_SHUTDOWN_TIMEOUT, join_all(mem::take(&mut self.left))),
+            join_all(opened.iter().map(|tab| tab.until_heard())),
+        )
+        .await;
+        // Ahead of the end, or each would have its session opened again. It does not leave, or
+        // the session would end by itself, and plugins read another reason.
+        drop(opened);
         let join_agents_ms = lap();
         // A session whose agent still runs is taken as it is. Whatever that says from
         // here on has nowhere to go.
         let mut tabs = Vec::with_capacity(stopping.len());
         let mut resumable = None;
-        for (at, (mut tab, saved)) in stopping.into_iter().enumerate() {
-            let has_content = take_back(&mut tab, &saved);
+        for (at, (mut tab, saved, is_worth)) in stopping.into_iter().enumerate() {
+            let has_content = take_back(&mut tab, &saved) || is_worth;
             if has_content && at == self.focused {
                 resumable = Some(tab.id);
             }
             tabs.push(tab);
         }
         if let Some(host) = self.ctx.here() {
-            host.seal_sessions();
+            let limit = AGENT_SHUTDOWN_TIMEOUT.saturating_sub(waits_since.elapsed());
+            mailboxes.extend(host.shutdown(reason, limit).await.mailboxes);
         }
         let writer = &self.ctx.storage_writer;
         let unsaved = if goes_on {
@@ -2581,99 +2461,141 @@ impl<'t> EventLoop<'t> {
     }
 }
 
-/// On the sessions of another host.
+/// On the sessions that a request opens.
 impl EventLoop<'_> {
-    /// A tab next to this one shares the connection.
+    /// What becomes of it is in [`Self::finish_open_there`].
     fn open_there(
         &mut self,
         idx: usize,
         request: HostedSession,
+        place: Place,
         draft: Option<String>,
-        asker: Option<Asker>,
+        call: Option<UiCallId>,
     ) {
-        if let HostedSession::Resume { id, .. } = &request
-            && let Ok(id) = id.0.parse::<MakiId>()
-            && let Some(at) = self.position(id)
-        {
-            if let Some(asker) = &asker {
-                self.answer_asker(asker, UiAnswer::Done);
-            }
-            return self.set_focused(at);
-        }
-        let Backend::There(there) = &self.ctx.backend else {
-            return;
-        };
-        let is_fork = matches!(request, HostedSession::Fork { .. });
-        let (api, way) = (Arc::clone(&self.ctx.api), Arc::clone(&there.way));
+        let (api, way) = (Arc::clone(&self.ctx.api), Arc::clone(&self.ctx.way));
         let opening = tokio::spawn(open_there(api, way, request));
         let app = &mut self.sessions[idx].app;
-        app.awaits_next();
-        app.flash(OPENING_MSG.into());
-        self.opening_there = Some(OpeningThere {
+        if place != Place::Behind {
+            app.awaits_next();
+            app.flash(OPENING_MSG.into());
+        }
+        self.openings.push_back(Opening {
             from: app.state.id,
-            is_fork,
+            place,
             draft,
-            asker,
+            call,
             task: Some(AbortOnDropHandle::new(opening)),
         });
     }
 
     fn finish_open_there(&mut self, opened: Option<OpenedThere>) {
-        let Some(opening) = self.opening_there.take() else {
+        let Some(opening) = self.openings.pop_front() else {
             return;
         };
-        let Some(from) = self.position(opening.from) else {
-            return;
-        };
-        self.sessions[from].app.save_input_history();
+        let from = self.position(opening.from);
+        if let Some(from) = from {
+            self.sessions[from].app.save_input_history();
+        }
         let opened = match opened {
-            Some(Ok((tab, view, info))) => self
-                .ctx
-                .tab_there(tab, view, &info.cwd)
-                .map_err(|error| error.to_string()),
+            Some(Ok((tab, view, info))) => Ok(self.ctx.tab_on(tab, view, &info.cwd)),
             Some(Err(error)) => Err(error.describe(&self.ctx.api.info())),
             None => Err(NO_NEXT.to_owned()),
         };
-        let is_wanted = self.sessions[from].app.is_awaiting_next();
-        if let Some(asker) = &opening.asker {
-            let answer = match &opened {
-                Ok(_) if is_wanted => UiAnswer::Done,
-                Ok(_) => refused_by_user(),
-                Err(why) => UiAnswer::Refused { why: why.clone() },
-            };
-            self.answer_asker(asker, answer);
+        let is_behind = opening.place == Place::Behind;
+        let waits = from.filter(|from| {
+            let app = &self.sessions[*from].app;
+            !is_behind && app.is_awaiting_next()
+        });
+        let is_wanted = is_behind || waits.is_some();
+        if let (Some(from), Some(call)) = (from, opening.call) {
+            let app = &self.sessions[from].app;
+            match &opened {
+                Ok(_) if is_wanted => self.answer_opened(from, call, !is_behind),
+                Ok(_) => app.answer_call(call, refused_by_user()),
+                Err(why) => app.answer_call(call, UiAnswer::Refused { why: why.clone() }),
+            }
         }
-        let mut next = match opened {
-            Ok(next) if is_wanted => next,
-            // The user took it back as it came.
-            Ok(next) => return self.leave_tab(next),
-            Err(why) => return self.sessions[from].app.no_next(why),
+        match (opened, waits) {
+            (Ok(next), Some(from)) => self.go_to(from, next, opening.place, opening.draft),
+            (Ok(next), None) if is_wanted && self.position(next.id()).is_none() => {
+                self.push_runtime(next);
+            }
+            // The user took it back as it came, or has a tab on it by now.
+            (Ok(next), None) => self.leave_tab(next),
+            (Err(why), Some(from)) => self.sessions[from].app.no_next(why),
+            (Err(_), None) => {}
+        }
+    }
+
+    /// The user goes on from the tab `from` in `next`, with what he typed for it meanwhile.
+    fn go_to(&mut self, from: usize, mut next: SessionTab, place: Place, draft: Option<String>) {
+        let known = self.position(next.id());
+        let app = &mut self.sessions[from].app;
+        let mut typed = app.take_typed();
+        let takes = known.is_none() && place.takes(app);
+        if takes {
+            app.hand_typeahead_to(&mut next.app);
+        }
+        if takes && place == Place::New {
+            app.hand_on_draft(&mut typed);
+        }
+        let app = match known {
+            Some(at) => &mut self.sessions[at].app,
+            None => &mut next.app,
         };
-        let typed = self.sessions[from].app.take_typed();
-        let actions = next.app.go_on_with(opening.draft, typed);
-        let at = if opening.is_fork {
-            let forked = FORKED_MSG.replace("{key}", key::SESSIONS.label);
-            next.app.flash(forked);
-            self.push_runtime(next)
-        } else {
-            let left = mem::replace(&mut self.sessions[from], next);
-            self.leave_tab(left);
-            from
+        let actions = app.go_on_with(draft, typed);
+        let at = match known {
+            Some(at) => {
+                self.leave_tab(next);
+                at
+            }
+            None if takes => {
+                let left = mem::replace(&mut self.sessions[from], next);
+                if place == Place::New {
+                    left.app.fire_session_event(HostEvent::SessionReset {});
+                }
+                self.leave_tab(left);
+                from
+            }
+            None => self.push_runtime(next),
         };
         self.set_focused(at);
+        let app = self.focused_app();
+        if place == Place::Fork {
+            app.flash(FORKED_MSG.replace("{key}", key::SESSIONS.label));
+        }
+        if place != Place::Picked {
+            let id = app.state.id.to_string();
+            maki_otel::emit::session_started(maki_otel::emit::START_FRESH, Some(&id));
+        }
         self.dispatch(at, actions);
     }
 
     /// The user goes on, and hears once the host does what never got there.
     fn leave_tab(&mut self, rt: SessionTab) {
         let SessionTab {
-            app,
-            end: TabEnd::There(tab),
+            mut app,
+            end,
             unsent,
             ..
-        } = rt
-        else {
-            return;
+        } = rt;
+        let tab = match end {
+            TabEnd::There(tab) => tab,
+            TabEnd::Here(session) => {
+                app.leave();
+                let ended = app.silence_plugins();
+                let handle = &self.ctx.lua_event_handle;
+                handle.end_session(ended, SessionEndReason::Reset);
+                session.cancel_all();
+                let ends = session.into_task();
+                self.left.push(tokio::spawn(async move {
+                    if let Err(error) = ends.await {
+                        warn!(%error, "the host task of a session the tab left failed");
+                    }
+                    Vec::new()
+                }));
+                return;
+            }
         };
         let leaving = leave_there(app, tab, unsent);
         let tell = self.warn_tx.clone();
@@ -2730,18 +2652,33 @@ impl EventLoop<'_> {
         }
     }
 
-    /// The user took the `/new` back.
+    /// The user took the `/new` back, or its tab is gone.
     fn drop_unwanted_opening(&mut self) {
-        let Some(opening) = &self.opening_there else {
+        let is_wanted = |opening: &Opening| {
+            let from = self.sessions.iter().find(|rt| rt.id() == opening.from);
+            opening.place == Place::Behind || from.is_some_and(|rt| rt.app.is_awaiting_next())
+        };
+        let unwanted = self.openings.iter().position(|it| !is_wanted(it));
+        let unwanted = unwanted.and_then(|at| self.openings.remove(at));
+        let Some(Opening {
+            from, call, task, ..
+        }) = unwanted
+        else {
             return;
         };
-        let from = self.sessions.iter().find(|rt| rt.id() == opening.from);
-        if !from.is_some_and(|rt| rt.app.is_awaiting_next()) {
-            let opening = self.opening_there.take();
-            if let Some(asker) = opening.and_then(|opening| opening.asker) {
-                self.answer_asker(&asker, refused_by_user());
-            }
+        if let (Some(from), Some(call)) = (self.position(from), call) {
+            let app = &self.sessions[from].app;
+            app.answer_call(call, refused_by_user());
         }
+        // The host may have opened it by now, and would keep it for nobody.
+        self.left.push(tokio::spawn(async move {
+            if let Some(task) = task
+                && let Ok(Ok(Ok((tab, ..)))) = timeout(AGENT_SHUTDOWN_TIMEOUT, task).await
+            {
+                tab.leave().await;
+            }
+            Vec::new()
+        }));
     }
 
     /// Nothing ends on the host. Waits a moment for what the tabs still had to say.
@@ -2756,7 +2693,7 @@ impl EventLoop<'_> {
             let _ = self.paint();
         }
         self.clear_program_status();
-        self.opening_there = None;
+        self.openings.clear();
         self.sessions[..=self.focused].rotate_right(1);
         let sessions = self.sessions.iter().filter_map(SessionTab::worth_a_return);
         let sessions = sessions.collect();
@@ -2796,21 +2733,23 @@ fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AppSession;
-    use crate::agent::tests::test_deps;
+    use crate::agent::Told;
+    use crate::agent::tests::{deps_on, test_deps};
     use crate::app::tests::{
         MOVED_ID, answer_permission, app_with_moved_call, ask_tool_permission, end_moved_call,
         end_turn, open_question_float, streaming_app, test_app,
     };
 
-    use crate::components::test_model;
+    use crate::components::{Status, test_model};
     use maki_agent::TaskEnd;
     use maki_lua::test_support::runtime;
     use maki_protocol::{
-        CommittedMessage, DoneReason, EndReason, Failure, FailureKind, MessageId, RunId,
-        SessionTotals,
+        CommittedMessage, DoneReason, EndReason, Failure, FailureKind, ListFilter, MessageId,
+        RunId, Seq, Sequenced, SessionTotals,
     };
     use maki_providers::Message;
+    use maki_server::testing::{EXCLUDED_MODEL, ScriptedProvider, ScriptedStack, Turn};
+    use maki_server::{HostParams, HostSettings};
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::oneshot;
@@ -3147,58 +3086,7 @@ mod tests {
         assert!(pack.is_none());
     }
 
-    const NOT_WAITED_FOR: &str = "nothing may touch a session its host still holds";
-    const NOT_LET_GO: &str = "the session is free once its host let go of it";
-    const CWD: &str = "/tmp";
-    /// Longer than any retry of a claim. The clock is paused.
-    const HOLDS_ON: Duration = Duration::from_secs(5);
-
-    /// The host of a session a tab left writes its end for longer than a claim
-    /// is tried for, and the user hears what holds it up.
-    #[tokio::test(start_paused = true)]
-    async fn a_session_a_tab_left_is_waited_for() {
-        let dir = TempDir::new().unwrap();
-        let storage = StateDir::from_path(dir.path().to_path_buf());
-        let mut session = AppSession::new(&test_model().spec(), CWD);
-        session.push_message(Message::user(USER_TEXT.into()));
-        let id = session.id;
-        let held = OpenSession::claimed(session, &storage);
-        held.claim.persist(&held.session).unwrap();
-
-        let (host, left) = CancelToken::new();
-        let (tell, mut told) = unbounded_channel();
-        let let_go = until_let_go(Some(left), tell);
-        let opens = open_stored(id, storage.clone(), let_go);
-        let mut answer = tokio::spawn(async move { opens.await.map(drop) });
-        let waited = timeout(HOLDS_ON, &mut answer).await;
-        assert!(waited.is_err(), "{NOT_WAITED_FOR}");
-        assert_eq!(told.recv().await.as_deref(), Some(LEAVING_MSG));
-
-        drop(held);
-        host.cancel();
-        assert_eq!(answer.await.unwrap(), Ok(()), "{NOT_LET_GO}");
-    }
-
     const QUEUED: &str = "and now the tests";
-
-    /// Its last host may be gone for days, so nothing runs before somebody presses Enter.
-    #[tokio::test]
-    async fn a_session_of_the_list_holds_what_waited() {
-        let dir = TempDir::new().unwrap();
-        let storage = StateDir::from_path(dir.path().to_path_buf());
-        let mut session = AppSession::new(&test_model().spec(), CWD);
-        session.push_message(Message::user(USER_TEXT.into()));
-        session.meta.queued_messages = vec![QUEUED.into()];
-        let id = session.id;
-        let stored = OpenSession::claimed(session, &storage);
-        stored.claim.persist(&stored.session).unwrap();
-        drop(stored);
-
-        let opened = open_stored(id, storage, ready(())).await;
-        let meta = opened.map(|open| open.session.meta).unwrap();
-        assert!(meta.queued_messages.is_empty());
-        assert_eq!(meta.input_draft.unwrap().trim_end(), QUEUED);
-    }
 
     /// A `/reload` can come before the run of a first prompt, and then no file has it.
     #[test]
@@ -3248,41 +3136,309 @@ mod tests {
         });
     }
 
-    const OPEN_ERROR: &str = "no such session";
+    fn opening(task: impl Future<Output = OpenedThere> + Send + 'static) -> Opening {
+        Opening {
+            from: MakiId::generate(),
+            place: Place::New,
+            draft: None,
+            call: None,
+            task: Some(AbortOnDropHandle::new(tokio::spawn(task))),
+        }
+    }
 
-    #[tokio::test]
-    async fn a_panicked_open_answers_nothing_and_frees_the_slot() {
-        let mut opening = Some(AbortOnDropHandle::new(tokio::spawn(async {
-            panic!("the read broke")
-        })));
-        assert!(answered(&mut opening).await.is_none());
-        assert!(opening.is_none());
+    fn not_found() -> ApiError {
+        ApiError::NotFound {
+            session: SessionId(PACK_ANSWER.into()),
+        }
     }
 
     #[tokio::test]
-    async fn a_dropped_open_wait_keeps_the_read() {
+    async fn a_panicked_open_answers_nothing() {
+        let mut openings = VecDeque::from([opening(async { panic!("the open broke") })]);
+        assert!(opened_there(&mut openings).await.is_none());
+    }
+
+    /// The second one is there first, and still waits for its turn.
+    #[tokio::test]
+    async fn sessions_come_up_in_the_order_they_were_asked_for() {
         let (go_tx, go_rx) = oneshot::channel::<()>();
-        let mut opening = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+        let slow = opening(async move {
             go_rx.await.unwrap();
-            Box::new(OpenedSession(
-                Asker {
-                    from: MakiId::generate(),
-                    call: UiCallId(PACK_ANSWER.into()),
-                    focus: true,
-                },
-                Err(OPEN_ERROR.to_owned()),
-            ))
-        })));
+            Err(not_found())
+        });
+        let mut openings = VecDeque::from([slow, opening(async { panic!("the open broke") })]);
         tokio::select! {
             biased;
-            _ = answered(&mut opening) => panic!("the read has not answered yet"),
-            () = ready(()) => {}
+            _ = opened_there(&mut openings) => panic!("the first one is not there yet"),
+            () = tokio::task::yield_now() => {}
         }
-        assert!(opening.is_some());
 
         go_tx.send(()).unwrap();
-        let answer = answered(&mut opening).await.unwrap();
-        assert!(matches!(&*answer, OpenedSession(_, Err(e)) if e == OPEN_ERROR));
-        assert!(opening.is_none());
+        let first = opened_there(&mut openings).await;
+        assert!(matches!(first, Some(Err(error)) if error == not_found()));
+        openings.pop_front();
+        assert!(opened_there(&mut openings).await.is_none());
+    }
+
+    const REPLY: &str = "done";
+    const TYPED: &str = "half a thought";
+    const KNOWN_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
+    /// A prompt and its answer.
+    const A_TURN: usize = 2;
+    const CAP: u32 = 50_000;
+    const NOT_OPENED: &str = "the host opens a session";
+    const NO_REQUEST: &str = "the tab asks its host for one session";
+    const STILL_THERE: &str = "the host ends a session that nobody is on";
+
+    /// The tabs of this process, on a host that answers each prompt.
+    struct Rig {
+        ctx: SpawnCtx,
+        host: Arc<AttachingHost>,
+        dir: TempDir,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let dir = TempDir::new().unwrap();
+            let storage = StateDir::from_path(dir.path().to_path_buf());
+            let writer = Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0));
+            let script = [REPLY; 4].map(Turn::Text).into();
+            let stack = ScriptedStack::new(ScriptedProvider::new(script));
+            let deps = deps_on(HostParams {
+                is_tui: true,
+                writer: Some(Arc::clone(&writer)),
+                settings: HostSettings {
+                    ends_left: true,
+                    ..HostSettings::default()
+                },
+                ..HostParams::new(Arc::new(stack), storage.clone())
+            });
+            let host = deps.host;
+            host.save_through(&writer);
+            let ctx = SpawnCtx {
+                api: host.shared_api(),
+                way: Arc::new(SameProcess),
+                backend: Backend::Here(Arc::clone(&host)),
+                model_policy: Arc::default(),
+                storage,
+                ui_config: UiConfig::default(),
+                input_history_size: 0,
+                lua_command_reader: LuaCommandReader::empty(),
+                keymap_reader: KeymapReader::empty(),
+                input_rules_reader: InputRulesReader::empty(),
+                lua_event_handle: EventHandle::disconnected_for_test(),
+                picker_memory: Arc::default(),
+                storage_writer: writer,
+                trust: TrustState::Inert,
+                startup_model: test_model(),
+            };
+            Self { ctx, host, dir }
+        }
+
+        /// One of the first tabs.
+        fn attached(&self) -> SessionTab {
+            let cwd = self.dir.path().to_string_lossy();
+            let model = Model::from_spec(KNOWN_MODEL).unwrap();
+            let open = OpenSession::fresh(KNOWN_MODEL, &cwd, &self.ctx.storage);
+            self.ctx.spawn_runtime(&self.host, open, &model)
+        }
+
+        /// What the loop does about the one session that `actions` ask for.
+        async fn follow(&self, actions: Vec<Action>) -> (SessionTab, Place, Option<String>) {
+            let Ok([Action::OpenElsewhere { request, draft }]) = <[Action; 1]>::try_from(actions)
+            else {
+                panic!("{NO_REQUEST}");
+            };
+            let place = Place::of(&request, true);
+            let (api, way) = (Arc::clone(&self.ctx.api), Arc::clone(&self.ctx.way));
+            let opened = open_there(api, way, *request).await;
+            let (tab, view, info) = opened.map_err(|error| error.to_string()).expect(NOT_OPENED);
+            (self.ctx.tab_on(tab, view, &info.cwd), place, draft)
+        }
+
+        /// Until its run is over.
+        async fn prompt(&self, tab: &mut SessionTab, text: &str) {
+            for action in tab.app.handle_submit(Submission {
+                text: text.to_owned(),
+                images: Vec::new(),
+            }) {
+                let Action::SendMessage(message) = action else {
+                    panic!("{NO_REQUEST}");
+                };
+                tab.send(message);
+            }
+            let is_done = |app: &App| app.has_content() && !app.is_working();
+            while !is_done(&tab.app) {
+                let Wake::Host(_, update) = session_wake(slice::from_mut(tab)).await else {
+                    continue;
+                };
+                tab.follow(update);
+            }
+        }
+
+        async fn live(&self) -> usize {
+            let filter = ListFilter {
+                live_only: true,
+                ..ListFilter::default()
+            };
+            self.ctx.api.list(filter).await.unwrap().len()
+        }
+    }
+
+    fn command(tab: &mut SessionTab, line: &str) -> Vec<Action> {
+        tab.app.execute_command(ParsedCommand {
+            name: line.to_owned(),
+            args: String::new(),
+            bang: false,
+        })
+    }
+
+    /// Nothing of it is made in the tab, and it takes the settings along. The next prompt runs.
+    #[test]
+    fn a_new_local_session_is_opened_by_the_host() {
+        runtime().block_on(async {
+            let rig = Rig::new();
+            let mut first = rig.attached();
+            for change in [
+                ConfigChange::Yolo { on: true },
+                ConfigChange::Workflow { on: true },
+                ConfigChange::ContextWindow { tokens: Some(CAP) },
+            ] {
+                first.app.change(change);
+            }
+
+            let actions = command(&mut first, "/new");
+            let (mut next, place, draft) = rig.follow(actions).await;
+
+            assert_eq!((place, draft), (Place::New, None));
+            assert!(next.end.here().is_none());
+            assert_ne!(next.id(), first.id());
+            assert_eq!(next.app.session_config(), first.app.session_config());
+            assert_eq!(next.app.state.context_window, Some(CAP));
+            rig.prompt(&mut next, USER_TEXT).await;
+            assert_eq!(next.app.told().root.transcript.len(), A_TURN);
+        });
+    }
+
+    /// The copy has the transcript, the cap and the yolo, and the one it came from goes on.
+    #[test]
+    fn a_fork_has_what_the_screen_shows_and_the_settings() {
+        runtime().block_on(async {
+            let rig = Rig::new();
+            let mut first = rig.attached();
+            first.app.change(ConfigChange::Yolo { on: true });
+            let tokens = Some(CAP);
+            first.app.change(ConfigChange::ContextWindow { tokens });
+            let actions = command(&mut first, "/new");
+            let (mut from, ..) = rig.follow(actions).await;
+            rig.prompt(&mut from, USER_TEXT).await;
+
+            let actions = command(&mut from, "/fork");
+            let (mut fork, place, _) = rig.follow(actions).await;
+
+            assert!(!place.takes(&from.app));
+            assert_eq!(fork.app.told().root.transcript.len(), A_TURN);
+            assert_eq!(fork.app.session_config(), from.app.session_config());
+            rig.prompt(&mut fork, USER_TEXT).await;
+            assert_eq!(fork.app.told().root.transcript.len(), 2 * A_TURN);
+            assert_eq!(from.app.told().root.transcript.len(), A_TURN);
+        });
+    }
+
+    /// As it is with one that another maki has open.
+    #[test]
+    fn a_refused_session_leaves_the_tab_and_its_draft() {
+        runtime().block_on(async {
+            let rig = Rig::new();
+            let mut tab = rig.attached();
+            let actions = command(&mut tab, "/new");
+            let id = tab.id();
+            tab.app.input_box.set_input(TYPED);
+            tab.app.awaits_next();
+            let Ok([Action::OpenElsewhere { mut request, .. }]) = <[Action; 1]>::try_from(actions)
+            else {
+                panic!("{NO_REQUEST}");
+            };
+            if let HostedSession::New { config, .. } = &mut *request {
+                config.model = Some(EXCLUDED_MODEL.to_owned());
+            }
+            let (api, way) = (Arc::clone(&rig.ctx.api), Arc::clone(&rig.ctx.way));
+            let refused = open_there(api, way, *request).await.map(drop).unwrap_err();
+
+            tab.app.no_next(refused.to_string());
+
+            assert_eq!(tab.id(), id);
+            assert_eq!(tab.app.input_box.buffer.value(), TYPED);
+            assert_eq!(tab.app.flash_text(), Some(&*refused.to_string()));
+        });
+    }
+
+    /// The tab only lets go of it, and the host knows that nobody is left.
+    #[test]
+    fn a_session_left_idle_ends() {
+        runtime().block_on(async {
+            let rig = Rig::new();
+            let mut first = rig.attached();
+            let actions = command(&mut first, "/new");
+            let (next, ..) = rig.follow(actions).await;
+            let before = rig.live().await;
+            let SessionTab { app, end, .. } = next;
+            let TabEnd::There(tab) = end else {
+                panic!("{NO_REQUEST}");
+            };
+
+            assert!(leave_there(app, tab, Vec::new()).await.is_empty());
+
+            let ends = async {
+                while rig.live().await == before {
+                    tokio::task::yield_now().await;
+                }
+            };
+            timeout(LOGIN_GUARD, ends).await.expect(STILL_THERE);
+        });
+    }
+
+    fn with_draft(app: &mut App) {
+        app.input_box.set_input(TYPED);
+    }
+
+    fn with_message(app: &mut App) {
+        let committed = CommittedMessage {
+            id: MessageId(MESSAGE.into()),
+            message: Message::user(USER_TEXT.into()).into(),
+        };
+        let event = Sequenced {
+            seq: Seq(1),
+            origin: None,
+            by: None,
+            event: SessionEvent::MessageCommitted(committed),
+        };
+        app.follow(Told { event, run: None }, |_| {});
+    }
+
+    #[test_case(|_| {}, [true, true] ; "a_blank_one_makes_way")]
+    #[test_case(with_draft, [true, false] ; "a_draft_stays_ahead_of_a_pick")]
+    #[test_case(with_message, [true, false] ; "one_with_a_message_stays_ahead_of_a_pick")]
+    #[test_case(|app| app.status = Status::Streaming, [false, false] ; "one_that_works_always_stays")]
+    #[test_case(|app| ask_tool_permission(app, ASKED_TOOL), [false, false] ; "one_that_asks_stays_too")]
+    fn a_tab_makes_way(make: fn(&mut App), takes: [bool; 2]) {
+        let mut app = test_app();
+        make(&mut app);
+        assert_eq!([Place::New, Place::Picked].map(|it| it.takes(&app)), takes);
+        assert!(!Place::Fork.takes(&app) && !Place::Behind.takes(&app));
+    }
+
+    /// A plugin that wants no focus has its session in a tab behind, whatever is on screen.
+    #[test_case(true, Place::Picked ; "on_screen")]
+    #[test_case(false, Place::Behind ; "behind_it")]
+    fn a_plugin_session_stays_behind(focus: bool, place: Place) {
+        let request = HostedSession::Resume {
+            id: SessionId(PACK_ANSWER.into()),
+            cwd: None,
+            policy: policy(),
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        assert_eq!(Place::of(&request, focus), place);
     }
 }

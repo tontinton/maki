@@ -706,6 +706,14 @@ impl PermissionManager {
             .then(|| self.is_yolo())
     }
 
+    /// The same for a session that starts without the rules of this one. A deny that stays
+    /// behind while yolo goes along would allow more than the user said.
+    pub fn yolo_without_rules(&self) -> Option<bool> {
+        let is_deny = |rule: &PermissionRule| rule.effect == Effect::Deny;
+        let has_deny = self.session_rules().iter().any(is_deny);
+        self.persisted_yolo().filter(|on| !(*on && has_deny))
+    }
+
     /// Outside-cwd paths are not blocked here. They flow through the normal
     /// permission prompt (which uses the same canonicalization via
     /// [`scope_matches`]). Only unresolvable boundaries are hard-blocked.
@@ -2760,6 +2768,20 @@ mod tests {
             (mgr.is_yolo(), mgr.persisted_yolo()),
         );
         (mgr.is_yolo(), mgr.persisted_yolo())
+    }
+
+    #[test_case(Effect::Deny, true, None ; "a_deny_takes_it_away")]
+    #[test_case(Effect::Deny, false, Some(false) ; "off_allows_nothing")]
+    #[test_case(Effect::Allow, true, Some(true) ; "an_allow_is_no_reason")]
+    fn a_yolo_goes_nowhere_without_the_denies(effect: Effect, on: bool, left: Option<bool>) {
+        let mgr = seeded_mgr(false);
+        mgr.set_session_yolo(Some(on));
+        mgr.add_session_rule(PermissionRule {
+            tool: ToolKey::native("bash"),
+            scope: None,
+            effect,
+        });
+        assert_eq!(mgr.yolo_without_rules(), left);
     }
 
     /// A stored intent replaces the seed outright, and no stored intent falls

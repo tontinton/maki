@@ -84,7 +84,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     },
     BuiltinCommand {
         name: "/new",
-        description: "Start a new session (! stops background tasks)",
+        description: "Start a new session",
         max_args: 0,
         bang: true,
         plugin_access: WRITES_SESSION,

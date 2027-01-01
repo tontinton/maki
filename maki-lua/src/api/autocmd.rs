@@ -316,7 +316,8 @@ fn make_ev_table(
 ///   it. Elsewhere `maki.session.read` has the title a client set.
 /// - `"SessionCwdChanged"`: `data.cwd`, the session's new working
 ///   directory, when `/cd` changes it.
-/// - `"SessionReset"`: `/new` in the TUI, together with `"SessionEnd"`.
+/// - `"SessionReset"`: `/new` in the TUI, when it replaces the session. `"SessionEnd"`
+///   follows.
 /// - `"SessionRewound"`: a rewind cut the transcript. `maki.session.messages`
 ///   returns what is left of it.
 /// - `"SessionEnd"`: `data.reason` and `data.deadline_ms`, see below.
@@ -389,8 +390,8 @@ fn make_ev_table(
 /// Use `"SessionEnd"` to clean up. It fires before the session's jobs are
 /// killed, so handlers can still inspect them. `data.reason` is one of:
 ///
-/// - `"reset"`: `/new` in the TUI.
-/// - `"load"`: the tab opened another session.
+/// - `"reset"`: the TUI left the session for another one, with `/new` or a pick.
+/// - `"load"`: no longer used. A tab that opens another session says `"reset"`.
 /// - `"delete"`: the tab was closed, or an ACP client closed the session.
 /// - `"replaced"`: an ACP client loaded the open session again.
 /// - `"reload"`: `/reload` restarts the plugins, and the session goes on.

@@ -105,8 +105,8 @@ pub(crate) use crate::agent::QueuedMessage;
 #[cfg(test)]
 use agent_events::TabProjection;
 pub(crate) use elsewhere::Client;
-use elsewhere::Elsewhere;
 pub(crate) use elsewhere::NOT_HERE_MSG;
+use elsewhere::{Elsewhere, Next};
 use host_lists::HostLists;
 use host_windows::HostWindows;
 pub(crate) use host_windows::clean;
@@ -118,7 +118,7 @@ pub(crate) use mode::{Mode, PlanState};
 use mouse::EDGE_SCROLL_LINES;
 #[cfg(test)]
 use plan_form::PlanAction;
-use plan_form::PlanAnswers;
+use plan_form::{Implement, PlanAnswers};
 use plugin_picker::PluginPicker;
 pub(crate) use queue::MessageQueue;
 #[cfg(test)]
@@ -141,8 +141,6 @@ const QUIT_ONE_RUNNING: &str = "1 background task stops if you quit again";
 const QUIT_MANY_RUNNING_SUFFIX: &str = " background tasks stop if you quit again";
 const RELOAD_ONE_RUNNING: &str = "1 background task would stop. /reload! reloads anyway";
 const RELOAD_MANY_RUNNING_SUFFIX: &str = " background tasks would stop. /reload! reloads anyway";
-const NEW_ONE_RUNNING: &str = "1 background task would stop. /new! starts anyway";
-const NEW_MANY_RUNNING_SUFFIX: &str = " background tasks would stop. /new! starts anyway";
 pub(crate) const AUTH_EXPIRED_MSG: &str =
     "Token expired. Run `maki auth login` in another terminal, then press Enter to retry.";
 const FLASH_NO_PLAN: &str = "No plan file";
@@ -686,12 +684,16 @@ pub struct App {
     pub(crate) shared_history: Option<SharedMessages>,
     pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
-    /// The file of the session, for what no event tells: how to leave it, what waited in it,
-    /// and a copy for `/fork`. Sealed between a swap and its attach.
+    /// The file of an attached session, for what no event tells: how to leave it, and what
+    /// waited in it. Sealed for one that a request opened.
     pub(crate) saved: Recorder,
     /// `Some` for a session of another host, of which the tab knows what that host told
-    /// ([`Self::view`]) and nothing else. `saved` is sealed for good then.
+    /// ([`Self::view`]) and nothing else.
     pub(super) elsewhere: Option<Elsewhere>,
+    /// `Some` while the host opens the session this tab goes to.
+    next: Option<Next>,
+    /// The next session starts with the plan of this one.
+    first: Option<Implement>,
     /// For what is of no session.
     storage_writer: Arc<StorageWriter>,
     sent_lines: Vec<SentLine>,
@@ -754,7 +756,7 @@ impl App {
             .buffer
             .set_rules(RuleSet::with_plugins(&input_rules));
         let app = Self {
-            chats: vec![Chat::new(state.id, None, "Main".into(), ui_config.clone())],
+            chats: vec![Chat::new(None, "Main".into(), ui_config.clone())],
             active_chat: 0,
             chat_index: HashMap::new(),
             deleted_tasks: HashSet::new(),
@@ -820,6 +822,8 @@ impl App {
             mouse_paste_rx: vec![],
             saved: Recorder::default(),
             elsewhere: None,
+            next: None,
+            first: None,
             storage_writer,
             sent_lines: Vec::new(),
             ui_config,
@@ -1647,7 +1651,7 @@ impl App {
             KeyboardOwner::RewindPicker => Some(match self.rewind_picker.handle_key(key) {
                 RewindPickerAction::Consumed => vec![],
                 RewindPickerAction::Select(entry) => self.rewind_to(entry),
-                RewindPickerAction::Fork(entry) => self.fork_to(entry),
+                RewindPickerAction::Fork(entry) => self.fork_session(Some(entry)),
                 RewindPickerAction::Close => vec![],
             }),
             KeyboardOwner::ThemePicker => Some(match self.theme_picker.handle_key(key) {
@@ -2522,16 +2526,6 @@ impl App {
         self.quit_with(ExitRequest::Reload)
     }
 
-    /// `/new` ends this session, and its background tasks with it. Only the
-    /// tab's own count: other tabs keep running.
-    fn start_new_session(&mut self, force: bool) -> Vec<Action> {
-        let running = self.background_here();
-        if !force && self.warn_if_running(running, NEW_ONE_RUNNING, NEW_MANY_RUNNING_SUFFIX) {
-            return vec![];
-        }
-        self.reset_session()
-    }
-
     /// `maki trust` lives outside the TUI, so without this a "not now" or a
     /// `.maki/` created mid-session is unrecoverable without quitting.
     fn trust_folder(&mut self) -> Vec<Action> {
@@ -2911,7 +2905,7 @@ impl App {
     }
 
     fn new_chat(&self, id: Option<&str>, name: String) -> Chat {
-        Chat::new(self.state.id, id, name, self.ui_config.clone())
+        Chat::new(id, name, self.ui_config.clone())
     }
 
     /// Has the host draw the rows of finished calls that came into view or were clicked.

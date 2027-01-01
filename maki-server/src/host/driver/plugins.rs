@@ -170,7 +170,10 @@ impl Driver {
         meta.thinking_explicit = self.is_thinking_picked;
         meta.fast = config.fast;
         meta.workflow = config.workflow;
-        meta.yolo = config.yolo.then_some(true);
+        meta.context_window = config.context_window;
+        // Its rules stay with this session.
+        let permissions = self.runtime().map(|runtime| runtime.permissions());
+        meta.yolo = permissions.and_then(|permissions| permissions.yolo_without_rules());
         session
     }
 

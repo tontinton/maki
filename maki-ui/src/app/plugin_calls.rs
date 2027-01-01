@@ -19,22 +19,6 @@ const NO_TEXT: &str = "the host sent no text to edit";
 const NOT_SAVED: &str = "Not saved";
 pub(crate) const UNSURE: &str = "The host did not say whether it saved the file";
 
-/// A session this process still reads. What the user typed meanwhile is for it.
-pub(super) struct Opening {
-    call: UiCallId,
-    /// The host has answered what led here, so nothing else lets the typed keys go.
-    is_acked: bool,
-}
-
-impl Opening {
-    pub(super) fn acked(self) -> Self {
-        Self {
-            is_acked: true,
-            ..self
-        }
-    }
-}
-
 /// A file of another host while the user edits it. It stays until its host has the text, as
 /// that is nowhere else.
 pub(crate) struct EditedCopy {
@@ -177,23 +161,5 @@ impl App {
     /// In the chat, as the user has to find it.
     fn show_copy(&mut self, note: &str, copy: &EditedCopy) {
         self.show_lost(&format!("{note}. Your text is in {}", copy.path.display()));
-    }
-
-    /// What is typed from now on is for the session that `call` wants.
-    pub(crate) fn awaits_opening(&mut self, call: UiCallId) {
-        self.host_windows.opening = Some(Opening {
-            call,
-            is_acked: false,
-        });
-    }
-
-    /// The session of `call` is on screen, or never will be.
-    pub(crate) fn opening_is_over(&mut self, call: &UiCallId) {
-        let opening = &mut self.host_windows.opening;
-        let over = opening.take_if(|opening| opening.call == *call);
-        if over.is_some_and(|opening| opening.is_acked) {
-            let actions = self.release_typeahead();
-            self.pending_actions.extend(actions);
-        }
     }
 }

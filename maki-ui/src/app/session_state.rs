@@ -174,6 +174,7 @@ impl SessionState {
     }
 
     /// The same for the level.
+    #[cfg(test)]
     pub fn thinking_intent(&self) -> ThinkingConfig {
         match self.model.supports_thinking() {
             true => self.thinking,

@@ -27,7 +27,7 @@ use maki_providers::provider::BoxFuture;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionMeta, StoredWriters};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
@@ -182,6 +182,7 @@ pub(crate) struct RemoteTab {
     /// As [`TabSession::host_rx`](super::TabSession::host_rx).
     pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
     unanswered: Arc<Unanswered>,
+    outbox: Arc<Outbox>,
     over: Arc<OnceLock<String>>,
     /// `true` once all the tab posted got there.
     task: AbortOnDropHandle<bool>,
@@ -206,12 +207,10 @@ impl RemoteTab {
         };
         let unanswered = Arc::<Unanswered>::default();
         let over = Arc::<OnceLock<_>>::default();
+        let outbox = Outbox::new(Arc::clone(&host), Arc::clone(&link), &subscription);
+        let outbox = Arc::new(outbox);
         let port = Arc::new(RemotePort {
-            outbox: Arc::new(Outbox::new(
-                Arc::clone(&host),
-                Arc::clone(&link),
-                &subscription,
-            )),
+            outbox: Arc::clone(&outbox),
             host,
             link,
             session,
@@ -250,20 +249,37 @@ impl RemoteTab {
             queue,
             host_rx,
             unanswered,
+            outbox,
             over,
             task,
         };
         Ok((tab, view))
     }
 
-    /// The app of the tab, with `view` as [`Self::open`] returned it. The host runs the
-    /// session in `cwd`.
+    pub(crate) fn session(&self) -> MakiId {
+        self.session
+    }
+
+    /// The app of a tab on another host, which runs the session in `cwd`, with `view` as
+    /// [`Self::open`] returned it.
     pub(crate) fn app(&self, cwd: &Path, view: SessionView, client: Client) -> App {
         let unanswered = Arc::clone(&self.unanswered);
-        let mut app = App::elsewhere(self.session, cwd, client, unanswered);
+        let app = App::elsewhere(self.session, cwd, client, unanswered);
+        self.shown_in(app, view)
+    }
+
+    /// `app` with the session of the tab in it.
+    pub(crate) fn shown_in(&self, mut app: App, view: SessionView) -> App {
         app.queue.set_shared(self.queue.clone());
         app.show_told(view);
         app
+    }
+
+    /// Waits a moment for what was posted to get there, while the tab stays on the session.
+    pub(crate) async fn until_heard(&self) {
+        if timeout(LEAVE_WAIT, self.outbox.drained()).await.is_err() {
+            warn!(session = %self.session, "the host did not hear all its tab said");
+        }
     }
 
     /// The tab hears no more of the session: it left, the session is over or its host is
@@ -697,7 +713,6 @@ mod tests {
     use super::super::port::Acked;
     use super::super::shared_queue::{Posted, QueueFeed};
     use super::*;
-    use crate::OpenSession as StoredTab;
     use crate::app::elsewhere::{YOLO_NOT_TAKEN_MSG, model_not_taken, policy};
     use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes, test_app};
     use crate::app::{Mode as AppMode, Msg, NOT_HERE_MSG, QueuedMessage};
@@ -1024,9 +1039,7 @@ mod tests {
     /// No wildcard, so a new one has to pick.
     fn acts_here(action: &Action) -> bool {
         match action {
-            Action::NewSession(_)
-            | Action::OpenFork(_)
-            | Action::ChangeModel(_)
+            Action::ChangeModel(_)
             | Action::RebuildModel
             | Action::RefreshProvider { .. }
             | Action::AssignTier(..)
@@ -1605,6 +1618,7 @@ mod tests {
             mode: Mode::Plan {
                 path: Some(PLAN.into()),
             },
+            context_window: Some(CAP),
             ..config()
         };
         let mut there = There::open(SessionView {
@@ -1622,6 +1636,7 @@ mod tests {
             fast: Some(false),
             workflow: Some(false),
             yolo: Some(false),
+            context_window: Some(CAP),
         };
         let actions = there.run("/new", "");
         let [
@@ -1643,7 +1658,7 @@ mod tests {
             prompt_preview: NEXT_PROMPT.into(),
             prompt_text: NEXT_PROMPT.into(),
         };
-        let actions = there.app.fork_to(entry(1));
+        let actions = there.app.fork_session(Some(entry(1)));
         let [Action::OpenElsewhere { request, draft }] = &actions[..] else {
             panic!("a fork asks for one session");
         };
@@ -1659,8 +1674,29 @@ mod tests {
         assert_eq!(draft.as_deref(), Some(NEXT_PROMPT));
         for keeps_nothing_or_is_gone in [0, 2] {
             let entry = entry(keeps_nothing_or_is_gone);
-            assert!(there.app.fork_to(entry).is_empty());
+            assert!(there.app.fork_session(Some(entry)).is_empty());
         }
+
+        // Another client may have said more by then, which this screen does not show.
+        let actions = there.run("/fork", "");
+        let [
+            Action::OpenElsewhere {
+                request,
+                draft: None,
+            },
+        ] = &actions[..]
+        else {
+            panic!("a fork asks for one session");
+        };
+        let OpenSession::Fork { at, config, .. } = request.as_ref() else {
+            panic!("a copy");
+        };
+        let at = at.as_ref().unwrap();
+        assert_eq!(
+            (at.message.0.as_str(), &at.side),
+            ("m-1", &CursorSide::After)
+        );
+        assert_eq!(config, &asked);
         assert_eq!(there.files(), 0);
     }
 
@@ -1969,8 +2005,7 @@ mod tests {
         assert!(Model::from_spec(HOSTS_MODEL).is_err());
     }
 
-    fn one_of_each(storage: &StateDir) -> Vec<Action> {
-        let stored = || Box::new(StoredTab::fresh(KNOWN_MODEL, CWD, storage));
+    fn one_of_each() -> Vec<Action> {
         let name = || CALL.to_owned();
         let tier = ModelTier::Medium;
         let request = OpenSession::New {
@@ -2010,8 +2045,6 @@ mod tests {
                 ask: AskId(ASK.into()),
                 answer: AskAnswer::Dismissed,
             },
-            Action::NewSession(stored()),
-            Action::OpenFork(stored()),
             Action::OpenElsewhere {
                 request: Box::new(request),
                 draft: None,
@@ -2051,9 +2084,7 @@ mod tests {
     /// The event loop does nothing for one that is [`Reach::NotYet`].
     #[test]
     fn whatever_acts_on_this_machine_is_refused() {
-        let dir = TempDir::new().unwrap();
-        let storage = StateDir::from_path(dir.path().to_path_buf());
-        let actions = one_of_each(&storage);
+        let actions = one_of_each();
         let covered: HashSet<_> = actions.iter().map(ActionDiscriminants::from).collect();
         let missing = ActionDiscriminants::iter().filter(|it| !covered.contains(it));
         assert_eq!(missing.collect::<Vec<_>>(), [], "{NOT_COVERED}");
@@ -2247,6 +2278,31 @@ mod tests {
         };
         assert_eq!(next.app.input_box.buffer.value(), left);
         assert_eq!(there.app.input_box.buffer.value(), "");
+    }
+
+    /// A session without a message is gone with its tab. What was typed for the next one goes
+    /// below.
+    #[test_case(&[], "half a thought\nyes, and then", "" ; "of_a_blank_session")]
+    #[test_case(&[PROMPT], LINE, DRAFT ; "of_one_that_is_kept")]
+    fn a_draft_outlives_its_tab(transcript: &[&str], next_has: &str, stays: &str) {
+        let mut there = There::open(SessionView {
+            draft: DRAFT.into(),
+            root: maki_protocol::ThreadView {
+                transcript: said(transcript),
+                ..Default::default()
+            },
+            ..view_with(config())
+        });
+        there.app.awaits_next();
+        type_text(&mut there.app, LINE);
+
+        let mut typed = there.app.take_typed();
+        there.app.hand_on_draft(&mut typed);
+        let mut next = There::open(view_with(config()));
+        assert!(next.app.go_on_with(None, typed).is_empty());
+
+        assert_eq!(next.app.input_box.buffer.value(), next_has);
+        assert_eq!(there.app.input_box.buffer.value(), stays);
     }
 
     /// A plugin may have sent the prompt, so a line that Enter runs asks for its rights.

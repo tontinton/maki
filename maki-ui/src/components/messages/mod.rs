@@ -47,7 +47,6 @@ use maki_agent::types::append_annotation;
 use maki_agent::{BufferSnapshot, ImageSource, InstructionBlock, NO_FILES_FOUND, ToolOutput};
 use maki_lua::{ChatItem, ChatItemStatus, Documents, WinView};
 use maki_protocol::{CommandInfo, ToolBodyPatch, splice_lines};
-use maki_storage::id::MakiId;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -133,7 +132,6 @@ pub struct MessagesPanel {
     clock_format: ClockFormat,
     prompt_progress: Option<PromptProgress>,
     /// The chat this panel shows.
-    session_id: Option<MakiId>,
     task_id: Option<Arc<str>>,
     /// Where the streaming segments start. `view` drops and rebuilds them
     /// every frame, so they always sit at the end of the cache.
@@ -185,19 +183,13 @@ impl MessagesPanel {
             live_thinking_expanded: false,
             clock_format: ui_config.clock_format,
             prompt_progress: None,
-            session_id: None,
             task_id: None,
             live_start: 0,
         }
     }
 
-    pub(crate) fn set_chat(&mut self, session_id: MakiId, task_id: Option<Arc<str>>) {
-        self.session_id = Some(session_id);
+    pub(crate) fn set_task(&mut self, task_id: Option<Arc<str>>) {
         self.task_id = task_id;
-    }
-
-    pub(crate) fn session_id(&self) -> Option<MakiId> {
-        self.session_id
     }
 
     pub(crate) fn task_id(&self) -> Option<&Arc<str>> {

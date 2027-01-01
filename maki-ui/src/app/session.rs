@@ -4,46 +4,35 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::agent::{Kept, Resync};
-use crate::app::plugin_picker::PluginPicker;
 use crate::app::tasks::BackgroundMoves;
 use crate::chat::Chat;
 use crate::components::Action;
 use crate::components::command::PROMPT_NEEDS;
-use crate::components::host_forms::HostForms;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
-use crate::components::rewind_picker::{RewindEntry, RunningTask, drops_receipt};
+use crate::components::rewind_picker::{RewindEntry, RunningTask};
 use crate::components::usage_modal::total;
 use crate::text_buffer::Writers;
+use maki_agent::SessionMailbox;
 use maki_agent::session::tool_use_ids;
-use maki_agent::{SessionMailbox, cut_size, owe_cut_answers};
-use maki_lua::agent_autocmd::HostEvent;
-use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
+use maki_lua::{PluginPermissions, PluginReach};
 use maki_protocol::{
-    CommandKey, CommittedMessage, Cursor, CursorSide, DraftWriters, PlanFile, SessionView,
-    StartConfig,
+    CommandKey, CommittedMessage, Cursor, CursorSide, DraftWriters, PermissionRule, PlanFile,
+    RuleEffect, RuleLayer, StartConfig,
 };
-use maki_providers::{Message, Model};
+use maki_providers::Message;
 use maki_server::last_cut;
-use maki_server::persist::{
-    Draft, Recorder, hold_queued_prompts, rules_from_stored, unnamed_tasks,
-};
+use maki_server::persist::{Draft, Recorder, hold_queued_prompts, rules_from_stored};
 use maki_storage::id::MakiId;
-use maki_storage::sessions::{
-    DEFAULT_TITLE, SessionClaim, SessionMeta, StoredTokenUsage, StoredWriters,
-};
+use maki_storage::sessions::{DEFAULT_TITLE, SessionMeta, StoredTokenUsage, StoredWriters};
 
-use crate::{AppSession, OpenSession, TabLeft};
+use crate::{OpenSession, TabLeft};
 
 pub(crate) use maki_server::persist::session_has_content;
 
-#[cfg(test)]
-use super::agent_events;
 use super::elsewhere::start_config;
-use super::session_state::SessionState;
-use super::{App, MAIN_CHAT, Mode, PendingRewind, PlanState, Sending, Status};
+use super::{App, MAIN_CHAT, Mode, PendingRewind, Sending, Status};
 
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
-const FORK_FAILED_MSG: &str = "Fork failed";
 const REWIND_PENDING_MSG: &str = "A rewind is still on its way";
 
 /// Every user turn was sent by the user or by a plugin that could send a
@@ -79,29 +68,6 @@ fn unknown_writer(writers: StoredWriters) -> PluginReach {
         permissions.set(perm, writers == StoredWriters::Agent);
     }
     PluginReach::new(permissions)
-}
-
-/// Cuts a copy back to its first `keep` messages, with the state only the cut ones
-/// held. Nothing runs in a fork.
-fn cut_copy(copy: &mut AppSession, keep: usize) {
-    let messages = Arc::clone(copy.shared_messages());
-    if keep >= messages.len() {
-        return;
-    }
-    let (kept, cut) = messages.split_at(keep);
-    let meta = &mut copy.meta;
-    // A receipt the copy drops was never made there, so its id must not come back
-    // as a lost notice.
-    meta.pending_background
-        .retain(|id| !drops_receipt(messages.iter(), keep, id));
-    // A receipt it keeps loses the answer that came after the cut.
-    owe_cut_answers(meta, kept, cut);
-    // The agent restores its gauge from this, and the full size on a short copy would
-    // auto compact it on its first prompt.
-    meta.context_size = cut_size(&messages, keep, meta.context_size);
-    let unnamed = unnamed_tasks(copy, &HashSet::new());
-    copy.truncate_messages(keep);
-    copy.prune_orphans(unnamed, tool_use_ids);
 }
 
 pub(super) fn messages_of(
@@ -218,12 +184,24 @@ impl App {
         TabLeft {
             id: self.state.id,
             cwd: self.state.cwd.clone(),
-            config: StartConfig {
-                // One that only `--yolo` or the config gave is no setting of this session.
-                yolo: self.permissions.persisted_yolo(),
-                ..start_config(self.session_config())
-            },
+            config: self.own_config(),
             draft: self.kept().draft,
+        }
+    }
+
+    /// The settings a session takes along that starts from this one. The rules stay behind,
+    /// so a yolo does too if one of them is a deny. Only the host may know of that.
+    pub(super) fn own_config(&self) -> StartConfig {
+        let is_own_deny = |rule: &PermissionRule| {
+            rule.layer == RuleLayer::Session && rule.effect == RuleEffect::Deny
+        };
+        let told = self.view.permission_rules.iter();
+        let has_deny = told.flat_map(|told| &told.rules).any(is_own_deny);
+        // One that only `--yolo` or the config gave is no setting of this session.
+        let yolo = self.permissions.yolo_without_rules();
+        StartConfig {
+            yolo: yolo.filter(|on| !(*on && has_deny)),
+            ..start_config(self.session_config())
         }
     }
 
@@ -250,23 +228,9 @@ impl App {
         }
     }
 
-    /// Call only once `state.id` is final: the chats it builds are
-    /// stamped with that session for life. A plugin task of that same session
-    /// stays if it is still running: ending it here would leave a task shown
-    /// as done that keeps streaming and that Esc can no longer reach.
-    pub(super) fn reset_ui_chrome(&mut self) {
-        let session = self.state.id;
-        self.reset_ui_chrome_keeping(|chat| chat.is_live_plugin_task_of(session));
-        self.close_all_overlays();
-        // Its host is left, and tells no more of what that session asked.
-        self.host_forms = HostForms::default();
-        self.queue.clear();
-        self.sent_lines.clear();
-    }
-
-    /// [`Self::reset_ui_chrome`] that keeps the queue, the overlays and every task
-    /// tab {keep} accepts, as it is. The main chat always goes.
-    fn reset_ui_chrome_keeping(&mut self, keep: impl Fn(&Chat) -> bool) {
+    /// Keeps the queue, the overlays and every task tab {keep} accepts, as it is. The main
+    /// chat always goes.
+    pub(super) fn reset_ui_chrome_keeping(&mut self, keep: impl Fn(&Chat) -> bool) {
         // Brings the main draft back to the box before the chats holding it go.
         self.set_active_chat(MAIN_CHAT);
         self.chats
@@ -287,8 +251,8 @@ impl App {
         self.plan_form.reset();
         // The draft this chrome belonged to is gone, and the Lua thread still
         // owes answers about it. Retiring them here is what keeps a handler
-        // that comes back after a `/new`, a rewind or a tab switch from
-        // implementing a plan in a session the user never picked in.
+        // that comes back after a rewind from implementing a plan the user never
+        // picked there.
         self.plan_answers.abandon();
     }
 
@@ -317,14 +281,6 @@ impl App {
         self.restore_input(&draft, writers);
     }
 
-    /// A session gets a manager of its own as it takes the tab. The one before may
-    /// still be at a call, which goes on under its own rules, and its file keeps
-    /// them.
-    fn take_permissions(&mut self, meta: &SessionMeta) {
-        self.permissions = Arc::new(self.permissions.fork());
-        self.apply_stored_permissions(meta);
-    }
-
     /// The one funnel from a session's meta to the manager that enforces it,
     /// `App::new` included. The manager is a fork of the one of the session before,
     /// or for a new tab of the prototype the process started with, so whoever takes
@@ -343,10 +299,9 @@ impl App {
         self.has_content() || !self.view.draft.is_empty() || !self.stored_queue().is_empty()
     }
 
-    /// Resume at process start or after a `/reload`, or a stored session loaded
-    /// or forked into a new tab: the agent was already spawned with this
-    /// history, so no attach follows and the restored queue must be flushed
-    /// here. Its host drew the rest, see [`Self::show_opened`].
+    /// Resume at process start or after a `/reload`: the agent was already spawned with this
+    /// history, so the restored queue must be flushed here. Its host drew the rest, see
+    /// [`Self::show_opened`].
     pub(crate) fn restore_resumed_session(&mut self) {
         #[cfg(test)]
         self.open_alone();
@@ -365,180 +320,11 @@ impl App {
             .filter(|mailbox| mailbox.session_id() == self.state.id)
     }
 
-    /// The session ends for plugins, ahead of its agent, which goes on until the host
-    /// stopped it. For before a swap, since a handler that cleans up after the session
-    /// needs its id.
-    pub(crate) fn end_for_plugins(&mut self, reason: SessionEndReason) {
-        let ended = self.silence_plugins();
-        if reason == SessionEndReason::Reset {
-            self.fire_session_event(HostEvent::SessionReset {});
-        }
-        self.lua_event_handle.end_session(ended, reason);
-    }
-
     /// Nothing fires for the session any more. Returns it, for its `SessionEnd`, which has
     /// to be the last that plugins hear.
     pub(crate) fn silence_plugins(&mut self) -> MakiId {
         mem::take(&mut self.plugins).silence();
         self.state.id
-    }
-
-    /// The one funnel for swapping a session in that the host does not serve
-    /// yet (a load, a new session): the old one's mirror goes away in the
-    /// same breath. Only [`TabSession::attach`](crate::agent::TabSession::attach)
-    /// hands a live mirror in.
-    fn drop_live_history(&mut self) {
-        self.start_view();
-        self.shared_history = None;
-        self.pending_rewind = None;
-    }
-
-    /// The fold of the session just swapped in starts here.
-    pub(super) fn start_view(&mut self) {
-        self.view = SessionView::default();
-        self.host_windows.leave(&mut self.float_mgr);
-        self.plugin_picker = PluginPicker::default();
-        #[cfg(test)]
-        {
-            self.projection = agent_events::projection();
-        }
-        self.root_cut = false;
-        self.is_deleted = false;
-    }
-
-    /// `/new` swaps a fresh session under this tab, `Ctrl-N` spawns a new tab
-    /// that rebuilds its whole state from this meta, so both gestures keep
-    /// exactly what is listed here. Written out field by field so a new
-    /// `SessionMeta` field has to pick a side: settings that say how the user
-    /// works ride along, anything a finished turn produced stays behind, or the
-    /// new session writes over work it never did.
-    pub(crate) fn blank_session(&self) -> OpenSession {
-        let mut open = OpenSession::fresh(
-            &self.state.model.spec(),
-            &self.state.cwd.to_string_lossy(),
-            &self.storage,
-        );
-        open.session.meta = SessionMeta {
-            mode: Some(self.state.mode.into()),
-            thinking: Some(self.state.thinking_intent().into()),
-            // The level arrives from the parent, so its provenance comes with
-            // it. A switch in the new tab must not put a config entry over a
-            // level the user picked one session over.
-            thinking_explicit: self.state.thinking_explicit,
-            fast: self.state.fast_intent(),
-            workflow: self.state.workflow,
-            plan_path: None,
-            plan_written: false,
-            session_rules: Vec::new(),
-            context_size: 0,
-            context_window: None,
-            input_draft: None,
-            input_draft_writers: None,
-            queued_messages: Vec::new(),
-            yolo: self.permissions.persisted_yolo(),
-            pending_background: Vec::new(),
-            forgotten_tasks: Vec::new(),
-        };
-        open
-    }
-
-    pub(super) fn reset_session(&mut self) -> Vec<Action> {
-        self.leave();
-        self.saved = Recorder::default();
-        self.state.context_size = 0;
-        self.state.plan = PlanState::None;
-        if self.state.mode == Mode::Plan {
-            self.enter_plan();
-        }
-        self.end_for_plugins(SessionEndReason::Reset);
-        let open = self.blank_session();
-        self.take_permissions(&open.session.meta);
-        self.state.id = open.session.id;
-        #[cfg(test)]
-        {
-            self.state.session = Arc::new(open.session.clone());
-        }
-        self.reset_ui_chrome();
-        maki_otel::emit::session_started(
-            maki_otel::emit::START_FRESH,
-            Some(&self.state.id.to_string()),
-        );
-        self.drop_live_history();
-        vec![Action::NewSession(Box::new(open))]
-    }
-
-    /// `/fork` copies the session under a fresh id. The event loop opens the
-    /// copy as a session of its own and focuses it, so this one keeps running
-    /// in the background, untouched. A call that still runs stays here, or the
-    /// copy's model would read that its result is lost.
-    pub(super) fn fork_session(&mut self) -> Vec<Action> {
-        let Some(copy) = self.copy_of_session() else {
-            return vec![];
-        };
-        let keep = last_cut(copy.messages(), |message| message);
-        self.fork_at(copy, keep, None)
-    }
-
-    /// The rewind picker's fork. The copy stops right before the chosen prompt
-    /// and keeps that prompt as its draft, so it feels like a rewind that left
-    /// the original alone.
-    pub(crate) fn fork_to(&mut self, entry: RewindEntry) -> Vec<Action> {
-        if self.elsewhere.is_some() {
-            return self.fork_elsewhere(Some(entry));
-        }
-        let Some(copy) = self.copy_of_session() else {
-            return vec![];
-        };
-        self.fork_at(copy, entry.turn_index, Some(entry.prompt_text))
-    }
-
-    fn fork_at(&mut self, mut copy: AppSession, keep: usize, draft: Option<String>) -> Vec<Action> {
-        cut_copy(&mut copy, keep);
-        if !session_has_content(&copy) {
-            self.status_bar.flash(FORK_EMPTY_MSG.into());
-            return vec![];
-        }
-        let claim = SessionClaim::fresh(&self.storage);
-        let cwd = self.state.cwd.to_string_lossy();
-        let mut session = match copy.fork(claim.id(), &cwd, &self.storage) {
-            Ok(session) => session,
-            Err(e) => {
-                self.status_bar.flash(format!("{FORK_FAILED_MSG}: {e}"));
-                return vec![];
-            }
-        };
-        session.meta.input_draft_writers = draft.as_deref().and_then(turn_writers);
-        session.meta.input_draft = draft;
-        vec![Action::OpenFork(Box::new(OpenSession {
-            session,
-            claim,
-            is_on_disk: false,
-        }))]
-    }
-
-    /// The session as it is right now, for a fork. The host may have yet to hear what
-    /// the tab shows. `None` between a swap and its attach, when nobody can ask for one.
-    fn copy_of_session(&mut self) -> Option<AppSession> {
-        #[cfg(test)]
-        self.refresh();
-        self.saved.save_now();
-        let mut copy = self.saved.session().map(Arc::unwrap_or_clone)?;
-        let state = &self.state;
-        let plan = self.kept().plan;
-        let meta = SessionMeta {
-            mode: Some(state.mode.into()),
-            plan_written: plan.as_ref().is_some_and(|plan| plan.shown),
-            plan_path: plan.map(|plan| plan.path.to_string_lossy().into_owned()),
-            context_window: state.context_window,
-            thinking: Some(state.thinking_intent().into()),
-            thinking_explicit: state.thinking_explicit,
-            fast: state.fast_intent(),
-            workflow: state.workflow,
-            ..copy.meta.clone()
-        };
-        copy.set_meta(meta);
-        copy.set_model(state.model.spec());
-        Some(copy)
     }
 
     fn tasks_a_rewind_may_stop(&self) -> Vec<RunningTask> {
@@ -602,6 +388,18 @@ impl App {
         Some(Cursor {
             message: told.id.clone(),
             side: CursorSide::Before,
+        })
+    }
+
+    /// Behind all that is on screen and a copy can have, which a call that still runs is not.
+    /// `None` if that is nothing.
+    pub(super) fn cursor_behind_all(&self) -> Option<Cursor> {
+        let transcript = &self.view.root.transcript;
+        let keep = last_cut(transcript, |told| &*told.message);
+        let last = transcript.get(keep.checked_sub(1)?)?;
+        Some(Cursor {
+            message: last.id.clone(),
+            side: CursorSide::After,
         })
     }
 
@@ -718,42 +516,26 @@ impl App {
         }
         self.input_box.buffer.move_to_end();
     }
-
-    /// The event loop owns the policy and the providers, so it resolves the
-    /// model and this only adopts it. Returns the session for the host to take over.
-    pub(crate) fn apply_loaded_session(
-        &mut self,
-        mut open: OpenSession,
-        model: &Model,
-    ) -> OpenSession {
-        self.leave();
-        self.saved = Recorder::default();
-        if open.session.id != self.state.id {
-            self.end_for_plugins(SessionEndReason::Load);
-        }
-        self.take_permissions(&open.session.meta);
-        self.state = SessionState::from_session(&mut open.session, model, &self.storage);
-        for w in self.state.warnings.drain(..) {
-            self.status_bar.flash(w);
-        }
-        self.reset_ui_chrome();
-        self.drop_live_history();
-        #[cfg(test)]
-        self.open_alone();
-        open
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::app::tests::{test_app, test_permissions};
     use crate::app::{App, FAST_OFF_MSG, FAST_PENDING_MSG, Mode};
+    use crate::components::Action;
     use crate::components::command::ParsedCommand;
-    use maki_protocol::{ConfigChange, Mode as SessionMode};
+    use maki_config::{Effect, PermissionRule, ToolKey};
+    use maki_protocol::{
+        ConfigChange, Mode as SessionMode, OpenSession, PermissionRule as ToldRule,
+        PermissionRules, RuleEffect, RuleLayer,
+    };
     use maki_providers::model::FastSupport;
     use test_case::test_case;
 
     const LEVEL: &str = "high";
+    const CAP: u32 = 50_000;
+    const TOOL: &str = "bash";
+    const NO_REQUEST: &str = "/new asks the host for one session";
     const NOT_ITS_OWN: &str = "a yolo of this run of maki is no setting of the session";
 
     /// A blank tab has no file, so after a `/reload` this is all it comes back from. A yolo
@@ -765,18 +547,66 @@ mod tests {
         picky.change(ConfigChange::Yolo { on: true });
         picky.change(ConfigChange::Workflow { on: true });
         picky.change(ConfigChange::Thinking { thinking: level });
+        picky.change(ConfigChange::ContextWindow { tokens: Some(CAP) });
         picky.set_mode(Mode::Plan);
         plain.permissions = test_permissions(true);
 
         let (picky, plain) = (picky.tab_left().config, plain.tab_left().config);
 
         assert_eq!((picky.yolo, picky.workflow), (Some(true), Some(true)));
+        assert_eq!(
+            (picky.context_window, plain.context_window),
+            (Some(CAP), None)
+        );
         assert_eq!(picky.thinking.as_deref(), Some(LEVEL));
         let plan = picky.mode;
         assert!(matches!(plan, Some(SessionMode::Plan { path: Some(_) })));
         assert_eq!(plain.yolo, None, "{NOT_ITS_OWN}");
         assert_eq!((plain.workflow, plain.thinking), (Some(false), None));
         assert_eq!(plain.mode, Some(SessionMode::Build));
+    }
+
+    /// Its rules stay behind. A `/new` and a `/reload` of a blank tab must not allow what the
+    /// user denied. The tab has the rules itself, or its host told them.
+    #[test_case(Effect::Deny, false, None ; "a_deny_of_its_own")]
+    #[test_case(Effect::Deny, true, None ; "a_deny_its_host_told")]
+    #[test_case(Effect::Allow, false, Some(true) ; "an_allow_of_its_own")]
+    #[test_case(Effect::Allow, true, Some(true) ; "an_allow_its_host_told")]
+    fn a_deny_takes_the_yolo_with_it(effect: Effect, is_told: bool, left: Option<bool>) {
+        let mut app = test_app();
+        app.change(ConfigChange::Yolo { on: true });
+        if is_told {
+            let effect = match effect {
+                Effect::Allow => RuleEffect::Allow,
+                Effect::Deny => RuleEffect::Deny,
+            };
+            app.view.permission_rules = Some(PermissionRules {
+                rules: vec![ToldRule {
+                    layer: RuleLayer::Session,
+                    tool: TOOL.to_owned(),
+                    scope: None,
+                    effect,
+                }],
+                project_read_only: false,
+                error: None,
+            });
+        } else {
+            app.permissions.add_session_rule(PermissionRule {
+                tool: ToolKey::native(TOOL),
+                scope: None,
+                effect,
+            });
+        }
+
+        assert_eq!(app.tab_left().config.yolo, left);
+        let actions = app.new_session();
+        let [Action::OpenElsewhere { request, .. }] = &actions[..] else {
+            panic!("{NO_REQUEST}");
+        };
+        let OpenSession::New { config, .. } = request.as_ref() else {
+            panic!("{NO_REQUEST}");
+        };
+        assert_eq!(config.yolo, left);
     }
 
     fn pending_app() -> App {
@@ -799,7 +629,7 @@ mod tests {
         assert!(!app.state.fast);
         assert_eq!(app.state.pending_fast(), !cancel);
         assert_eq!(app.session_config().fast, !cancel);
-        assert_eq!(app.blank_session().session.meta.fast, !cancel);
+        assert_eq!(app.own_config().fast, Some(!cancel));
 
         let mut model = app.state.model.clone();
         model.supports_fast_override = Some(FastSupport::Supported);

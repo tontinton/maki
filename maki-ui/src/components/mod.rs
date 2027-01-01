@@ -57,7 +57,6 @@ use strum::{EnumDiscriminants, EnumIter};
 use tokio::sync::oneshot;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::OpenSession;
 use crate::agent::QueuedMessage;
 
 pub(crate) use maki_providers::IMAGE_PLACEHOLDER;
@@ -341,12 +340,8 @@ pub enum Action {
         ask: AskId,
         answer: AskAnswer,
     },
-    /// `/new` swapped a blank session in, which the host runs and stores from here.
-    NewSession(Box<OpenSession>),
-    /// A copy of this session, to run beside it and take the focus.
-    OpenFork(Box<OpenSession>),
-    /// `/new`, a fork or a stored session on another host, which `request` asks to open.
-    /// The tab leaves this session, and the new one starts with `draft` in its box.
+    /// `/new` or a fork, which `request` asks the host to open. The session starts with `draft`
+    /// in its box.
     OpenElsewhere {
         request: Box<HostedSession>,
         draft: Option<String>,
@@ -425,9 +420,7 @@ impl Action {
             | Self::ListFiles { .. }
             | Self::Compact(_)
             | Self::Btw(_) => Reach::Host,
-            Self::NewSession(_)
-            | Self::OpenFork(_)
-            | Self::ChangeModel(_)
+            Self::ChangeModel(_)
             | Self::RebuildModel
             | Self::RefreshProvider { .. }
             | Self::AssignTier(..)

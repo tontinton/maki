@@ -91,8 +91,8 @@ impl App {
                     vec![Action::Btw(question)]
                 }
             }
-            "/new" => self.start_new_session(cmd.bang),
-            "/fork" => self.fork_session(),
+            "/new" => self.new_session(),
+            "/fork" => self.fork_session(None),
             "/queue" => {
                 self.queue.set_focus_at(0, &self.view);
                 vec![]

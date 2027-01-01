@@ -44,9 +44,7 @@ use maki_agent::{
     ToolStartEvent, TurnCompleteEvent, result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
-use maki_config::{
-    Effect, PermissionRule, PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
-};
+use maki_config::{PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig};
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
     RequestProbe, TestBinding, keymap_reader_from, probed_event_handle, runtime, set_mode,
@@ -61,10 +59,11 @@ use maki_lua::{
 use maki_protocol::{
     Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CommandInfo, CommandKey, CommittedMessage,
     Cursor, CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, MessageId,
-    Mode as SessionMode, ModelInfo, ModelList, ModelProvider, PermissionAsk, PlanAct, PlanOffer,
-    ProjectAnswers, ProviderState, Question, QueueItemId, RunCause, RunId, RunOutcome, Seq,
-    Sequenced, SessionEvent, SessionTotals, SessionView, ShellEnd, ShellUpdate, SpentOn, TaskOwner,
-    ToolCallId, ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
+    Mode as SessionMode, ModelInfo, ModelList, ModelProvider, OpenSession as HostedSession,
+    PermissionAsk, PlanAct, PlanOffer, ProjectAnswers, ProviderState, Question, QueueItemId,
+    RunCause, RunId, RunOutcome, Seq, Sequenced, SessionEvent, SessionTotals, SessionView,
+    ShellEnd, ShellUpdate, TaskOwner, ToolCallId, ToolStatus as WireToolStatus, UiEvent, UiKey,
+    WinId,
 };
 use maki_providers::{
     ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, TaskAnswer,
@@ -74,8 +73,7 @@ use maki_server::persist::runs_on_enter;
 use maki_server::stored_message_id;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{
-    FORK_TITLE_PREFIX, SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking,
-    StoredTokenUsage, StoredWriters,
+    SessionClaim, StoredMode, StoredSubagent, StoredThinking, StoredTokenUsage, StoredWriters,
 };
 use maki_storage::trusted_folders::{CanonicalFolder, TrustedFolders};
 use ratatui::Terminal;
@@ -157,8 +155,6 @@ const CURSOR_ON_INPUT: &str = "the focused input box reports its caret for the c
 const OVERLAY_TAKES_THE_CURSOR: &str = "an overlay unfocuses the input box, so no cell is a cursor";
 /// Stands in for a size the provider measured, baseline included.
 const MEASURED_CONTEXT: u32 = 100_000;
-/// A session cap that must not ride into the next session.
-const CAPPED_CONTEXT: u32 = 50_000;
 const TEST_MODEL_SPEC: &str = "test-model";
 const TEST_CWD: &str = "/tmp/test";
 const PERMISSIONS_CWD: &str = "/tmp";
@@ -753,27 +749,6 @@ fn exit_on_done_flag_triggers_exit(event: AgentEvent, expected: ExitRequest) {
 }
 
 #[test]
-fn reset_session_clears_exit_request_source() {
-    let mut app = test_app();
-    app.exit_when_done(None);
-    app.status = Status::Streaming;
-    app.run_id = 1;
-    app.update(agent_msg(AgentEvent::Done {
-        usage: TokenUsage::default(),
-        cost: None,
-        list_cost: None,
-        context_size: 0,
-        context_window: 0,
-        num_turns: 1,
-        reason: DoneReason::EndTurn,
-    }));
-
-    app.reset_session();
-
-    assert_eq!(app.exit_request, ExitRequest::None);
-}
-
-#[test]
 fn toggle_mode_state_machine() {
     let tab = |app: &mut App| app.update(Msg::Key(key(KeyCode::Tab)));
 
@@ -1025,14 +1000,6 @@ fn streaming_app_without_queue() -> App {
     app
 }
 
-fn session_rule() -> PermissionRule {
-    PermissionRule {
-        tool: ToolKey::parse("bash").unwrap(),
-        scope: None,
-        effect: Effect::Allow,
-    }
-}
-
 fn queued_msg(text: &str) -> QueuedMessage {
     QueuedMessage {
         text: text.into(),
@@ -1121,7 +1088,7 @@ fn enter_executes_new_command() {
     type_slash(&mut app);
     app.update(Msg::Key(key(KeyCode::Char('n'))));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(matches!(&actions[0], Action::NewSession(_)));
+    assert!(matches!(&actions[0], Action::OpenElsewhere { .. }));
     assert!(!palette_open(&mut app));
 }
 
@@ -1133,171 +1100,6 @@ fn ctrl_c_closes_palette() {
 
     app.update(Msg::Key(kb::QUIT.to_key_event()));
     assert!(!palette_open(&mut app));
-}
-
-/// The event exists so plugins can drop what belonged to the session that
-/// ended. Naming its replacement makes every such handler a no-op.
-#[test]
-fn session_reset_names_the_session_that_ended() {
-    let mut app = test_app();
-    let probe = probe_events(&mut app);
-    let ended = app.state.session.id.to_string();
-
-    app.reset_session();
-
-    let (event, data) = probe.try_recv_autocmd().expect("SessionReset fired");
-    assert_eq!(event, "SessionReset");
-    assert_eq!(data["session_id"], serde_json::json!(ended));
-    let (ended_id, reason) = probe.try_recv_end_session().expect("SessionEnd queued");
-    assert_eq!(ended_id.to_string(), ended);
-    assert_eq!(reason, SessionEndReason::Reset);
-    assert_ne!(
-        app.state.session.id.to_string(),
-        ended,
-        "reset must have installed a different session, or this proves nothing"
-    );
-}
-
-#[test]
-fn reset_session_clears_plan() {
-    let mut app = test_app();
-    app.view.spend = vec![SpentOn {
-        model: TEST_MODEL_SPEC.into(),
-        spent: SessionTotals {
-            list_cost: Some(STORED_COST),
-            ..SessionTotals::default()
-        },
-    }];
-    app.chats[0].context_size = 1000;
-    app.state.mode = Mode::Build;
-    app.state.plan = restored_plan("plan.md");
-    app.queue_and_notify(queued_msg("q"));
-    app.queue.set_focus_at(0, &app.view);
-    app.help_modal.toggle();
-    let (_tx, rx) = unbounded_channel::<BtwEvent>();
-    app.btw_modal.open("q", rx);
-    let actions = app.reset_session();
-    assert!(matches!(&actions[0], Action::NewSession(_)));
-    assert_eq!(app.status, Status::Idle);
-    assert_eq!(app.spent(), StoredTokenUsage::default());
-    assert_eq!(app.chats[0].context_size, 0);
-    assert_eq!(app.state.mode, Mode::Build);
-    assert_eq!(app.state.plan, PlanState::None);
-    assert!(app.queue.is_empty());
-    assert!(app.recoverable_queue.is_empty());
-    assert_eq!(app.chats.len(), 1);
-    assert_eq!(app.chats[0].name, "Main");
-    assert_eq!(app.active_chat, 0);
-    assert!(app.chat_index.is_empty());
-    assert!(app.queue.focus(&app.view).is_none());
-    assert!(!app.help_modal.is_open());
-    assert!(!app.btw_modal.is_open());
-}
-
-/// A new session inheriting the plan path, the draft or the queue of the one it
-/// started from would take over work it never did, and the checkpoint here is
-/// what puts all of that in the old session's meta. The whole meta is asserted,
-/// so a field that starts riding along cannot slip by.
-#[test]
-fn blank_session_carries_the_settings_that_outlive_a_turn() {
-    let mut app = test_app();
-    app.state.thinking = ThinkingConfig::Effort(Effort::High);
-    app.state.fast = true;
-    app.state.workflow = true;
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan("plan.md");
-    app.state.context_size = MEASURED_CONTEXT;
-    app.state.context_window = Some(CAPPED_CONTEXT);
-    app.input_box.set_input("half a thought");
-    app.queue_and_notify(queued_msg("q"));
-    app.permissions.load_session_rules(vec![session_rule()]);
-    app.permissions.set_session_yolo(Some(true));
-    app.checkpoint();
-
-    let session = app.blank_session().session;
-
-    assert_eq!(
-        session.meta,
-        SessionMeta {
-            mode: Some(StoredMode::Plan),
-            thinking: Some(StoredThinking::Effort {
-                level: Effort::High
-            }),
-            fast: true,
-            workflow: true,
-            yolo: Some(true),
-            ..Default::default()
-        }
-    );
-    assert!(session.messages().is_empty());
-    assert_eq!(session.model, app.state.model.spec());
-    assert_eq!(session.cwd, app.state.session.cwd);
-}
-
-/// A setting written into the meta but never read back still opens the tab
-/// wrong, so only the round trip through a whole `App` proves `Ctrl-N` works.
-/// Yolo rides in the permission manager rather than in `SessionState`, which
-/// is how it stayed unchecked while the rest was covered.
-#[test]
-fn a_spawned_tab_opens_on_the_settings_it_was_started_with() {
-    let mut app = test_app();
-    set_opus_model(&mut app);
-    app.state.thinking = ThinkingConfig::Effort(Effort::High);
-    app.state.fast = true;
-    app.state.workflow = true;
-    app.state.mode = Mode::Plan;
-    app.permissions.toggle_yolo();
-
-    let spawned = spawned_app(app.blank_session(), test_permissions(false));
-
-    assert_eq!(spawned.state.thinking, app.state.thinking);
-    assert_eq!(spawned.state.fast, app.state.fast);
-    assert_eq!(spawned.state.workflow, app.state.workflow);
-    assert_eq!(spawned.state.mode, app.state.mode);
-    assert!(
-        spawned.permissions.is_yolo(),
-        "the toggle is the user's, so it opens the next tab too"
-    );
-    assert!(
-        spawned.state.plan.path().is_some(),
-        "a plan-mode tab owes itself a plan file"
-    );
-}
-
-/// `--yolo` seeds the prototype every tab forks from, and `/yolo` off only ever
-/// reaches the fork the tab holds. A new tab that trusts its fork reopens
-/// auto-approving everything, so the meta `blank_session` just wrote is the one
-/// place that answer survives.
-#[test]
-fn a_spawned_tab_honours_the_yolo_turned_off_under_the_flag() {
-    let prototype = test_permissions(true);
-    let app = spawned_app(
-        tmp_tab(AppSession::new(TEST_MODEL_SPEC, TEST_CWD)),
-        Arc::new(prototype.fork()),
-    );
-    assert!(app.permissions.is_yolo(), "--yolo seeds the first tab");
-
-    app.permissions.toggle_yolo();
-    let session = app.blank_session();
-    assert_eq!(session.session.meta.yolo, Some(false));
-
-    let spawned = spawned_app(session, Arc::new(prototype.fork()));
-
-    assert!(
-        !spawned.permissions.is_yolo(),
-        "forking the prototype must not bring the flag back"
-    );
-}
-
-#[test]
-fn reset_session_assigns_new_plan_path_in_plan_mode() {
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(PathBuf::from("old-plan.md"));
-    app.reset_session();
-    assert_eq!(app.state.mode, Mode::Plan);
-    assert!(app.state.plan.path().is_some());
-    assert_ne!(app.state.plan.path(), Some(Path::new("old-plan.md")));
 }
 
 /// The model often writes the plan and keeps polishing it, so the end of one
@@ -1659,44 +1461,6 @@ fn a_new_run_drops_the_picked_row_outcome_but_not_the_menu() {
     assert_eq!(app.state.mode, Mode::Plan, "implemented a second time");
     assert!(app.plan_form_active());
     assert_eq!(app.status_bar.flash_text(), None);
-}
-
-/// A `/new` while a handler is parked: the draft the row was picked from is
-/// gone and the session it would implement in is not the one the user picked
-/// in, so the answer submits nothing.
-#[test]
-fn a_pick_answered_after_a_session_reset_submits_nothing() {
-    let mut app = test_app();
-    app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
-    let (tx, rx) = oneshot::channel();
-    let (_parked_tx, parked) = oneshot::channel();
-    let pick = app.plan_answers.abandon();
-    app.plan_answers.action = Some(plan_pick_action(pick, parked));
-    let before = app.state.session.id;
-
-    app.reset_session();
-    assert_ne!(app.state.session.id, before, "a reset is a new session");
-    assert!(
-        app.plan_answers.action.is_none(),
-        "the reset retires the pick in flight"
-    );
-
-    // Re-armed the way a reset path that only cleared the form would leave
-    // it: the pick the answer carries is the other half of the invariant.
-    app.plan_answers.action = Some(plan_pick_action(pick, rx));
-    tx.send(PlanActionOutcome::Proceed).unwrap();
-    let _ = app.tick();
-
-    assert!(
-        app.pending_actions.is_empty(),
-        "an unrequested implement must not reach the event loop"
-    );
-    assert_eq!(
-        app.state.mode,
-        Mode::Plan,
-        "and the fresh session stays in plan mode"
-    );
 }
 
 /// The same hole through a tab switch, which swaps the session in place. The
@@ -2064,21 +1828,6 @@ const RESTORED_TOKENS: TokenUsage = TokenUsage {
 };
 const RESTORED_MODEL: &str = "model-that-ran-before";
 const SIGMA_MISSING: &str = "the status bar must draw the session total";
-const COST_WAS_NOT_BILLED: &str = "the turn must bill something for the reset to prove anything";
-
-/// A new session opens on a clean bill. The total is never re-derived from the
-/// counters, so anything left behind here follows the user forever.
-#[test]
-fn reset_session_clears_the_bill_and_the_model_breakdown() {
-    let mut app = streaming_app();
-    app.update(main_turn());
-    assert_eq!(app.spent().cost, MAIN_COST, "{COST_WAS_NOT_BILLED}");
-
-    app.reset_session();
-
-    assert_eq!(app.spent().cost, None);
-    assert!(app.state.session.usage_by_spec().is_empty());
-}
 
 /// `None` is what hides the cost, so an unpriced turn must leave the total
 /// alone. `Some(0.0)` would advertise a free session.
@@ -2571,16 +2320,6 @@ fn rewind_leaves_a_live_plugin_task_alone() {
     plugin_event(&mut app, next_prompt());
     assert_eq!(app.chats.len(), 2);
     assert_eq!(app.chats[1].task_status(), TaskStatus::Working);
-}
-
-/// `/new` swaps the session under the tab, and the Lua host ends every
-/// plugin session of the old one. A task still shown as live belongs to
-/// that old session and goes with it.
-#[test]
-fn new_session_drops_the_old_sessions_plugin_task() {
-    let mut app = app_with_plugin_task();
-    app.reset_session();
-    assert_eq!(app.chats.len(), 1);
 }
 
 #[test]
@@ -4823,19 +4562,6 @@ fn end_shell(app: &mut App) {
 }
 
 #[test]
-fn a_shell_line_stays_with_its_session() {
-    let mut app = test_app();
-    start_shell(&mut app);
-    type_and_submit(&mut app, SHELL_LINE);
-
-    app.reset_session();
-    app.redraw();
-
-    assert_eq!(app.chats[0].message_count(), 0);
-    assert!(app.is_blank());
-}
-
-#[test]
 fn checkpoint_persists_observations_without_using_them_as_title() {
     let mut app = test_app();
     let initial_title = app.state.session.title.clone();
@@ -5528,15 +5254,9 @@ pub(crate) const WORK_BESIDE: [&str; 2] = [MONITOR_TASK, OWNERLESS_TASK];
 
 /// A task and the one it ran go with the `batch` above both, and what runs
 /// beside the chat stays either way.
-#[test_case(false, 4, true ; "a_rewind_behind_the_batch")]
-#[test_case(false, 2, false ; "a_rewind_over_the_batch")]
-#[test_case(true, 4, true ; "a_fork_behind_the_batch")]
-#[test_case(true, 2, false ; "a_fork_over_the_batch")]
-fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(
-    forks: bool,
-    turn_index: usize,
-    kept: bool,
-) {
+#[test_case(4, true ; "behind_the_batch")]
+#[test_case(2, false ; "over_the_batch")]
+fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(turn_index: usize, kept: bool) {
     let mut app = test_app();
     let session = app.state.session_mut();
     session.replace_messages(vec![
@@ -5557,19 +5277,8 @@ fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(
     store_task(session, nested, DEEP_CALL);
     app.open_alone();
 
-    let cut = match forks {
-        true => {
-            let actions = app.fork_to(entry_at(turn_index));
-            let Ok([Action::OpenFork(open)]) = <[Action; 1]>::try_from(actions) else {
-                panic!("a fork opens a session");
-            };
-            open.session
-        }
-        false => {
-            rewind_confirmed(&mut app, entry_at(turn_index));
-            AppSession::clone(&app.state.session)
-        }
-    };
+    rewind_confirmed(&mut app, entry_at(turn_index));
+    let cut = AppSession::clone(&app.state.session);
 
     let mut whole = whole_tasks(&cut);
     whole.sort_unstable();
@@ -5840,28 +5549,6 @@ fn loading_a_session_applies_stored_yolo(seed: bool, stored: Option<bool>) -> (b
     (app.permissions.is_yolo(), app.state.session.meta.yolo)
 }
 
-/// A tab keeps one permission manager for its whole life, so without an
-/// explicit reset `/new` would carry the rules the user allowed last time into
-/// a session nobody granted them for. The yolo toggle is not one of those. The
-/// user set it, like the mode, so it rides along and only the grants go.
-#[test_case(false => (true,  Some(true))  ; "a_fresh_session_keeps_the_toggle_on")]
-#[test_case(true  => (false, Some(false)) ; "a_fresh_session_keeps_the_toggle_off")]
-fn resetting_the_session_drops_what_the_last_one_was_granted(seed: bool) -> (bool, Option<bool>) {
-    let mut app = spawned_app(
-        tmp_tab(session_with_yolo(Some(!seed))),
-        test_permissions(seed),
-    );
-    app.permissions.load_session_rules(vec![session_rule()]);
-    assert_eq!(app.permissions.is_yolo(), !seed);
-
-    app.reset_session();
-    app.checkpoint();
-
-    assert!(app.permissions.session_rules_snapshot().is_empty());
-    assert!(app.state.session.meta.session_rules.is_empty());
-    (app.permissions.is_yolo(), app.state.session.meta.yolo)
-}
-
 #[test]
 fn usage_command_toggles_modal() {
     let mut app = test_app();
@@ -5928,7 +5615,7 @@ fn run_cmdline_executes_builtin(cmdline: &str) {
         .run_cmdline(cmdline, 0, &only(Permission::SessionWrite))
         .unwrap();
 
-    assert!(matches!(&actions[..], [Action::NewSession(_)]));
+    assert!(matches!(&actions[..], [Action::OpenElsewhere { .. }]));
 }
 
 #[test]
@@ -7272,7 +6959,7 @@ fn plan_cards(app: &App) -> Vec<&str> {
         .map(|message| message.text.as_str())
         .collect()
 }
-#[test_case(1, Mode::Build, true,  true  ; "clear_and_implement")]
+#[test_case(1, Mode::Build, true,  false ; "clear_and_implement")]
 #[test_case(2, Mode::Build, false, true  ; "implement_keeps_context")]
 fn plan_form_menu_options(
     downs: usize,
@@ -7292,7 +6979,9 @@ fn plan_form_menu_options(
     assert_eq!(app.state.mode, expected_mode);
     assert_eq!(app.state.plan, PlanState::None);
     assert_eq!(
-        actions.iter().any(|a| matches!(a, Action::NewSession(_))),
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::OpenElsewhere { .. })),
         has_new_session
     );
     assert_eq!(
@@ -7376,18 +7065,16 @@ fn the_plan_form_waits_out_a_running_turn() {
 }
 
 /// With the context kept, the plan the user just read sits right above, so
-/// it is printed again only if it changed. A cleared session starts empty and
-/// gets its own copy.
-#[test_case(2, None,          &[PLAN_V1]          ; "implement_keeps_the_offered_copy")]
-#[test_case(2, Some(PLAN_V2), &[PLAN_V1, PLAN_V2] ; "an_edited_plan_is_shown_again")]
-#[test_case(1, None,          &[PLAN_V1]          ; "a_cleared_session_gets_its_own_copy")]
-fn implementing_shows_the_plan_it_builds(downs: usize, edit: Option<&str>, cards: &[&str]) {
+/// it is printed again only if it changed.
+#[test_case(None,          &[PLAN_V1]          ; "implement_keeps_the_offered_copy")]
+#[test_case(Some(PLAN_V2), &[PLAN_V1, PLAN_V2] ; "an_edited_plan_is_shown_again")]
+fn implementing_shows_the_plan_it_builds(edit: Option<&str>, cards: &[&str]) {
     let (_dir, mut app) = plan_app();
     if let Some(content) = edit {
         rewrite_plan(&app, content);
     }
 
-    for _ in 0..downs {
+    for _ in 0..2 {
         app.update(Msg::Key(key(KeyCode::Down)));
     }
     app.update(Msg::Key(key(KeyCode::Enter)));
@@ -8077,9 +7764,8 @@ fn ctrl_z_suspends_at_once_and_keeps_the_held_keys() {
     assert_eq!(app.input_box.buffer.value(), "hi");
 }
 
-/// The keys after a replayed `/fork` must replay once the fork has the
-/// keyboard, or they land in the tab the user left. The event loop runs the
-/// fork's action, which hands the rest to the new tab, and replays them there.
+/// The keys after a replayed `/fork` are for the copy, which the host has yet to open. The
+/// event loop runs the fork's action ahead of them, so none is sent from the tab the user left.
 #[test]
 fn keys_held_behind_a_fork_land_in_the_fork() {
     const TYPED: &str = "hello";
@@ -8089,12 +7775,14 @@ fn keys_held_behind_a_fork_land_in_the_fork() {
     let tab = press_bound(&mut app, &probe, KeyCode::Tab);
     type_and_submit(&mut app, "/fork");
     type_and_submit(&mut app, TYPED);
-    opened_fork(app.keybind_done(tab.id()));
-    assert_eq!(app.input_box.buffer.value(), "", "the original got no keys");
+    let actions = app.keybind_done(tab.id());
+    assert!(matches!(&actions[..], [Action::OpenElsewhere { .. }]));
+    app.awaits_next();
+    assert!(app.replay_typeahead().is_empty());
 
     let mut fork = test_app();
-    app.hand_typeahead_to(&mut fork);
-    let actions = fork.replay_typeahead();
+    let actions = fork.go_on_with(None, app.take_typed());
+    assert_eq!(app.input_box.buffer.value(), "", "the original got no keys");
     assert!(matches!(&actions[..], [Action::SendMessage(s)] if s.text == TYPED));
 }
 
@@ -8105,19 +7793,6 @@ fn open_window(app: &mut App, focus: bool) -> WinId {
     let win = tell_window(app, FloatConfig::default(), Vec::new(), &[], focus);
     let _ = draw_to_buffer(app);
     win
-}
-
-/// Plugins like todo_write forget a session's window when the session ends
-/// and trust us to close it. One left open after `/new` would sit on top of
-/// the new chat with nobody to update or close it.
-#[test]
-fn windows_close_when_their_session_leaves_the_tab() {
-    let mut app = test_app();
-    open_window(&mut app, false);
-
-    app.reset_session();
-
-    assert!(!app.float_mgr.is_open());
 }
 
 fn owner(probe: &RequestProbe) -> Option<String> {
@@ -9504,17 +9179,6 @@ fn a_rewound_message_is_the_users() {
     assert!(app.input_box.buffer.writers().is_empty());
 }
 
-#[test_case(SHELL_LINE      => Some(StoredWriters::Agent) ; "a_shell_line")]
-#[test_case(MCP_PROMPT_TURN => Some(StoredWriters::Agent) ; "a_command")]
-#[test_case(EXIT_WORD       => Some(StoredWriters::Agent) ; "exit")]
-#[test_case(PLAIN_LINE      => None                       ; "a_message")]
-fn a_forked_turn_keeps_its_writers(text: &str) -> Option<StoredWriters> {
-    let mut app = test_app();
-    seed_rewind_session(app.state.session_mut());
-    let fork = opened_fork(app.fork_to(rewind_to_prompt(text)));
-    fork.meta.input_draft_writers
-}
-
 /// `init.lua` with no `plugin.toml` next to it holds no grants, so its edit
 /// raises before it reaches the UI, saying where to grant `input`.
 #[test]
@@ -10339,7 +10003,7 @@ fn the_command_palette_outranks_the_keys_a_popup_claimed() {
 
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(
-        matches!(&actions[0], Action::NewSession(_)),
+        matches!(&actions[0], Action::OpenElsewhere { .. }),
         "Enter ran the command the user was typing"
     );
     assert!(!took_a_key(&mut app, &win), "{CLAIM_NOT_DELIVERED}");
@@ -10472,15 +10136,6 @@ fn the_keys_a_plugin_cannot_bind_are_the_keys_the_host_answers_itself() {
             reserved.notation()
         );
     }
-}
-
-#[test]
-fn reset_session_closes_plan_form() {
-    let (_dir, mut app) = plan_app();
-    assert!(app.plan_form.is_visible());
-
-    app.reset_session();
-    assert!(!app.plan_form.is_visible());
 }
 
 #[test]
@@ -10748,7 +10403,6 @@ fn checkpoint_preserves_thinking_until_discovery_finishes(stored: StoredThinking
 
     app.checkpoint();
     assert_eq!(app.state.session.meta.thinking, Some(stored));
-    assert_eq!(app.blank_session().session.meta.thinking, Some(stored));
     let id = app.state.session.id;
     drain_writer(app, writer);
 
@@ -11935,27 +11589,7 @@ fn the_hosts_cut_reaches_disk_through_the_mirror() {
     assert_eq!(AppSession::load(id, &dir).unwrap().messages().len(), 1);
 }
 
-#[test]
-fn reset_session_never_writes_the_old_conversation_under_the_new_id() {
-    let (_tmp, dir, writer, mut app) = tempdir_app();
-    let _live = attach_live_history(&mut app, vec![Message::user("old talk".into())]);
-    app.checkpoint();
-    let old_id = app.state.session.id;
-
-    app.reset_session();
-    app.checkpoint();
-    let new_id = app.state.session.id;
-    assert_ne!(new_id, old_id);
-
-    drain_writer(app, writer);
-    assert_eq!(AppSession::load(old_id, &dir).unwrap().messages().len(), 1);
-    assert!(
-        AppSession::load(new_id, &dir).is_err(),
-        "an empty session has no content to persist",
-    );
-}
-
-const ONE_FORK: &str = "a fork must hand the loop exactly one copy to open";
+const ONE_FORK: &str = "a fork must ask the host for exactly one copy";
 fn with_a_stored_queue(app: &mut App, queue: &[&str], draft: Option<&str>) {
     let session = app.state.session_mut();
     session.push_message(Message::user("hello".into()));
@@ -12007,173 +11641,43 @@ fn recovered_prompt() -> Waiting {
     )
 }
 
-fn opened_fork(actions: Vec<Action>) -> AppSession {
-    let Ok([Action::OpenFork(open)]) = <[Action; 1]>::try_from(actions) else {
-        panic!("{ONE_FORK}");
-    };
-    open.session
-}
-
+/// The call goes on in the original, and nothing would answer it in the copy. A plugin or a
+/// key can run `/fork` while the user types, and in both he could send the draft twice.
 #[test]
-fn fork_opens_a_copy_and_leaves_the_original_alone() {
-    let mut app = test_app();
-    let _live = attach_live_history(&mut app, vec![Message::user(LIVE_AGENT_TEXT.into())]);
-    app.recoverable_queue = vec![recovered_prompt()];
-    let original = app.state.session.id;
-
-    let fork = opened_fork(type_and_submit(&mut app, "/fork"));
-    app.refresh();
-    assert_ne!(fork.id, original);
-    assert_eq!(fork.title, format!("{FORK_TITLE_PREFIX}{LIVE_AGENT_TEXT}"));
-    assert_eq!(
-        fork.messages().len(),
-        1,
-        "the copy carries what the agent wrote since the last frame",
-    );
-    assert_eq!(
-        fork.meta.input_draft, None,
-        "the submitted `/fork` must not linger as the copy's draft",
-    );
-    assert!(
-        fork.meta.queued_messages.is_empty(),
-        "the original runs its own queue, the copy must not run it again",
-    );
-    assert_eq!(app.state.session.id, original);
-    assert_eq!(
-        app.state.session.messages().len(),
-        1,
-        "the original keeps its transcript",
-    );
-}
-
-/// The call goes on in the original, and nothing would answer it in the copy.
-#[test]
-fn fork_during_a_run_stops_ahead_of_the_open_call() {
+fn a_fork_stops_ahead_of_the_open_call_and_leaves_the_draft() {
     let mut app = test_app();
     let said = Message::user(LIVE_AGENT_TEXT.into());
     let _live = attach_live_history(&mut app, vec![said, tool_use_msg(SUB_TOOL_ID)]);
-
-    let fork = opened_fork(type_and_submit(&mut app, "/fork"));
     app.refresh();
-    let [kept] = fork.messages() else {
-        panic!("{:?}", fork.messages());
-    };
-    assert_eq!(kept.user_text(), Some(LIVE_AGENT_TEXT));
-    assert_eq!(app.state.session.messages().len(), 2);
-}
-
-/// A plugin or a key can run `/fork` while he types. In both he could send it twice.
-#[test]
-fn fork_leaves_the_draft_to_the_original() {
-    let mut app = test_app();
-    let _live = attach_live_history(&mut app, vec![Message::user(LIVE_AGENT_TEXT.into())]);
     app.input_box.set_input(UNSENT_DRAFT);
 
-    let fork = opened_fork(app.fork_session());
-    assert_eq!(fork.meta.input_draft, None);
+    let actions = app.fork_session(None);
+
+    let [Action::OpenElsewhere { request, draft }] = &actions[..] else {
+        panic!("{ONE_FORK}");
+    };
+    let HostedSession::Fork { at: Some(at), .. } = request.as_ref() else {
+        panic!("{ONE_FORK}");
+    };
+    assert_eq!(at.message, app.view.root.transcript[0].id);
+    assert_eq!(at.side, CursorSide::After);
+    assert_eq!(*draft, None);
     assert_eq!(app.main_draft().0, UNSENT_DRAFT);
 }
 
-fn fork_to_first_prompt(app: &mut App) -> Vec<Action> {
-    seed_rewind_session(app.state.session_mut());
-    app.fork_to(RewindEntry {
-        turn_index: 0,
-        prompt_preview: "1: first".into(),
-        prompt_text: "first prompt".into(),
-    })
-}
-
-#[test_case(App::fork_session ; "blank_session")]
-#[test_case(fork_to_first_prompt ; "to_the_first_prompt")]
-fn fork_refuses_an_empty_copy(fork: fn(&mut App) -> Vec<Action>) {
+#[test_case(false ; "of_a_blank_session")]
+#[test_case(true ; "to_the_first_prompt")]
+fn fork_refuses_an_empty_copy(has_content: bool) {
     let mut app = test_app();
-    assert!(fork(&mut app).is_empty());
+    if has_content {
+        seed_rewind_session(app.state.session_mut());
+        app.refresh();
+    }
+    let entry = has_content.then(|| entry_at(0));
+    assert!(app.fork_session(entry).is_empty());
     assert_eq!(app.status_bar.flash_text(), Some(FORK_EMPTY_MSG));
 }
 
-#[test]
-fn fork_to_prompt_opens_a_truncated_copy_and_leaves_the_original_alone() {
-    let mut app = test_app();
-    seed_rewind_session(app.state.session_mut());
-    app.state.context_size = MEASURED_CONTEXT;
-    let original = app.state.session.id;
-
-    let fork = opened_fork(app.fork_to(rewind_to_second_turn()));
-    assert_eq!(
-        fork.messages().len(),
-        2,
-        "the copy ends right before the selected prompt",
-    );
-    assert_eq!(
-        fork.meta.input_draft.as_deref(),
-        Some("second prompt"),
-        "the dropped prompt rides along as the copy's draft",
-    );
-    assert!(
-        fork.meta.context_size < MEASURED_CONTEXT,
-        "the copy's gauge must drop the turns it left behind",
-    );
-    assert_eq!(app.state.session.id, original);
-    assert_eq!(
-        app.state.session.messages().len(),
-        5,
-        "the original keeps its transcript",
-    );
-    assert_eq!(app.state.context_size, MEASURED_CONTEXT);
-}
-
-const DROPPED_RECEIPT_ID: &str = "toolu_after_the_cut";
-
-/// The copy keeps only the receipts its history still holds: a lost notice
-/// for a call it never made would confuse its model.
-#[test]
-fn fork_to_prompt_keeps_only_the_pending_receipts_it_still_holds() {
-    let mut app = test_app();
-    seed_rewind_session(app.state.session_mut());
-    app.state
-        .session_mut()
-        .push_message(tool_use_msg(DROPPED_RECEIPT_ID));
-    let mailbox = hold_mailbox(&mut app);
-    mailbox.track(RECEIPT_TURN_ID);
-    mailbox.track(DROPPED_RECEIPT_ID);
-
-    let fork = opened_fork(app.fork_to(rewind_to_second_turn()));
-    app.refresh();
-    assert_eq!(fork.meta.pending_background, [RECEIPT_TURN_ID]);
-    assert_eq!(
-        app.state.session.meta.pending_background,
-        [RECEIPT_TURN_ID, DROPPED_RECEIPT_ID],
-    );
-}
-
-/// The seeded session with the answer to its receipt behind the second prompt.
-fn app_with_an_answered_receipt() -> App {
-    let mut app = build_rewind_app();
-    let session = app.state.session_mut();
-    let mut messages = session.messages().to_vec();
-    messages[1].receipts = vec![RECEIPT_TURN_ID.into()];
-    messages.push(Message {
-        answers: Some(TaskAnswer::Settles(TaskSettled {
-            task: RECEIPT_TURN_ID.into(),
-            end: TaskEnd::Finished,
-        })),
-        ..Message::observation(RECEIPT_TURN_ID.into())
-    });
-    session.replace_messages(messages);
-    app
-}
-
-/// The copy keeps the receipt and cuts its answer, so its model must hear that
-/// the result is lost.
-#[test]
-fn fork_to_prompt_is_owed_the_answers_it_cut() {
-    let mut app = app_with_an_answered_receipt();
-
-    let fork = opened_fork(app.fork_to(rewind_to_second_turn()));
-    assert_eq!(fork.meta.pending_background, [RECEIPT_TURN_ID]);
-}
-
-const ONE_NEW_SESSION: &str = "`/new` must hand the loop exactly one new session";
 const ATTACHED_MATCHES_SESSION: &str =
     "the attached session must run on the history the tab now holds";
 const MIRROR_SURVIVED: &str = "a session the host does not serve must drop the mirror with it";
@@ -12194,14 +11698,6 @@ fn live_conversation(app: &mut App) -> maki_agent::History {
     history
 }
 
-fn reset_gesture(app: &mut App) -> Vec<Message> {
-    let Ok([Action::NewSession(claimed)]) = <[Action; 1]>::try_from(app.reset_session()) else {
-        panic!("{ONE_NEW_SESSION}");
-    };
-    assert_eq!(claimed.claim.id(), app.state.session.id);
-    app.state.session.messages().to_vec()
-}
-
 fn load_gesture(app: &mut App) -> Vec<Message> {
     let mut stored = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
     stored.push_message(Message::user(STORED_SESSION_TEXT.into()));
@@ -12211,13 +11707,11 @@ fn load_gesture(app: &mut App) -> Vec<Message> {
     app.state.session.messages().to_vec()
 }
 
-/// The two gestures that swap in a session the host does not serve yet.
-/// Each attaches it on whatever the tab holds right then, so the payload is
-/// the whole contract. Get it wrong and `/new` runs on the talk the user just
-/// walked away from. The mirror has to go in the same breath, or the next
-/// checkpoint hands the old session's copy back and writes it to disk.
-#[test_case(reset_gesture, 0, None                      ; "reset")]
-#[test_case(load_gesture,  1, Some(STORED_SESSION_TEXT) ; "load")]
+/// What swaps in a session the host does not serve yet attaches it on whatever
+/// the tab holds right then, so the payload is the whole contract. The mirror has
+/// to go in the same breath, or the next checkpoint hands the old session's copy
+/// back and writes it to disk.
+#[test_case(load_gesture, 1, Some(STORED_SESSION_TEXT) ; "load")]
 fn swapping_a_session_in_installs_a_local_history(
     gesture: fn(&mut App) -> Vec<Message>,
     kept: usize,
@@ -12344,7 +11838,7 @@ fn a_loaded_session_goes_on_from_its_stored_spend() {
     assert_eq!(app.spent(), spent.billed(cost));
 }
 
-/// `drop_live_history` has to drop the mirror handle, or the old agent's messages land
+/// The swap has to drop the mirror handle, or the old agent's messages land
 /// under the freshly loaded id. The draft of the session left goes into its file.
 #[test]
 fn load_session_persists_the_new_session_and_leaks_no_history_into_it() {
@@ -12787,13 +12281,26 @@ fn quit_with_running_background_tasks_takes_a_second_press(
     assert_eq!(app.exit_request, ExitRequest::Success);
 }
 
-/// `/reload` replaces the Lua host the tasks run in and `/new` ends their
-/// session. Retyping a command is not a second press, so going ahead takes
-/// the bang.
+/// Nothing stops, so nobody has to be asked. The bang is what it took once.
+#[test_case(false ; "plain")]
+#[test_case(true ; "bang")]
+fn a_new_session_leaves_background_tasks_alone(bang: bool) {
+    let (mut app, _buf) = app_with_moved_call();
+    end_turn(&mut app);
+
+    let actions = app.execute_command(ParsedCommand {
+        bang,
+        ..cmd("/new")
+    });
+
+    assert!(matches!(&actions[..], [Action::OpenElsewhere { .. }]));
+    assert!(app.is_working());
+}
+
+/// `/reload` replaces the Lua host the tasks run in. Retyping a command is not a second
+/// press, so going ahead takes the bang.
 #[test_case("/reload", false, RELOAD_ONE_RUNNING ; "reload_refused")]
 #[test_case("/reload", true,  RELOAD_ONE_RUNNING ; "reload_bang")]
-#[test_case("/new",    false, NEW_ONE_RUNNING    ; "new_refused")]
-#[test_case("/new",    true,  NEW_ONE_RUNNING    ; "new_bang")]
 fn ending_running_background_tasks_by_command_needs_the_bang(
     command: &str,
     bang: bool,
@@ -14008,20 +13515,7 @@ fn open_host_form(app: &mut App) {
     app.host_form(AskId(MONITOR_ID.into()), asked);
 }
 
-const QUESTION_LEFT: &str = "nobody would hear the answer to a session that is gone";
 const NOTICE: &str = "Question waiting";
-
-/// `/new` and a session that loads into the tab.
-#[test]
-fn a_question_goes_with_its_session() {
-    let mut app = test_app();
-    open_host_form(&mut app);
-    assert_eq!(app.attention(), Some(Attention::Question));
-
-    app.reset_session();
-
-    assert!(!app.awaiting_input(), "{QUESTION_LEFT}");
-}
 
 /// The tab of a finished task has no input box to show it above.
 #[test]

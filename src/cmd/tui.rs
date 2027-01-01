@@ -9,13 +9,16 @@ use color_eyre::eyre::Context;
 #[cfg(not(unix))]
 use color_eyre::eyre::bail;
 
+use maki_agent::CancelToken;
 use maki_agent::command::{self, CustomCommand};
-use maki_agent::mcp;
 use maki_agent::permissions::PermissionManager;
 use maki_otel::emit::START_FRESH;
 use maki_server::persist::StorageWriter;
+use maki_server::services::mcp::{McpStartup, SharedMcp};
 use maki_server::services::models::Models;
-use maki_server::{AttachedStack, AttachingHost, HostParams, PluginUi};
+use maki_server::{
+    AttachedStack, AttachingHost, Fixed, HostParams, HostSettings, LuaHost, PluginUi, StackFactory,
+};
 use maki_storage::{StateDir, eprintln};
 use maki_ui::{OpenSession, RunOutcome, TabLeft};
 use tokio::sync::mpsc::unbounded_channel;
@@ -213,28 +216,53 @@ async fn run_ui(
         // The host runs what the tabs ask for on this generation's stack:
         // the models, the MCP servers and the commands typed with `!`. A
         // reload builds the next one from the rebuilt stack.
-        let (mcp, mcp_errors) = mcp::start(&launch.cwd, trust.project_config.clone()).await;
-        let model_policy = Arc::new(stack.config.provider.model_policy.clone());
-        let mut params = HostParams::attached(launch.storage.clone());
-        params.models = Models::discover_later(Arc::clone(&model_policy));
+        let permissions = Arc::new(PermissionManager::new(
+            stack.config.permissions.clone(),
+            launch.cwd.clone(),
+            trust.project_config.clone(),
+            stack.plugin_host.plugin_rules(),
+        ));
+        let factory = Arc::new(StackFactory {
+            fixed: Some(Fixed {
+                folder: launch.cwd.clone(),
+                permissions: Arc::clone(&permissions),
+            }),
+            mcp: SharedMcp::new(McpStartup::Background).signing_in(),
+            ..stack.session_factory(&launch, McpStartup::Background, CancelToken::none())
+        });
+        // The first tabs and those the host opens share the servers, which stay up while this
+        // is held.
+        let servers = factory
+            .mcp
+            .join(&launch.cwd, &[], trust.project_config.clone());
+        let (mcp, mcp_error) = servers.await;
+        let model_policy = Arc::clone(&factory.model_policy);
         // It answers plugins too, but for what is about the input box and the terminal.
         let (direct, ui_action_rx) = unbounded_channel();
-        params.settings.has_plugin_ui = true;
-        params.ui = PluginUi::of(&mut stack.plugin_host, Some(direct));
+        let params = HostParams {
+            is_tui: true,
+            models: Models::discover_later(Arc::clone(&model_policy)),
+            lua: Some(LuaHost::shared(stack.plugin_host.event_handle())),
+            ui: PluginUi::of(&mut stack.plugin_host, Some(direct)),
+            writer: Some(Arc::clone(&storage_writer)),
+            settings: HostSettings {
+                has_plugin_ui: true,
+                ends_left: true,
+                earlier_bytes: None,
+                custom_commands: !launch.cli.no_commands,
+                ..HostSettings::default()
+            },
+            ..HostParams::new(Arc::clone(&factory) as _, launch.storage.clone())
+        };
         let host = Arc::new(AttachingHost::new(
             params,
             AttachedStack {
                 config: stack.config.agent.clone(),
                 tool_output_lines: stack.config.ui.tool_output_lines,
-                permissions: Arc::new(PermissionManager::new(
-                    stack.config.permissions.clone(),
-                    launch.cwd.clone(),
-                    trust.project_config.clone(),
-                    stack.plugin_host.plugin_rules(),
-                )),
+                permissions,
                 trust: trust.state.clone(),
-                mcp,
-                mcp_error: (!mcp_errors.is_empty()).then(|| mcp_errors.to_string()),
+                mcp: mcp.as_deref().cloned(),
+                mcp_error,
                 timeouts: stack.timeouts(),
                 model_policy,
                 defaults: stack.config.session_defaults,
@@ -288,8 +316,9 @@ async fn run_ui(
         // The UI ended every session first. The process groups die at once,
         // so a quit or a reload never waits on a server that hangs, and
         // the reap follows. A reload starts the next generation's servers.
-        host.kill_mcp();
-        host.shutdown_mcp().await;
+        factory.mcp.kill();
+        factory.mcp.shutdown().await;
+        drop(mcp);
         let outcome = outcome.context("run UI")?;
 
         match outcome {
@@ -381,6 +410,7 @@ mod tests {
     const QUEUED_PROMPT: &str = "the prompt it never got to";
     const DRAFT: &str = "half a thought";
     const LEVEL: &str = "high";
+    const CAP: u32 = 50_000;
     const PLAN: &str = "/project/a-plan-nobody-wrote-yet.md";
     const PLAN_GONE: &str = "the user would read that his plan file was deleted";
     const CLAIMED: &str = "claim";
@@ -518,6 +548,7 @@ mod tests {
                 fast: Some(true),
                 workflow: Some(true),
                 yolo: Some(true),
+                context_window: Some(CAP),
             },
             draft: Draft {
                 text: DRAFT.to_owned(),
@@ -540,6 +571,7 @@ mod tests {
             (meta.fast, meta.workflow, meta.yolo),
             (true, true, Some(true))
         );
+        assert_eq!(meta.context_window, Some(CAP));
         assert_eq!(meta.plan_path, None, "{PLAN_GONE}");
         assert!(session.messages().is_empty());
     }

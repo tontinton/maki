@@ -187,7 +187,7 @@ maki -r <session-id>
 
 `/context` shows the window the session uses. A smaller window compacts sooner, which keeps each request cheaper.
 
-- `/context 50000` caps this session. The cap survives resume and model switches, and a new session starts without it. `/context default` clears it.
+- `/context 50000` caps this session. The cap survives resume and model switches, and goes along with `/new` and `/fork`. `/context default` clears it.
 - `/context model 256000` sets the window of the current model in `providers.toml`. `/context model default` removes it.
 
 In config, the first of these that is set decides:

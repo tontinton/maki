@@ -495,12 +495,7 @@ impl App {
         part: &ToolPart,
     ) -> usize {
         let tool: Arc<str> = Arc::from(part.tool.as_str());
-        let mut chat = Chat::new(
-            self.state.id,
-            Some(id),
-            part.name.clone(),
-            self.ui_config.clone(),
-        );
+        let mut chat = Chat::new(Some(id), part.name.clone(), self.ui_config.clone());
         chat.plugin = Some(tool_owner(&tool));
         chat.parent = Some(TaskParent::Part(Arc::from(call)));
         chat.called_in = child.cloned();

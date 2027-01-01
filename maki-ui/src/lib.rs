@@ -62,7 +62,7 @@ use maki_server::persist::Taken;
 use maki_server::persist::{self as storage_writer, Draft};
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SAVE_FAILED, SessionClaim, SessionError};
-use maki_storage::{StateDir, blocking, eprintln};
+use maki_storage::{StateDir, eprintln};
 
 use self::components::ExitRequest;
 
@@ -120,17 +120,6 @@ impl OpenSession {
             claim,
             is_on_disk: true,
         }
-    }
-
-    /// [`Self::load`] with a busy claim waited out on the tokio timer. The
-    /// parse is CPU work, so it still goes to the blocking pool.
-    pub(crate) async fn load_async(id: MakiId, storage: StateDir) -> Result<Self, SessionError> {
-        let claim = SessionClaim::acquire_async(id, &storage).await?;
-        blocking(move || {
-            let session = AppSession::load_claimed(&claim, &storage)?;
-            Ok(Self::loaded(session, claim))
-        })
-        .await
     }
 }
 

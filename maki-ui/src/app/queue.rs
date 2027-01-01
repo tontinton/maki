@@ -397,7 +397,8 @@ impl MessageQueue {
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    #[cfg(test)]
+    pub(super) fn clear(&mut self) {
         let cleared = |shared: &TabQueue| shared.clear_through(u64::MAX);
         let removed = self.shared.as_ref().map(cleared).unwrap_or_default();
         self.give_up(|sent| removed.contains(sent));
@@ -778,12 +779,13 @@ impl App {
         }
     }
 
-    /// Between a swap and its attach the queue still leads to the session before,
-    /// which must hear nothing of this one.
+    /// The way to the host. `None` once the tab left the session.
     pub(super) fn attached_queue(&self) -> Option<&TabQueue> {
-        // A tab on another host never swaps its session, and has no mailbox.
-        let is_attached = self.elsewhere.is_some() || self.live_mailbox().is_some();
-        self.queue.shared.as_ref().filter(|_| is_attached)
+        #[cfg(test)]
+        if !self.has_host() {
+            return None;
+        }
+        self.queue.shared.as_ref()
     }
 
     /// What waited in the file of the session. The host leaves that to the tab and tells no

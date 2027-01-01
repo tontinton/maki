@@ -98,6 +98,7 @@ mod tests {
     const HIGH: StoredThinking = StoredThinking::Effort {
         level: Effort::High,
     };
+    const CAP: u32 = 50_000;
     const PLAN_NAME: &str = "plan.md";
     const PLANNED: &str = "1. split the parser";
     const CLIENT: &str = "stored-tests";
@@ -297,6 +298,7 @@ mod tests {
     #[test_case(StartConfig { mode: Some(Mode::Build), ..StartConfig::default() }, |config| config.mode = Mode::Build ; "in_build_mode")]
     #[test_case(StartConfig { thinking: Some(off()), fast: Some(false), ..StartConfig::default() }, |config| { config.thinking = Some(off()); config.fast = false } ; "slow_and_without_thinking")]
     #[test_case(StartConfig { workflow: Some(false), ..StartConfig::default() }, |config| config.workflow = false ; "without_the_workflow")]
+    #[test_case(StartConfig { context_window: Some(CAP), ..StartConfig::default() }, |config| config.context_window = Some(CAP) ; "under_a_cap")]
     #[tokio::test]
     async fn a_resumed_session_goes_on_as_it_was(
         asked: StartConfig,
@@ -323,6 +325,7 @@ mod tests {
             policy: policy(),
             config: StartConfig {
                 workflow: Some(true),
+                context_window: Some(CAP),
                 ..StartConfig::default()
             },
             mcp_servers: Vec::new(),
@@ -331,11 +334,14 @@ mod tests {
         let mut watch = rig.watch(&session, a_user()).await;
         assert!(watch.view.config.as_ref().unwrap().workflow);
         rig.prompt(&mut watch).await;
+        // The agent measures against it, and does not only say so.
+        assert_eq!(watch.view.context.as_ref().unwrap().window, CAP);
         rig.host.close(session.clone()).await.unwrap();
 
         let session = rig.resume(session, StartConfig::default()).await;
         let watch = rig.watch(&session, a_user()).await;
-        assert!(watch.view.config.unwrap().workflow);
+        let config = watch.view.config.unwrap();
+        assert_eq!((config.workflow, config.context_window), (true, Some(CAP)));
     }
 
     /// The next prompt may never come.

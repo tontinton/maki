@@ -98,6 +98,8 @@ subscription.
 - Nothing but an explicit close ends a hosted session, except on a host nobody comes back to, the
   own one of a TUI (`HostSettings::ends_left`). There it ends once its last client left it and it has
   no work, or each `/new` would leave one behind with its lock.
+- A tab of the TUI goes for `/new` only if its session is done, and for a pick only if it is blank.
+  Else it stays, so nothing works where nobody sees it.
 - **An open waits for the same session on its way out**, as its last write and its claim go with it.
 
 ## 5. An ask goes to whoever can show it
@@ -739,8 +741,8 @@ Replaced by decision 45.
 ## 24. A session starts from the open request alone
 
 **Decision.** `OpenSession` carries everything a frontend sets at start. Every variant
-carries a `StartConfig` (model, mode, thinking, fast, workflow, yolo) and the client's own
-`mcp_servers` (plain data mirroring ACP `session/new`). `New` may propose the id, and
+carries a `StartConfig` (model, mode, thinking, fast, workflow, yolo, context cap) and the
+client's own `mcp_servers` (plain data mirroring ACP `session/new`). `New` may propose the id, and
 `Resume` and `Fork` may name a new `cwd`. The host checks every model against its model policy with
 the catalog warmed, at open and on `ConfigChange::Model`.
 
@@ -769,6 +771,8 @@ starts before its config lands runs with the wrong one.
   why it starts a new one.
 - A `Resume` of a session live in the host returns it as it runs and ignores the rest
   (decision 6).
+- `New` knows nothing of the session it comes after. So the client hands on the settings, and no
+  yolo if that session has a deny of its own, since its rules stay behind.
 - **A `Resume` or `Fork` goes on as the stored session was** with each value its
   `StartConfig` leaves out: the model, fast, workflow, the mode and the plan file. The thinking
   level has a rule of its own below. Its permission rules and `yolo` come back only on the own host

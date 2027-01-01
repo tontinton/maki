@@ -132,6 +132,7 @@ const DEFAULT_RETAINED_BYTES: usize = 31 * 1024 * 1024;
 /// link.
 const DEFAULT_EARLIER_BYTES: usize = 2 * 1024 * 1024;
 /// What a host that only takes attached sessions refuses.
+#[cfg(any(test, feature = "testing"))]
 const OPEN_FEATURE: &str = "open";
 const NOT_ALLOWED: &str = "the model policy does not allow it";
 /// How many commands may be on their way to a session at once. Any more wait.
@@ -203,6 +204,7 @@ impl HostParams {
 
     /// For a host its frontend only attaches sessions to, see
     /// [`AttachingHost::attach`]: it opens none itself.
+    #[cfg(any(test, feature = "testing"))]
     pub fn attached(storage: StateDir) -> Self {
         Self {
             is_tui: true,
@@ -211,8 +213,10 @@ impl HostParams {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 struct AttachOnly;
 
+#[cfg(any(test, feature = "testing"))]
 #[async_trait]
 impl SessionFactory for AttachOnly {
     async fn setup(&self, _request: SetupRequest) -> Result<SessionSetup, ApiError> {
@@ -708,6 +712,7 @@ struct Start {
     fast: Option<bool>,
     workflow: Option<bool>,
     yolo: Option<bool>,
+    context_window: Option<u32>,
     plans: Arc<Plans>,
 }
 
@@ -974,6 +979,7 @@ impl LocalHost {
             fast: config.fast,
             workflow: config.workflow,
             yolo: config.yolo,
+            context_window: config.context_window,
             plans,
         })
     }
@@ -996,6 +1002,7 @@ impl LocalHost {
             fast,
             workflow,
             yolo,
+            context_window: asked_cap,
             plans,
         } = start;
         let session = SessionId(resumed.id.to_string());
@@ -1010,9 +1017,7 @@ impl LocalHost {
             lost_plan = stored::drop_lost_plan(&mut stored.meta);
         }
         let stored = resumed.session.clone();
-        let context_cap = stored
-            .as_ref()
-            .and_then(|stored| stored.meta.context_window);
+        let context_cap = asked_cap.or_else(|| stored.as_ref()?.meta.context_window);
         let picked = thinking.or_else(|| {
             let meta = &stored.as_ref()?.meta;
             meta.thinking.filter(|_| meta.thinking_explicit)
@@ -1102,6 +1107,8 @@ impl LocalHost {
             ends_without_model: self.params.settings.ends_without_model,
         })
         .await;
+        // The agent reads the cap of a stored session itself, and no other.
+        runtime.cap_context(context_cap);
         let writer = self.writer();
         let is_stored = stored.is_some();
         let is_served = settings.folder.is_some();

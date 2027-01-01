@@ -2845,7 +2845,6 @@ fn scroll_position_survives_a_flush() {
 
 fn panel_with_snapshot_tools(count: usize) -> MessagesPanel {
     let mut panel = MessagesPanel::new(UiConfig::default());
-    panel.set_chat(MakiId::generate(), None);
     for i in 0..count {
         let id = format!("t{i}");
         show(&mut panel, &running(&id, BASH_TOOL_NAME));

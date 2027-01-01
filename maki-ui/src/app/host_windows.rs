@@ -22,7 +22,7 @@ use maki_protocol::{
 #[cfg(test)]
 use maki_protocol::{Seq, Sequenced, SessionEvent};
 
-use super::plugin_calls::{EditedCopy, Opening};
+use super::plugin_calls::EditedCopy;
 use super::queue::MessageQueue;
 use super::typeahead::{Hold, Holder, Pressed, Sight};
 use super::{Action, App, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED};
@@ -239,7 +239,6 @@ pub(super) struct HostWindows {
     run: Option<CommandKey>,
     /// The calls the tab began, for as long as the host tells of them.
     pub(super) begun: Vec<UiCallId>,
-    pub(super) opening: Option<Opening>,
     /// What the user made of a file, until its call is over.
     pub(super) copies: Vec<(UiCallId, EditedCopy)>,
     /// The newest that did not show yet, and whether it is for this client alone.
@@ -253,6 +252,7 @@ impl HostWindows {
     }
 
     /// The tab goes to another session, whose host knows nothing of it yet.
+    #[cfg(test)]
     pub(super) fn leave(&mut self, floats: &mut FloatManager) {
         for window in &self.windows {
             floats.close(window.id);
@@ -260,7 +260,6 @@ impl HostWindows {
         let _ = floats.take_events();
         *self = Self {
             host: self.host.take(),
-            opening: self.opening.take().map(Opening::acked),
             ..Self::default()
         };
     }
@@ -647,14 +646,8 @@ impl App {
         if let Some(mut keys) = self.typeahead.answered(command) {
             keys.drain(..count.min(keys.len()));
             self.put_back(keys);
-            match self.host_windows.opening.take() {
-                // It is for the session on its way.
-                Some(opening) => self.host_windows.opening = Some(opening.acked()),
-                None => {
-                    let actions = self.release_typeahead();
-                    self.pending_actions.extend(actions);
-                }
-            }
+            let actions = self.release_typeahead();
+            self.pending_actions.extend(actions);
         }
         let run = self.host_windows.run.take_if(|run| run == command);
         match took {

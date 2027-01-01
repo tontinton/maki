@@ -7,19 +7,20 @@
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 #[cfg(any(test, feature = "testing"))]
 use maki_agent::Envelope;
 use maki_agent::command::CustomCommand;
 use maki_agent::headless::{AttachedParams, Connector};
-use maki_agent::mcp;
 use maki_agent::permissions::PermissionManager;
 use maki_agent::session::StoredSession;
 use maki_agent::tools::{LocalTools, QUESTION_TOOL_NAME, ToolRegistry};
 use maki_agent::{
     AgentConfig, AgentMode, CallIds, CancelToken, History, HostPrompt, McpHandle,
-    McpSnapshotReader, SessionDefaults, SessionMailbox, SharedMessages, ToolOutputLines,
+    McpSnapshotReader, SessionDefaults, SessionEndReason, SessionMailbox, SharedMessages,
+    ToolOutputLines,
 };
 use maki_config::ModelPolicy;
 use maki_config::project::TrustState;
@@ -40,6 +41,7 @@ use super::paths::{Plans, named_plan};
 use super::place::Place;
 use super::rows::Rows;
 use super::shell::Shells;
+use super::shutdown::Shutdown;
 use super::{
     HostParams, Hosted, LocalHost, LocalSession, Registration, agent_mode, chat_options,
     opened_history, usage_log, with_plan_file,
@@ -51,7 +53,6 @@ use crate::lua::{LuaHost, LuaSession, PluginFeed};
 use crate::persist::{Recorder, Recording, StorageWriter, WeakRecorder};
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
-use crate::services::mcp::Login;
 use crate::services::quota::{self, Quotas};
 use crate::services::trust;
 
@@ -133,13 +134,11 @@ pub struct AttachingHost {
     /// See [`Self::overhear`].
     #[cfg(any(test, feature = "testing"))]
     observer: Mutex<Option<Observer>>,
-    _mcp_login: Option<Login>,
 }
 
 impl AttachingHost {
     /// Spawns the host's tasks, so it needs a runtime.
     pub fn new(params: HostParams, stack: AttachedStack) -> Self {
-        let mcp_login = stack.mcp.clone().map(Login::start);
         let host = Arc::new(LocalHost::new(params));
         // So they hear of a removal also while no tab is open.
         host.registry.rules.enter(&stack.permissions);
@@ -149,7 +148,6 @@ impl AttachingHost {
             recorders: Mutex::default(),
             #[cfg(any(test, feature = "testing"))]
             observer: Mutex::default(),
-            _mcp_login: mcp_login,
         }
     }
 
@@ -376,6 +374,13 @@ impl AttachingHost {
         }
     }
 
+    /// Ends the sessions the host opened itself, see [`LocalHost::shutdown`]. The frontend
+    /// is done with the ones it attached.
+    pub async fn shutdown(&self, plugins: SessionEndReason, limit: Duration) -> Shutdown {
+        self.seal_sessions();
+        self.host.shutdown(plugins, limit).await
+    }
+
     /// From here on the host writes and deletes through the frontend's writer, so
     /// both use the one slot a session has there, and what fails is told in the
     /// frontend and not on stderr. The host only borrows it, so the frontend can
@@ -428,20 +433,6 @@ impl AttachingHost {
             .map_or_else(McpSnapshotReader::empty, McpHandle::reader)
     }
 
-    /// Kills the servers' process groups at once, so a quit never waits on
-    /// one that hangs. [`Self::shutdown_mcp`] then reaps them.
-    pub fn kill_mcp(&self) {
-        if let Some(mcp) = &self.stack.mcp {
-            mcp::kill_process_groups(&mcp.reader().load().pids);
-        }
-    }
-
-    pub async fn shutdown_mcp(&self) {
-        if let Some(mcp) = &self.stack.mcp {
-            mcp.shutdown().await;
-        }
-    }
-
     /// The provider a live session runs `slug` on, else a fresh one.
     pub async fn provider(&self, slug: &str) -> Result<Arc<dyn Provider>, String> {
         quota::provider(&self.host.registry.live(), slug, self.stack.timeouts).await
@@ -466,6 +457,7 @@ mod tests {
 
     use futures::{FutureExt, StreamExt};
     use maki_agent::command::CommandScope;
+    use maki_agent::mcp;
     use maki_agent::permissions::PermissionCheck;
     use maki_agent::tools::test_support::mock_tool;
     use maki_agent::tools::{ToolAudience, ToolSource};

@@ -281,6 +281,7 @@ fn anew(left: &TabLeft, claim: SessionClaim) -> OpenSession {
     meta.fast = config.fast.unwrap_or_default();
     meta.workflow = config.workflow.unwrap_or_default();
     meta.yolo = config.yolo;
+    meta.context_window = config.context_window;
     left.draft.store(meta);
     OpenSession {
         session,

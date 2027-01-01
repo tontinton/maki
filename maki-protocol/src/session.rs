@@ -151,6 +151,9 @@ pub struct StartConfig {
     /// The session toggle, never a saved rule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yolo: Option<bool>,
+    /// The cap of `ConfigChange::ContextWindow`, in tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
 }
 
 /// An MCP server the client brings to one session, as ACP `session/new`

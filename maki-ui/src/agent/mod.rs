@@ -9,7 +9,9 @@ pub(crate) mod shared_queue;
 mod spoken;
 
 use std::env;
+#[cfg(test)]
 use std::mem;
+#[cfg(test)]
 use std::panic::resume_unwind;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,13 +25,13 @@ use maki_agent::headless::Connector;
 use maki_agent::permissions::PermissionManager;
 use maki_agent::{CancelToken, CancelTrigger, HistorySnapshot, SessionMailbox, SharedMessages};
 use maki_lua::EventHandle;
-use maki_protocol::{
-    AskKinds, ClientInfo, ClientKind, ConfigChange, SessionConfig, Subscriber, UiAnswer, UiCallId,
-    UiInput,
-};
+use maki_protocol::{AskKinds, ClientInfo, ClientKind, SessionConfig, Subscriber};
+#[cfg(test)]
+use maki_protocol::{ConfigChange, UiAnswer, UiCallId, UiInput};
 use maki_providers::Model;
 use maki_server::persist::Recorder;
 use maki_server::{AttachRequest, Attached, AttachingHost, PluginFeed};
+#[cfg(test)]
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio_util::task::AbortOnDropHandle;
@@ -94,6 +96,7 @@ impl TabStart {
 
 /// A session a tab left. Its host holds it until it wrote what the session
 /// ended with.
+#[cfg(test)]
 struct Leaving {
     session: MakiId,
     task: AbortOnDropHandle<()>,
@@ -111,6 +114,7 @@ pub(crate) struct TabSession {
     /// right behind it what the tab has to do about it.
     pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
     pub(crate) history: SharedMessages,
+    #[cfg(test)]
     pub(crate) deps: AgentDeps,
     /// The tab's intents for the host: prompts, removals, rewinds and Esc,
     /// which is a watermark on the tab's run ids, and its settings.
@@ -123,7 +127,9 @@ pub(crate) struct TabSession {
     plugins: PluginFeed,
     task: AbortOnDropHandle<()>,
     /// Fires as `task` ends, however it does.
+    #[cfg(test)]
     let_go: CancelToken,
+    #[cfg(test)]
     leaving: Vec<Leaving>,
 }
 
@@ -154,14 +160,6 @@ impl TabSession {
         }
     }
 
-    /// Connects the session's model again at its next run, which is how a
-    /// login or new provider settings reach it.
-    pub(crate) fn reconnect(&self, app: &App) {
-        self.queue.configure(ConfigChange::Model {
-            model: app.state.model.spec(),
-        });
-    }
-
     /// Another session or shutdown: this session is done, whatever it was
     /// in the middle of. What is still queued stays queued for the session
     /// file, see [`TabQueue::close`]. The host stores the session as it ends,
@@ -175,12 +173,10 @@ impl TabSession {
         &self.mailbox
     }
 
-    /// The tab took another session, a load or a `/new`, which runs on the
-    /// host from here on, on the app's settings, permissions and Lua handle,
-    /// and the one it had ends. A rewind never comes here: the host cuts
-    /// the session it serves.
-    ///
-    /// A plugin `asked` the session before for the next one, and hears that it is there.
+    /// The tab of the model took another session, which runs on the host from here on, on the
+    /// app's settings, permissions and Lua handle, and the one it had ends. Product tabs never
+    /// do that.
+    #[cfg(test)]
     pub(crate) fn attach_for(&mut self, asked: Option<UiCallId>, open: OpenSession, app: &mut App) {
         // The session before takes nothing more. Its runs stay below those of the next, so an
         // Esc meant for that one covers nothing here. Both live here so no caller can swap
@@ -223,6 +219,7 @@ impl TabSession {
 
     /// Fires once the host of `session` let go of it. `None` for one this tab did
     /// not leave.
+    #[cfg(test)]
     pub(crate) fn leaving(&self, session: MakiId) -> Option<CancelToken> {
         let mut leaving = self.leaving.iter();
         let left = leaving.find(|left| left.session == session)?;
@@ -231,6 +228,7 @@ impl TabSession {
 
     /// The tab of `closed` goes, and its session with it. What that tab left
     /// before still has its end to write.
+    #[cfg(test)]
     pub(crate) fn take_leaving(&mut self, closed: Self) {
         self.leaving.extend(closed.leaving);
     }
@@ -242,7 +240,14 @@ impl TabSession {
     /// Hand back the host task, dropping every channel so the runtime can
     /// wind down. The caller sends `CancelAll` first and then awaits all
     /// tabs at once via [`join_all`] instead of paying a serial timeout
-    /// per tab. What the tab left before and still writes is waited for too.
+    /// per tab.
+    #[cfg(not(test))]
+    pub(crate) fn into_task(self) -> AbortOnDropHandle<()> {
+        self.task
+    }
+
+    /// What the tab left before and still writes is waited for too.
+    #[cfg(test)]
     pub(crate) fn into_task(self) -> AbortOnDropHandle<()> {
         let Self { task, leaving, .. } = self;
         AbortOnDropHandle::new(tokio::spawn(async move {
@@ -356,8 +361,10 @@ fn attach_session(
     let host = TabHost::new(saved.clone(), (queue_feed, posted), updates);
     #[cfg(test)]
     let host = host.telling_drains(spoken.speaker());
+    #[cfg(test)]
     let (ended, let_go) = CancelToken::new();
     let mut serving = Box::pin(maybe_done(async move {
+        #[cfg(test)]
         let _ended = ended;
         host.serve(session, events).await;
     }));
@@ -371,6 +378,7 @@ fn attach_session(
         spoken,
         host_rx,
         history: mirror,
+        #[cfg(test)]
         deps,
         queue,
         teardown,
@@ -378,7 +386,9 @@ fn attach_session(
         saved,
         plugins,
         task,
+        #[cfg(test)]
         let_go,
+        #[cfg(test)]
         leaving: Vec::new(),
     }
 }
@@ -630,7 +640,6 @@ maki.api.register_tool({
     const HOST_CWD: &str = "/tmp";
     const LOADED_PROJECT: &str = "/tmp/loaded-project";
     const NOT_LEAVING: &str = "the tab forgot the session it just left";
-    const NO_NEW_SESSION: &str = "/new hands its host one new session";
     const NOT_STORED: &str = "the host never stored what its session said";
     const NOT_LET_GO: &str = "the host still holds the session it let go of";
     const TURN_COST: f64 = 0.25;
@@ -856,7 +865,7 @@ maki.api.register_tool({
         HostParams::attached(StateDir::from_path(env::temp_dir()))
     }
 
-    fn deps_on(params: HostParams) -> AgentDeps {
+    pub(crate) fn deps_on(params: HostParams) -> AgentDeps {
         deps_with(params, test_permissions())
     }
 
@@ -2377,7 +2386,7 @@ maki.api.register_tool({
         take(app, &world.handles, said);
     }
 
-    /// The user allows a tool for the session, types `/new` and denies it there. What
+    /// The user allows a tool for the session, and denies it in the next one of the tab. What
     /// the old session still does goes by its own answer, and so do both files. Nobody
     /// trusts the folder, so the deny stays with its session and is saved nowhere else.
     #[test]
@@ -2405,11 +2414,8 @@ maki.api.register_tool({
         run_guarded(&mut app, &mut world, ['s', 'y']);
         let left = Arc::clone(&app.permissions);
 
-        let actions = type_line(&mut app, "/new!");
-        let Ok([Action::NewSession(claimed)]) = <[Action; 1]>::try_from(actions) else {
-            panic!("{NO_NEW_SESSION}");
-        };
-        world.handles.attach_for(None, *claimed, &mut app);
+        let claimed = app.apply_new_session();
+        world.handles.attach_for(None, claimed, &mut app);
         let denies = app.state.session.id;
         assert_ne!(allows, denies);
         run_guarded(&mut app, &mut world, ['d', 'y']);

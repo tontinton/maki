@@ -1,4 +1,5 @@
-//! A tab on a session of another host, whose settings lead.
+//! A tab on a session of another host, whose settings lead. And `/new` and `/fork`, for which
+//! any tab asks its host.
 //!
 //! It has no file, no claim, no mailbox and no plugin here, and a folder or a
 //! login of this machine is not the host's, however alike they are named. So whatever
@@ -81,15 +82,12 @@ pub(crate) struct Elsewhere {
     unanswered: Arc<Unanswered>,
     /// The tab hears no more of the session.
     is_over: bool,
-    next: Option<Next>,
-    /// The next session starts with the plan of this one.
-    first: Option<Implement>,
 }
 
 /// The host opens the session this tab goes to, which takes a round trip at least. What
 /// the user types until then is for that one.
 #[derive(Default)]
-struct Next {
+pub(super) struct Next {
     /// The last key was an Enter.
     submits: bool,
     /// What the box had before, which stays with the session it was typed for.
@@ -98,6 +96,8 @@ struct Next {
 
 /// What a tab hands to the one that comes after it.
 pub(crate) struct Typed {
+    /// See [`App::hand_on_draft`].
+    left: Draft,
     draft: Draft,
     submits: bool,
     first: Option<Implement>,
@@ -125,8 +125,8 @@ fn reason(why: &str) -> &str {
     last.map_or(why, |(_, last)| last)
 }
 
-/// What a tab opens a session of another host with. A result starts a run by itself, as in
-/// a tab of this machine, also once everybody left.
+/// What a tab opens a session with. A result starts a run by itself, also once everybody
+/// left.
 pub fn policy() -> Policy {
     Policy {
         background: BackgroundMode::Wake,
@@ -145,6 +145,7 @@ pub(crate) fn start_config(told: SessionConfig) -> StartConfig {
         fast: Some(told.fast),
         workflow: Some(told.workflow),
         yolo: Some(told.yolo),
+        context_window: told.context_window,
     }
 }
 
@@ -242,18 +243,14 @@ impl App {
         app.status_bar.name_host(&host);
         app.mcp_picker.name_host(&host);
         app.main_chat().show_tips_for_another_host();
+        // Off is a word of the host too. Unsaid, the next session would go by its flags.
+        app.permissions.set_session_yolo(Some(false));
         app.elsewhere = Some(Elsewhere {
             host,
             link,
             unanswered,
             is_over: false,
-            next: None,
-            first: None,
         });
-        #[cfg(test)]
-        {
-            app.alone.is_hosted = true;
-        }
         app
     }
 
@@ -261,6 +258,10 @@ impl App {
     /// come first, as the tab starts from them. The draft is the user's own
     /// from before.
     pub(crate) fn show_told(&mut self, view: SessionView) {
+        #[cfg(test)]
+        {
+            self.alone.is_hosted = true;
+        }
         if let Some(config) = &view.config {
             self.show_config(config);
         }
@@ -402,22 +403,17 @@ impl App {
     /// From here on what the user types is for the session the host opens.
     pub(crate) fn awaits_next(&mut self) {
         self.set_active_chat(MAIN_CHAT);
-        if let Some(elsewhere) = &mut self.elsewhere {
-            elsewhere.next = Some(Next {
-                submits: false,
-                left: self.input_box.swap_draft(Draft::default()),
-            });
-        }
+        self.next = Some(Next {
+            submits: false,
+            left: self.input_box.swap_draft(Draft::default()),
+        });
     }
 
     /// The user stays in this session. The box has its draft again, and below that what he
     /// typed for the next one, and what that was to start with.
     pub(crate) fn stay(&mut self) {
-        let next = self
-            .elsewhere
-            .as_mut()
-            .map(|it| (it.next.take(), it.first.take()));
-        let Some((Some(Next { left, .. }), first)) = next else {
+        let first = self.first.take();
+        let Some(Next { left, .. }) = self.next.take() else {
             return;
         };
         if !(left.text.is_empty() && left.images.is_empty()) {
@@ -433,7 +429,7 @@ impl App {
     }
 
     pub(crate) fn is_awaiting_next(&self) -> bool {
-        self.elsewhere.as_ref().is_some_and(|it| it.next.is_some())
+        self.next.is_some()
     }
 
     /// The host opened none. What was typed for it stays where it is, unsent.
@@ -444,14 +440,20 @@ impl App {
 
     /// The tab of the next session is here, and gets what was typed for it.
     pub(crate) fn take_typed(&mut self) -> Typed {
-        let next = self.elsewhere.as_mut();
-        let next = next.map(|it| (it.next.take(), it.first.take()));
-        let (next, first) = next.unwrap_or_default();
-        let Next { submits, left } = next.unwrap_or_default();
+        let Next { submits, left } = self.next.take().unwrap_or_default();
         Typed {
+            left: Draft::default(),
             draft: self.input_box.swap_draft(left),
             submits,
-            first,
+            first: self.first.take(),
+        }
+    }
+
+    /// The tab goes. A session without a message is gone with it, so what stood in the box
+    /// goes along ahead of what was `typed` for the next one.
+    pub(crate) fn hand_on_draft(&mut self, typed: &mut Typed) {
+        if !self.has_content() {
+            typed.left = self.input_box.swap_draft(Draft::default());
         }
     }
 
@@ -460,12 +462,16 @@ impl App {
     /// nothing is sent along with it.
     pub(crate) fn go_on_with(&mut self, draft: Option<String>, typed: Typed) -> Vec<Action> {
         let Typed {
+            left,
             draft: typed,
             submits,
             first,
         } = typed;
         let first = first.map(|first| self.carry_out(first));
         let mut actions = first.unwrap_or_default();
+        if !(left.text.is_empty() && left.images.is_empty()) {
+            drop(self.input_box.swap_draft(left));
+        }
         let submits = submits && (draft.is_some() || self.input_box.is_empty());
         if let Some(draft) = draft {
             self.restore_input(&draft, turn_writers(&draft));
@@ -485,10 +491,7 @@ impl App {
     /// Keeps `key` from the session the user is about to leave. Only what sends has to
     /// wait, so typing shows at once.
     pub(super) fn holds_for_next(&mut self, key: KeyEvent) -> bool {
-        let Some(elsewhere) = &mut self.elsewhere else {
-            return false;
-        };
-        let Some(next) = &mut elsewhere.next else {
+        let Some(next) = &mut self.next else {
             return false;
         };
         if key::QUIT.matches(key) {
@@ -543,13 +546,11 @@ impl App {
                 self.flash(NOT_HERE_MSG.into());
                 Some(vec![])
             }
-            "/new" => Some(self.new_elsewhere()),
-            "/fork" => Some(self.fork_elsewhere(None)),
             _ => None,
         }
     }
 
-    pub(super) fn new_elsewhere(&mut self) -> Vec<Action> {
+    pub(super) fn new_session(&mut self) -> Vec<Action> {
         if let Some(why) = self.cannot_open() {
             self.flash(why.into());
             return vec![];
@@ -565,44 +566,38 @@ impl App {
 
     /// `/new` for the user's answer to a plan, which goes ahead of all he types meanwhile.
     pub(super) fn start_over_with(&mut self, first: Implement) -> Vec<Action> {
-        if self.elsewhere.is_none() {
-            let mut actions = self.reset_session();
-            actions.extend(self.carry_out(first));
-            return actions;
-        }
-        let actions = self.new_elsewhere();
+        let actions = self.new_session();
         if actions.is_empty() {
             self.keep_draft(&first.prompt);
-        } else if let Some(elsewhere) = &mut self.elsewhere {
-            elsewhere.first = Some(first);
+        } else {
+            self.first = Some(first);
         }
         actions
     }
 
-    /// The copy stops right before the prompt of `entry` and has it as its draft.
-    pub(super) fn fork_elsewhere(&mut self, entry: Option<RewindEntry>) -> Vec<Action> {
+    /// A copy of all that is on screen. With `entry` it stops right before that prompt and
+    /// has it as its draft.
+    pub(crate) fn fork_session(&mut self, entry: Option<RewindEntry>) -> Vec<Action> {
         if let Some(why) = self.cannot_open() {
             self.flash(why.into());
             return vec![];
         }
-        let at = entry
-            .as_ref()
-            .and_then(|entry| self.cursor_before(entry.turn_index));
-        // Another client may have cut the prompt while the picker was open, and a fork
-        // without a cursor is one of all there is.
-        let is_empty = entry
-            .as_ref()
-            .is_some_and(|entry| entry.turn_index == 0 || at.is_none());
-        if is_empty || !self.has_content() {
+        let at = match &entry {
+            // Another client may have cut the prompt while the picker was open.
+            Some(entry) if entry.turn_index > 0 => self.cursor_before(entry.turn_index),
+            Some(_) => None,
+            None => self.cursor_behind_all(),
+        };
+        let Some(at) = at else {
             self.flash(FORK_EMPTY_MSG.into());
             return vec![];
-        }
+        };
         let source = SessionId(self.state.id.to_string());
         let mut action = self.open_elsewhere(|_, config| OpenSession::Fork {
             source,
             id: None,
             cwd: None,
-            at,
+            at: Some(at),
             policy: policy(),
             config,
             mcp_servers: Vec::new(),
@@ -613,9 +608,9 @@ impl App {
         vec![action]
     }
 
-    /// Another session of the same host, on the settings of this one. This one goes on.
+    /// Another session of the same host, on the settings of this one.
     fn open_elsewhere(&self, request: impl FnOnce(PathBuf, StartConfig) -> OpenSession) -> Action {
-        let mut config = start_config(self.session_config());
+        let mut config = self.own_config();
         if let Some(SessionMode::Plan { path }) = &mut config.mode {
             // It gets a file of its own.
             *path = None;

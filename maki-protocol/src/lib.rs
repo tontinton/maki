@@ -666,6 +666,7 @@ mod tests {
             fast: Some(true),
             workflow: Some(true),
             yolo: Some(false),
+            context_window: Some(100_000),
         }
     }
 

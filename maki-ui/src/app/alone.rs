@@ -11,22 +11,26 @@ use maki_agent::{
     AgentEvent, AgentInput, AgentMode, Delivery, Envelope, HistorySnapshot, InputSource,
     SessionControl, SessionDefaults, SessionMailbox, SessionSpend, SharedMessages, SubagentInfo,
 };
+use maki_lua::SessionEndReason;
 use maki_protocol::{
     CommittedMessage, ConfigChange, DraftWriters, MessageId, Mode, PlanAct, PlanOffer, PromptInput,
     QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent, SessionView, SpentOn,
     ToolCallId,
 };
-use maki_providers::{Message, ThinkingConfig};
+use maki_providers::{Message, Model, ThinkingConfig};
 use maki_server::persist::{Recorder, Recording};
 use maki_server::projection::{Projected, changed_inboxes, spent_by_model};
 use maki_server::stored_message_id;
 use maki_server::testing::stored_view;
 use maki_storage::id::MakiId;
-use maki_storage::sessions::{SessionClaim, StoredThinking, StoredWriters};
+use maki_storage::sessions::{SessionClaim, SessionMeta, StoredThinking, StoredWriters};
 
-use super::{App, FLASH_NO_PLAN, Mode as TabMode, PlanState};
+use super::plugin_picker::PluginPicker;
+use super::session_state::SessionState;
+use super::{App, FLASH_NO_PLAN, Mode as TabMode, PlanState, agent_events};
 use crate::agent::{Resync, Told};
 use crate::components::Action;
+use crate::components::host_forms::HostForms;
 use crate::{AppSession, OpenSession};
 
 /// What stands in for the host.
@@ -58,6 +62,15 @@ impl Alone {
 }
 
 impl App {
+    /// Whether the queue leads to a host. Between a swap and its attach it still leads to the
+    /// session before, which must hear nothing of this one.
+    pub(super) fn has_host(&self) -> bool {
+        match &self.mailbox {
+            Some(_) => self.live_mailbox().is_some(),
+            None => self.alone.is_hosted,
+        }
+    }
+
     /// Reads back what the host stored, into the session tests look at.
     pub(crate) fn refresh(&mut self) {
         self.keep_alone();
@@ -149,6 +162,76 @@ impl App {
         });
         saved.frontend_leads();
         self.saved = saved;
+    }
+
+    /// Takes another session into the tab, for the model of the tabs, whose tabs are not opened
+    /// by a request yet. Returns it for the host to take over.
+    pub(crate) fn apply_loaded_session(
+        &mut self,
+        mut open: OpenSession,
+        model: &Model,
+    ) -> OpenSession {
+        self.leave();
+        self.saved = Recorder::default();
+        let is_another = open.session.id != self.state.id;
+        if is_another {
+            let ended = self.silence_plugins();
+            let handle = &self.lua_event_handle;
+            handle.end_session(ended, SessionEndReason::Load);
+        }
+        self.permissions = Arc::new(self.permissions.fork());
+        self.apply_stored_permissions(&open.session.meta);
+        self.state = SessionState::from_session(&mut open.session, model, &self.storage);
+        for w in self.state.warnings.drain(..) {
+            self.status_bar.flash(w);
+        }
+        self.reset_ui_chrome_of(is_another);
+        self.start_view();
+        self.shared_history = None;
+        self.pending_rewind = None;
+        self.open_alone();
+        open
+    }
+
+    /// The same with a new session, on the settings of the one before.
+    pub(crate) fn apply_new_session(&mut self) -> OpenSession {
+        let state = &self.state;
+        let cwd = state.cwd.to_string_lossy();
+        let mut open = OpenSession::fresh(&state.model.spec(), &cwd, &self.storage);
+        open.session.meta = SessionMeta {
+            mode: Some(state.mode.into()),
+            thinking: Some(state.thinking_intent().into()),
+            thinking_explicit: state.thinking_explicit,
+            fast: state.fast_intent(),
+            workflow: state.workflow,
+            yolo: self.permissions.yolo_without_rules(),
+            ..SessionMeta::default()
+        };
+        let model = state.catalog_model().clone();
+        self.apply_loaded_session(open, &model)
+    }
+
+    pub(super) fn reset_ui_chrome(&mut self) {
+        self.reset_ui_chrome_of(false);
+    }
+
+    /// A plugin task of the session stays if it is still running, but not in another one.
+    fn reset_ui_chrome_of(&mut self, is_another: bool) {
+        self.reset_ui_chrome_keeping(|chat| !is_another && chat.is_live_plugin_task());
+        self.close_all_overlays();
+        self.host_forms = HostForms::default();
+        self.queue.clear();
+        self.sent_lines.clear();
+    }
+
+    /// The fold of the session just swapped in starts here.
+    pub(super) fn start_view(&mut self) {
+        self.view = SessionView::default();
+        self.host_windows.leave(&mut self.float_mgr);
+        self.plugin_picker = PluginPicker::default();
+        self.projection = agent_events::projection();
+        self.root_cut = false;
+        self.is_deleted = false;
     }
 
     /// The session with the right to write it, for a host that takes it over.

@@ -231,7 +231,8 @@ The rows show up once the call moves. Stopping a piece stops the whole call. Onl
 | Event | Effect on background tasks |
 |-------|----------------------------|
 | End of the turn, `Esc` | None. |
-| `/new`, `/reload` | Stopped. With tasks running, both only flash how many would stop, and `/new!` or `/reload!` goes ahead. `/trust` and package commands reload and stop them without asking. |
+| `/new` | None. The session stays in a tab behind the new one, and `/sessions` goes back to it. |
+| `/reload` | Stopped. With tasks running, it only flashes how many would stop, and `/reload!` goes ahead. `/trust` and package commands reload and stop them without asking. |
 | Quit | Stopped. With tasks running, quitting takes a second press. |
 | Rewind | Tasks whose receipt leaves the history are stopped, after a confirmation. |
 | Fork | Tasks stay with the original chat. The fork reports them as [lost](#lost-tasks). |
