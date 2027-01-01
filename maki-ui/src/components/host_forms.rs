@@ -9,7 +9,7 @@ use ratatui::layout::{Position, Rect};
 
 use super::Overlay;
 use super::permission_prompt::Withdrawn;
-use super::question_form::{QuestionForm, QuestionFormAction};
+use super::question_form::QuestionForm;
 
 struct Pending {
     ask: AskId,
@@ -87,16 +87,16 @@ impl HostForms {
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> Option<(AskId, AskAnswer)> {
-        match self.front_mut()?.handle_key(key) {
-            QuestionFormAction::Answer(answer) => Some((self.queue.pop_front()?.ask, answer)),
-            QuestionFormAction::Consumed | QuestionFormAction::Passthrough => None,
-        }
+        let answer = self.front_mut()?.handle_key(key)?;
+        Some((self.queue.pop_front()?.ask, answer))
     }
 
     /// Whether `key` brought back a question the user put aside.
     pub(crate) fn comes_back(&mut self, key: KeyEvent) -> bool {
         self.front_mut().is_some_and(|form| {
-            form.is_hidden() && form.handle_key(key) == QuestionFormAction::Consumed
+            let was_hidden = form.is_hidden();
+            form.handle_key(key);
+            was_hidden && !form.is_hidden()
         })
     }
 

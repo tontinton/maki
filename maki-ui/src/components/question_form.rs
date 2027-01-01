@@ -75,14 +75,6 @@ const REVIEW_HINTS: &[Hint] = &[
     HIDE_HINT,
 ];
 
-#[derive(Debug, PartialEq)]
-pub(crate) enum QuestionFormAction {
-    Consumed,
-    /// The form is hidden, so the key is for the chat.
-    Passthrough,
-    Answer(AskAnswer),
-}
-
 pub(crate) struct QuestionForm {
     /// As the host sent them, so an answer names an option the way the host
     /// spelled it. What is drawn is cleaned first.
@@ -148,20 +140,16 @@ impl QuestionForm {
         self.hidden = true;
     }
 
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> QuestionFormAction {
+    /// While it is hidden only the key that brings it back is for it.
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> Option<AskAnswer> {
         // Named as plugins read keys, since terminals spell some in several ways.
         let named = Key::from_event(key).map(KeyEvent::from);
         if named.is_some_and(|key| HIDE.matches(key)) {
             self.hidden = !self.hidden;
             self.window.follow_focus();
-            return QuestionFormAction::Consumed;
+            return None;
         }
-        if self.hidden {
-            return QuestionFormAction::Passthrough;
-        }
-        named
-            .and_then(|key| self.answer(key))
-            .map_or(QuestionFormAction::Consumed, QuestionFormAction::Answer)
+        self.answer(named.filter(|_| !self.hidden)?)
     }
 
     fn answer(&mut self, key: KeyEvent) -> Option<AskAnswer> {
@@ -177,17 +165,12 @@ impl QuestionForm {
         }
     }
 
-    /// Only the answer the user types has a place for {text}. `false` when the
-    /// form is hidden, so the paste is for the chat.
-    pub(crate) fn handle_paste(&mut self, text: &str) -> bool {
-        if self.hidden {
-            return false;
-        }
-        if let Some(editor) = &mut self.editor {
+    /// Only the answer the user types has a place for {text}.
+    pub(crate) fn handle_paste(&mut self, text: &str) {
+        if let Some(editor) = self.editor.as_mut().filter(|_| !self.hidden) {
             editor.insert_text(text);
             self.window.follow_focus();
         }
-        true
     }
 
     pub(crate) fn scroll(&mut self, delta: i32) {
@@ -727,11 +710,8 @@ mod tests {
     }
 
     /// What the last of {keys} did.
-    fn press(form: &mut QuestionForm, keys: &str) -> QuestionFormAction {
-        parse(keys)
-            .map(|key| form.handle_key(key))
-            .last()
-            .unwrap_or(QuestionFormAction::Consumed)
+    fn press(form: &mut QuestionForm, keys: &str) -> Option<AskAnswer> {
+        parse(keys).map(|key| form.handle_key(key)).last()?
     }
 
     /// Keys in the notation of `maki.keymap`, with a space between them.
@@ -777,9 +757,8 @@ mod tests {
     fn keys_lead_to_an_answer(questions: Vec<Question>, keys: &str, answer: AskAnswer) {
         let mut form = QuestionForm::new(questions);
         let mut actions: Vec<_> = parse(keys).map(|key| form.handle_key(key)).collect();
-        assert_eq!(actions.pop(), Some(QuestionFormAction::Answer(answer)));
-        let ended = |action: &QuestionFormAction| matches!(action, QuestionFormAction::Answer(_));
-        assert!(!actions.iter().any(ended), "{actions:?}");
+        assert_eq!(actions.pop(), Some(Some(answer)));
+        assert!(actions.iter().all(Option::is_none), "{actions:?}");
     }
 
     /// Clean text on the screen, the host's own spelling in the answer.
@@ -787,7 +766,7 @@ mod tests {
     fn an_answer_names_the_option_as_the_host_did() {
         let mut form = QuestionForm::new(vec![question("?", "", &[(HOSTILE, "")])]);
         let answer = picked(&[&[HOSTILE]]);
-        assert_eq!(press(&mut form, "<CR>"), QuestionFormAction::Answer(answer));
+        assert_eq!(press(&mut form, "<CR>"), Some(answer));
     }
 
     /// Every text of the ask is hostile, and typed into the answer as well.
@@ -835,23 +814,23 @@ mod tests {
     #[test]
     fn a_paste_lands_only_in_the_typed_answer() {
         let mut form = QuestionForm::new(one());
-        assert!(form.handle_paste("dropped"));
+        form.handle_paste("dropped");
         press(&mut form, "<PageDown> <CR>");
-        assert!(form.handle_paste("kept"));
+        form.handle_paste("kept");
         press(&mut form, HIDE_KEY);
-        assert!(!form.handle_paste("for the chat"));
+        form.handle_paste("for the chat");
         assert_eq!(form.withdraw().as_deref(), Some("kept"));
     }
 
-    /// Super+J has no name a plugin could read, but a form on screen spends it
-    /// all the same.
+    /// Super+J has no name a plugin could read.
     #[test]
-    fn a_key_without_a_name_is_the_chats_only_while_hidden() {
+    fn a_key_without_a_name_neither_answers_nor_brings_the_form_back() {
         let unnamed = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::SUPER);
         let mut form = QuestionForm::new(one());
-        assert_eq!(form.handle_key(unnamed), QuestionFormAction::Consumed);
+        assert_eq!(form.handle_key(unnamed), None);
         press(&mut form, HIDE_KEY);
-        assert_eq!(form.handle_key(unnamed), QuestionFormAction::Passthrough);
+        assert_eq!(form.handle_key(unnamed), None);
+        assert!(form.is_hidden());
     }
 
     /// A row breaks between characters as a reader sees them.
@@ -878,12 +857,8 @@ mod tests {
     fn an_ask_without_questions_can_be_sent_back() {
         let mut form = QuestionForm::new(Vec::new());
         draw(&mut form, SCREEN);
-        assert_eq!(
-            press(&mut form, "<Left> j <Tab>"),
-            QuestionFormAction::Consumed
-        );
-        let answer = QuestionFormAction::Answer(picked(&[]));
-        assert_eq!(press(&mut form, "<CR>"), answer);
+        assert_eq!(press(&mut form, "<Left> j <Tab>"), None);
+        assert_eq!(press(&mut form, "<CR>"), Some(picked(&[])));
     }
 
     #[test_case("?", LONG, "" ; "label")]
