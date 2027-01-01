@@ -253,9 +253,7 @@ async fn run_rounds(
             ui: PluginUi::of(&mut stack.plugin_host, Some(direct)),
             writer: Some(Arc::clone(&storage_writer)),
             settings: HostSettings {
-                has_plugin_ui: true,
                 ends_left: true,
-                earlier_bytes: None,
                 custom_commands: !launch.cli.no_commands,
                 ..HostSettings::default()
             },

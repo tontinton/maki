@@ -1173,10 +1173,9 @@ maki.api.register_command({
             });
             let host = LocalHost::new(HostParams {
                 lua: Some(LuaHost::shared(plugins.event_handle())),
-                ui: Some(ui),
+                ui: has_plugin_ui.then_some(ui),
                 settings: HostSettings {
                     folder: has_folder.then(|| folder.clone()),
-                    has_plugin_ui,
                     rebind_grace: Duration::ZERO,
                     ..HostSettings::default()
                 },

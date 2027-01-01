@@ -842,7 +842,7 @@ maki.api.register_tool({
         async fn open(stored: StoredSession, earlier_bytes: Option<usize>) -> Self {
             let mut settings = HostSettings::default();
             if let Some(bytes) = earlier_bytes {
-                settings.earlier_bytes = Some(bytes);
+                settings.earlier_bytes = bytes;
             }
             let (host, state) = scripted_host(vec![Turn::Text(REPLY)], settings);
             Self::on(host, state, stored).await
@@ -1258,13 +1258,15 @@ maki.api.register_tool({
     /// The large one alone has more than any budget.
     #[tokio::test]
     async fn a_host_without_a_budget_tells_them_all() {
-        let settings = HostSettings {
-            earlier_bytes: None,
-            ..HostSettings::default()
-        };
-        let (host, state) = scripted_host(Vec::new(), settings);
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let stack = ScriptedStack::new(ScriptedProvider::new(Vec::new()));
+        let host = LocalHost::new(HostParams {
+            is_tui: true,
+            ..HostParams::new(Arc::new(stack), storage)
+        });
         let stored = many(MANY, Some(0), DEFAULT_EARLIER_BYTES);
-        let rig = Rig::on(host, state, stored).await;
+        let rig = Rig::on(Arc::new(host), state, stored).await;
 
         let (_, view) = rig.attach().await;
 
@@ -1448,10 +1450,7 @@ maki.api.register_tool({
         let provider = ScriptedProvider::new(Vec::new());
         let stack = ScriptedStack::with_registry(provider, Arc::new(registry));
         let host = LocalHost::new(HostParams {
-            settings: HostSettings {
-                earlier_bytes: None,
-                ..HostSettings::default()
-            },
+            is_tui: true,
             ..HostParams::new(Arc::new(stack), storage)
         });
         let ids = [CALL, MOVED];

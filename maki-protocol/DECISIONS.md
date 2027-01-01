@@ -2077,8 +2077,8 @@ session is the wrong machine.
 of a live one: a `ToolCall` with its output for each call of the transcript, and for each subagent
 its `Subagent`, its chat as a `HistoryReset`, its calls and a `Usage` with what it cost. They come
 behind the transcript and ahead of the first client, the newest first, up to
-`HostSettings::earlier_bytes` on the wire (2 MiB). A host whose clients are all in its process
-sets no limit. They share the outputs, and no plugin is asked for a name before a row is on screen.
+`HostSettings::earlier_bytes` on the wire (2 MiB). The own host of a TUI has no limit, as its
+clients are all in its process. They share the outputs, and no plugin is asked for a name before a row is on screen.
 
 This extends decisions 11, 21 and 31. Nothing on the wire is new.
 

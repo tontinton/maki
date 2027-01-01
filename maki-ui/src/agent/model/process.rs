@@ -114,7 +114,6 @@ impl Process {
             writer: Some(Arc::clone(&disk.writer)),
             settings: HostSettings {
                 ends_left: true,
-                earlier_bytes: None,
                 custom_commands: false,
                 ..feed.settings()
             },

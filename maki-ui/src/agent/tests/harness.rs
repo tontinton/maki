@@ -354,7 +354,6 @@ impl Hosted {
             lua: Some(lua),
             settings: HostSettings {
                 custom_commands: false,
-                earlier_bytes: None,
                 ..settings
             },
             ..HostParams::new(Arc::new(stack), storage_in(&state))

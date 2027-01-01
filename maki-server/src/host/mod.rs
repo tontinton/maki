@@ -154,7 +154,8 @@ pub struct HostParams {
     pub storage: StateDir,
     /// `None` runs sessions no plugin hears of.
     pub lua: Option<LuaHost>,
-    /// What those plugins show, for [`HostSettings::has_plugin_ui`].
+    /// What those plugins show, if the clients draw it, run their commands and press their
+    /// keys. Any other host refuses `Command::Ui`.
     pub ui: Option<PluginUi>,
     pub settings: HostSettings,
     /// The own host of a TUI. The person in front of it opened each session here, so one
@@ -208,8 +209,8 @@ pub struct HostSettings {
     pub retained_bytes: usize,
     /// What a session told of the calls and subagents of its earlier turns may take as
     /// it opens, the newest first (decision 39). A host whose clients show none of them
-    /// sets 0, and `None` is for one whose clients are in its process.
-    pub earlier_bytes: Option<usize>,
+    /// sets 0. The own host of a TUI tells them all.
+    pub earlier_bytes: usize,
     /// `false` (`--no-commands`) offers only `/compact` and MCP prompts, no
     /// custom commands from disk.
     pub custom_commands: bool,
@@ -221,9 +222,6 @@ pub struct HostSettings {
     /// Otherwise it goes on with a notice, and a switch connects it. One to the model it is
     /// on does too, after a login.
     pub ends_without_model: bool,
-    /// Whether the clients draw what plugins show, run their commands and press their keys.
-    /// Any other host refuses `Command::Ui`.
-    pub has_plugin_ui: bool,
     /// Whether a session ends once its last client left it, as soon as it has no work. A host
     /// whose clients come back to one leaves this off.
     pub ends_left: bool,
@@ -236,14 +234,13 @@ impl Default for HostSettings {
             custom_commands: true,
             tells_open_trust: false,
             ends_without_model: false,
-            has_plugin_ui: false,
             ends_left: false,
             unattended_asks: UnattendedAsks::default(),
             rebind_grace: DEFAULT_REBIND_GRACE,
             feed_capacity: DEFAULT_FEED_CAPACITY,
             retained_events: DEFAULT_RETAINED_EVENTS,
             retained_bytes: DEFAULT_RETAINED_BYTES,
-            earlier_bytes: Some(DEFAULT_EARLIER_BYTES),
+            earlier_bytes: DEFAULT_EARLIER_BYTES,
         }
     }
 }
@@ -272,7 +269,7 @@ pub struct Hosting {
     /// driver's `save_last`), and the next one to open spawns another.
     writer: Mutex<Weak<StorageWriter>>,
     warn_tx: UnboundedSender<String>,
-    /// `None` for a host without [`HostSettings::has_plugin_ui`].
+    /// `None` for a host without [`HostParams::ui`].
     plugins: Option<Readers>,
 }
 
@@ -574,8 +571,7 @@ fn carried(stored: &StoredSession, unpriced: Unpriced) -> Carried {
 impl LocalHost {
     /// Spawns the reporter of failed writes, so it needs a runtime.
     pub fn new(mut params: HostParams) -> Self {
-        let has_ui = params.settings.has_plugin_ui;
-        let ui = params.ui.take().filter(|_| has_ui);
+        let ui = params.ui.take();
         let (warn_tx, mut warnings) = unbounded_channel();
         tokio::spawn(async move {
             while let Some(warning) = warnings.recv().await {
