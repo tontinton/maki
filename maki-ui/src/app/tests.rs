@@ -6590,12 +6590,21 @@ fn parent_error_refreshes_picker_and_persists_every_child() {
     );
 }
 
-#[test]
-fn a_shell_line_outlives_the_run_beside_it() {
+fn retried() -> Msg {
+    agent_msg(AgentEvent::Retry {
+        attempt: 1,
+        message: RETRY_MESSAGE.into(),
+        delay_ms: 0,
+    })
+}
+
+#[test_case(done_event ; "its_end")]
+#[test_case(retried ; "its_retry")]
+fn a_shell_line_outlives_the_run_beside_it(what_ends: fn() -> Msg) {
     let mut app = streaming_app_with_history();
     start_shell(&mut app);
 
-    app.update(done_event());
+    app.update(what_ends());
     assert_eq!(app.chats[0].in_progress_count(), 1);
 
     end_shell(&mut app);

@@ -403,6 +403,11 @@ impl App {
                     deadline: Instant::now() + Duration::from_millis(delay_ms),
                 });
                 self.chats[MAIN_CHAT].draw(&event);
+                // It failed all that was at work, and no command of the user is part of a run.
+                let shells = self.view.shells.iter();
+                for shell in shells.filter(|shell| shell.ended.is_none()) {
+                    show_again(&mut self.chats[MAIN_CHAT], shell);
+                }
             }
             SessionEvent::Steered {
                 item: Some(item), ..
@@ -1209,11 +1214,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use maki_agent::{
-        ANNOTATION_SEP, AgentEvent, BufferSnapshot, DoneReason, Envelope, PartStatus, SharedBuf,
-        SnapshotLine, SubagentInfo, TaskEnd, ToolDoneEvent, ToolOutput, ToolPart,
-        TurnCompleteEvent,
+        ANNOTATION_SEP, AgentEvent, BufferSnapshot, DoneReason, Envelope, PartStatus, RunOrigin,
+        SharedBuf, SnapshotLine, SubagentInfo, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput,
+        ToolPart, TurnCompleteEvent, tool_results,
     };
-    use maki_protocol::{AskId, CommittedMessage, MessageId, Seq, SpentOn, SubagentStatus};
+    use maki_protocol::{
+        AskId, CommittedMessage, MessageId, RunCause, Seq, SpentOn, SubagentStatus,
+    };
     use maki_providers::{ImageMediaType, ImageSource, Message, Role};
     use maki_server::testing::{LiveBody, body_edit, body_runner};
     use proptest::collection::vec;
@@ -1231,6 +1238,7 @@ mod tests {
         tool_start,
     };
     use super::*;
+    use crate::agent::HostUpdate;
     use crate::app::Msg;
     use crate::app::queue::QueuedMessage;
     use crate::components::ToolStatus as RowStatus;
@@ -1365,7 +1373,7 @@ mod tests {
         }
     }
 
-    fn thought() -> AgentEvent {
+    fn thought_delta() -> AgentEvent {
         AgentEvent::ThinkingDelta {
             text: STALE_TEXT.into(),
         }
@@ -1375,7 +1383,7 @@ mod tests {
     /// the reply before.
     #[test_case(vec![text(STALE_TEXT)], &[] ; "as_it_streams")]
     #[test_case(vec![text(STALE_TEXT), noticed(), text(STALE_TEXT)], &[PROMPT] ; "around_a_notice")]
-    #[test_case(vec![thought(), text(STALE_TEXT)], &[] ; "behind_a_thought")]
+    #[test_case(vec![thought_delta(), text(STALE_TEXT)], &[] ; "behind_a_thought")]
     #[test_case(vec![text(NEXT_PROMPT), committed(Role::Assistant, vec![said(NEXT_PROMPT)]), noticed(), text(STALE_TEXT)], &[NEXT_PROMPT, PROMPT] ; "behind_another_reply")]
     fn a_retry_takes_back_the_half_reply(ahead: Vec<AgentEvent>, left: &[&str]) {
         let mut app = streaming_app();
@@ -2244,33 +2252,56 @@ mod tests {
     struct Drawn {
         name: String,
         status: TaskStatus,
-        rows: Vec<(DisplayRole, String, Option<String>)>,
+        cost: Option<f64>,
+        unread: Vec<String>,
+        rows: Vec<DrawnRow>,
+    }
+
+    /// All of a row but for its clock and what a turn spent, which no fold has.
+    #[derive(Debug, PartialEq)]
+    struct DrawnRow {
+        role: DisplayRole,
+        text: String,
+        note: Option<String>,
+        body: Option<String>,
+        images: usize,
+        badge: Option<Option<BackgroundOutcome>>,
     }
 
     fn drawn(app: &mut App) -> Vec<Drawn> {
         for chat in &mut app.chats {
             chat.flush();
         }
+        let row = |row: &DisplayMessage| DrawnRow {
+            role: row.role.clone(),
+            text: row.text.clone(),
+            note: row.annotation.clone(),
+            body: row.render_snapshot.as_ref().map(BufferSnapshot::text),
+            images: row.images.len()
+                + row
+                    .tool_output
+                    .iter()
+                    .map(|it| it.images().len())
+                    .sum::<usize>(),
+            badge: row.background.as_ref().map(|badge| badge.outcome),
+        };
         app.chats
             .iter()
             .map(|chat| Drawn {
                 name: chat.name.clone(),
                 status: chat.task_status(),
+                cost: chat.cost,
+                unread: chat.unread().map(|it| it.text.clone()).collect(),
                 rows: (0..chat.message_count())
                     .filter_map(|index| chat.message_at(index))
-                    .map(|row| {
-                        let body = row.render_snapshot.as_ref().map(BufferSnapshot::text);
-                        (row.role.clone(), row.text.clone(), body)
-                    })
+                    .map(row)
                     .collect(),
             })
             .collect()
     }
 
-    /// Wherever the tab lost the stream, the fold brings it to what it would
-    /// show had it heard every event.
-    #[test]
-    fn a_resync_draws_what_was_missed() {
+    /// Calls that end, move and open a subagent, in the middle of a reply.
+    fn calls_of_each_kind() -> Vec<Envelope> {
         let (live, _buf) = live_buf(CALL);
         let (moved_live, _moved_buf) = live_buf(MOVED_ID);
         let calls = vec![
@@ -2285,10 +2316,14 @@ mod tests {
             (TASK, FINAL_OUTPUT),
         ];
         let results = results.map(|(id, text)| ContentBlock::tool_result(id, text, false));
+        let movable = AgentEvent::ToolMovable {
+            id: CALL.into(),
+            movable: true,
+        };
         let envelopes = [
-            of_run(committed(Role::User, vec![said(PROMPT)])),
             of_run(text(REPLY)),
             of_run(tool_start(CALL, SLOW_TOOL)),
+            of_run(movable),
             of_run(tool_start(MOVED_ID, SLOW_TOOL)),
             of_run(tool_start(TASK, SLOW_TOOL)),
             of_run(committed(Role::Assistant, calls)),
@@ -2296,6 +2331,7 @@ mod tests {
             of_run(moved_live),
             of_subagent(TASK, committed(Role::User, vec![said(NEXT_PROMPT)])),
             of_subagent(TASK, text(FINAL_OUTPUT)),
+            of_subagent(TASK, turn()),
             of_subagent(TASK, committed(Role::Assistant, vec![said(FINAL_OUTPUT)])),
             of_run(done_with(CALL, FINAL_OUTPUT)),
             of_run(moved_done(MOVED_ID)),
@@ -2317,30 +2353,127 @@ mod tests {
             }),
             ..envelope
         });
+        envelopes.into()
+    }
+
+    /// The images are in the message that has the result, and not in what the call left.
+    fn an_image_is_read() -> Vec<Envelope> {
+        let image = ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA));
+        let mut output = TextOutput::from(FINAL_OUTPUT.to_owned());
+        output.images = vec![image];
+        let read = ToolDoneEvent::new(
+            CALL.into(),
+            SLOW_TOOL.into(),
+            ToolOutput::Plain(output),
+            false,
+        );
+        let results = tool_results(vec![read.clone()]);
+        let call = ContentBlock::tool_use(CALL, SLOW_TOOL, json!({}));
+        let events = [
+            tool_start(CALL, SLOW_TOOL),
+            committed(Role::Assistant, vec![call]),
+            AgentEvent::ToolDone(Box::new(read)),
+            AgentEvent::HistoryAppended {
+                message: Box::new(results),
+            },
+        ];
+        events.map(of_run).into()
+    }
+
+    /// The reply thinks again between two texts.
+    fn a_reply_thinks_twice() -> Vec<Envelope> {
+        let thought = |text: &str| ContentBlock::Thinking {
+            thinking: text.into(),
+            signature: None,
+            reasoning_id: None,
+            progress_update: false,
+        };
+        let reply = vec![said(REPLY), thought(STALE_TEXT), said(FINAL_OUTPUT)];
+        let events = [
+            text(REPLY),
+            thought_delta(),
+            text(FINAL_OUTPUT),
+            committed(Role::Assistant, reply),
+        ];
+        events.map(of_run).into()
+    }
+
+    /// The first attempt got as far as to name a call.
+    fn a_call_is_retried() -> Vec<Envelope> {
+        let pending = |id: &str| AgentEvent::ToolPending {
+            id: id.into(),
+            name: SLOW_TOOL.into(),
+        };
+        let retry = AgentEvent::Retry {
+            attempt: 1,
+            message: OVERLOADED.into(),
+            delay_ms: 0,
+        };
+        let events = [
+            pending(CALL),
+            retry,
+            pending(NESTED_ID),
+            tool_start(NESTED_ID, SLOW_TOOL),
+        ];
+        events.map(of_run).into()
+    }
+
+    /// Has the run that `told` begins with answer `item`, whose message comes right behind.
+    fn answers(told: &mut [Sequenced], item: QueueItemId) {
+        for event in told.iter_mut().map(|told| &mut told.event).take(2) {
+            match event {
+                SessionEvent::RunStarted { cause, .. } => {
+                    *cause = RunCause::Prompt {
+                        items: vec![item.clone()],
+                    };
+                }
+                SessionEvent::MessageCommitted(prompt) => prompt.id = MessageId(item.0.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    /// Wherever the tab lost the stream, the fold brings it to what it would
+    /// show had it heard every event.
+    #[test_case(calls_of_each_kind ; "calls_of_each_kind")]
+    #[test_case(an_image_is_read ; "an_image_a_call_read")]
+    #[test_case(a_reply_thinks_twice ; "a_reply_that_thinks_twice")]
+    #[test_case(a_call_is_retried ; "a_call_of_a_failed_attempt")]
+    fn a_resync_draws_what_was_missed(script: fn() -> Vec<Envelope>) {
         let mut projection = projection();
-        let told: Vec<Sequenced> = envelopes
-            .iter()
-            .flat_map(|envelope| project(&mut projection, envelope.clone()))
+        let start = AgentEvent::RunStarted {
+            origin: RunOrigin::Prompt {
+                text: PROMPT.into(),
+            },
+        };
+        let asked = committed(Role::User, vec![said(PROMPT)]);
+        let told: Vec<Sequenced> = [start, asked]
+            .map(of_run)
+            .into_iter()
+            .chain(script())
+            .flat_map(|envelope| project(&mut projection, envelope))
             .collect();
         let tab = |heard: usize| {
             let mut app = test_app();
             submit(&mut app, PROMPT);
+            let mut told = told.clone();
+            answers(&mut told, app.queue.on_screen().remove(0));
             for event in &told[..heard] {
-                app.follow_alone(event.clone());
+                app.follow(event.clone());
             }
-            app
+            (app, told)
         };
-        let whole = drawn(&mut tab(told.len()));
-        assert_eq!(whole.len(), 4, "the session, two tasks and a part");
+        let (mut whole, _) = tab(told.len());
+        let (status, whole) = (whole.status.clone(), drawn(&mut whole));
 
-        for heard in 0..told.len() {
-            let mut app = tab(heard);
+        for heard in 0..=told.len() {
+            let (mut app, told) = tab(heard);
             let mut view = Box::<SessionView>::default();
             told.iter().for_each(|event| view.apply(event));
-            app.resync(view);
+            app.take_in(HostUpdate::Resync(view));
 
             assert_eq!(drawn(&mut app), whole, "after {heard}");
-            assert_eq!(app.status, Status::Streaming);
+            assert_eq!(app.status, status);
         }
     }
 

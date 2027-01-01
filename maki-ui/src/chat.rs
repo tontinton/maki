@@ -3,6 +3,7 @@
 
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::slice;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use crate::app::shell::{SHELL_TOOL, command_of, shell_code};
 use crate::app::tasks::{TaskOutcome, TaskParent, TaskStatus};
 use crate::components::input::Draft;
 use crate::components::messages::{
-    CallRow, ClickOutcome, MessagesPanel, PromptProgress, RowAsk, ScrollPos,
+    CallRow, ClickOutcome, MessagesPanel, PromptProgress, RowAsk, ScrollPos, add_images,
 };
 use crate::components::tool_display::format_timestamp;
 use crate::components::{
@@ -402,33 +403,12 @@ impl Chat {
         }
     }
 
-    /// An image that names a call with no result here has no row to go to.
     fn results_committed(&mut self, message: &Message) {
-        let mut holds_results = false;
-        for block in message.content.iter() {
-            let ContentBlock::ToolResult {
-                tool_use_id: call, ..
-            } = block
-            else {
-                continue;
-            };
-            holds_results = true;
-            let returned: Vec<ImageSource> = message
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Image {
-                        source,
-                        tool_use_id: Some(returned_by),
-                    } if returned_by == call => Some(source.clone()),
-                    _ => None,
-                })
-                .collect();
-            if !returned.is_empty() {
-                self.messages_panel.attach_images(call, &returned);
-            }
+        for (call, returned) in returned_images(slice::from_ref(message)) {
+            self.messages_panel.attach_images(call, &returned);
         }
-        if holds_results {
+        let mut blocks = message.content.iter();
+        if blocks.any(|block| matches!(block, ContentBlock::ToolResult { .. })) {
             self.stamp_turn_usage();
         }
     }
@@ -845,6 +825,7 @@ pub fn history_to_display<M: Borrow<Message>>(
     clock_format: ClockFormat,
 ) -> Vec<DisplayMessage> {
     let results = build_tool_results_map(messages);
+    let images = returned_images(messages);
     let mut display = Vec::new();
     for item in display_order(messages) {
         let msg = match item {
@@ -919,6 +900,11 @@ pub fn history_to_display<M: Borrow<Message>>(
                                 }
                             };
                             row.timestamp = tool_clock(msg, clock_format);
+                            if let Some(output) = &mut row.tool_output
+                                && let Some(returned) = images.get(id.as_str())
+                            {
+                                add_images(output, returned);
+                            }
                             display.push(row);
                         }
                         _ => {}
@@ -1040,6 +1026,31 @@ fn user_images(msg: &Message) -> Vec<ImageSource> {
             _ => None,
         })
         .collect()
+}
+
+/// The images calls returned, which are in the message that has their results.
+fn returned_images<M: Borrow<Message>>(messages: &[M]) -> HashMap<&str, Vec<ImageSource>> {
+    let mut images = HashMap::new();
+    for message in messages.iter().map(<M as Borrow<Message>>::borrow) {
+        let results = message.content.iter().filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        });
+        for call in results {
+            let returned = message.content.iter().filter_map(|block| match block {
+                ContentBlock::Image {
+                    source,
+                    tool_use_id: Some(returned_by),
+                } if returned_by == call => Some(source.clone()),
+                _ => None,
+            });
+            let returned: Vec<ImageSource> = returned.collect();
+            if !returned.is_empty() {
+                images.insert(call, returned);
+            }
+        }
+    }
+    images
 }
 
 /// Tool rows show the one clock the transcript draws, taken from the assistant
@@ -1844,8 +1855,8 @@ mod tests {
         assert_eq!(
             message_rows(&chat),
             [
-                (&DisplayRole::Thinking, COMPACTION_THINKING),
                 (&DisplayRole::Assistant, REPLY_TEXT),
+                (&DisplayRole::Thinking, COMPACTION_THINKING),
                 (&DisplayRole::Assistant, COMPACTING_TEXT),
             ]
         );
@@ -1867,7 +1878,6 @@ mod tests {
         chat.hear(AgentEvent::ThinkingDelta {
             text: COMPACTION_THINKING.into(),
         });
-        assert!(!chat.streaming_text_is_empty());
         assert!(!chat.streaming_thinking_is_empty());
 
         chat.hear(AgentEvent::CompactionDone {
@@ -1884,8 +1894,8 @@ mod tests {
             message_rows(&chat),
             [
                 (&DisplayRole::Assistant, COMPACTING_TEXT),
-                (&DisplayRole::Thinking, COMPACTION_THINKING),
                 (&DisplayRole::Assistant, COMPACTION_SUMMARY),
+                (&DisplayRole::Thinking, COMPACTION_THINKING),
                 (&DisplayRole::Notice, expected),
             ]
         );
@@ -2499,19 +2509,19 @@ mod tests {
         Row::Said(DisplayRole::Assistant, DROPPED_PREFIX),
     ];
 
-    #[test_case(call_round(None, text_output()), &[], ROUND ; "a_call_round")]
-    #[test_case(call_round(Some(LINE), text_output()), &[], ROUND ; "a_call_with_a_live_body")]
-    #[test_case(retried_round(), &[Row::Call(ToolStatus::Error)], ROUND ; "a_retry_drops_what_streamed")]
-    #[test_case(moved_round(), &[], &[Row::Call(ToolStatus::Success)] ; "a_moved_call")]
-    #[test_case(host_lines(), &[], HOST_LINES ; "lines_of_the_host")]
-    fn a_trace_draws_its_rows_in_order(trace: Vec<AgentEvent>, first: &[Row], then: &[Row]) {
+    #[test_case(call_round(None, text_output()), ROUND ; "a_call_round")]
+    #[test_case(call_round(Some(LINE), text_output()), ROUND ; "a_call_with_a_live_body")]
+    #[test_case(retried_round(), ROUND ; "a_retry_drops_what_the_attempt_drew")]
+    #[test_case(moved_round(), &[Row::Call(ToolStatus::Success)] ; "a_moved_call")]
+    #[test_case(host_lines(), HOST_LINES ; "lines_of_the_host")]
+    fn a_trace_draws_its_rows_in_order(trace: Vec<AgentEvent>, expected: &[Row]) {
         let rows: Vec<(DisplayRole, String)> = drawn_from(trace)
             .into_iter()
             .map(|row| (row.role, row.text))
             .collect();
 
-        assert_eq!(rows.len(), first.len() + then.len(), "{rows:?}");
-        for ((role, text), expected) in rows.iter().zip(first.iter().chain(then)) {
+        assert_eq!(rows.len(), expected.len(), "{rows:?}");
+        for ((role, text), expected) in rows.iter().zip(expected) {
             match (role, expected) {
                 (DisplayRole::Tool(tool), Row::Call(status)) => assert_eq!(tool.status, *status),
                 (_, expected) => assert_eq!(

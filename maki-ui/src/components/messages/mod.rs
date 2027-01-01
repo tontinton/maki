@@ -136,8 +136,8 @@ pub struct MessagesPanel {
     /// Where the streaming segments start. `view` drops and rebuilds them
     /// every frame, so they always sit at the end of the cache.
     live_start: usize,
-    /// The rows of the reply on its way that no longer stream, as something came in between. A
-    /// retry says all of it again.
+    /// The rows of the reply on its way that do not stream: its calls, and what something came
+    /// behind. A retry says all of it again.
     half_said: Vec<usize>,
     /// A message committed what still streams.
     is_said: bool,
@@ -308,7 +308,11 @@ impl MessagesPanel {
         self.is_said = !(self.streaming_thinking.is_empty() && self.streaming_text.is_empty());
     }
 
+    /// Live thinking is drawn above live text, so a text it comes behind is no longer live.
     pub fn thinking_delta(&mut self, text: &str) {
+        if !self.streaming_text.is_empty() {
+            self.flush();
+        }
         self.streaming_thinking.push(text);
     }
 
@@ -352,7 +356,13 @@ impl MessagesPanel {
             Some(index) => index,
             // It ran inside another call, whose row is the one to see.
             None if call.is_settled() => return,
-            None => self.open_row(id.clone(), Arc::clone(&call.tool)),
+            None => {
+                let index = self.open_row(id.clone(), Arc::clone(&call.tool));
+                if call.pending {
+                    self.half_said.push(index);
+                }
+                index
+            }
         };
         let max_output_lines = self.tool_output_lines.get(&call.tool);
         call.show_on(&mut self.messages[index], max_output_lines);
@@ -1679,7 +1689,7 @@ fn show_output(msg: &mut DisplayMessage, output: Arc<ToolOutput>, max_lines: usi
 /// The images a call returned beside its text. An output that has its own
 /// keeps those, so each is drawn once. The session shares the output, so it is
 /// copied only when there is something to add.
-fn add_images(output: &mut Arc<ToolOutput>, images: &[ImageSource]) {
+pub fn add_images(output: &mut Arc<ToolOutput>, images: &[ImageSource]) {
     if images.is_empty() || !output.images().is_empty() {
         return;
     }
@@ -1692,16 +1702,19 @@ fn add_images(output: &mut Arc<ToolOutput>, images: &[ImageSource]) {
 
 /// An image the message carries is all there is to see, so a terminal without
 /// graphics gets an `[image]` line in its place. A tool's image already has a
-/// header naming the file above it, so it needs no stand-in.
+/// header naming the file above it, so it needs no stand-in. Those of a moved call are in
+/// its tab, like the rest of what it left.
 fn message_images(
     msg: &DisplayMessage,
 ) -> impl Iterator<Item = (ImageSource, Option<&'static str>)> + '_ {
+    let output = msg.tool_output.as_ref();
     msg.images
         .iter()
         .map(|source| (source.clone(), Some(IMAGE_PLACEHOLDER)))
         .chain(
-            msg.tool_output
-                .iter()
+            output
+                .filter(|_| msg.background.is_none())
+                .into_iter()
                 .flat_map(|output| output.images())
                 .map(|source| (source.clone(), None)),
         )
