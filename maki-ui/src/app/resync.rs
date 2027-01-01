@@ -6,7 +6,7 @@ use std::slice;
 
 use maki_protocol::{
     CallState, RunEnd, RunOutcome, RunRecord, Seq, Sequenced, SessionEvent, SessionId, SessionView,
-    Subagent, ThreadView, ToolCall, ToolCallId,
+    Subagent, ToolCall, ToolCallId,
 };
 
 use super::calls::{EndOutput, left_its_receipt, row_of, whole};
@@ -19,10 +19,9 @@ use crate::agent::shared_queue::is_told;
 use crate::chat::{Chat, DONE_TEXT, history_to_display};
 use crate::components::{BackgroundOutcome, DisplayMessage, DisplayRole, Overlay};
 
-/// Why the last run of `thread` failed, if it did.
-fn last_failure(thread: &ThreadView) -> Option<&str> {
-    let end = thread.runs.last()?.ended.as_ref()?;
-    match &end.outcome {
+/// Why `run` failed, if it did.
+fn failure_of(run: &RunRecord) -> Option<&str> {
+    match &run.ended.as_ref()?.outcome {
         RunOutcome::Error(failure) => Some(&failure.message),
         RunOutcome::Done { .. } => None,
     }
@@ -400,10 +399,13 @@ impl App {
         for shell in shells {
             show_again(chat, shell);
         }
-        // A subagent of the turn has its failure from its call.
-        let has_failures = child.is_none() || chat.plugin.is_some();
-        let failure = last_failure(thread).filter(|_| has_failures);
-        if let Some(message) = failure.map(str::to_owned) {
+        let last = thread.runs.last().filter(|run| match child {
+            // No fold says whether a cut took a run without a prompt along.
+            None => run.cause.items().iter().any(|item| is_told(view, item)),
+            // A subagent of the turn has its failure from its call.
+            Some(_) => chat.plugin.is_some(),
+        });
+        if let Some(message) = last.and_then(failure_of).map(str::to_owned) {
             self.show_failure(idx, message);
         }
     }

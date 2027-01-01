@@ -503,8 +503,8 @@ mod tests {
         ToolOutput, ToolPart, TurnCompleteEvent, tool_results,
     };
     use maki_protocol::{
-        AskId, CommittedMessage, MessageId, PlanOffer, RunCause, Seq, SessionId, SessionView,
-        SpentOn, SubagentEnd, SubagentStatus,
+        AskId, CommittedMessage, Failure, FailureKind, MessageId, PlanOffer, RunCause, RunId,
+        RunOutcome, Seq, SessionId, SessionView, SpentOn, SubagentEnd, SubagentStatus,
     };
     use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message, Role};
     use maki_server::testing::{LiveBody, body_edit, body_runner};
@@ -1881,6 +1881,54 @@ mod tests {
             by: None,
             event,
         });
+    }
+
+    /// The fold still has the run as its last one.
+    #[test_case(false ; "as_the_tab_hears_of_the_cut")]
+    #[test_case(true ; "drawn_from_the_fold")]
+    fn a_cut_takes_the_failure_of_its_run_along(is_missed: bool) {
+        let mut app = test_app();
+        let run = RunId(CALL.into());
+        let prompt = CommittedMessage {
+            id: MessageId(PROMPT.into()),
+            message: Message::user(PROMPT.into()).into(),
+        };
+        let failure = Failure {
+            message: OVERLOADED.into(),
+            kind: FailureKind::Other,
+        };
+        let events = [
+            SessionEvent::RunStarted {
+                run: run.clone(),
+                cause: RunCause::Prompt {
+                    items: vec![QueueItemId(PROMPT.into())],
+                },
+            },
+            SessionEvent::MessageCommitted(prompt),
+            SessionEvent::RunEnded {
+                run,
+                outcome: RunOutcome::Error(failure),
+                spent: SessionTotals::default(),
+            },
+        ];
+        for event in events {
+            tell(&mut app, event);
+        }
+        assert_eq!(rows(app.main_chat()), [PROMPT, OVERLOADED]);
+
+        tell(
+            &mut app,
+            SessionEvent::HistoryReset {
+                keep_through: None,
+                messages: Vec::new(),
+            },
+        );
+        if is_missed {
+            let view = Box::new(app.view.clone());
+            app.resync(view);
+        }
+
+        assert!(rows(app.main_chat()).is_empty());
     }
 
     /// The fold cannot say when the next attempt comes, or whether it came.
