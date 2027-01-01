@@ -727,9 +727,7 @@ pub async fn prompt(
     use maki_agent::agent::{load_instruction_text, plan_mode_update};
     use maki_agent::prompt::PromptId;
     use maki_agent::template;
-    use maki_agent::tools::{
-        DescriptionContext, RequestTools, ToolAudience, ToolFilter, ToolRegistry,
-    };
+    use maki_agent::tools::{RequestTools, ToolRegistry};
     use maki_providers::Model;
 
     if plan && !matches!(variant, PromptVariant::System) {
@@ -739,16 +737,19 @@ pub async fn prompt(
     let (host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
 
     let vars = template::env_vars();
-    let reg = ToolRegistry::global_arc();
+    let reg = ToolRegistry::global();
+    let model_spec = config
+        .provider
+        .default_model
+        .as_deref()
+        .unwrap_or("anthropic/claude-sonnet-4-20250514");
+    let model = Model::from_spec_or_warm_catalog(model_spec)
+        .await
+        .context("invalid default model")?;
+    let sent = RequestTools::build(reg, &vars, &model, &config.agent, &[], false, false).await;
 
     if tools {
-        let ctx = DescriptionContext {
-            filter: &ToolFilter::All,
-            audience: ToolAudience::MAIN,
-            workflow: false,
-            mcp: false,
-        };
-        let defs = reg.described_definitions(&vars, &ctx, true, true).await;
+        let defs = sent.definitions();
         if names {
             for name in defs
                 .as_array()
@@ -759,7 +760,7 @@ pub async fn prompt(
                 println!("{name}");
             }
         } else {
-            println!("{}", serde_json::to_string_pretty(&defs)?);
+            println!("{}", serde_json::to_string_pretty(defs)?);
         }
         return Ok(());
     }
@@ -767,25 +768,12 @@ pub async fn prompt(
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
     let instructions = load_instruction_text(&cwd.to_string_lossy(), &config.agent.instructions);
     let slots = host.event_handle().collect_prompt_slots(None).await;
+    let slots = slots.for_tools(reg, sent.filter());
 
     let output = match variant {
         PromptVariant::System => {
-            let model_spec = config
-                .provider
-                .default_model
-                .as_deref()
-                .unwrap_or("anthropic/claude-sonnet-4-20250514");
-            let model = Model::from_spec_or_warm_catalog(model_spec)
-                .await
-                .context("invalid default model")?;
             let prompt = host_prompt
-                .context(
-                    &vars,
-                    &instructions,
-                    &slots,
-                    &model,
-                    RequestTools::default(),
-                )
+                .context(&vars, &instructions, &slots, &model, sent)
                 .system;
             // Plan mode reaches the model as a context update after the
             // prompt, so this shows that message too.

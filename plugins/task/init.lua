@@ -41,7 +41,7 @@ local UNSAFE_ID_CHARS = "[^%w_%-]"
 local EVERY_SAVED = "*/task/*.json"
 local SECONDS_PER_DAY = 24 * 60 * 60
 
-local description = [[Launch an autonomous subagent to perform tasks independently. Best combined with batch.
+local description = [[Launch an autonomous subagent to perform tasks independently.
 
 Subagent types (set via `subagent_type`):
 - `research` (default): Read-only tools. For codebase exploration or gathering context.
@@ -397,6 +397,21 @@ local function restore(_input, output, is_error, ctx)
   end
   return result_body(output, ctx)
 end
+
+-- Subagents never get `task`, and `task_stop` can stay when `task` is off.
+maki.api.register_prompt_hint({
+  prompt = "system",
+  tools = { "task" },
+  slot = "tool_usage",
+  content = "- Use **task** for delegation.",
+})
+
+maki.api.register_prompt_hint({
+  prompt = "system",
+  tools = { "task" },
+  slot = "efficient_tools",
+  content = "task",
+})
 
 maki.api.register_tool({
   name = "task",

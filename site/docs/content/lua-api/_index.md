@@ -681,6 +681,10 @@ startup. One that takes longer than 10 seconds is left out of that run.
     the session whose prompt is being built. `ctx` is
     nil with no session (startup, ACP).
   - `prompt` (`string|string[]`) Optional. Restrict to specific prompt ids (e.g. "system").
+  - `tools` (`string[]`) Optional. Tools the text is about. It is left out
+    when the agent doesn't get all of them. A plugin's
+    hints are always left out when none of its own
+    tools are sent.
 
 **Example:**
 

@@ -709,6 +709,7 @@ fn register_prompt(
     lua: &Lua,
     plugin: Arc<str>,
     prompts: Option<Vec<PromptId>>,
+    tools: Vec<String>,
     target: PromptTarget,
     content: HintContent,
 ) -> LuaResult<()> {
@@ -743,6 +744,7 @@ fn register_prompt(
     };
     registrations.push(PromptHintRegistration {
         prompts,
+        tools,
         explicit,
         target,
         content,
@@ -1284,6 +1286,10 @@ async fn run_command(
 ///                            the session whose prompt is being built. `ctx` is
 ///                            nil with no session (startup, ACP).
 ///   prompt  (string|string[]) Optional. Restrict to specific prompt ids (e.g. "system").
+///   tools   (string[])       Optional. Tools the text is about. It is left out
+///                            when the agent doesn't get all of them. A plugin's
+///                            hints are always left out when none of its own
+///                            tools are sent.
 /// @return
 /// @example
 /// maki.api.register_prompt_hint({
@@ -1302,9 +1308,10 @@ fn register_prompt_hint(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaR
         )));
     }
     let prompts = parse_prompt_field(&spec)?;
+    let tools = spec.opt::<Vec<String>>("tools")?.unwrap_or_default();
     let target = PromptTarget::Slot(slot);
     let content = parse_hint_content(lua, &spec, target)?;
-    register_prompt(lua, plugin, prompts, target, content)
+    register_prompt(lua, plugin, prompts, tools, target, content)
 }
 
 /// Replace a complete prompt or one named section. Section replacements
@@ -1363,7 +1370,7 @@ fn set_prompt(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaResult<()> 
         }
     };
     let content = parse_hint_content(lua, &spec, target)?;
-    register_prompt(lua, plugin, prompts, target, content)
+    register_prompt(lua, plugin, prompts, Vec::new(), target, content)
 }
 
 /// Return a list of all registered tools. Useful for building UI that shows
