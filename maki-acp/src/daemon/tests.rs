@@ -41,11 +41,11 @@ use super::host::{IDLE_LIMIT, Listening};
 use super::socket::{Place, connect};
 use super::start::{HOST_BEGINS, INTERACTIVE_LIMIT, Launcher, StartError, canonical, greeted};
 use super::{
-    FAILED_STARTS_MAX, HostDialer, Status, Wants, bridge, live_sessions, status, stop, stop_if_idle,
+    HostDialer, Status, Wants, bridge, live_sessions, status, stop, stop_if_idle,
 };
 use crate::connection::{Connection, Handler, lock};
 use crate::front::INITIALIZE;
-use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost};
+use crate::remote_host::{Dialed, Dialer, RemoteHost, Unreached};
 use crate::testing::PIPE_CAPACITY;
 
 const CLIENT: &str = "daemon-tests";
@@ -159,13 +159,13 @@ struct Bridged {
 
 #[async_trait]
 impl Dialer for Bridged {
-    async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
+    async fn dial(&self, _is_redial: bool) -> Result<Dialed, Unreached> {
         let stream = connect(self.place.socket())
             .await
             .map_err(io::Error::other)?;
         let stream = greeted(stream)
             .await
-            .ok_or(io::ErrorKind::ConnectionReset)?;
+            .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionReset))?;
         let (client, far) = duplex(PIPE_CAPACITY);
         let (input, output) = split(far);
         let link = tokio::spawn(bridge(stream, input, output));
@@ -716,7 +716,7 @@ async fn a_client_lends_its_agent_while_it_is_attached() {
     let _agent = agent(at.clone(), AGENTS[0]);
     let dialer = HostDialer::new(client_with(&at), place.clone(), folder);
 
-    let _link = reached(dialer.dial()).await.expect(NOT_REACHED);
+    let _link = reached(dialer.dial(false)).await.expect(NOT_REACHED);
     assert_eq!(asked(&place).await, Some(AGENTS[0]), "{NOT_LENT}");
 
     drop(dialer);
@@ -801,17 +801,14 @@ async fn the_shell_is_no_reason_why_a_host_failed() {
     assert_eq!(log, BROKEN);
 }
 
-/// Else a client that stays would start it over and over.
+/// Else a client that stays would take it for one that is away, and start it over and over.
 #[tokio::test]
-async fn a_host_that_never_comes_up_is_given_up_on() {
+async fn a_host_that_does_not_come_up_is_no_lost_link() {
     let launch = Launch::new("exit 1");
     let (place, folder) = (launch.rig.place(), launch.rig.folder());
     let dialer = HostDialer::new(launch.launcher(None), place, folder);
-    for failed in 1..=FAILED_STARTS_MAX {
-        let error = reached(dialer.dial()).await.err().expect(NOT_STARTED);
-        let is_last = error.kind() == io::ErrorKind::PermissionDenied;
-        assert_eq!(is_last, failed == FAILED_STARTS_MAX, "{error}");
-    }
+    let failed = reached(dialer.dial(true)).await.err().expect(NOT_STARTED);
+    assert!(matches!(failed, Unreached::Failed(_)), "{failed:?}");
 }
 
 /// The host runs already, so nothing is started.
@@ -861,10 +858,10 @@ async fn a_client_that_dials_again_ends_no_host() {
     let (place, folder) = (launch.rig.place(), launch.rig.folder());
     let _served = launch.rig.serve(Vec::new()).await;
     let dialer = HostDialer::new(launch.launcher(None), place, folder);
-    drop(reached(dialer.dial()).await.expect(NOT_REACHED));
+    drop(reached(dialer.dial(false)).await.expect(NOT_REACHED));
     launch.rig.change_wire();
 
-    assert!(reached(dialer.dial()).await.is_ok(), "{NOT_REACHED}");
+    assert!(reached(dialer.dial(true)).await.is_ok(), "{NOT_REACHED}");
 
     assert_eq!(launch.starts(), 0);
 }

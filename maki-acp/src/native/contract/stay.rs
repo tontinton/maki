@@ -21,12 +21,14 @@ use super::{
     scripted, subscribe_request, subscriber,
 };
 use crate::front::INITIALIZE;
-use crate::remote_host::{Dialer, PEER, RemoteHost};
+use crate::remote_host::{Dialer, FAILED_MAX, PEER, RemoteHost, Unreached, no_host};
 use crate::testing::{NO_LATENCY, Pipes};
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 /// The longest wait between two dials.
 const CAP: Duration = Duration::from_secs(5);
+/// Shorter than any wait between two dials.
+const TICK: Duration = Duration::from_millis(1);
 /// How far the waits before [`CAP`] is reached move the count of dials.
 const RAMP: usize = 10;
 const NOT_UP: &str = "a fresh connection is not shown as up";
@@ -36,6 +38,7 @@ const NO_END: &str = "the link never came to the state waited for";
 const NOT_GONE: &str = "a host that refuses the client was not given up on";
 const BUSY: &str = "the host was dialed without a pause";
 const GAVE_UP: &str = "the host was no longer dialed";
+const BROKEN: &str = "its config does not load";
 const OUTLIVED: &str = "a handshake outlived the client that made it";
 
 async fn stay(dialer: Arc<dyn Dialer>) -> RemoteHost {
@@ -179,6 +182,34 @@ async fn a_host_that_does_not_let_the_client_in_is_given_up_on() {
 
     guarded(until(&mut link, is_gone)).await;
     assert_eq!(pipes.dials(), 2, "{NOT_GONE}");
+}
+
+/// One that came up in between starts the count over, and no route to it counts for nothing.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_fails_each_time_is_given_up_on() {
+    let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
+    let pipes = Pipes::new(host, NO_LATENCY);
+    let remote = stay(pipes.clone()).await;
+    let mut link = remote.link();
+    let broken = Unreached::Failed(no_host(&BROKEN));
+    for _ in 0..2 {
+        let nearly = pipes.dials() + FAILED_MAX as usize - 1;
+        pipes.turn_away(broken.clone());
+        while pipes.dials() < nearly {
+            sleep(TICK).await;
+        }
+        pipes.plug_in();
+        guarded(until(&mut link, |state| *state == LinkState::Up)).await;
+    }
+    pipes.unplug(io::ErrorKind::ConnectionRefused);
+    sleep(HOUR).await;
+    let dialed = pipes.dials();
+
+    pipes.turn_away(broken);
+
+    let gone = guarded(until(&mut link, is_gone)).await;
+    assert_eq!(gone, LinkState::Gone(no_host(&BROKEN)));
+    assert_eq!(pipes.dials() - dialed, FAILED_MAX as usize, "{NOT_GONE}");
 }
 
 /// Neither a host that is away nor one that takes each dial and hangs up is

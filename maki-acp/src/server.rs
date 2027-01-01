@@ -741,7 +741,7 @@ fn carried_spend(view: &SessionView) -> Option<SessionUpdate> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::{self, ErrorKind};
+    use std::io::ErrorKind;
 
     use async_trait::async_trait;
     use maki_protocol::testing::FakeHost;
@@ -764,7 +764,7 @@ mod tests {
     use super::*;
     use crate::connection::{CANCEL_REQUEST, ID, METHOD};
     use crate::front::{INITIALIZE, SESSION_CANCEL};
-    use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost};
+    use crate::remote_host::{Dialed, Dialer, RemoteHost, Unreached};
     use crate::testing::{
         NO_LATENCY, PIPE_CAPACITY, Pipes, RawPeer, cancel_request, notification, pipe, request,
     };
@@ -828,7 +828,7 @@ mod tests {
 
     #[async_trait]
     impl Dialer for PlainAcp {
-        async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
+        async fn dial(&self, _is_redial: bool) -> Result<Dialed, Unreached> {
             let (client, served) = duplex(PIPE_CAPACITY);
             let (reader, writer) = split(served);
             let service = attached(self.0.clone(), PathBuf::new(), false, None);

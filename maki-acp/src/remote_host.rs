@@ -58,6 +58,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// slower one is taken for dead and sent again. A lower floor would let a dead
 /// link look alive for longer after an upload.
 const UPLOAD_FLOOR: u64 = 10_000;
+/// A host that just started can turn a few dials away, and they are seconds apart by then. This
+/// many in a row are no bad luck, and a machine may ban who goes on knocking.
+pub const FAILED_MAX: u32 = 5;
 const UNREADABLE: &str = "unreadable answer";
 pub(crate) const UNREADABLE_LINE: &str = "said something this maki cannot read";
 pub(crate) const HOST_GONE: &str = "the connection to the host is gone";
@@ -66,20 +69,51 @@ const UPDATE_THE_OLDER: &str = "Update the older of the two";
 
 pub type DialedReader = Box<dyn AsyncRead + Send + Unpin>;
 pub type DialedWriter = Box<dyn AsyncWrite + Send + Unpin>;
+pub type Dialed = (DialedReader, DialedWriter);
+
+/// Why there is no connection to a host, and so what comes next.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Unreached {
+    /// The link is lost or the machine is away, which may pass. The host is dialed for as long
+    /// as the client is there.
+    Lost(ApiError),
+    /// The machine is there and the host did not come up. [`FAILED_MAX`] in a row are the end.
+    Failed(ApiError),
+    /// No later dial gets in either: a person has to do something first, or the peer is no maki
+    /// host or one of another wire.
+    Refused(ApiError),
+}
+
+/// Lost, until somebody knows better.
+impl From<io::Error> for Unreached {
+    fn from(error: io::Error) -> Self {
+        Self::Lost(no_host(&error))
+    }
+}
+
+impl From<Unreached> for ApiError {
+    fn from(unreached: Unreached) -> Self {
+        let (Unreached::Lost(e) | Unreached::Failed(e) | Unreached::Refused(e)) = unreached;
+        e
+    }
+}
+
+pub fn no_host(why: &impl Display) -> ApiError {
+    transport(&format!("{PEER}: {why}"))
+}
 
 /// Opens a byte stream to a host that serves the native wire, like a socket
 /// or the pipes of an ssh: once to connect, and again after each lost connection.
 #[async_trait]
 pub trait Dialer: Send + Sync + 'static {
-    /// [`io::ErrorKind::PermissionDenied`] says that no later dial gets in
-    /// either, so the host is given up on. A login that fails after the dial,
-    /// as over ssh, only reads as a lost link, so the dialer has to keep it
-    /// in mind and say so on the next dial.
-    async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)>;
+    /// The first dial of a client may ask the user, and end an idle host of another wire. A
+    /// redial does neither: a screen is drawn by then, and two clients of two makis would end
+    /// each other's host in turn, for as long as both run.
+    async fn dial(&self, is_redial: bool) -> Result<Dialed, Unreached>;
 
     /// How long the dial, `initialize` and `maki/info` may take together.
     /// A dial that waits on a person, like an ssh login, needs longer.
-    fn handshake_timeout(&self) -> Duration {
+    fn handshake_timeout(&self, _is_redial: bool) -> Duration {
         HANDSHAKE_TIMEOUT
     }
 
@@ -91,9 +125,9 @@ pub trait Dialer: Send + Sync + 'static {
         None
     }
 
-    /// What kept the last dial from the host, if the dialer heard more of it than the
-    /// connection did, as ssh says it.
-    async fn last_words(&self) -> Option<String> {
+    /// What became of the last dial, if its link is lost and the dialer heard more of it than
+    /// the connection did. A login that ssh fails at only reads as a lost link there.
+    async fn autopsy(&self) -> Option<Unreached> {
         None
     }
 
@@ -143,22 +177,6 @@ struct Feed {
     events: UnboundedSender<Sequenced>,
     /// Set once the host answered the subscribe.
     subscription: Option<SubscriptionId>,
-}
-
-/// Why a dial gave no connection.
-enum Unreached {
-    Lost(ApiError),
-    /// The [`Dialer`] may not reach the host, or the peer is no maki host or
-    /// one of another wire, so dialing again changes nothing.
-    Refused(ApiError),
-}
-
-impl From<Unreached> for ApiError {
-    fn from(unreached: Unreached) -> Self {
-        match unreached {
-            Unreached::Lost(e) | Unreached::Refused(e) => e,
-        }
-    }
 }
 
 /// A connection still in its handshake. Its reader holds a handle to it, so
@@ -261,18 +279,15 @@ impl Shared {
         }
     }
 
-    async fn handshake(self: &Arc<Self>, dialer: &dyn Dialer) -> Result<Connection, Unreached> {
-        let deadline = Instant::now() + dialer.handshake_timeout();
-        let (reader, writer) = timeout_at(deadline, dialer.dial())
+    async fn handshake(
+        self: &Arc<Self>,
+        dialer: &dyn Dialer,
+        is_redial: bool,
+    ) -> Result<Connection, Unreached> {
+        let deadline = Instant::now() + dialer.handshake_timeout(is_redial);
+        let (reader, writer) = timeout_at(deadline, dialer.dial(is_redial))
             .await
-            .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, TIMED_OUT)))
-            .map_err(|e| {
-                let error = transport(&format!("{PEER}: {e}"));
-                match e.kind() {
-                    io::ErrorKind::PermissionDenied => Unreached::Refused(error),
-                    _ => Unreached::Lost(error),
-                }
-            })?;
+            .unwrap_or_else(|_| Err(Unreached::Lost(no_host(&TIMED_OUT))))?;
         let demux = Demux {
             shared: Arc::downgrade(self),
         };
@@ -427,26 +442,30 @@ async fn watch(conn: &Connection, probe: Option<Duration>) {
     }
 }
 
-/// Dials until a host answers or refuses.
+/// Dials until a host answers, refuses, or failed too often.
 async fn reconnect(
     shared: &Arc<Shared>,
     dialer: &dyn Dialer,
     backoff: &mut Backoff,
 ) -> Result<Connection, ApiError> {
     let mut attempt = 1;
+    let mut failed = 0;
     loop {
         backoff.wait().await;
-        match shared.handshake(dialer).await {
+        let mut unreached = match shared.handshake(dialer, true).await {
             Ok(conn) => return Ok(conn),
-            Err(Unreached::Refused(e)) => return Err(e),
-            Err(Unreached::Lost(e)) => {
-                debug!(attempt, error = %e, "could not reach the host again");
-                let error = match e {
-                    ApiError::Transport { message } => message,
-                    error => error.to_string(),
-                };
-                shared.dial_failed(dialer.last_words().await.unwrap_or(error));
-            }
+            Err(unreached) => unreached,
+        };
+        if matches!(unreached, Unreached::Lost(_)) {
+            unreached = dialer.autopsy().await.unwrap_or(unreached);
+        }
+        debug!(attempt, ?unreached, "could not reach the host again");
+        failed += u32::from(matches!(unreached, Unreached::Failed(_)));
+        let is_over = failed == FAILED_MAX || matches!(unreached, Unreached::Refused(_));
+        match ApiError::from(unreached) {
+            error if is_over => return Err(error),
+            ApiError::Transport { message } => shared.dial_failed(message),
+            error => shared.dial_failed(error.to_string()),
         }
         attempt += 1;
     }
@@ -473,7 +492,7 @@ impl RemoteHost {
     /// refuses this client is given up on.
     pub async fn connect_to_stay(dialer: Arc<dyn Dialer>) -> Result<Self, ApiError> {
         let shared = Shared::new();
-        let conn = shared.handshake(&*dialer).await?;
+        let conn = shared.handshake(&*dialer, false).await?;
         shared.set_link(Link::Up(conn.clone()));
         let link = tokio::spawn(keep_link(Arc::clone(&shared), dialer, conn));
         Ok(Self {

@@ -15,10 +15,7 @@ pub use host::{IDLE_LIMIT, Listening};
 pub use socket::{Holder, Place, SocketError};
 pub use start::{HOST_COMMAND, Launcher, SOCKET_FLAG, StartError, canonical, say_started};
 
-use std::io;
 use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -36,7 +33,7 @@ use tracing::{debug, warn};
 
 use crate::connection::{Connection, Handler};
 use crate::native::{ANOTHER_WIRE, LIST, Listed};
-use crate::remote_host::{DialedReader, DialedWriter, Dialer};
+use crate::remote_host::{Dialed, Dialer, Unreached, no_host};
 use crate::router::{SHUTDOWN_GRACE, quoted};
 
 /// What a host says of itself. The `SessionApi` has no word for work in the background, and
@@ -47,8 +44,6 @@ const HOST_PEER: &str = "the maki host";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A first start may install plugins before the host answers.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
-/// How often in a row a host that does not come up is started for a client that redials.
-const FAILED_STARTS_MAX: u32 = 5;
 /// How long a host may take to say something of itself.
 const ASK_LIMIT: Duration = Duration::from_secs(2);
 const SILENT: &str = "it does not answer";
@@ -81,55 +76,38 @@ pub struct HostDialer {
     launcher: Launcher,
     place: Place,
     folder: PathBuf,
-    /// Set by the first dial.
-    has_dialed: AtomicBool,
-    failed: AtomicU32,
-    /// Lent from the first dial on.
-    agent: OnceLock<Option<AbortOnDropHandle<()>>>,
+    /// Lent for as long as this is there.
+    _agent: Option<AbortOnDropHandle<()>>,
 }
 
 impl HostDialer {
     /// `folder` is canonical.
     pub fn new(launcher: Launcher, place: Place, folder: PathBuf) -> Self {
         Self {
+            _agent: launcher.lend_agent(&place),
             launcher,
             place,
             folder,
-            has_dialed: AtomicBool::new(false),
-            failed: AtomicU32::new(0),
-            agent: OnceLock::new(),
         }
     }
 }
 
 #[async_trait]
 impl Dialer for HostDialer {
-    async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
-        // Only the first dial ends a host of another wire. Else two clients of two makis would
-        // end each other's in turn, for as long as both run.
-        let renews = !self.has_dialed.swap(true, Ordering::Relaxed);
-        self.agent
-            .get_or_init(|| self.launcher.lend_agent(&self.place));
-        let reached = self.launcher.reach(&self.place, &self.folder, renews);
-        match reached.await {
-            Ok(stream) => {
-                self.failed.store(0, Ordering::Relaxed);
-                let (reader, writer) = stream.into_split();
-                Ok((Box::new(reader), Box::new(writer)))
+    async fn dial(&self, is_redial: bool) -> Result<Dialed, Unreached> {
+        let reached = self.launcher.reach(&self.place, &self.folder, !is_redial);
+        let stream = reached.await.map_err(|error| {
+            let why = no_host(&error);
+            match error {
+                StartError::Socket(error) if error.is_unsafe() => Unreached::Refused(why),
+                _ => Unreached::Failed(why),
             }
-            Err(error) => {
-                let failed = self.failed.fetch_add(1, Ordering::Relaxed) + 1;
-                let is_unsafe = matches!(&error, StartError::Socket(error) if error.is_unsafe());
-                let kind = match is_unsafe || failed >= FAILED_STARTS_MAX {
-                    true => io::ErrorKind::PermissionDenied,
-                    false => io::ErrorKind::Other,
-                };
-                Err(io::Error::new(kind, error))
-            }
-        }
+        })?;
+        let (reader, writer) = stream.into_split();
+        Ok((Box::new(reader), Box::new(writer)))
     }
 
-    fn handshake_timeout(&self) -> Duration {
+    fn handshake_timeout(&self, _is_redial: bool) -> Duration {
         HANDSHAKE_TIMEOUT
     }
 

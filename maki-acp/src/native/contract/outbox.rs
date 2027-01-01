@@ -45,7 +45,9 @@ use crate::connection::{
     ERROR, ID, INVALID_REQUEST, JSONRPC, JSONRPC_VERSION, PARAMS, RpcError, lock,
 };
 use crate::native::{END, SEND, SendParams, Tagged, rpc_error};
-use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost, transport};
+use crate::remote_host::{
+    Dialed, DialedReader, DialedWriter, Dialer, RemoteHost, Unreached, transport,
+};
 use crate::testing::{NO_LATENCY, Pipes, REMOTE_LATENCY, RawPeer, notification};
 
 const THIRD: &str = "k-3";
@@ -184,8 +186,8 @@ impl Leaky {
 
 #[async_trait]
 impl Dialer for Leaky {
-    async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
-        let (reader, writer) = self.pipes.dial().await?;
+    async fn dial(&self, is_redial: bool) -> Result<Dialed, Unreached> {
+        let (reader, writer) = self.pipes.dial(is_redial).await?;
         Ok((
             Box::new(Limited::new(reader, &self.down, &self.pipes)),
             Box::new(Limited::new(writer, &self.up, &self.pipes)),

@@ -55,7 +55,7 @@ use crate::connection::{
 };
 use crate::front::{self, INITIALIZE};
 use crate::remote_host::{
-    DialedReader, DialedWriter, Dialer, RemoteHost, TIMED_OUT, UNREADABLE_LINE,
+    Dialed, Dialer, RemoteHost, TIMED_OUT, Unreached, UNREADABLE_LINE,
 };
 use crate::testing::{
     NO_LATENCY, Pipes, RawPeer, StuckMoves, cancel_request, notification, pipe, request, serve,
@@ -118,14 +118,14 @@ const HANG_GUARD: Duration = Duration::from_secs(60 * 60);
 const HUNG: &str = "the test hung: what it waited for never came";
 
 /// Hands out prepared pipes, one per dial.
-struct Prepared(Mutex<VecDeque<(DialedReader, DialedWriter)>>);
+struct Prepared(Mutex<VecDeque<Dialed>>);
 
 #[async_trait]
 impl Dialer for Prepared {
-    async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
+    async fn dial(&self, _is_redial: bool) -> Result<Dialed, Unreached> {
         lock(&self.0)
             .pop_front()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, NO_PIPE))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, NO_PIPE).into())
     }
 }
 
@@ -134,7 +134,7 @@ fn scripted<const N: usize>() -> (Arc<dyn Dialer>, [RawPeer; N]) {
     let mut pipes = VecDeque::new();
     let peers = array::from_fn(|_| {
         let (reader, writer, peer) = pipe();
-        let dialed: (DialedReader, DialedWriter) = (Box::new(reader), Box::new(writer));
+        let dialed: Dialed = (Box::new(reader), Box::new(writer));
         pipes.push_back(dialed);
         peer
     });

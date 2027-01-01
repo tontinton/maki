@@ -25,7 +25,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::connection::lock;
 use crate::native::{self, Seats};
-use crate::remote_host::{DialedReader, DialedWriter, Dialer};
+use crate::remote_host::{Dialed, Dialer, Unreached, no_host};
 
 #[cfg(test)]
 pub(crate) use stuck_moves::StuckMoves;
@@ -50,7 +50,7 @@ pub struct Pipes {
     latency: Duration,
     links: Mutex<Vec<AbortOnDropHandle<()>>>,
     /// What every dial fails with, while set.
-    unplugged: Mutex<Option<io::ErrorKind>>,
+    unplugged: Mutex<Option<Unreached>>,
     dials: AtomicUsize,
 }
 
@@ -72,9 +72,17 @@ impl Pipes {
         lock(&self.links).clear();
     }
 
-    /// [`Pipes::cut`], and every dial fails with `why` until
-    /// [`Pipes::plug_in`].
+    /// [`Pipes::cut`], and every dial fails with `why` until [`Pipes::plug_in`].
+    /// `PermissionDenied` is a login that is refused.
     pub fn unplug(&self, why: io::ErrorKind) {
+        let error = io::Error::from(why);
+        self.turn_away(match why {
+            io::ErrorKind::PermissionDenied => Unreached::Refused(no_host(&error)),
+            _ => error.into(),
+        });
+    }
+
+    pub fn turn_away(&self, why: Unreached) {
         *lock(&self.unplugged) = Some(why);
         self.cut();
     }
@@ -91,10 +99,10 @@ impl Pipes {
 
 #[async_trait]
 impl Dialer for Pipes {
-    async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
+    async fn dial(&self, _is_redial: bool) -> Result<Dialed, Unreached> {
         self.dials.fetch_add(1, Ordering::AcqRel);
-        if let Some(why) = *lock(&self.unplugged) {
-            return Err(why.into());
+        if let Some(why) = lock(&self.unplugged).clone() {
+            return Err(why);
         }
         let (client, near) = duplex(PIPE_CAPACITY);
         let (far, served) = duplex(PIPE_CAPACITY);

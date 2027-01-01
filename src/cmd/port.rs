@@ -8,7 +8,6 @@
 use std::fs::File;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -16,7 +15,7 @@ use async_trait::async_trait;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 use maki_acp::Dialer;
-use maki_acp::remote_host::{DialedReader, DialedWriter};
+use maki_acp::remote_host::{Dialed, Unreached, no_host};
 use maki_acp::router::quoted;
 use maki_protocol::{plain_line, plain_text};
 use maki_storage::auth::{load_remote_auth, save_remote_auth};
@@ -40,8 +39,6 @@ use crate::remote::Address;
 
 /// For one address of a name, so one that drops packets leaves time for the next.
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
-/// A host that fails to start this many times in a row is given up on, as on this machine.
-const FAILED_STARTS_MAX: u32 = 5;
 const PROMPT: &str = "Secret, as `maki serve secret` shows it there: ";
 const NOT_WHOLE: &str = "That is no whole secret. It has 64 characters.";
 const NO_SECRET: &str = "no secret was typed";
@@ -99,6 +96,23 @@ impl Unopened {
 
     fn is_about_the_secret(&self) -> bool {
         matches!(self, Self::AnotherKey | Self::WrongToken)
+    }
+}
+
+/// For a redial, which cannot ask for another secret.
+impl From<Unopened> for Unreached {
+    fn from(why: Unopened) -> Self {
+        let error = match why.is_about_the_secret() {
+            true => no_host(&format_args!("{why}. {START_AGAIN}")),
+            false => no_host(&why),
+        };
+        match why {
+            Unopened::Away(_) => Self::Lost(error),
+            Unopened::NotStarted(_) => Self::Failed(error),
+            Unopened::AnotherKey | Unopened::WrongToken | Unopened::AnotherProtocol => {
+                Self::Refused(error)
+            }
+        }
     }
 }
 
@@ -189,8 +203,6 @@ pub struct PortDialer {
     folder: String,
     secret: Secret,
     first: Mutex<Option<Opened<TcpStream>>>,
-    /// In a row.
-    failed_starts: AtomicU32,
 }
 
 impl PortDialer {
@@ -200,7 +212,6 @@ impl PortDialer {
             folder: folder.to_string_lossy().into_owned(),
             secret,
             first: Mutex::default(),
-            failed_starts: AtomicU32::new(0),
         }
     }
 
@@ -260,34 +271,6 @@ impl PortDialer {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
     }
-
-    fn is_first_dial(&self) -> bool {
-        self.first
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
-    }
-
-    /// `PermissionDenied` ends the redials. An error of the system can have that kind too, as
-    /// from a firewall here, and that one may pass.
-    fn failure(&self, why: Unopened) -> io::Error {
-        let is_final = match why {
-            Unopened::Away(_) => false,
-            Unopened::NotStarted(_) => {
-                self.failed_starts.fetch_add(1, Ordering::Relaxed) + 1 >= FAILED_STARTS_MAX
-            }
-            Unopened::AnotherKey | Unopened::WrongToken | Unopened::AnotherProtocol => true,
-        };
-        let kind = match is_final {
-            true => io::ErrorKind::PermissionDenied,
-            false => io::ErrorKind::Other,
-        };
-        let words = match why.is_about_the_secret() {
-            true => format!("{why}. {START_AGAIN}"),
-            false => why.to_string(),
-        };
-        io::Error::new(kind, words)
-    }
 }
 
 /// Makes sure that the listener has the key of `fingerprint`, and only then says `hello`, which
@@ -319,28 +302,25 @@ where
 
 #[async_trait]
 impl Dialer for PortDialer {
-    async fn dial(&self) -> io::Result<(DialedReader, DialedWriter)> {
-        let first = self.first();
-        let opened = match first {
+    async fn dial(&self, is_redial: bool) -> Result<Dialed, Unreached> {
+        let opened = match self.first() {
             Some(opened) => opened,
             None => {
-                let redialed = self.open(true).await;
-                let (opened, warned) = redialed.map_err(|why| self.failure(why))?;
+                let (opened, warned) = self.open(is_redial).await?;
                 if !warned.is_empty() {
                     info!(warned, "the box warns");
                 }
                 opened
             }
         };
-        self.failed_starts.store(0, Ordering::Relaxed);
         let (reader, writer) = split(opened);
         Ok((Box::new(reader), Box::new(writer)))
     }
 
-    fn handshake_timeout(&self) -> Duration {
-        match self.is_first_dial() {
-            true => HANDSHAKE_TIMEOUT,
-            false => REDIAL_TIMEOUT,
+    fn handshake_timeout(&self, is_redial: bool) -> Duration {
+        match is_redial {
+            true => REDIAL_TIMEOUT,
+            false => HANDSHAKE_TIMEOUT,
         }
     }
 
@@ -372,6 +352,7 @@ mod tests {
     use std::sync::Arc;
 
     use color_eyre::eyre::eyre;
+    use maki_protocol::ApiError;
     use rcgen::{CertifiedKey, KeyPair};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -676,9 +657,9 @@ mod tests {
         let dialer = there.opened(Some(&there.secret.encode())).await.unwrap();
         let mut limits = Vec::new();
 
-        for _ in 0..3 {
-            limits.push(dialer.handshake_timeout());
-            dialer.dial().await.expect(NOT_DIALED);
+        for is_redial in [false, true, true] {
+            limits.push(dialer.handshake_timeout(is_redial));
+            dialer.dial(is_redial).await.expect(NOT_DIALED);
         }
 
         let redials: Vec<_> = there.heard().iter().map(|hello| hello.redial).collect();
@@ -694,10 +675,11 @@ mod tests {
         let there = FakeBox::new(reached).await;
         let dialer = there.dialer(&old(&there));
 
-        let refused = dialer.dial().await.err().expect(NOT_REFUSED);
+        let refused = dialer.dial(true).await.err().expect(NOT_REFUSED);
 
-        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
-        assert!(refused.to_string().ends_with(START_AGAIN), "{refused}");
+        assert!(matches!(refused, Unreached::Refused(_)), "{refused:?}");
+        let said = ApiError::from(refused).to_string();
+        assert!(said.ends_with(START_AGAIN), "{said}");
     }
 
     #[tokio::test]
@@ -712,36 +694,28 @@ mod tests {
         let secret = Secret::decode(&there.secret.encode()).unwrap();
         let dialer = PortDialer::new(&address, Path::new(FOLDER), secret);
 
-        let failed = dialer.dial().await.err().expect(NOT_REFUSED);
+        let failed = dialer.dial(true).await.err().expect(NOT_REFUSED);
 
-        assert_ne!(failed.kind(), io::ErrorKind::PermissionDenied, "{failed}");
+        assert!(matches!(failed, Unreached::Lost(_)), "{failed:?}");
     }
 
     #[test]
     fn a_firewall_here_does_not_end_the_redials() {
-        let address = Address {
-            host: "box".to_owned(),
-            port: 80,
-        };
-        let secret = Secret::decode(WHOLE).unwrap();
-        let dialer = PortDialer::new(&address, Path::new(FOLDER), secret);
         let blocked = io::Error::from(io::ErrorKind::PermissionDenied);
 
-        let failed = dialer.failure(blocked.into());
+        let failed = Unreached::from(Unopened::from(blocked));
 
-        assert_ne!(failed.kind(), io::ErrorKind::PermissionDenied);
+        assert!(matches!(failed, Unreached::Lost(_)), "{failed:?}");
     }
 
     #[tokio::test]
-    async fn a_host_that_never_starts_is_given_up_on() {
+    async fn a_host_that_does_not_start_is_told_from_one_that_is_away() {
         let there = FakeBox::new(no_folder).await;
         let dialer = there.dialer(&there.secret.encode());
 
-        for nth in 1..=FAILED_STARTS_MAX {
-            let failed = dialer.dial().await.err().expect(NOT_REFUSED);
-            let is_final = failed.kind() == io::ErrorKind::PermissionDenied;
-            assert_eq!(is_final, nth == FAILED_STARTS_MAX, "{nth}: {failed}");
-        }
+        let failed = dialer.dial(true).await.err().expect(NOT_REFUSED);
+
+        assert!(matches!(failed, Unreached::Failed(_)), "{failed:?}");
     }
 
     #[test]
