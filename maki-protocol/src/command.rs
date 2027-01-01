@@ -1,7 +1,8 @@
 use std::ops::Not;
 use std::path::PathBuf;
 
-use maki_providers::{ImageMediaType as ProviderImageMediaType, ImageSource};
+use maki_providers::{ImageMediaType, ImageSource};
+use maki_storage::sessions::StoredWriters;
 use serde::{Deserialize, Serialize};
 
 use crate::ask::AskAnswer;
@@ -55,7 +56,7 @@ pub enum Command {
         text: String,
         /// Who else wrote `text`, `None` when only the user did.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        writers: Option<DraftWriters>,
+        writers: Option<StoredWriters>,
     },
     /// The host keeps `title` on one line and cuts a long one, without control
     /// characters and marks nobody sees. One with nothing left to show is
@@ -203,20 +204,6 @@ pub enum PlanAct {
     Edit,
 }
 
-/// What the plugins that wrote part of a draft were allowed to do. Their names
-/// and exact grants do not outlive the client that saw them write, so this says
-/// only what still holds. Enter weighs it before it runs or sends the draft.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DraftWriters {
-    /// Each of them could send a prompt. Enter may send the text or run a
-    /// command that starts turns, and never a shell line.
-    Agent,
-    /// At least one could not, or nobody knows. Enter does nothing with the
-    /// text until the user typed it anew.
-    Unvouched,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PromptInput {
     /// Plain text, a leading slash command included.
@@ -235,7 +222,7 @@ pub struct Image {
 impl From<&ImageSource> for Image {
     fn from(source: &ImageSource) -> Self {
         Self {
-            media_type: source.media_type.into(),
+            media_type: source.media_type,
             data: source.data.to_string(),
         }
     }
@@ -243,38 +230,7 @@ impl From<&ImageSource> for Image {
 
 impl From<Image> for ImageSource {
     fn from(image: Image) -> Self {
-        let media_type = match image.media_type {
-            ImageMediaType::Png => ProviderImageMediaType::Png,
-            ImageMediaType::Jpeg => ProviderImageMediaType::Jpeg,
-            ImageMediaType::Gif => ProviderImageMediaType::Gif,
-            ImageMediaType::Webp => ProviderImageMediaType::Webp,
-        };
-        Self::new(media_type, image.data.into())
-    }
-}
-
-/// Spelled as MIME types, like `Message` images and ACP.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ImageMediaType {
-    #[serde(rename = "image/png")]
-    Png,
-    #[serde(rename = "image/jpeg")]
-    Jpeg,
-    #[serde(rename = "image/gif")]
-    Gif,
-    #[serde(rename = "image/webp")]
-    Webp,
-}
-
-impl From<ProviderImageMediaType> for ImageMediaType {
-    fn from(media_type: ProviderImageMediaType) -> Self {
-        match media_type {
-            ProviderImageMediaType::Png => Self::Png,
-            ProviderImageMediaType::Jpeg => Self::Jpeg,
-            ProviderImageMediaType::Gif => Self::Gif,
-            ProviderImageMediaType::Webp => Self::Webp,
-        }
+        Self::new(image.media_type, image.data.into())
     }
 }
 

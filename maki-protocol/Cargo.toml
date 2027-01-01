@@ -10,6 +10,7 @@ testing = []
 [dependencies]
 maki-agent = { workspace = true }
 maki-providers = { workspace = true }
+maki-storage = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }

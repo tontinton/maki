@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use maki_agent::ImageSource;
-use maki_agent::permissions::PermissionAnswer as AgentAnswer;
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
@@ -834,13 +833,8 @@ impl TabQueue {
     }
 
     /// The user's answer to the host's permission ask {ask}.
-    pub(crate) fn answer(&self, ask: AskId, answer: AgentAnswer) {
-        self.answer_form(
-            ask,
-            AskAnswer::Permission {
-                answer: permission(answer),
-            },
-        );
+    pub(crate) fn answer(&self, ask: AskId, answer: PermissionAnswer) {
+        self.answer_form(ask, AskAnswer::Permission { answer });
     }
 
     /// [`Self::answer`] for an ask of any other kind.
@@ -1222,19 +1216,6 @@ impl QueueFeed {
 /// host knows a prompt by the key it was queued under, after a reopen.
 pub(crate) fn mint_key() -> CommandKey {
     CommandKey(MakiId::generate().to_string())
-}
-
-fn permission(answer: AgentAnswer) -> PermissionAnswer {
-    match answer {
-        AgentAnswer::AllowOnce => PermissionAnswer::AllowOnce,
-        AgentAnswer::AllowSession => PermissionAnswer::AllowSession,
-        AgentAnswer::AllowAlwaysProject => PermissionAnswer::AllowAlwaysProject,
-        AgentAnswer::AllowAlwaysGlobal => PermissionAnswer::AllowAlwaysGlobal,
-        AgentAnswer::Deny | AgentAnswer::Unattended => PermissionAnswer::Deny,
-        AgentAnswer::DenyWithGuidance(guidance) => PermissionAnswer::DenyWithGuidance { guidance },
-        AgentAnswer::DenyAlwaysProject => PermissionAnswer::DenyAlwaysProject,
-        AgentAnswer::DenyAlwaysGlobal => PermissionAnswer::DenyAlwaysGlobal,
-    }
 }
 
 #[cfg(test)]

@@ -25,9 +25,8 @@ use maki_agent::{
     owe_cut_answers,
 };
 use maki_protocol::{
-    CommittedMessage, DraftWriters, Mode, PlanFile, QueueItem, QueueItemId, QueuedWork,
-    SessionConfig, SessionEvent, SessionId, SessionView, Subagent, SubagentStatus, ToolCallId,
-    ToolStatus,
+    CommittedMessage, Mode, PlanFile, QueueItem, QueueItemId, QueuedWork, SessionConfig,
+    SessionEvent, SessionId, SessionView, Subagent, SubagentStatus, ToolCallId, ToolStatus,
 };
 use maki_providers::{ContentBlock, Message, Model, Role, TokenUsage, add_cost, model_cost};
 use maki_storage::id::MakiId;
@@ -104,24 +103,10 @@ impl Draft {
         }
     }
 
-    /// As a client said it.
-    pub(crate) fn said(text: String, writers: Option<&DraftWriters>) -> Self {
-        Self {
-            text,
-            writers: writers.map(|writers| match writers {
-                DraftWriters::Agent => StoredWriters::Agent,
-                DraftWriters::Unvouched => StoredWriters::Unknown,
-            }),
-        }
-    }
-
     pub(crate) fn told(self) -> SessionEvent {
         SessionEvent::Draft {
             text: self.text,
-            writers: self.writers.map(|writers| match writers {
-                StoredWriters::Agent => DraftWriters::Agent,
-                StoredWriters::Unknown => DraftWriters::Unvouched,
-            }),
+            writers: self.writers,
         }
     }
 
@@ -944,7 +929,11 @@ impl Record {
             self.held.draft.store(meta);
             return;
         }
-        Draft::said(told.draft.clone(), told.draft_writers.as_ref()).store(meta);
+        let draft = Draft {
+            text: told.draft.clone(),
+            writers: told.draft_writers,
+        };
+        draft.store(meta);
     }
 
     fn spent(&self) -> TokenUsage {
@@ -1169,10 +1158,9 @@ mod tests {
     use maki_config::project::{self, TrustMode};
     use maki_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
     use maki_protocol::{
-        Image, ImageMediaType, MessageId, PromptInput, RunCause, Seq, Sequenced, SessionEvent,
-        SessionTotals,
+        Image, MessageId, PromptInput, RunCause, Seq, Sequenced, SessionEvent, SessionTotals,
     };
-    use maki_providers::{ContextGauge, ModelPricing};
+    use maki_providers::{ContextGauge, ImageMediaType, ModelPricing};
     use maki_storage::StateDir;
     use maki_storage::frame::StoredFrame;
     use maki_storage::sessions::{Effort, SESSIONS_DIR, SealedBy, StoredEffect, StoredRule};
@@ -1494,7 +1482,7 @@ mod tests {
             self.publish(SessionEvent::Config { config });
         }
 
-        fn draft(&mut self, text: &str, writers: Option<DraftWriters>) {
+        fn draft(&mut self, text: &str, writers: Option<StoredWriters>) {
             let text = text.to_owned();
             self.publish(SessionEvent::Draft { text, writers });
         }
@@ -2939,7 +2927,7 @@ mod tests {
         rig.prompt(PROMPT);
         rig.answered();
         rig.queue(&[SECOND_PROMPT]);
-        rig.draft(DRAFT, Some(DraftWriters::Agent));
+        rig.draft(DRAFT, Some(StoredWriters::Agent));
         rig.recorder.checkpoint(&rig.view, false);
         let meta = rig.stored().await.meta;
         assert_eq!(meta.queued_messages, [SECOND_PROMPT]);
@@ -3009,7 +2997,7 @@ mod tests {
         let mut rig = rig(Whose::Tab);
         rig.recorder.set_title(TITLE.into());
         rig.recorder.set_cwd(OTHER_CWD.into());
-        rig.draft(DRAFT, Some(DraftWriters::Agent));
+        rig.draft(DRAFT, Some(StoredWriters::Agent));
         rig.publish(SessionEvent::PlanFile {
             path: Some(PLAN.into()),
             shown: true,
@@ -3020,11 +3008,11 @@ mod tests {
         let stored = rig.load();
         assert_eq!((&*stored.title, &*stored.cwd), (TITLE, OTHER_CWD));
         assert_eq!(rig.view.draft, DRAFT);
-        assert_eq!(rig.view.draft_writers, Some(DraftWriters::Agent));
+        assert_eq!(rig.view.draft_writers, Some(StoredWriters::Agent));
         let plan = rig.view.plan_file.clone().unwrap();
         assert_eq!((plan.path, plan.shown), (PLAN.into(), true));
 
-        rig.draft("", Some(DraftWriters::Agent));
+        rig.draft("", Some(StoredWriters::Agent));
         rig.publish(SessionEvent::PlanFile {
             path: None,
             shown: false,

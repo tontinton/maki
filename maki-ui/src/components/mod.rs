@@ -38,12 +38,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use maki_agent::permissions::PermissionAnswer;
 use maki_agent::{BufferSnapshot, TaskEnd, ToolInput, ToolOutput};
 use maki_lua::{ChatItemStatus, PackCommand, PackPlan};
 use maki_protocol::{
-    AskAnswer, AskId, Cursor, FileSearch, FoundFiles, OpenSession as HostedSession, SessionId,
-    ShellId, TaskEnd as WireTaskEnd, ToolCallId, ToolStatus as WireToolStatus, UiCallId,
+    AskAnswer, AskId, Cursor, FileSearch, FoundFiles, OpenSession as HostedSession,
+    PermissionAnswer, SessionId, ShellId, ToolCallId, ToolStatus as WireToolStatus, UiCallId,
 };
 use maki_providers::{ImageSource, ModelTier};
 use ratatui::Frame;
@@ -561,15 +560,6 @@ pub enum BackgroundOutcome {
 }
 
 impl BackgroundOutcome {
-    pub fn told(end: &WireTaskEnd) -> Self {
-        match end {
-            WireTaskEnd::Finished => Self::Done,
-            WireTaskEnd::Failed => Self::Error,
-            WireTaskEnd::Cancelled => Self::Cancelled,
-            WireTaskEnd::Lost => Self::Lost,
-        }
-    }
-
     /// The status of a moved call that ended.
     pub fn of_ended_call(status: &WireToolStatus) -> Self {
         match status {

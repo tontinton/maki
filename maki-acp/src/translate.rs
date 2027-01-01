@@ -10,11 +10,13 @@ use agent_client_protocol_schema::v1::{
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{Cutter, DisplayItem, ToolOutput, display_order};
 use maki_protocol::{
-    AskKinds, CallState, ClientInfo, ClientKind, DoneReason, Image, ImageMediaType,
-    McpServerConfig, NameValue, PermissionAsk, PromptInput, SessionSummary, Subscriber, ThreadView,
-    TokenUsage, ToolCall as HostToolCall, ToolCallId as HostToolCallId, ToolStatus,
+    AskKinds, CallState, ClientInfo, ClientKind, DoneReason, Image, McpServerConfig, NameValue,
+    PermissionAsk, PromptInput, SessionSummary, Subscriber, ThreadView, TokenUsage,
+    ToolCall as HostToolCall, ToolCallId as HostToolCallId, ToolStatus,
 };
-use maki_providers::{ContentBlock as MsgBlock, ImageSource, Message, Role as MsgRole};
+use maki_providers::{
+    ContentBlock as MsgBlock, ImageMediaType, ImageSource, Message, Role as MsgRole,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::fs;
@@ -707,7 +709,7 @@ pub fn prompt_input(blocks: &[ContentBlock]) -> PromptInput {
             ContentBlock::Image(ImageContent {
                 data, mime_type, ..
             }) => images.push(Image {
-                media_type: image_media_type(mime_type),
+                media_type: ImageMediaType::from_mime(mime_type).unwrap_or(ImageMediaType::Jpeg),
                 data: data.clone(),
             }),
             ContentBlock::Resource(res) => {
@@ -727,15 +729,6 @@ fn append(text: &mut String, part: &str) {
         text.push('\n');
     }
     text.push_str(part);
-}
-
-fn image_media_type(mime: &str) -> ImageMediaType {
-    match mime {
-        "image/png" => ImageMediaType::Png,
-        "image/gif" => ImageMediaType::Gif,
-        "image/webp" => ImageMediaType::Webp,
-        _ => ImageMediaType::Jpeg,
-    }
 }
 
 /// The servers the client brings on `session/new` and `session/load`, as
@@ -844,7 +837,6 @@ mod tests {
     use maki_protocol::{
         CommittedMessage, MessageId, ProjectAnswers, Seq, Sequenced, SessionEvent, SessionView,
     };
-    use maki_providers::ImageMediaType as MsgMediaType;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1044,7 +1036,7 @@ mod tests {
     fn replay_user_image_keeps_mime_type() {
         let msg = Message::user_with_images(
             String::new(),
-            vec![ImageSource::new(MsgMediaType::Png, Arc::from("b64data"))],
+            vec![ImageSource::new(ImageMediaType::Png, Arc::from("b64data"))],
         );
         let json = updates_json(&[msg]);
         assert_eq!(json.len(), 1);
@@ -1055,7 +1047,7 @@ mod tests {
     }
 
     fn pixels() -> ImageSource {
-        ImageSource::new(MsgMediaType::Png, Arc::from(IMAGE_DATA))
+        ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))
     }
 
     /// The result of [`CALL_ID`], with an image linked to `linked`.

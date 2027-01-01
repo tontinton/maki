@@ -17,10 +17,9 @@ use maki_agent::{Cutter, asks_to_go_on};
 use maki_protocol::{
     ApiError, ChunkKind, CommandAck, CommittedMessage, DoneReason, DropReason, Encoder, Failure,
     MessageId, Origin, QueueItemId, RunCause, RunOutcome, Sequenced, SessionEvent, SessionId,
-    SessionTotals, SessionView, SteerKind, StopReason, Subagent, TokenUsage, ToolCall, ToolCallId,
-    ToolStatus,
+    SessionTotals, SessionView, SteerKind, Subagent, TokenUsage, ToolCall, ToolCallId, ToolStatus,
 };
-use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Role};
+use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Role, StopReason};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -444,7 +443,7 @@ impl ClaudeStream {
         let turn = thread.turn.take();
         let events = thread.synth.finish_message(
             turn.as_ref().map_or(0, |turn| turn.usage.output),
-            turn.as_ref().and_then(|turn| turn.stop_reason.as_ref()),
+            turn.as_ref().and_then(|turn| turn.stop_reason),
         );
         self.partial_events(origin, events);
     }
@@ -600,7 +599,7 @@ impl ClaudeStream {
                 };
                 let events = thread
                     .synth
-                    .finish_message(turn.usage.output, turn.stop_reason.as_ref());
+                    .finish_message(turn.usage.output, turn.stop_reason);
                 self.partial_events(origin, events);
                 let content = said(message, self.tool_name);
                 if origin.is_none() {
@@ -681,7 +680,7 @@ impl Encoder for ClaudeStream {
                     message: message.clone(),
                     model: model_id(model).to_owned(),
                     usage: turn.usage.clone(),
-                    stop_reason: stop_reason.clone(),
+                    stop_reason: *stop_reason,
                 });
             }
             SessionEvent::MessageCommitted(committed) => self.committed(stamp, committed),

@@ -68,8 +68,8 @@ use maki_agent::tools::{ToolRegistry, ToolSource};
 use maki_config::ModelPolicy;
 use maki_protocol::{
     ApiError, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, CommandAck,
-    CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, DraftWriters, ExcludedTools,
-    Mode, OpenSession, PlanAct, Policy, PromptInput, QuestionMode, QueuedWork, RunCause, Sequenced,
+    CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, ExcludedTools, Mode,
+    OpenSession, PlanAct, Policy, PromptInput, QuestionMode, QueuedWork, RunCause, Sequenced,
     SessionApi, SessionEvent, SessionId, SessionView, StartConfig, SteerKind, Subagent,
     SubscribeRequest, Subscriber, Subscription, ThreadView, ToolCallId, ToolStatus,
 };
@@ -402,10 +402,7 @@ impl Settings {
         }
         Self {
             draft: Some(view.draft.clone()).filter(|draft| !draft.is_empty()),
-            writers: view.draft_writers.as_ref().map(|writers| match writers {
-                DraftWriters::Agent => StoredWriters::Agent,
-                _ => StoredWriters::Unknown,
-            }),
+            writers: view.draft_writers,
             ..settings
         }
     }
@@ -1079,10 +1076,10 @@ impl World {
                 let text = is_typed.then(|| format!("d{nth}")).unwrap_or_default();
                 let writers = [
                     None,
-                    Some(DraftWriters::Agent),
-                    Some(DraftWriters::Unvouched),
+                    Some(StoredWriters::Agent),
+                    Some(StoredWriters::Unknown),
                 ];
-                let writers = writers[usize::try_from(nth).unwrap() % writers.len()].clone();
+                let writers = writers[usize::try_from(nth).unwrap() % writers.len()];
                 self.send(Command::SetDraft { text, writers }, None).await;
             }
             Title => {

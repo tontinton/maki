@@ -2,10 +2,11 @@
 //! that can cross a wire, so no channel, closure or pointer. Both sides speak
 //! the same schema, so what one of them cannot read is an error (decision 2).
 //! An immutable `Arc` around our own data is allowed: it saves copies in the
-//! process and does not show on the wire (decision 18). Five types of others
-//! cross as they are: `Message` and `ToolOutput`, which are on disk already,
-//! `SnapshotLine`, `FloatConfig` and `PickList`. The schema test has a sample of
-//! each kind of all but `Message`, which follows its own `LOG_FORMAT_VERSION` rule.
+//! process and does not show on the wire (decision 18). Nine types of others
+//! cross as they are: `Message`, `ToolOutput`, `TaskEnd`, `ImageMediaType` and
+//! `StoredWriters`, which are on disk already, `StopReason`, `SnapshotLine`,
+//! `FloatConfig` and `PickList`. The schema test has a sample of each kind of all
+//! but `Message`, which follows its own `LOG_FORMAT_VERSION` rule.
 //!
 //! Beside it is what each client that stays builds on it: the fold, [`SessionView`], and the
 //! list of what it sent, [`Outbox`].
@@ -27,18 +28,17 @@ pub use ask::{
     Question, QuestionOption,
 };
 pub use command::{
-    CancelTarget, Command, ConfigChange, Cursor, CursorSide, DraftWriters, Image, ImageMediaType,
-    Mode, PlanAct, PromptInput,
+    CancelTarget, Command, ConfigChange, Cursor, CursorSide, Image, Mode, PlanAct, PromptInput,
 };
 pub use event::{
     AttachedClient, BackgroundTask, BtwUpdate, ChunkKind, CommandInfo, CommittedMessage,
     CompactionStage, DoneReason, DropReason, EndReason, Failure, FailureKind, Location, McpServer,
     McpStatus, ModelInfo, ModelList, ModelProvider, ModelSpend, Origin, PermissionRule,
     PermissionRules, PlanOffer, ProviderQuota, ProviderState, QueueItem, QueuedWork, QuotaLimit,
-    QuotaState, RuleEffect, RuleLayer, RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent,
-    ShellEnd, ShellUpdate, SpentOn, SteerKind, StopReason, Subagent, SubagentEnd, SubagentOptions,
-    SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall, ToolInfo, ToolPart, ToolStatus, Unread,
-    splice_lines,
+    QuotaState, RuleEffect, RuleLayer, RunCause, RunOutcome, Sequenced, SessionConfig,
+    SessionEvent, ShellEnd, ShellUpdate, SpentOn, SteerKind, Subagent, SubagentEnd,
+    SubagentOptions, SubagentStatus, ToolBodyPatch, ToolCall, ToolInfo, ToolPart, ToolStatus,
+    Unread, splice_lines,
 };
 pub use ids::{
     AskId, BtwId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId,
@@ -78,7 +78,8 @@ mod tests {
         GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock, LineLayout, SnapshotLine,
         SnapshotSpan, SpanColor, SpanStyle, TextOutput, ToolOutput,
     };
-    use maki_providers::{ContentBlock, Message};
+    use maki_providers::{ContentBlock, ImageMediaType, Message, StopReason, TaskEnd};
+    use maki_storage::sessions::StoredWriters;
     use serde::Serialize;
     use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
@@ -126,12 +127,15 @@ mod tests {
     const LOGIN_PROVIDER: &str = "openai";
     const SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
     const SOURCE_EXTENSION: &str = "rs";
-    /// Where the agent declares the types that cross the wire as they are.
-    const AGENT_SOURCES: [&str; 3] = [
+    /// Where others declare the types that cross the wire as they are.
+    const FOREIGN_SOURCES: [&str; 5] = [
         include_str!("../../maki-agent/src/float.rs"),
         include_str!("../../maki-agent/src/pick.rs"),
         include_str!("../../maki-agent/src/types.rs"),
+        include_str!("../../maki-providers/src/types.rs"),
+        include_str!("../../maki-storage/src/sessions.rs"),
     ];
+    const TESTS: &str = "\n#[cfg(test)]\nmod ";
     const ATTRIBUTE: &str = "#[";
     const COMMENT: &str = "//";
     const VISIBILITY: &str = "pub";
@@ -441,14 +445,14 @@ mod tests {
         }
     }
 
-    fn set_draft(writers: Option<DraftWriters>) -> Command {
+    fn set_draft(writers: Option<StoredWriters>) -> Command {
         Command::SetDraft {
             text: TEXT.into(),
             writers,
         }
     }
 
-    fn draft(writers: Option<DraftWriters>) -> SessionEvent {
+    fn draft(writers: Option<StoredWriters>) -> SessionEvent {
         SessionEvent::Draft {
             text: TEXT.into(),
             writers,
@@ -1114,7 +1118,7 @@ mod tests {
                 Command::Cancel { target: CancelTarget::All },
                 Command::Answer { ask: ask_id(), answer: AskAnswer::Dismissed },
                 Command::Config { change: ConfigChange::Fast { on: true } },
-                set_draft(Some(DraftWriters::Agent)),
+                set_draft(Some(StoredWriters::Agent)),
                 set_draft(None),
                 Command::SetTitle { title: TEXT.into() },
                 Command::SetCwd { cwd: CWD.into() },
@@ -1178,13 +1182,6 @@ mod tests {
             ],
             Then as "then" => [Then::Stay, Then::Close, Then::Pick],
             UiKey as "ui_key" => [UiKey::Key(KEY.into()), UiKey::Paste(TEXT.into())],
-            DraftWriters as "draft_writers" => [DraftWriters::Agent, DraftWriters::Unvouched],
-            ImageMediaType as "image_media_type" => [
-                ImageMediaType::Png,
-                ImageMediaType::Jpeg,
-                ImageMediaType::Gif,
-                ImageMediaType::Webp,
-            ],
             PlanAct as "plan_act" => [
                 PlanAct::Offer,
                 PlanAct::Dismiss,
@@ -1272,7 +1269,7 @@ mod tests {
                 SessionEvent::Title { title: TEXT.into() },
                 SessionEvent::Cwd { cwd: CWD.into() },
                 SessionEvent::Location(location()),
-                draft(Some(DraftWriters::Unvouched)),
+                draft(Some(StoredWriters::Unknown)),
                 draft(None),
                 mcp_servers(),
                 SessionEvent::Mcp { servers: vec![McpServer { transport: None, ..mcp_server() }], error: None },
@@ -1499,6 +1496,13 @@ mod tests {
             AskKinds => [ask_kinds(), AskKinds::default()],
             PromptInput => [input(), PromptInput { images: Vec::new(), ..input() }],
             Image => [image()],
+            ImageMediaType => [
+                ImageMediaType::Png,
+                ImageMediaType::Jpeg,
+                ImageMediaType::Gif,
+                ImageMediaType::Webp,
+            ],
+            StoredWriters => [StoredWriters::Agent, StoredWriters::Unknown],
             Cursor => [cursor()],
             Sequenced => [sequenced(), Sequenced { origin: None, by: None, ..sequenced() }],
             Origin => [origin()],
@@ -1666,8 +1670,8 @@ mod tests {
     #[test_case(|| reads_without(&subagent(), &["plugin"]) ; "subagent")]
     #[test_case(|| reads_without(&subagent_end(), &["error", "ended_at"]) ; "subagent_end")]
     #[test_case(|| reads_without(&markdown_line(), &["layout"]) ; "styled_line")]
-    #[test_case(|| reads_without(&draft(Some(DraftWriters::Agent)), &["writers"]) ; "draft")]
-    #[test_case(|| reads_without(&set_draft(Some(DraftWriters::Agent)), &["writers"]) ; "set_draft")]
+    #[test_case(|| reads_without(&draft(Some(StoredWriters::Agent)), &["writers"]) ; "draft")]
+    #[test_case(|| reads_without(&set_draft(Some(StoredWriters::Agent)), &["writers"]) ; "set_draft")]
     #[test_case(|| reads_without(&plan_file(), &["path", "shown"]) ; "plan_file")]
     #[test_case(|| reads_without(&background(), &["wakes"]) ; "background")]
     #[test_case(|| reads_without(&mcp_server(), &["transport"]) ; "mcp_server")]
@@ -1862,8 +1866,9 @@ mod tests {
             .map(|(name, examples)| (name.to_owned(), examples.len()))
             .collect();
         let mut declared = BTreeMap::new();
-        for source in AGENT_SOURCES {
-            scan_wire_types(source, &mut declared);
+        for source in FOREIGN_SOURCES {
+            let product = source.split(TESTS).next().unwrap_or_default();
+            scan_wire_types(product, &mut declared);
         }
         declared.retain(|name, _| listed.contains_key(name));
         declared.append(&mut declared_wire_types());

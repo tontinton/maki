@@ -22,16 +22,17 @@ use maki_config::UnattendedAsks;
 use maki_protocol::{
     ApiError, Ask, AskAnswer, AskId, AskKinds, AskResolver, BackgroundMode, BtwId, BtwUpdate,
     CancelTarget, ClientInfo, ClientKind, Command, CommandAck, CommandKey, ConfigChange, Cursor,
-    CursorSide, DoneReason, DraftWriters, DropReason, EndReason, EventStream, ExcludedTools,
-    Failure, FailureKind, ListFilter, LogEpoch, McpServerConfig, MessageId, Mode, OpenSession,
-    Origin, PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId,
-    RejectCode, ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent,
-    SessionId, SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind,
-    StopReason, Subagent, SubagentEnd, SubagentStatus, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId, TaskEnd, ToolCall, ToolCallId, ToolStatus, UiInput, feature,
+    CursorSide, DoneReason, DropReason, EndReason, EventStream, ExcludedTools, Failure,
+    FailureKind, ListFilter, LogEpoch, McpServerConfig, MessageId, Mode, OpenSession, Origin,
+    PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId, RejectCode,
+    ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent, SessionId,
+    SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind, Subagent,
+    SubagentEnd, SubagentStatus, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
+    ToolCall, ToolCallId, ToolStatus, UiInput, feature,
 };
-use maki_providers::{Message, Role};
+use maki_providers::{Message, Role, StopReason, TaskEnd};
 use maki_storage::id::MakiId;
+use maki_storage::sessions::StoredWriters;
 use serde_json::json;
 use tokio::task::unconstrained;
 
@@ -998,7 +999,7 @@ fn prompt_text(text: &str) -> Command {
     }
 }
 
-fn set_draft(text: String, writers: Option<DraftWriters>) -> Command {
+fn set_draft(text: String, writers: Option<StoredWriters>) -> Command {
     Command::SetDraft { text, writers }
 }
 
@@ -1327,12 +1328,12 @@ async fn draft_keeps_its_writers(api: &dyn SessionApi, cwd: &Path) {
     let mut watch = Watch::attach(api, &info.id, interactive()).await;
 
     let drafts = [
-        (FIRST, Some(DraftWriters::Agent)),
+        (FIRST, Some(StoredWriters::Agent)),
         (SECOND, None),
-        (THIRD, Some(DraftWriters::Unvouched)),
+        (THIRD, Some(StoredWriters::Unknown)),
     ];
     for (nth, writers) in drafts {
-        let draft = set_draft(DRAFT.into(), writers.clone());
+        let draft = set_draft(DRAFT.into(), writers);
         api.send(&watch.id, key(nth), draft)
             .await
             .expect(SEND_FAILED);
@@ -3473,7 +3474,7 @@ async fn moved_call_is_lost(api: &dyn SessionApi, cwd: &Path) {
         .expect(SEND_FAILED);
     let end = watch
         .find(|event| match &event.event {
-            SessionEvent::Observation { end, .. } => Some(end.clone()),
+            SessionEvent::Observation { end, .. } => Some(*end),
             _ => None,
         })
         .await;

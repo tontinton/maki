@@ -7,9 +7,9 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
+use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, generalized_scopes};
 use maki_config::ToolKey;
-use maki_protocol::{AskId, ProjectAnswers};
+use maki_protocol::{AskId, PermissionAnswer, ProjectAnswers};
 
 use crate::components::Overlay;
 use crate::components::form::{FORM_WRAP, render_form};
@@ -323,7 +323,7 @@ impl PermissionPrompt {
                     if text.is_empty() {
                         Some(PermissionAnswer::Deny)
                     } else {
-                        Some(PermissionAnswer::DenyWithGuidance(text))
+                        Some(PermissionAnswer::DenyWithGuidance { guidance: text })
                     }
                 }
                 KeyCode::Esc => {
@@ -569,9 +569,8 @@ impl PermissionPrompt {
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use maki_agent::permissions::PermissionAnswer;
     use maki_config::ToolKey;
-    use maki_protocol::{AskId, ProjectAnswers};
+    use maki_protocol::{AskId, PermissionAnswer, ProjectAnswers};
     use test_case::test_case;
 
     use super::{
@@ -694,7 +693,9 @@ mod tests {
         prompt.handle_paste("Use cat");
         assert_eq!(
             answer(&mut prompt, key(KeyCode::Enter)),
-            Some(PermissionAnswer::DenyWithGuidance("Use cat".into()))
+            Some(PermissionAnswer::DenyWithGuidance {
+                guidance: "Use cat".into()
+            })
         );
     }
 
@@ -779,7 +780,9 @@ mod tests {
         assert_eq!(first.ask.0, MAIN_ASK);
         assert_eq!(
             first.answer,
-            PermissionAnswer::DenyWithGuidance("main only".into())
+            PermissionAnswer::DenyWithGuidance {
+                guidance: "main only".into()
+            }
         );
 
         assert!(prompt.is_open(), "the queued ask takes the panel");

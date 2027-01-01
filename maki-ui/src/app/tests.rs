@@ -34,7 +34,7 @@ use crate::text_buffer::{Decoration, EDIT_CONFLICT_ERR, INPUT_REPLACED_ERR, Mark
 use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use maki_agent::SessionMailbox;
-use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer};
+use maki_agent::permissions::DEFAULT_DENY_GUIDANCE;
 use maki_agent::pick::PickList;
 use maki_agent::session::tool_use_ids;
 use maki_agent::tools::ToolRegistry;
@@ -62,11 +62,11 @@ use maki_protocol::{
     Ask, AskAnswer, AskId, AskKinds, AskResolver, AttachedClient, BackgroundTask, ClientInfo,
     ClientKind, CommandInfo, CommandKey, CommittedMessage, Cursor, CursorSide,
     DoneReason as WireDoneReason, Failure, FailureKind, HostLink, MessageId, Mode as SessionMode,
-    ModelInfo, ModelList, ModelProvider, OpenPick, OpenSession as HostedSession, OpenWindow, Origin,
-    PermissionAsk, PlanAct, PlanFile, PlanOffer, ProjectAnswers, ProviderState, Question,
-    QueueItemId, RunCause, RunId, RunOutcome, SameProcess, Seq, Sequenced, SessionEvent, SessionId,
-    SessionTotals, SessionView, ShellEnd, ShellUpdate, Subscriber, SubscriptionId, TaskOwner,
-    ToolCallId, ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
+    ModelInfo, ModelList, ModelProvider, OpenPick, OpenSession as HostedSession, OpenWindow,
+    Origin, PermissionAnswer, PermissionAsk, PlanAct, PlanFile, PlanOffer, ProjectAnswers,
+    ProviderState, Question, QueueItemId, RunCause, RunId, RunOutcome, SameProcess, Seq, Sequenced,
+    SessionEvent, SessionId, SessionTotals, SessionView, ShellEnd, ShellUpdate, Subscriber,
+    SubscriptionId, TaskOwner, ToolCallId, ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
 };
 use maki_providers::{
     ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, TaskAnswer,

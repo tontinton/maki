@@ -3,7 +3,7 @@
 //! method returns every event its transition needs (closing the old block,
 //! opening a new message, ...), so callers never track the block lifecycle.
 
-use maki_protocol::StopReason;
+use maki_providers::StopReason;
 use serde_json::{Value, json};
 
 use super::wire_uuid;
@@ -84,7 +84,7 @@ impl StreamSynth {
     pub(super) fn finish_message(
         &mut self,
         output_tokens: u64,
-        stop_reason: Option<&StopReason>,
+        stop_reason: Option<StopReason>,
     ) -> Vec<Value> {
         if !self.started {
             return Vec::new();
@@ -240,7 +240,7 @@ mod tests {
         let mut synth = StreamSynth::default();
         assert!(synth.finish_message(OUTPUT_TOKENS, None).is_empty());
         synth.text_delta(MODEL, "a");
-        let events = synth.finish_message(OUTPUT_TOKENS, Some(&StopReason::EndTurn));
+        let events = synth.finish_message(OUTPUT_TOKENS, Some(StopReason::EndTurn));
         assert_eq!(
             types(&events),
             ["content_block_stop", "message_delta", "message_stop"]

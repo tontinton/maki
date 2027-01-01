@@ -7,9 +7,10 @@ use std::path::PathBuf;
 use maki_agent::SnapshotLine;
 use maki_agent::pick::{PickPatch, RowSplice};
 use maki_providers::ContentBlock;
+use maki_storage::sessions::StoredWriters;
 
 use crate::ask::Ask;
-use crate::command::{DraftWriters, Mode};
+use crate::command::Mode;
 use crate::event::{
     AttachedClient, BackgroundTask, ChunkKind, CommandInfo, CommittedMessage, CompactionStage,
     Location, McpServer, ModelList, Origin, PermissionRules, PlanOffer, ProviderQuota, QueueItem,
@@ -67,7 +68,7 @@ pub struct SessionView {
     pub location: Option<Location>,
     pub draft: String,
     /// `None` when the user alone wrote `draft`, or it is empty.
-    pub draft_writers: Option<DraftWriters>,
+    pub draft_writers: Option<StoredWriters>,
     pub mcp: Vec<McpServer>,
     pub mcp_error: Option<String>,
     /// The command lines clients ran, oldest first. A `HistoryReset` lets go of
@@ -467,7 +468,7 @@ impl SessionView {
             SessionEvent::Location(location) => self.location = Some(location.clone()),
             SessionEvent::Draft { text, writers } => {
                 self.draft.clone_from(text);
-                self.draft_writers = writers.clone().filter(|_| !text.is_empty());
+                self.draft_writers = writers.filter(|_| !text.is_empty());
             }
             SessionEvent::TaskForgotten { call, part } => self.forget_task(call, part.as_deref()),
             SessionEvent::Mcp { servers, error } => {
@@ -1358,7 +1359,7 @@ mod tests {
         }
     }
 
-    fn drafted(text: &str, writers: Option<DraftWriters>) -> SessionEvent {
+    fn drafted(text: &str, writers: Option<StoredWriters>) -> SessionEvent {
         SessionEvent::Draft {
             text: text.into(),
             writers,
@@ -1498,14 +1499,14 @@ mod tests {
         assert_eq!(view, before);
     }
 
-    #[test_case(STEERED_TEXT, Some(DraftWriters::Agent) => Some(DraftWriters::Agent) ; "a_plugins")]
+    #[test_case(STEERED_TEXT, Some(StoredWriters::Agent) => Some(StoredWriters::Agent) ; "a_plugins")]
     #[test_case(STEERED_TEXT, None => None ; "the_users")]
-    #[test_case("", Some(DraftWriters::Agent) => None ; "empty")]
+    #[test_case("", Some(StoredWriters::Agent) => None ; "empty")]
     fn a_draft_replaces_the_writers_of_the_last(
         text: &str,
-        writers: Option<DraftWriters>,
-    ) -> Option<DraftWriters> {
-        let last = drafted(OUTPUT_LINE, Some(DraftWriters::Unvouched));
+        writers: Option<StoredWriters>,
+    ) -> Option<StoredWriters> {
+        let last = drafted(OUTPUT_LINE, Some(StoredWriters::Unknown));
         fold(&[at(None, last), at(None, drafted(text, writers))]).draft_writers
     }
 

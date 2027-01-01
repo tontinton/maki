@@ -17,9 +17,9 @@ use maki_agent::{
 use maki_config::PermissionsConfig;
 use maki_config::project::ProjectConfig;
 use maki_protocol::{
-    Command, CommittedMessage, ConfigChange, DraftWriters, MessageId, Mode, PlanAct, PlanFile,
-    PlanOffer, PromptInput, QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionConfig,
-    SessionEvent, SessionTotals, SessionView, SpentOn, SteerKind, ToolCallId,
+    Command, CommittedMessage, ConfigChange, MessageId, Mode, PlanAct, PlanFile, PlanOffer,
+    PromptInput, QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionConfig, SessionEvent,
+    SessionTotals, SessionView, SpentOn, SteerKind, ToolCallId,
 };
 use maki_providers::{Message, Model, ThinkingConfig};
 use maki_server::clock::{epoch_ms, now_ms};
@@ -31,7 +31,7 @@ use maki_server::stored_message_id;
 use maki_server::testing::stored_view;
 use maki_storage::id::MakiId;
 use maki_storage::plans::new_plan_path;
-use maki_storage::sessions::{SessionClaim, StoredMode, StoredThinking, StoredWriters};
+use maki_storage::sessions::{SessionClaim, StoredMode, StoredThinking};
 
 use crate::AppSession;
 use crate::agent::Resync;
@@ -264,7 +264,7 @@ impl App {
         let mut view = stored_view(self.session(), queued_end);
         let meta = &self.session().meta;
         view.draft = meta.input_draft.clone().unwrap_or_default();
-        view.draft_writers = meta.input_draft_writers.map(told_writers);
+        view.draft_writers = meta.input_draft_writers;
         view.plan_file.clone_from(&self.view.plan_file);
         view.spend = self.spend_saved();
         // The files and servers they come from are not the session's.
@@ -364,7 +364,7 @@ impl App {
         let mut view = self.view.clone();
         view.config = Some(self.state.config.clone());
         view.draft = draft.text;
-        view.draft_writers = draft.writers.map(told_writers);
+        view.draft_writers = draft.writers;
         view.queue = queued.into_iter().enumerate().map(queued_as).collect();
         view
     }
@@ -704,13 +704,6 @@ fn committed_by(id: MakiId, messages: &[Message]) -> Vec<CommittedMessage> {
         }
     });
     named.collect()
-}
-
-fn told_writers(writers: StoredWriters) -> DraftWriters {
-    match writers {
-        StoredWriters::Agent => DraftWriters::Agent,
-        StoredWriters::Unknown => DraftWriters::Unvouched,
-    }
 }
 
 fn queued_as((index, text): (usize, String)) -> QueueItem {

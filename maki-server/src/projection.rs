@@ -981,7 +981,7 @@ impl<M: FnMut() -> String> Projection<M> {
                 text,
                 detail,
                 markdown,
-                end: end.map(Into::into),
+                end,
             }),
             AgentEvent::Steered { kind, text, .. } => out.push(SessionEvent::Steered {
                 kind: steer_kind(kind),
@@ -1336,7 +1336,7 @@ impl<M: FnMut() -> String> Projection<M> {
             totals: stream.totals.clone(),
             context_size,
             context_window,
-            stop_reason: stop_reason.map(Into::into),
+            stop_reason,
         });
         if let Some(subagent) = session.and_then(|key| self.subagents.get_mut(key)) {
             subagent.announced.context_tokens = Some(saturate(usage.context_tokens()));
@@ -1613,8 +1613,8 @@ mod tests {
     };
     use maki_config::ToolKey;
     use maki_protocol::testing::fixtures::{Fixture, RECORD};
-    use maki_protocol::{Seq, Sequenced, StopReason};
-    use maki_providers::{ContentBlock, StopReason as ProviderStopReason, TokenUsage};
+    use maki_protocol::{Seq, Sequenced};
+    use maki_providers::{ContentBlock, StopReason, TokenUsage};
     use serde_json::json;
     use test_case::test_case;
 
@@ -3381,9 +3381,9 @@ mod tests {
         assert_eq!(last_usage_totals(&projected, None), whole);
     }
 
-    #[test_case(ProviderStopReason::ToolUse, StopReason::ToolUse ; "a_known_one")]
-    #[test_case(ProviderStopReason::Refusal, StopReason::Refusal ; "a_refusal")]
-    fn usage_carries_the_turns_stop_reason(reason: ProviderStopReason, told: StopReason) {
+    #[test_case(StopReason::ToolUse ; "a_known_one")]
+    #[test_case(StopReason::Refusal ; "a_refusal")]
+    fn usage_carries_the_turns_stop_reason(reason: StopReason) {
         let stopped = TurnCompleteEvent {
             stop_reason: Some(reason),
             ..turn_event(calling(CALL, TOOL))
@@ -3393,10 +3393,10 @@ mod tests {
         let reported = projected
             .iter()
             .find_map(|projected| match &projected.event {
-                SessionEvent::Usage { stop_reason, .. } => Some(stop_reason.clone()),
+                SessionEvent::Usage { stop_reason, .. } => Some(*stop_reason),
                 _ => None,
             });
-        assert_eq!(reported, Some(Some(told)));
+        assert_eq!(reported, Some(Some(reason)));
     }
 
     /// The close comes after everything the subagent said, and a run it

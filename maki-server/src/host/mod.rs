@@ -1416,9 +1416,9 @@ mod tests {
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind,
-        DraftWriters, ExcludedTools, MessageId, Origin, PermissionAnswer, PlanAct, PlanFile,
-        PromptInput, QueueItemId, QueuedWork, Sequenced, SessionConfig, SessionEvent, SessionView,
-        Subagent, TokenUsage, ToolCall, ToolCallId, ToolStatus, Unread,
+        ExcludedTools, MessageId, Origin, PermissionAnswer, PlanAct, PlanFile, PromptInput,
+        QueueItemId, QueuedWork, Sequenced, SessionConfig, SessionEvent, SessionView, Subagent,
+        TokenUsage, ToolCall, ToolCallId, ToolStatus, Unread,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
@@ -1426,7 +1426,7 @@ mod tests {
         StreamResponse, TaskAnswer, TaskSettled, Timeouts,
     };
     use maki_storage::plans::plans_dir;
-    use maki_storage::sessions::{DATA_DIR, Effort, StoredSubagent};
+    use maki_storage::sessions::{DATA_DIR, Effort, StoredSubagent, StoredWriters};
     use maki_storage::usage::{flush, usage_scan};
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -1938,7 +1938,7 @@ maki.api.register_tool({
         send(&host, &subscription, THIRD, Command::Plan { act }).await;
         let written = Command::SetDraft {
             text: DRAFT.into(),
-            writers: Some(DraftWriters::Agent),
+            writers: Some(StoredWriters::Agent),
         };
         send(&host, &subscription, FOURTH, written).await;
         host.close(session.clone()).await.unwrap();
@@ -1953,7 +1953,7 @@ maki.api.register_tool({
             }
         }
         assert_eq!(view.draft, DRAFT);
-        assert_eq!(view.draft_writers, Some(DraftWriters::Agent));
+        assert_eq!(view.draft_writers, Some(StoredWriters::Agent));
         let expected = PlanFile {
             path: plan,
             shown: true,

@@ -29,9 +29,11 @@ use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
 use maki_lua::{ChatItem, WinView};
 use maki_protocol::{
     ChunkKind, CommandInfo, CompactionStage, QueueItemId, RunOutcome, SessionEvent, SessionId,
-    ShellRun, SteerKind, Subagent, TaskEnd, ToolBodyPatch, ToolCall, Unread,
+    ShellRun, SteerKind, Subagent, ToolBodyPatch, ToolCall, Unread,
 };
-use maki_providers::{ContentBlock, ImageSource, Message, RequestOptions, Role, format_tokens};
+use maki_providers::{
+    ContentBlock, ImageSource, Message, RequestOptions, Role, TaskEnd, format_tokens,
+};
 use maki_storage::sessions::StoredThinking;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -280,7 +282,7 @@ impl Chat {
                 detail,
                 markdown,
                 end,
-            } => self.observation(text.clone(), detail.clone(), *markdown, end.as_ref()),
+            } => self.observation(text.clone(), detail.clone(), *markdown, *end),
             SessionEvent::Inbox { messages } => self.show_inbox(messages),
             SessionEvent::Compaction { stage } => self.compaction(stage),
             SessionEvent::Notice { text } => self.notice(text.clone()),
@@ -503,13 +505,13 @@ impl Chat {
         text: String,
         detail: Option<String>,
         markdown: bool,
-        end: Option<&TaskEnd>,
+        end: Option<TaskEnd>,
     ) {
         self.messages_panel.flush();
         self.messages_panel.push(task_notice(
             text,
             detail.map(|text| NoticeDetail { text, markdown }),
-            end.map(BackgroundOutcome::told),
+            end.map(BackgroundOutcome::from),
         ));
     }
 
@@ -1087,7 +1089,7 @@ mod tests {
         Origin, QueueItemId, SessionId, SessionTotals, SteerKind as WireSteer, Subagent,
         ToolCallId, ToolStatus as WireStatus,
     };
-    use maki_providers::{ImageMediaType, TaskAnswer, TaskEnd, TaskSettled};
+    use maki_providers::{ImageMediaType, TaskAnswer, TaskSettled};
     use maki_server::projection::{Child, Input, Projected, Projection};
     use maki_server::testing::stored_view;
     use maki_storage::id::MakiId;

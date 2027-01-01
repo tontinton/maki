@@ -534,7 +534,7 @@ fn prefix_in(piece_bytes: usize, view: &SessionView, seq: Seq) -> Vec<Sequenced>
             None,
             SessionEvent::Draft {
                 text: view.draft.clone(),
-                writers: view.draft_writers.clone(),
+                writers: view.draft_writers,
             },
         );
     }
@@ -813,12 +813,13 @@ mod tests {
     use maki_agent::{SnapshotLine, ToolOutput};
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
-        AskKinds, ClientInfo, ClientKind, CommittedMessage, DraftWriters, Location, McpServer,
-        McpStatus, MessageId, OpenPick, OpenWindow, PendingCall, PermissionRules, ProviderQuota,
-        QueueItemId, QuotaState, RunCause, RunId, SessionId, ShellEnd, ShellId, SpentOn, SteerKind,
-        Subagent, ToolCall, ToolCallId, ToolPart, ToolStatus, UiAsk, UiCallId, Unread, WinId,
+        AskKinds, ClientInfo, ClientKind, CommittedMessage, Location, McpServer, McpStatus,
+        MessageId, OpenPick, OpenWindow, PendingCall, PermissionRules, ProviderQuota, QueueItemId,
+        QuotaState, RunCause, RunId, SessionId, ShellEnd, ShellId, SpentOn, SteerKind, Subagent,
+        ToolCall, ToolCallId, ToolPart, ToolStatus, UiAsk, UiCallId, Unread, WinId,
     };
     use maki_providers::{ContentBlock, Message, Role};
+    use maki_storage::sessions::StoredWriters;
     use proptest::collection::vec;
     use proptest::prelude::any;
     use proptest::sample::Index;
@@ -1238,7 +1239,7 @@ mod tests {
     /// No recorded trajectory has any of these.
     #[test_case(SessionEvent::Cwd { cwd: TITLE.into() } ; "folder")]
     #[test_case(checked_out() ; "location")]
-    #[test_case(SessionEvent::Draft { text: TITLE.into(), writers: Some(DraftWriters::Agent) } ; "draft")]
+    #[test_case(SessionEvent::Draft { text: TITLE.into(), writers: Some(StoredWriters::Agent) } ; "draft")]
     #[test_case(SessionEvent::PlanFile { path: Some(TITLE.into()), shown: true } ; "plan_file")]
     #[test_case(SessionEvent::PlanOffer { offer: PlanOffer::Open { text: TITLE.into() } } ; "plan_offer")]
     #[test_case(SessionEvent::Mcp { servers: vec![mcp_server()], error: None } ; "mcp_servers")]

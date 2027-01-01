@@ -531,7 +531,6 @@ mod tests {
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
-    use maki_agent::permissions::PermissionAnswer;
     use maki_agent::user_shell::told_as;
     use maki_agent::{SnapshotLine, ToolOutput};
     use maki_config::{
@@ -541,11 +540,11 @@ mod tests {
     use maki_protocol::{
         Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CallState, CancelTarget, CommandInfo,
         CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, Location,
-        MessageId, Mode, ModelInfo, ModelList, OpenSession, PermissionAsk, PermissionRule,
-        PermissionRules, PlanAct, PlanFile, ProjectAnswers, Question, QuestionOption, QueueItem,
-        QueueItemId, QueuedWork, RejectCode, RuleEffect, RuleLayer, SessionConfig, ShellEnd,
-        ShellId, ShellUpdate, StartConfig, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
-        UiCallId,
+        MessageId, Mode, ModelInfo, ModelList, OpenSession, PermissionAnswer, PermissionAsk,
+        PermissionRule, PermissionRules, PlanAct, PlanFile, ProjectAnswers, Question,
+        QuestionOption, QueueItem, QueueItemId, QueuedWork, RejectCode, RuleEffect, RuleLayer,
+        SessionConfig, ShellEnd, ShellId, ShellUpdate, StartConfig, ToolBodyPatch, ToolCall,
+        ToolCallId, ToolStatus, UiCallId,
     };
     use maki_providers::{
         ContentBlock, ImageMediaType, ImageSource, Message, Model, ModelTier, Role,

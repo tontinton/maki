@@ -57,7 +57,8 @@ snapshot changed in 21 commits in the 12 days the protocol was built.
 - Session files are not touched by this. Only the host writes them, and a client keeps none.
   `Message`, `ContentBlock::Unknown` and `LOG_FORMAT_VERSION` keep their rules, as an older maki
   reads the file of a newer one.
-- No protocol enum has a variant for what it cannot name. A tag nobody knows is an error of its
+- No protocol enum has a variant for what it cannot name, but for `StoredWriters`, which is that
+  of the session file (decision 18). A tag nobody knows is an error of its
   line, as a known tag with a bad body always was. Decision 26 says what the connection does with
   it. A field nobody knows is still read past, as serde does.
 - What a client passes on from others gets a name of its own. `StopReason::Refusal` is a model
@@ -618,18 +619,21 @@ cursors and a client can never hold one nobody told it about.
 
 ## 18. Protocol types own their data
 
-**Decision.** No foreign closed enum and no pointer sits inside a protocol type, except an
-immutable `Arc`, as in `ToolCall::output`. It saves copies in the process and does not show on
-the wire. `TaskEnd`, `ImageMediaType` and `TokenUsage` have protocol copies with `From` the
-`maki-providers` types. Prompt and queue images are plain `Image { media_type, data }`.
+**Decision.** No pointer sits inside a protocol type, except an immutable `Arc`, as in
+`ToolCall::output`. It saves copies in the process and does not show on the wire. `TokenUsage`
+has a protocol copy with `From` the `maki-providers` type, as the field names differ. Prompt and
+queue images are plain `Image { media_type, data }`.
 
-Three foreign types cross as they are: `Message` (its own `LOG_FORMAT_VERSION` rule) and, since
-Dec 30, `ToolOutput` and `SnapshotLine` of `maki-agent`, with all they hold.
+Some foreign types cross as they are: `Message` (its own `LOG_FORMAT_VERSION` rule), since
+Dec 30 `ToolOutput` and `SnapshotLine` of `maki-agent`, with all they hold, and since Jan 1
+`TaskEnd`, `StopReason` and `ImageMediaType` of `maki-providers` and `StoredWriters` of
+`maki-storage`. Their copies had the same variants, and took eight conversions.
 
 **Why.** A foreign enum is no part of our schema, so a new variant upstream would change the
-wire and not its hash (decision 2). For the types of the agent the schema test closes that hole:
+wire and not its hash (decision 2). For the types that cross the schema test closes that hole:
 it lists them beside our own, and fails on a kind of output, layout or style without an example.
-`SpanColor` alone is untagged, so a new kind of color needs somebody to think of its example.
+Serde does not name the variants of `SpanColor`, `ImageMediaType` and `StoredWriters`, so a new
+one of these needs somebody to think of its example.
 
 The copy of `ToolOutput` cost a conversion in the host and one back in the TUI, whose rows draw
 the agent's type, and each output twice in memory. The other direction, rows that draw a type of
@@ -1631,8 +1635,9 @@ waiting for the next prompt.
   other state, ahead of the calls and the subagents.
 - **Draft writers.** It is what the TUI stores: not which part of the text a plugin wrote, but
   what its writers were allowed. Any plugin text can turn a line into a command, so Enter weighs
-  the whole draft. `agent` means that each writer could send a prompt. `unvouched` means that
-  one could not or that nobody knows, and is what the session file calls `unknown`. Names and
+  the whole draft. `agent` means that each writer could send a prompt. `unknown` means that
+  one could not or that nobody knows. The type and its words are those of the session file, so
+  a word this build does not know reads as `unknown` too, which allows the least. Names and
   exact grants stay in the client that saw the plugin write, since they may change before the
   draft comes back.
 - **The host cannot check** who wrote a draft, and takes the client's word as for any input.

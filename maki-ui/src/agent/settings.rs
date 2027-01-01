@@ -10,9 +10,8 @@
 use std::mem;
 use std::time::Duration;
 
-use maki_protocol::{Command, CommandKey, ConfigChange, DraftWriters, SessionConfig, SessionView};
+use maki_protocol::{Command, CommandKey, ConfigChange, SessionConfig, SessionView};
 use maki_server::persist::Draft;
-use maki_storage::sessions::StoredWriters;
 use tokio::time::Instant;
 
 /// The shortest gap between two drafts, so a fast typist costs a few events a
@@ -26,13 +25,9 @@ const MAX_DRAFT_GAP: Duration = Duration::from_secs(3);
 
 /// The draft the host told.
 pub(crate) fn told_draft(view: &SessionView) -> Draft {
-    let writers = view.draft_writers.as_ref();
     Draft {
         text: view.draft.clone(),
-        writers: writers.map(|writers| match writers {
-            DraftWriters::Agent => StoredWriters::Agent,
-            DraftWriters::Unvouched => StoredWriters::Unknown,
-        }),
+        writers: view.draft_writers,
     }
 }
 
@@ -66,10 +61,7 @@ impl Said {
         }
         let said = Command::SetDraft {
             text: draft.text.clone(),
-            writers: draft.writers.map(|writers| match writers {
-                StoredWriters::Agent => DraftWriters::Agent,
-                StoredWriters::Unknown => DraftWriters::Unvouched,
-            }),
+            writers: draft.writers,
         };
         self.draft = draft;
         self.drafted_at = Some(Instant::now());
@@ -178,6 +170,7 @@ pub(crate) fn apply_change(config: &mut SessionConfig, change: &ConfigChange) {
 #[cfg(test)]
 mod tests {
     use maki_protocol::Mode;
+    use maki_storage::sessions::StoredWriters;
     use test_case::test_case;
     use tokio::time::advance;
 

@@ -746,16 +746,19 @@ pub enum StoredEffect {
     Deny,
 }
 
-/// What the plugins that wrote a draft held, kept only as far as a reload
-/// can vouch for it.
+/// What the plugins that wrote part of a draft were allowed to do. Their names
+/// and exact grants do not outlive the client that saw them write, so this says
+/// only what still holds. Enter weighs it before it runs or sends the draft.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StoredWriters {
     /// Each of them could send a prompt, which takes `agent` and
     /// `session_write`, like the sender of a turn a rewind or a fork brought
-    /// back.
+    /// back. Enter may send the text or run a command that starts turns, and
+    /// never a shell line.
     Agent,
-    /// Their grants were lost, so they hold nothing. A value from a newer
+    /// At least one could not, or nobody knows, so they hold nothing. Enter does
+    /// nothing with the text until the user typed it anew. A value from a newer
     /// maki lands here too, so it costs the draft its writers and not the
     /// whole meta line.
     #[serde(other)]

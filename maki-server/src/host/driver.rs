@@ -24,16 +24,16 @@ use maki_agent::{
 };
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, BackgroundTask, BtwId, BtwUpdate, CancelTarget,
-    ClientKind, Command, CommandAck, CommandInfo, CommandKey, ConfigChange, DraftWriters,
-    DropReason, EndReason, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers, PromptInput,
-    QueuedWork, RejectCode, ResumePoint, RunRecord, SessionConfig, SessionEvent, SessionId,
-    SessionTotals, SessionView, ShellId, Subscriber, Subscription, SubscriptionId, ToolCall,
-    ToolCallId, ToolStatus, UiEvent, feature,
+    ClientKind, Command, CommandAck, CommandInfo, CommandKey, ConfigChange, DropReason, EndReason,
+    MessageId, Mode, Origin, PermissionAsk, ProjectAnswers, PromptInput, QueuedWork, RejectCode,
+    ResumePoint, RunRecord, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView,
+    ShellId, Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolStatus, UiEvent,
+    feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message};
 use maki_storage::StateDir;
-use maki_storage::sessions::{StoredThinking, normalize_title};
+use maki_storage::sessions::{StoredThinking, StoredWriters, normalize_title};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{self, AbortHandle};
@@ -1312,7 +1312,7 @@ impl Driver {
     fn set_draft(
         &mut self,
         text: String,
-        writers: Option<DraftWriters>,
+        writers: Option<StoredWriters>,
         by: &SubscriptionId,
     ) -> Result<CommandAck, ApiError> {
         self.takes_changes()?;

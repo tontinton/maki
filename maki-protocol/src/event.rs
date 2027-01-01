@@ -4,12 +4,13 @@ use std::slice;
 use std::sync::Arc;
 
 use maki_agent::{SnapshotLine, ToolOutput};
-use maki_providers::{Message, StopReason as ProviderStopReason, TaskEnd as ProviderTaskEnd};
+use maki_providers::{Message, StopReason, TaskEnd};
+use maki_storage::sessions::StoredWriters;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ask::{Ask, AskResolver};
-use crate::command::{DraftWriters, Mode, PromptInput};
+use crate::command::{Mode, PromptInput};
 use crate::ids::{
     AskId, BtwId, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId, SubscriptionId,
     ToolCallId,
@@ -250,7 +251,7 @@ pub enum SessionEvent {
         text: String,
         /// As `Command::SetDraft` said it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        writers: Option<DraftWriters>,
+        writers: Option<StoredWriters>,
     },
     /// The MCP servers of the session, replacing the last list.
     Mcp {
@@ -382,28 +383,6 @@ pub enum PlanOffer {
         /// What is in the file, whole.
         text: String,
     },
-}
-
-/// Why a model ended one turn.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StopReason {
-    EndTurn,
-    ToolUse,
-    MaxTokens,
-    /// The provider declined to answer. What it streamed is void.
-    Refusal,
-}
-
-impl From<ProviderStopReason> for StopReason {
-    fn from(reason: ProviderStopReason) -> Self {
-        match reason {
-            ProviderStopReason::EndTurn => Self::EndTurn,
-            ProviderStopReason::ToolUse => Self::ToolUse,
-            ProviderStopReason::MaxTokens => Self::MaxTokens,
-            ProviderStopReason::Refusal => Self::Refusal,
-        }
-    }
 }
 
 /// Why a queued item left the queue without running.
@@ -609,28 +588,6 @@ pub enum QueuedWork {
     Compact {
         instructions: Option<String>,
     },
-}
-
-/// How a background task ended.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskEnd {
-    Finished,
-    Failed,
-    /// Stopped by the user or `task_stop`.
-    Cancelled,
-    Lost,
-}
-
-impl From<ProviderTaskEnd> for TaskEnd {
-    fn from(end: ProviderTaskEnd) -> Self {
-        match end {
-            ProviderTaskEnd::Finished => Self::Finished,
-            ProviderTaskEnd::Failed => Self::Failed,
-            ProviderTaskEnd::Cancelled => Self::Cancelled,
-            ProviderTaskEnd::Lost => Self::Lost,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
