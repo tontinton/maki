@@ -276,6 +276,24 @@ debug = true
 [profile.dev.package."*"]
 debug = false
 
+# Most tests of maki-lua and many of maki-ui load the built-in plugins. The C++ of Luau is built
+# at this level. 3 takes twice as long to build.
+[profile.dev.package.mlua-sys]
+opt-level = 1
+
+# Small crates in which the tests spend much of their time.
+[profile.dev.package.bs58]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.toml_parser]
+opt-level = 3
+
 # Grammar tests compile Wasm cold per test process.
 [profile.dev.package.cranelift-codegen]
 opt-level = 3
