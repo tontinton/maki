@@ -1,27 +1,25 @@
 //! What a client that stays sends to one session, over nothing but [`SessionApi::send`] and
-//! the state of its [`HostLink`]: one list of the commands without an answer, oldest first. The
-//! caller posts and goes on, in or out of reach of the host. A command goes out at once if
-//! there is a stream, and with all the others again on each new one, in order and under its
-//! key, which the host acts on once (decision 15). Only a command line of the user goes out
-//! once. The next host knows no key of the last one, so nothing here goes on with it: its
+//! the state of its [`HostLink`]: one list of the commands without an answer, oldest first. One
+//! task owns it, which posts to it and reads the answers as it reads its events. A command goes
+//! out at once if there is a stream, and with all the others again on each new one, in order and
+//! under its key, which the host acts on once (decision 15). Only a command line of the user goes
+//! out once. The next host knows no key of the last one, so nothing here goes on with it: its
 //! caller starts over with a list of its own.
 //!
 //! A host answers each command, if only with a refusal. [`ApiError::Transport`] says that
 //! nobody did, which a host of this process never says, so there the list is empty but for
 //! what is on its way.
 
-use std::collections::HashSet;
-use std::future::{pending, ready};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::collections::{HashSet, VecDeque};
+use std::future::pending;
+use std::sync::Arc;
 
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, Fuse};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio::task::coop::unconstrained;
 use tokio::time::Instant;
-use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
     ApiError, CancelTarget, Command, CommandAck, CommandKey, QueueItemId, SessionApi, Subscription,
@@ -32,7 +30,6 @@ pub const OFFLINE: &str = "offline, and this command is not kept until the host 
 pub const UNANSWERED: &str =
     "the link dropped before the host answered, so the command may have run";
 pub const TAKEN_BACK: &str = "taken back before it went out";
-pub const CLOSED: &str = "the session was left before the host answered";
 
 /// Whether `error` is about a prompt that was taken back or a command line, with its answer
 /// lost. What the host tells says whether it ran, for a prompt what it told by then.
@@ -85,42 +82,37 @@ impl HostLink for SameProcess {
     }
 }
 
-type Acked = Result<CommandAck, ApiError>;
+pub type Acked = Result<CommandAck, ApiError>;
 type Answer = BoxFuture<'static, (CommandKey, Trip, Acked)>;
 
-/// Dropping it gives up on every command without an ack.
-pub struct Outbox {
-    inner: Arc<Inner>,
-    _reader: AbortOnDropHandle<()>,
-}
-
-struct Inner {
+/// `T` is what a command was sent for, and its answer comes back with it. Dropping the outbox
+/// gives up on every command without an ack.
+pub struct Outbox<T> {
     host: Arc<dyn SessionApi>,
     link: Arc<dyn HostLink>,
-    queue: Mutex<Queue>,
-    answers: UnboundedSender<Answer>,
-}
-
-struct Queue {
     subscription: SubscriptionId,
     /// Counts the subscriptions, since those of a host of this process are all on one stream.
     round: u64,
     /// In the order they go out. Not bounded: a person makes each of them, and a tab holds
     /// his prompts for as long all the same.
-    entries: Vec<Entry>,
-    /// How many [`Outbox::drained`] waits for.
-    waiting: watch::Sender<usize>,
-    /// Set once the host is out of reach for good, or the caller closed it.
+    entries: Vec<Entry<T>>,
+    /// Of the entries that went out.
+    answers: FuturesUnordered<Answer>,
+    /// No entries any more, and [`Self::next_answer`] has yet to say so.
+    settled: VecDeque<(T, Acked)>,
+    /// Resolves once the host is out of reach for good.
+    given_up: Fuse<BoxFuture<'static, ApiError>>,
+    /// Set by then, or once the caller closed it.
     gone: Option<ApiError>,
 }
 
-struct Entry {
+struct Entry<T> {
     key: CommandKey,
     command: Command,
     sent: Sent,
-    reply: oneshot::Sender<Acked>,
-    /// Those of the prompt this one takes back, see [`Queue::leave_to_removals`].
-    taken_back: Vec<oneshot::Sender<Acked>>,
+    asked: T,
+    /// Those of the prompt this one takes back, see [`Outbox::leave_to_removals`].
+    taken_back: Vec<T>,
 }
 
 /// Beside which stream a command went out, and in which round.
@@ -190,52 +182,124 @@ fn taken_back_by(command: &Command) -> Option<&QueueItemId> {
     }
 }
 
-impl Queue {
-    /// Returns the entry, and its ack to come.
-    fn entry(&self, key: CommandKey, command: Command) -> (Entry, BoxFuture<'static, Acked>) {
-        let (reply, answer) = oneshot::channel();
-        let entry = Entry {
+impl<T> Outbox<T> {
+    /// Sends what is posted to `host`, as `subscription`.
+    pub fn new(
+        host: Arc<dyn SessionApi>,
+        link: Arc<dyn HostLink>,
+        subscription: &Subscription,
+    ) -> Self {
+        Self {
+            given_up: given_up(link.state()).boxed().fuse(),
+            host,
+            link,
+            subscription: subscription.id.clone(),
+            round: 0,
+            entries: Vec::new(),
+            answers: FuturesUnordered::new(),
+            settled: VecDeque::new(),
+            gone: None,
+        }
+    }
+
+    /// The caller's stream ended and it subscribed to the same log again. Nothing goes out
+    /// between the two, since a command needs a stream its caller reads.
+    pub fn subscribed(&mut self, subscription: &Subscription) {
+        self.subscription = subscription.id.clone();
+        self.round += 1;
+        let live = self.link.stream(&self.subscription);
+        self.flush(live);
+    }
+
+    /// The command has its place on the host before this returns, so commands go out in the
+    /// order posted. Its ack or refusal comes from [`Self::next_answer`].
+    ///
+    /// Out of reach of the host, a command that must not act late is refused
+    /// at once. A draft that a newer one replaced counts as accepted. An item
+    /// taken back before it went out never does.
+    pub fn post(&mut self, key: CommandKey, command: Command, asked: T) {
+        if let Some(gone) = &self.gone {
+            return self.settled.push_back((asked, Err(gone.clone())));
+        }
+        let live = self.link.stream(&self.subscription);
+        if live.is_none() && must_not_wait(&command) {
+            return self.settled.push_back((asked, Err(transport(OFFLINE))));
+        }
+        // The host never heard of the item, so there is nothing to tell it.
+        if let Some(item) = taken_back_by(&command)
+            && self.settle(&Err(transport(TAKEN_BACK)), |entry| {
+                entry.sent == Sent::Never && entry.key.0 == item.0
+            })
+        {
+            return self.settled.push_back((asked, Ok(CommandAck::Accepted)));
+        }
+        // A draft says all the ones before it did. One that went out goes again first, or
+        // the host could act on it after this one.
+        if matches!(command, Command::SetDraft { .. }) {
+            self.settle(&Ok(CommandAck::Accepted), |entry| {
+                entry.sent == Sent::Never && matches!(entry.command, Command::SetDraft { .. })
+            });
+        }
+        self.entries.push(Entry {
             key,
             command,
             sent: Sent::Never,
-            reply,
+            asked,
             taken_back: Vec::new(),
-        };
-        let ack = async move { answer.await.unwrap_or_else(|_| Err(transport(CLOSED))) };
-        (entry, ack.boxed())
+        });
+        self.flush(live);
     }
 
-    /// Answers every command `which` picks out, and says whether there was one. A caller
-    /// that let go of the ack needs no answer. Each change of the list ends here or in
-    /// [`Self::leave_to_removals`], so both also tell how many are left.
-    fn settle(&mut self, acked: &Acked, which: impl Fn(&Entry) -> bool) -> bool {
-        let before = self.entries.len();
-        for entry in self.entries.extract_if(.., |entry| which(entry)) {
-            let _ = entry.reply.send(acked.clone());
-            for prompt in entry.taken_back {
-                let _ = prompt.send(Err(transport(UNANSWERED)));
+    /// The next ack or refusal, with what its command was sent for. Dropping the future loses
+    /// none.
+    pub async fn next_answer(&mut self) -> (T, Acked) {
+        loop {
+            if let Some(settled) = self.settled.pop_front() {
+                return settled;
+            }
+            tokio::select! {
+                biased;
+                Some((key, trip, acked)) = self.answers.next() => self.answered(&key, trip, &acked),
+                gone = &mut self.given_up => self.close(gone),
             }
         }
-        self.tell_waiting();
-        self.entries.len() < before
     }
 
-    fn tell_waiting(&self) {
+    /// How many wait for an answer, but for those that [`is_for_a_plugin`].
+    pub fn waiting(&self) -> usize {
         let commands = self.entries.iter().map(|entry| &entry.command);
-        let waiting = commands.filter(|command| !is_for_a_plugin(command));
-        self.waiting.send_replace(waiting.count());
+        commands.filter(|command| !is_for_a_plugin(command)).count()
+    }
+
+    /// The caller needs the session no more, or it is over. All that waits and all that
+    /// comes is refused with `why`, though the host may have what went out.
+    pub fn close(&mut self, why: ApiError) {
+        self.settle(&Err(why.clone()), |_| true);
+        self.gone = Some(why);
+    }
+
+    /// Answers every command `which` picks out, and says whether there was one.
+    fn settle(&mut self, acked: &Acked, which: impl Fn(&Entry<T>) -> bool) -> bool {
+        let before = self.entries.len();
+        for entry in self.entries.extract_if(.., |entry| which(entry)) {
+            self.settled.push_back((entry.asked, acked.clone()));
+            let prompts = entry.taken_back.into_iter();
+            let prompts = prompts.map(|asked| (asked, Err(transport(UNANSWERED))));
+            self.settled.extend(prompts);
+        }
+        self.entries.len() < before
     }
 
     /// The user took a prompt back whose answer `is_lost`. Sent again it would run before the
     /// host reads that, so only the removal goes. If just the stream dropped, the prompt still
     /// waits its turn on the host, ahead of its removal. So nobody knows what became of it
     /// before that one is answered, and both are answered then.
-    fn leave_to_removals(&mut self, is_lost: impl Fn(&Entry) -> bool) {
+    fn leave_to_removals(&mut self, is_lost: impl Fn(&Entry<T>) -> bool) {
         let commands = self.entries.iter().map(|entry| &entry.command);
         let items = commands.filter_map(taken_back_by);
         let items: HashSet<String> = items.map(|item| item.0.clone()).collect();
-        let is_left = |entry: &mut Entry| is_lost(entry) && items.contains(&entry.key.0);
-        let prompts: Vec<Entry> = self.entries.extract_if(.., is_left).collect();
+        let is_left = |entry: &mut Entry<T>| is_lost(entry) && items.contains(&entry.key.0);
+        let prompts: Vec<Entry<T>> = self.entries.extract_if(.., is_left).collect();
         for prompt in prompts {
             let mut entries = self.entries.iter_mut();
             let removal = entries.find(|entry| {
@@ -243,100 +307,71 @@ impl Queue {
                 item.is_some_and(|item| item.0 == prompt.key.0)
             });
             if let Some(removal) = removal {
-                removal.taken_back.push(prompt.reply);
+                removal.taken_back.push(prompt.asked);
             }
         }
-        self.tell_waiting();
     }
-}
 
-impl Outbox {
-    /// Sends what is posted to `host`, as `subscription`. Spawns a task, so it needs a
-    /// runtime.
-    pub fn new(
-        host: Arc<dyn SessionApi>,
-        link: Arc<dyn HostLink>,
-        subscription: &Subscription,
-    ) -> Self {
-        let (answers, coming) = unbounded_channel();
-        let inner = Arc::new(Inner {
-            host,
-            link,
-            queue: Mutex::new(Queue {
-                subscription: subscription.id.clone(),
-                round: 0,
-                entries: Vec::new(),
-                waiting: watch::channel(0).0,
-                gone: None,
-            }),
-            answers,
+    /// Sends all that has yet to go out beside the `live` stream, oldest first.
+    fn flush(&mut self, live: Option<u64>) {
+        let round = self.round;
+        let next = live.map(|stream| Trip { stream, round });
+        let rests = |entry: &Entry<T>| next.is_some_and(|next| entry.sent.rests(next));
+        self.leave_to_removals(|entry| !rests(entry));
+        let Some(next) = next else {
+            return;
+        };
+        // A `git push` that comes late is worse than one that is missing.
+        self.settle(&Err(transport(UNANSWERED)), |entry| {
+            let is_lost = entry.sent != Sent::Never && !rests(entry);
+            is_lost && matches!(entry.command, Command::Shell { .. })
         });
-        let reader = tokio::spawn(read_answers(Arc::clone(&inner), coming));
-        Self {
-            inner,
-            _reader: AbortOnDropHandle::new(reader),
+        let waiting = self.entries.iter_mut();
+        for entry in waiting.filter(|entry| !rests(entry)) {
+            entry.sent = Sent::On(next);
+            let (host, subscription) = (Arc::clone(&self.host), self.subscription.clone());
+            let (key, command) = (entry.key.clone(), entry.command.clone());
+            let answer = send(host, subscription, key, command, next);
+            self.answers.push(answer);
         }
     }
 
-    /// The caller's stream ended and it subscribed to the same log again. Nothing goes out
-    /// between the two, since a command needs a stream its caller reads.
-    pub fn subscribed(&self, subscription: &Subscription) {
-        let mut queue = self.inner.queue();
-        self.inner.goes_on(&mut queue, subscription.id.clone());
-    }
-
-    /// Takes the command before it returns, so commands go out in the order
-    /// posted. The future is only its ack or refusal, and dropping it takes
-    /// nothing back.
-    ///
-    /// Out of reach of the host, a command that must not act late is refused
-    /// at once. A draft that a newer one replaced counts as accepted. An item
-    /// taken back before it went out never does.
-    pub fn post(&self, key: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
-        let mut queue = self.inner.queue();
-        if let Some(gone) = &queue.gone {
-            return answered(Err(gone.clone()));
+    fn answered(&mut self, key: &CommandKey, trip: Trip, acked: &Acked) {
+        // One that went out again since waits for the answer to that.
+        let is_it = |entry: &Entry<T>| entry.key == *key && entry.sent == Sent::On(trip);
+        if !is_untaken(acked) {
+            self.settle(acked, is_it);
+            return;
         }
-        let live = self.inner.link.stream(&queue.subscription);
-        if live.is_none() && must_not_wait(&command) {
-            return answered(Err(transport(OFFLINE)));
+        if let Some(entry) = self.entries.iter_mut().find(|entry| is_it(entry)) {
+            entry.sent = Sent::Lost(trip);
         }
-        // The host never heard of the item, so there is nothing to tell it.
-        if let Some(item) = taken_back_by(&command)
-            && queue.settle(&Err(transport(TAKEN_BACK)), |entry| {
-                entry.sent == Sent::Never && entry.key.0 == item.0
-            })
-        {
-            return answered(Ok(CommandAck::Accepted));
-        }
-        // A draft says all the ones before it did. One that went out goes again first, or
-        // the host could act on it after this one.
-        if matches!(command, Command::SetDraft { .. }) {
-            queue.settle(&Ok(CommandAck::Accepted), |entry| {
-                entry.sent == Sent::Never && matches!(entry.command, Command::SetDraft { .. })
-            });
-        }
-        let (entry, ack) = queue.entry(key, command);
-        queue.entries.push(entry);
-        self.inner.flush(&mut queue, live);
-        ack
-    }
-
-    /// Resolves once nothing waits for an answer but what [`is_for_a_plugin`].
-    pub async fn drained(&self) {
-        let mut waiting = self.inner.queue().waiting.subscribe();
-        let _ = waiting.wait_for(|waiting| *waiting == 0).await;
-    }
-
-    /// The caller needs the session no more, or it is over. All that waits and all that
-    /// comes is refused with `why`, though the host may have what went out.
-    pub fn close(&self, why: ApiError) {
-        self.inner.give_up(why);
+        let live = self.link.stream(&self.subscription);
+        self.flush(live);
     }
 }
 
-fn answered(acked: Acked) -> BoxFuture<'static, Acked> {
-    ready(acked).boxed()
+/// Polled once before this returns. Then the host has the command, or its place in line,
+/// ahead of the next one, whichever of them is polled first from there on.
+fn send(
+    host: Arc<dyn SessionApi>,
+    subscription: SubscriptionId,
+    key: CommandKey,
+    command: Command,
+    trip: Trip,
+) -> Answer {
+    let named = key.clone();
+    let mut answer = async move { host.send(&subscription, named, command).await }.boxed();
+    // A task that did a lot already would else find every lock of the host taken.
+    let at_once = unconstrained(&mut answer).now_or_never();
+    async move {
+        let acked = match at_once {
+            Some(acked) => acked,
+            None => answer.await,
+        };
+        (key, trip, acked)
+    }
+    .boxed()
 }
 
 /// Resolves once the host is out of reach for good, with why.
@@ -355,100 +390,6 @@ async fn given_up(mut state: watch::Receiver<LinkState>) -> ApiError {
     }
 }
 
-/// Until the host is gone or the [`Outbox`] is dropped.
-async fn read_answers(inner: Arc<Inner>, mut coming: UnboundedReceiver<Answer>) {
-    let mut answers = FuturesUnordered::new();
-    loop {
-        tokio::select! {
-            biased;
-            Some(answer) = coming.recv() => answers.push(answer),
-            Some((key, trip, acked)) = answers.next() => inner.answered(&key, trip, &acked),
-            gone = given_up(inner.link.state()) => return inner.give_up(gone),
-        }
-    }
-}
-
-impl Inner {
-    fn queue(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn goes_on(&self, queue: &mut Queue, id: SubscriptionId) {
-        queue.subscription = id;
-        queue.round += 1;
-        let live = self.link.stream(&queue.subscription);
-        self.flush(queue, live);
-    }
-
-    /// Sends all that has yet to go out beside the `live` stream, oldest first.
-    fn flush(&self, queue: &mut Queue, live: Option<u64>) {
-        let round = queue.round;
-        let next = live.map(|stream| Trip { stream, round });
-        let rests = |entry: &Entry| next.is_some_and(|next| entry.sent.rests(next));
-        queue.leave_to_removals(|entry| !rests(entry));
-        let Some(next) = next else {
-            return;
-        };
-        // A `git push` that comes late is worse than one that is missing.
-        queue.settle(&Err(transport(UNANSWERED)), |entry| {
-            let is_lost = entry.sent != Sent::Never && !rests(entry);
-            is_lost && matches!(entry.command, Command::Shell { .. })
-        });
-        let waiting = queue.entries.iter_mut();
-        for entry in waiting.filter(|entry| !rests(entry)) {
-            entry.sent = Sent::On(next);
-            let (key, command) = (entry.key.clone(), entry.command.clone());
-            let answer = self.send(queue.subscription.clone(), key, command, next);
-            let _ = self.answers.send(answer);
-        }
-    }
-
-    /// Polled once before this returns. Then the host has the command, or its place in line,
-    /// ahead of the next one, whichever of them the reader polls first.
-    fn send(
-        &self,
-        subscription: SubscriptionId,
-        key: CommandKey,
-        command: Command,
-        trip: Trip,
-    ) -> Answer {
-        let host = Arc::clone(&self.host);
-        let named = key.clone();
-        let mut answer = async move { host.send(&subscription, named, command).await }.boxed();
-        // A task that did a lot already would else find every lock of the host taken.
-        let at_once = unconstrained(&mut answer).now_or_never();
-        async move {
-            let acked = match at_once {
-                Some(acked) => acked,
-                None => answer.await,
-            };
-            (key, trip, acked)
-        }
-        .boxed()
-    }
-
-    fn answered(&self, key: &CommandKey, trip: Trip, acked: &Acked) {
-        let mut queue = self.queue();
-        // One that went out again since waits for the answer to that.
-        let is_it = |entry: &Entry| entry.key == *key && entry.sent == Sent::On(trip);
-        if !is_untaken(acked) {
-            queue.settle(acked, is_it);
-            return;
-        }
-        if let Some(entry) = queue.entries.iter_mut().find(|entry| is_it(entry)) {
-            entry.sent = Sent::Lost(trip);
-        }
-        let live = self.link.stream(&queue.subscription);
-        self.flush(&mut queue, live);
-    }
-
-    fn give_up(&self, gone: ApiError) {
-        let mut queue = self.queue();
-        queue.settle(&Err(gone.clone()), |_| true);
-        queue.gone = Some(gone);
-    }
-}
-
 fn transport(message: &str) -> ApiError {
     ApiError::Transport {
         message: message.to_owned(),
@@ -457,13 +398,13 @@ fn transport(message: &str) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
     use futures::stream;
     use test_case::test_case;
     use tokio::sync::Semaphore;
-    use tokio::task::yield_now;
 
     use super::*;
     use crate::{
@@ -553,7 +494,8 @@ mod tests {
         }
     }
 
-    fn outbox(host: &Arc<Host>) -> Outbox {
+    /// Each command goes by its key.
+    fn outbox(host: &Arc<Host>) -> Outbox<&'static str> {
         let link = Arc::new(SameProcess);
         Outbox::new(Arc::clone(host) as _, link, &subscription())
     }
@@ -573,18 +515,20 @@ mod tests {
     #[tokio::test]
     async fn a_command_has_its_place_as_the_post_returns(is_spent: bool) {
         let host = Host::new();
-        let outbox = outbox(&host);
+        let mut outbox = outbox(&host);
         while is_spent && host.turn.acquire().now_or_never().is_some() {}
 
-        let first = outbox.post(key(FIRST), end_input());
+        outbox.post(key(FIRST), end_input(), FIRST);
         assert_eq!(host.taken(), [key(FIRST)], "{NOT_IN_LINE}");
-        let second = outbox.post(key(SECOND), end_input());
+        outbox.post(key(SECOND), end_input(), SECOND);
         assert_eq!(host.taken(), [key(FIRST), key(SECOND)], "{NOT_IN_LINE}");
 
-        assert_eq!(first.await, Ok(CommandAck::Accepted));
-        assert_eq!(second.await, Ok(CommandAck::Accepted));
-        outbox.drained().await;
-        assert!(outbox.inner.queue().entries.is_empty());
+        assert_eq!(outbox.waiting(), 2);
+        let mut answered = [outbox.next_answer().await, outbox.next_answer().await];
+        answered.sort_by_key(|(name, _)| *name);
+        let accepted = [FIRST, SECOND].map(|name| (name, Ok(CommandAck::Accepted)));
+        assert_eq!(answered, accepted);
+        assert_eq!(outbox.waiting(), 0);
     }
 
     /// The refusal can come in on either side of the next subscription.
@@ -593,18 +537,18 @@ mod tests {
     #[tokio::test]
     async fn what_a_host_did_not_take_goes_out_once_more(is_heard: bool) {
         let host = Host::new();
-        let outbox = outbox(&host);
+        let mut outbox = outbox(&host);
         host.refuses.store(true, Ordering::Relaxed);
-        let ack = outbox.post(key(FIRST), end_input());
+        outbox.post(key(FIRST), end_input(), FIRST);
         if is_heard {
-            while !matches!(outbox.inner.queue().entries[0].sent, Sent::Lost(_)) {
-                yield_now().await;
-            }
+            assert_eq!(outbox.next_answer().now_or_never(), None);
+            assert!(matches!(outbox.entries[0].sent, Sent::Lost(_)));
         }
         host.refuses.store(false, Ordering::Relaxed);
 
         outbox.subscribed(&subscription());
-        assert_eq!(ack.await, Ok(CommandAck::Accepted));
+        let accepted = (FIRST, Ok(CommandAck::Accepted));
+        assert_eq!(outbox.next_answer().await, accepted);
         assert_eq!(host.taken(), [key(FIRST)]);
     }
 }

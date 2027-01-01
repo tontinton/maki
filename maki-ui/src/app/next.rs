@@ -13,7 +13,6 @@ use super::{App, MAIN_CHAT, Msg, QueuedMessage};
 use crate::components::Action;
 use crate::components::input::Draft;
 use crate::components::keybindings::key;
-use crate::storage_writer::TEXT_GAP;
 
 const STILL_OPENING_MSG: &str = "the new session is still on its way";
 pub(crate) const STAYED_MSG: &str = "stayed in this session";

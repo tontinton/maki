@@ -1,7 +1,6 @@
 //! A bench links this crate from outside, so the few private items it needs
 //! to build an `App` and drive its input get a public door here.
 
-use std::future::pending;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
@@ -12,17 +11,13 @@ use maki_config::{DEFAULT_INPUT_HISTORY_SIZE, UiConfig};
 use maki_lua::{
     InputEdit, InputRule, PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule, TextEdit,
 };
-use maki_protocol::{
-    ApiError, Command, CommandKey, Draft, HostLink, ResumePoint, SameProcess, Subscription,
-};
-use maki_providers::provider::BoxFuture;
+use maki_protocol::{Draft, HostLink, SameProcess};
 use maki_providers::{Model, ModelTier};
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::state_writer::StateWriter;
 use ratatui::layout::Rect;
 
-use crate::agent::port::{Acked, SessionPort};
 use crate::agent::shared_queue::{Start, queue};
 use crate::app::session_state::blank_config;
 use crate::app::{App, Client};
@@ -72,7 +67,6 @@ pub fn app(storage: StateDir) -> App {
         own_host: None,
     };
     let (queue, ..) = queue(Start {
-        host: Arc::new(Nobody),
         config: blank_config(model.spec()),
         draft: Draft::default(),
     });
@@ -80,20 +74,6 @@ pub fn app(storage: StateDir) -> App {
     let mut app = App::on(id, Path::new(CWD), client, queue, Arc::default());
     app.state.update_model(&model);
     app
-}
-
-struct Nobody;
-
-impl SessionPort for Nobody {
-    fn post(&self, _: CommandKey, _: Command) -> BoxFuture<'static, Acked> {
-        Box::pin(pending())
-    }
-
-    fn leave(&self) {}
-
-    fn resubscribe(&self, _: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
-        Box::pin(pending())
-    }
 }
 
 pub fn input_value(app: &App) -> &str {

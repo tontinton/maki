@@ -10,14 +10,11 @@ use maki_protocol::{
     Unread,
 };
 use test_case::test_case;
-use tokio::sync::mpsc::unbounded_channel;
 
 use super::{
-    BASH, CALL, LINE, PROMPT, Phony, REASON, There, draws, finished_call, running_call, said,
-    type_text,
+    BASH, CALL, LINE, PROMPT, REASON, There, draws, finished_call, running_call, said, type_text,
 };
-use crate::agent::Resync;
-use crate::agent::host::{End, HostUpdate, TabHost};
+use crate::agent::{HostUpdate, Resync};
 use crate::app::{App, Msg};
 use crate::components::{Action, key};
 
@@ -75,8 +72,8 @@ fn tell_child(there: &mut There, event: SessionEvent) {
 }
 
 /// The user typed [`LINE`] in the tab of a subagent at work.
-fn typed_to_a_subagent(host: Phony) -> There {
-    typed_in(There::on(host, running_call()))
+fn typed_to_a_subagent(refuses: Option<ApiError>) -> There {
+    typed_in(There::on(refuses, running_call()))
 }
 
 fn typed_in(mut there: There) -> There {
@@ -180,7 +177,7 @@ fn a_subagent_that_failed_says_why(open: fn(SessionView) -> There) {
 
 #[test]
 fn a_subagent_that_ends_says_what_it_never_read() {
-    let mut there = typed_to_a_subagent(Phony::default());
+    let mut there = typed_to_a_subagent(None);
     there.tell(subagent(FIRST, 0, Some(SubagentStatus::Done)));
     let screen = there.screen();
     assert!(!screen.contains(QUEUE), "{screen}");
@@ -189,18 +186,12 @@ fn a_subagent_that_ends_says_what_it_never_read() {
 
 #[tokio::test]
 async fn a_message_the_host_refused_waits_no_more() {
-    let refuses = Some(ApiError::Rejected {
+    let refusal = ApiError::Rejected {
         code: RejectCode::NotRunning,
         message: REASON.into(),
-    });
-    let there = typed_to_a_subagent(Phony {
-        refuses,
-        ..Phony::default()
-    });
-    let mut app = there.app;
-    let (updates, mut heard) = unbounded_channel();
-    let mut tab = TabHost::new((there.feed, there.posted), updates);
-    tab.settle(End::Tab).await;
+    };
+    let there = typed_to_a_subagent(Some(refusal));
+    let (mut app, mut heard) = there.answers();
     let Ok(HostUpdate::SubagentAnswered {
         child,
         message,
@@ -218,7 +209,7 @@ async fn a_message_the_host_refused_waits_no_more() {
 /// The link lost it, and nobody wants it any more.
 #[test]
 fn a_message_taken_back_on_its_way_is_not_missed() {
-    let mut there = typed_to_a_subagent(Phony::default());
+    let mut there = typed_to_a_subagent(None);
     let Unread { id, .. } = sent_to_the_subagent(&there);
 
     press(&mut there, ctrl('q'));
@@ -323,12 +314,11 @@ fn a_call_of_a_subagent_that_is_over_gets_its_header() {
 #[test_case(false, true ; "of_no_word")]
 #[test_case(true, false ; "of_the_answer")]
 fn a_fold_tells_what_waits_after_a_gap(is_answered: bool, waits: bool) {
-    let mut there = typed_to_a_subagent(Phony::default());
+    let mut there = typed_to_a_subagent(None);
     let Unread { id, .. } = sent_to_the_subagent(&there);
     let view = there.app.told().clone();
     there.app.resync(Resync {
         view: Box::new(view),
-        attached: false,
         missed_end: false,
         rewind_taken: None,
     });

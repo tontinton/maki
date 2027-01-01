@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures::future::join_all;
 use maki_agent::{SessionEndReason, SessionMailbox};
-use maki_protocol::EndReason;
+use maki_protocol::{Draft, EndReason};
 use maki_storage::id::MakiId;
 use maki_storage::sessions::SAVE_FAILED;
 use tokio::time::timeout;

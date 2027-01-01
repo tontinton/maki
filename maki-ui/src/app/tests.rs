@@ -4,7 +4,7 @@ use super::session::{FORK_EMPTY_MSG, turn_writers};
 use super::view::NO_INPUT_TAB_HINT;
 use super::*;
 use crate::AppSession;
-use crate::agent::port::tests::{Takes, queue_to};
+use crate::agent::shared_queue::tests::queue_alone;
 use crate::agent::{Resync, shared_queue};
 use crate::app::tasks::{TaskParent, TaskStatus};
 use crate::chat::{
@@ -256,8 +256,7 @@ fn build_app_with_session(
         ..own_client(dir, events)
     };
     let state = SessionState::from_session(&session, &model);
-    let host = Arc::new(Takes::default());
-    let (queue, ..) = queue_to(Arc::clone(&host) as _);
+    let (queue, _, host) = queue_alone();
     let history = InputHistory::default();
     let mut app = App::new(state, client, queue, history, Arc::default());
     app.alone = Some(Alone::new(host, session, writer));
@@ -4752,7 +4751,6 @@ fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
             view.apply(&left);
             app.resync(Resync {
                 view,
-                attached: false,
                 missed_end: false,
                 rewind_taken: Some(key),
             });
@@ -6068,7 +6066,6 @@ fn fall_behind(app: &mut App, standing: &[&str]) {
     view.asks.retain(|it| standing.contains(&&*it.id.0));
     app.resync(Resync {
         view: Box::new(view),
-        attached: false,
         missed_end: false,
         rewind_taken: None,
     });
@@ -10091,7 +10088,7 @@ fn restored_and_switched_thinking_selects_a_declared_picker_row(
     toggle_only: bool,
     expected: &str,
 ) {
-    let (_tmp, storage, _writer, mut app) = tempdir_app();
+    let (_tmp, _, _writer, mut app) = tempdir_app();
     let mut model = test_model();
     model.provider = Arc::from("llama-cpp");
     model.max_output_tokens = Some(NATIVE_OUTPUT_CAP);

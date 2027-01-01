@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use maki_protocol::{
     ApiError, ListFilter, LiveState, Mode, OpenSession, RejectCode, SessionApi, SessionId,
-    SessionInfo, SessionSummary, StartConfig, TrustGrant, plain_line,
+    SessionInfo, SessionSummary, StartConfig, TrustGrant,
 };
 use tokio::time::Instant;
 

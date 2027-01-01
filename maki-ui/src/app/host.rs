@@ -189,7 +189,6 @@ impl App {
         }
         self.resync(Resync {
             view: Box::new(view),
-            attached: false,
             missed_end: false,
             rewind_taken: None,
         });

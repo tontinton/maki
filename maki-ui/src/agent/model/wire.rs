@@ -495,7 +495,7 @@ impl Wire {
         self.tab.check_settled(view, &self.ran_before)?;
         self.check_rerun(&view.root.runs)?;
         let app = &self.tab.app;
-        let shown = self.tab.queue.shown_config();
+        let shown = Some(self.tab.queue.shown_config());
         ensure(shown == view.config, || {
             format!("{OTHER_CONFIG}: {:?}, not {shown:?}", view.config)
         })?;

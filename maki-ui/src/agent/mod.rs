@@ -1,19 +1,20 @@
 mod host;
 #[cfg(test)]
 mod model;
-pub(crate) mod port;
 mod remote;
 mod settings;
 pub(crate) mod shared_queue;
+mod task;
 
 use maki_protocol::{AskKinds, ClientInfo, ClientKind, Subscriber};
 
 use crate::app::App;
 
 pub(crate) use self::host::{HostUpdate, NotTaken, Resync};
-pub(crate) use self::remote::{Left, RemoteTab, Unanswered, is_refused};
+pub(crate) use self::remote::{Left, RemoteTab};
 pub(crate) use self::settings::{DRAFT_GAP, apply_change, told_draft};
 pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
+pub(crate) use self::task::{Unanswered, is_refused};
 
 const CLIENT_NAME: &str = "maki";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1419,6 +1420,7 @@ maki.api.register_tool({
 
         app.set_mode(Mode::Build);
         app.sync_host();
+        handles.until_heard();
         let said = Command::SetDraft {
             text: PHONE_DRAFT.into(),
             writers: None,
@@ -1574,8 +1576,7 @@ maki.api.register_tool({
             submit(&mut app, prompt, vec![picture()]);
             let said = told_until(&mut handles, drains(&app));
             for update in said {
-                resyncs +=
-                    usize::from(matches!(&update, HostUpdate::Resync(resync) if !resync.attached));
+                resyncs += usize::from(matches!(&update, HostUpdate::Resync(_)));
                 let _ = follow_host(&mut app, &handles.tab.queue, &mut notifications, update);
                 assert_eq!(bubbles(&mut app, prompt), [1]);
             }

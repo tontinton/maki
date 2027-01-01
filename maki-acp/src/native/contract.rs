@@ -41,6 +41,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 use tokio::time::timeout;
 
+use self::outbox::Poster;
 use super::frontend::OUTPUT_BUDGET;
 use super::{
     ANOTHER_WIRE, DETACH, DROP, Detach, END, EVENT, Event, INFO, LIST, OPEN, PROTOCOL_VERSION,
@@ -183,12 +184,12 @@ async fn subscribed_remote(
     (remote, subscription.expect(SUBSCRIBE_FAILED))
 }
 
-fn outbox_on(remote: &Arc<RemoteHost>, subscription: &Subscription) -> Outbox {
-    Outbox::new(
+fn outbox_on(remote: &Arc<RemoteHost>, subscription: &Subscription) -> Poster {
+    Poster::new(Outbox::new(
         Arc::clone(remote) as _,
         Arc::clone(remote) as _,
         subscription,
-    )
+    ))
 }
 
 fn replay_complete(seq: u64) -> Sequenced {

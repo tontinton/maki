@@ -71,10 +71,6 @@ impl Said {
     pub(super) fn holds_wakes(&mut self, on: bool) -> bool {
         mem::replace(&mut self.holds_wakes, on) != on
     }
-
-    pub(super) fn is_holding_wakes(&self) -> bool {
-        self.holds_wakes
-    }
 }
 
 /// A change the tab sent that the host neither shows nor answered yet.

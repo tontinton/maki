@@ -306,14 +306,6 @@ expression: catalog()
       "type": "set_cwd"
     },
     {
-      "path": "/work/src/main.rs",
-      "shown": true,
-      "type": "set_plan_file"
-    },
-    {
-      "type": "set_plan_file"
-    },
-    {
       "act": "take",
       "type": "plan"
     },
@@ -543,10 +535,6 @@ expression: catalog()
     "cancelled",
     "compact",
     "dropped"
-  ],
-  "DraftWriters": [
-    "agent",
-    "unvouched"
   ],
   "DropReason": [
     {
@@ -966,6 +954,91 @@ expression: catalog()
       "value": "hello"
     }
   ],
+  "OpenPick": [
+    {
+      "list": {
+        "cursor": {
+          "key": "<C-n>",
+          "nth": 1
+        },
+        "footer": [
+          [
+            "<C-n>",
+            "hello"
+          ]
+        ],
+        "keys": [
+          {
+            "confirm": "hello",
+            "key": "<C-n>",
+            "prompt": "hello",
+            "then": "stay"
+          }
+        ],
+        "notice": "hello",
+        "query": "hello",
+        "rows": [
+          {
+            "confirm": [
+              [
+                "<C-n>",
+                "hello"
+              ]
+            ],
+            "depth": 1,
+            "detail": [
+              {
+                "style": {
+                  "Named": "keyword"
+                },
+                "text": "hello"
+              }
+            ],
+            "elastic": 0,
+            "icon": [
+              {
+                "style": {
+                  "Named": "keyword"
+                },
+                "text": "hello"
+              }
+            ],
+            "id": {
+              "key": "<C-n>",
+              "nth": 1
+            },
+            "label": "hello",
+            "locked": "hello",
+            "section": "hello",
+            "section_detail": [
+              {
+                "style": {
+                  "Named": "keyword"
+                },
+                "text": "hello"
+              }
+            ]
+          }
+        ],
+        "says_moves": true,
+        "title": "hello"
+      },
+      "to": "s-1",
+      "win": "w-1"
+    },
+    {
+      "list": {
+        "footer": [],
+        "keys": [],
+        "notice": "",
+        "query": "",
+        "rows": [],
+        "says_moves": false,
+        "title": ""
+      },
+      "win": "w-1"
+    }
+  ],
   "OpenSession": [
     {
       "config": {
@@ -1063,11 +1136,116 @@ expression: catalog()
       "type": "fork"
     }
   ],
+  "OpenWindow": [
+    {
+      "bound": [
+        {
+          "desc": "hello",
+          "key": "<C-n>",
+          "normal": true
+        }
+      ],
+      "config": {
+        "anchor": "NW",
+        "border": "Rounded",
+        "col": 2,
+        "cursor_line": false,
+        "footer": [
+          [
+            "<C-n>",
+            "hello"
+          ]
+        ],
+        "height": {
+          "Percent": 70
+        },
+        "needs_input": false,
+        "order": 50,
+        "reserved_bottom": 0,
+        "reserved_top": 0,
+        "row": -1,
+        "split": "None",
+        "stack": false,
+        "title": "hello",
+        "title_pos": "Left",
+        "visible": true,
+        "width": {
+          "Percent": 60
+        },
+        "zindex": 50
+      },
+      "cursor": 2,
+      "focus": true,
+      "keys": [
+        "<C-n>"
+      ],
+      "lines": [
+        {
+          "spans": [
+            {
+              "style": {
+                "Named": "keyword"
+              },
+              "text": "hello"
+            }
+          ]
+        }
+      ],
+      "to": "s-1",
+      "win": "w-1"
+    },
+    {
+      "config": {
+        "anchor": "NW",
+        "border": "Rounded",
+        "col": 2,
+        "cursor_line": false,
+        "footer": [
+          [
+            "<C-n>",
+            "hello"
+          ]
+        ],
+        "height": {
+          "Percent": 70
+        },
+        "needs_input": false,
+        "order": 50,
+        "reserved_bottom": 0,
+        "reserved_top": 0,
+        "row": -1,
+        "split": "None",
+        "stack": false,
+        "title": "hello",
+        "title_pos": "Left",
+        "visible": true,
+        "width": {
+          "Percent": 60
+        },
+        "zindex": 50
+      },
+      "focus": false,
+      "keys": [],
+      "lines": [],
+      "win": "w-1"
+    }
+  ],
   "Origin": [
     {
       "child": "3n1JkqdKt4wRBXkNUyC5Ew",
       "depth": 1,
       "parent_tool_call": "toolu_01"
+    }
+  ],
+  "PendingCall": [
+    {
+      "ask": {
+        "show_task": {
+          "task": "toolu_01"
+        }
+      },
+      "call": "c-1",
+      "to": "s-1"
     }
   ],
   "PermissionAnswer": [
@@ -2176,7 +2354,7 @@ expression: catalog()
     {
       "text": "hello",
       "type": "draft",
-      "writers": "unvouched"
+      "writers": "unknown"
     },
     {
       "text": "hello",
@@ -2610,6 +2788,51 @@ expression: catalog()
     "tool_use",
     "max_tokens",
     "refusal"
+  ],
+  "StoredWriters": [
+    "agent",
+    "unknown"
+  ],
+  "Subagent": [
+    {
+      "context_tokens": 1000,
+      "ended": {
+        "ended_at": 1700000060000,
+        "error": "hello",
+        "status": "done",
+        "summary": "hello"
+      },
+      "model": "anthropic/claude-sonnet-4-5",
+      "name": "bash",
+      "options": {
+        "fast": true,
+        "thinking": "high"
+      },
+      "origin": {
+        "child": "3n1JkqdKt4wRBXkNUyC5Ew",
+        "depth": 1,
+        "parent_tool_call": "toolu_01"
+      },
+      "parent_call": "toolu_01",
+      "plugin": "notify",
+      "prompt": "hello",
+      "started_at": 1700000000000
+    },
+    {
+      "context_tokens": null,
+      "ended": null,
+      "model": null,
+      "name": "bash",
+      "options": null,
+      "origin": {
+        "child": "3n1JkqdKt4wRBXkNUyC5Ew",
+        "depth": 1,
+        "parent_tool_call": "toolu_01"
+      },
+      "parent_call": null,
+      "prompt": null,
+      "started_at": 1700000000000
+    }
   ],
   "SubagentEnd": [
     {

@@ -36,7 +36,7 @@ use maki_storage::sessions::{SessionClaim, StoredMode, StoredThinking};
 
 use crate::AppSession;
 use crate::agent::Resync;
-use crate::agent::port::tests::Takes;
+use crate::agent::shared_queue::tests::Takes;
 use crate::app::session_state::SessionState;
 use crate::app::{App, FLASH_NO_PLAN, MAIN_CHAT, Mode as TabMode};
 use crate::chat::Chat;
@@ -48,7 +48,7 @@ const NOT_ALONE: &str = "a real host has the session of this tab";
 /// What stands in for the host.
 pub(crate) struct Alone {
     /// What the tab sent.
-    host: Arc<Takes>,
+    host: Takes,
     projection: TabProjection,
     /// What the host stores, for tests to read back, see [`App::refresh`].
     session: Arc<AppSession>,
@@ -74,7 +74,7 @@ pub(crate) struct Alone {
 
 impl Alone {
     pub(in crate::app) fn new(
-        host: Arc<Takes>,
+        host: Takes,
         session: AppSession,
         writer: Arc<StorageWriter>,
     ) -> Self {
@@ -97,9 +97,9 @@ impl Alone {
 
     /// What the user did about the plan.
     pub(in crate::app) fn plan_acts(&self) -> Vec<PlanAct> {
-        let sent = self.host.0.lock().unwrap();
-        let acts = sent.iter().filter_map(|command| match command {
-            Command::Plan { act } => Some(act.clone()),
+        let sent = self.host.commands().into_iter();
+        let acts = sent.filter_map(|command| match command {
+            Command::Plan { act } => Some(act),
             _ => None,
         });
         acts.collect()
@@ -278,7 +278,6 @@ impl App {
         view.commands.clone_from(&self.view.commands);
         self.resync(Resync {
             view: Box::new(view),
-            attached: false,
             missed_end: false,
             rewind_taken: None,
         });

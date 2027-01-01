@@ -887,7 +887,7 @@ impl Desk {
             }
             HostUpdate::Resync(resync) => {
                 news.redraws = true;
-                self.resynced |= !resync.attached;
+                self.resynced = true;
                 let view = &resync.view;
                 let open = open_run(view).map(|open| open.cause.items());
                 self.waiting.retain(|item| {

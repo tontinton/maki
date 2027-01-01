@@ -20,8 +20,8 @@ use maki_protocol::{
     ApiError, Command, CommandAck, CommandKey, ConfigChange, HostInfo, HostLink, LinkState,
     ListFilter, OpenSession, SameProcess, SessionApi, SessionConfig, SessionId, SessionInfo,
     SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
+    TEXT_GAP,
 };
-use maki_server::persist::TEXT_GAP;
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick, Session, Task};
 use maki_server::testing::sessions::{Checked, Hunt, ensure, traced};
 use maki_server::testing::{
@@ -51,7 +51,8 @@ use super::world::{CWD, World};
 use super::{CASES_VAR, MAX_SHRINKS, MAX_STEPS, SEED_VAR, play_until, quiet_step};
 use crate::TabLeft;
 use crate::agent::host::DROPPED_ON;
-use crate::agent::remote::{DELETED, RemoteTab};
+use crate::agent::remote::RemoteTab;
+use crate::agent::task::DELETED;
 use crate::agent::{CLIENT_NAME, tui_subscriber};
 use crate::app::session::policy;
 use crate::app::tests::drawn_chats;

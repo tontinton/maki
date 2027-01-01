@@ -624,9 +624,7 @@ pub(crate) fn follow_host(
             return mem::take(&mut app.pending_actions);
         }
         HostUpdate::Resync(resync) => {
-            if !resync.attached {
-                notifications.resync(&resync.view);
-            }
+            notifications.resync(&resync.view);
             app.resync(resync);
         }
         // Also after a run Esc cut: an end the user saw may wait for this.

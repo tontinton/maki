@@ -16,16 +16,14 @@ use maki_protocol::{
     UiAsk, UiBinding, UiCallId, UiEvent, UiInput, UiKey, UiLists, WinId,
 };
 use test_case::test_case;
-use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::Instant;
 
 use super::{
     BASH, CALL, HOST, LINE, LinkState, NEXT_PROMPT, PROMPT, REASON, Status, There, config,
     question, running_call, type_text, view_with,
 };
-use crate::agent::host::{End, HostUpdate, TabHost};
 use crate::agent::shared_queue::Asked;
-use crate::agent::{NotTaken, Resync};
+use crate::agent::{HostUpdate, NotTaken, Resync};
 use crate::app::plugin_calls::{EditedCopy, UNSURE};
 use crate::app::{
     COMMAND_DEPTH_MSG, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED, MAX_COMMAND_DEPTH, Msg,
@@ -197,9 +195,9 @@ impl There {
     }
 
     fn answer_as(&mut self, took: Result<u32, NotTaken>) {
+        self.sends();
         let command = loop {
-            let posted = self.posted.try_recv().expect(NOTHING_TYPED);
-            if let Asked::Ui(command) = posted.asked {
+            if let Asked::Ui(command) = self.asked.pop_front().expect(NOTHING_TYPED) {
                 break command;
             }
         };
@@ -220,7 +218,6 @@ impl There {
     fn resync(&mut self, view: SessionView) {
         self.app.resync(Resync {
             view: Box::new(view),
-            attached: false,
             missed_end: false,
             rewind_taken: None,
         });
@@ -840,15 +837,13 @@ async fn the_answer_of_the_host_comes_back_to_the_tab() {
     let mut there = There::on_plugins(told(Vec::new()));
     there.run(RUN, "");
     type_text(&mut there.app, "ab");
-    let (updates, mut heard) = unbounded_channel();
-    let mut tab = TabHost::new((there.feed, there.posted), updates);
-    tab.settle(End::Tab).await;
+    let (mut app, mut heard) = there.answers();
     let Ok(HostUpdate::UiAnswered { command, took }) = heard.try_recv() else {
         panic!("{NOTHING_TYPED}");
     };
     assert_eq!(took, Ok(0));
-    there.app.host_answered(&command, took);
-    assert_eq!(there.app.input_box.buffer.value(), "ab");
+    app.host_answered(&command, took);
+    assert_eq!(app.input_box.buffer.value(), "ab");
 }
 
 type On = fn(SessionView) -> There;

@@ -726,14 +726,11 @@ impl App {
     }
 
     /// The host told its fold in place of events the tab never got, so the
-    /// chats are drawn from that. A tab that just attached has drawn it all
-    /// from what another host told as it opened, and only takes the fold and what
-    /// plugins have open.
+    /// chats are drawn from that.
     pub(crate) fn resync(
         &mut self,
         Resync {
             view,
-            attached,
             missed_end,
             rewind_taken,
         }: Resync,
@@ -750,13 +747,6 @@ impl App {
         self.mcp_picker.show(&self.view);
         self.offer_commands();
         self.show_models();
-        if attached {
-            self.show_spend();
-            self.follow_plan_file();
-            self.follow_plan_offer();
-            self.remake_host_windows();
-            return self.follow_asks(|_| true);
-        }
         self.show_spend();
         if let Some(asked) = &self.pending_rewind {
             // The word of its cut may be in the gap, and what it took is in the fold
@@ -1447,7 +1437,6 @@ mod tests {
 
         app.resync(Resync {
             view: Box::new(view),
-            attached: false,
             missed_end: false,
             rewind_taken: None,
         });
@@ -1645,7 +1634,6 @@ mod tests {
 
         app.resync(Resync {
             view,
-            attached: false,
             missed_end: false,
             rewind_taken: None,
         });
@@ -2318,7 +2306,6 @@ mod tests {
             told.iter().for_each(|event| view.apply(event));
             app.resync(Resync {
                 view,
-                attached: false,
                 missed_end: false,
                 rewind_taken: None,
             });
@@ -2345,7 +2332,6 @@ mod tests {
 
         app.resync(Resync {
             view,
-            attached: false,
             missed_end: false,
             rewind_taken: None,
         });
@@ -2374,7 +2360,6 @@ mod tests {
 
         app.resync(Resync {
             view,
-            attached: false,
             missed_end: false,
             rewind_taken: None,
         });
@@ -2400,7 +2385,6 @@ mod tests {
 
         app.resync(Resync {
             view,
-            attached: false,
             missed_end: false,
             rewind_taken: None,
         });

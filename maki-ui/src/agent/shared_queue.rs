@@ -1,7 +1,7 @@
-//! The tab's queue as the tab shows it. The queue itself is the host's: the
-//! tab posts each change to the host as it is made, so the host applies
-//! them in the order made. The tab keeps one list of what it sent, see [`Entries`]. The panel
-//! shows what of it waits, among what the host lists for other clients.
+//! The tab's queue as the tab shows it. The queue itself is the host's: the app posts each
+//! change to the task of its tab as it is made, so the host applies them in the order made. The
+//! tab keeps one list of what it sent, see [`Entries`]. The panel shows what of it waits, among
+//! what the host lists for other clients.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -19,13 +19,11 @@ use maki_protocol::{
     QueueItem as HostItem, QueueItemId, QueuedWork, RunCause, RunId, RunRecord, SessionConfig,
     SessionId, SessionView, ShellId, SubscriptionId, ToolCallId, UiInput, Waiting,
 };
-use maki_providers::provider::BoxFuture;
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
 use super::host::{A_PLUGIN, ANOTHER_CLIENT};
-use super::port::{Acked, SessionPort};
 use super::settings::{Said, Settings};
 use crate::components::input::Submission;
 use crate::components::question_form::one_line;
@@ -104,14 +102,29 @@ impl QueuedInput {
     }
 }
 
-/// A command the tab posted, and the host's answer to come.
-pub(crate) struct Posted {
-    pub(crate) asked: Asked,
-    pub(crate) ack: BoxFuture<'static, Acked>,
+/// What the app tells the task of its tab, which takes it in that order.
+// Nearly all of them are the large one.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Word {
+    /// For the host, whose answer comes back to what was `asked`.
+    Send {
+        key: CommandKey,
+        command: Command,
+        asked: Asked,
+    },
+    /// See [`RemoteTab::host_ends`](super::RemoteTab::host_ends).
+    HostEnds,
+    /// The tab goes and posts no prompt any more.
+    Leave,
+    /// To be told once the host answered all so far.
+    #[cfg(test)]
+    WhenHeard(oneshot::Sender<()>),
 }
 
 /// What a refusal undoes.
 pub(crate) enum Asked {
+    /// Nothing the tab shows: the command names what already left, or the session ended.
+    Nothing,
     /// A queued item, which then never runs.
     Item(QueueItemId),
     /// A side question, which then ends unanswered.
@@ -456,16 +469,16 @@ fn open_items(told: &SessionView) -> &[QueueItemId] {
     open.map_or(&[][..], |record| record.cause.items())
 }
 
+/// What the app reads as it draws and the task of the tab keeps current. Nobody holds one of the
+/// locks while he waits for anything.
 struct Shared {
     entries: Mutex<Entries>,
-    /// The session on its host, and what the tab told it.
-    host: Arc<dyn SessionPort>,
     /// The session's settings as the tab shows them.
     settings: Mutex<Settings>,
     said: Mutex<Said>,
 }
 
-fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -476,55 +489,50 @@ impl Shared {
 }
 
 /// The UI's end: what the panel shows, and every change the tab makes to
-/// its session's queue and runs, posted to the host as it is made.
+/// its session's queue and runs, posted as it is made.
 #[derive(Clone)]
 pub(crate) struct TabQueue {
     shared: Arc<Shared>,
-    posted: UnboundedSender<Posted>,
+    words: UnboundedSender<Word>,
 }
 
-/// The end the tab's host keeps current from the session's events.
+/// The end the tab's task keeps current from the session's events.
 pub(crate) struct QueueFeed {
     shared: Arc<Shared>,
 }
 
 /// What the tab starts its session with, which the host knows.
 pub(crate) struct Start {
-    pub(crate) host: Arc<dyn SessionPort>,
     pub(crate) config: SessionConfig,
     pub(crate) draft: Draft,
 }
 
-pub(crate) fn queue(start: Start) -> (TabQueue, QueueFeed, UnboundedReceiver<Posted>) {
-    let (posted, posted_rx) = unbounded_channel();
+pub(crate) fn queue(start: Start) -> (TabQueue, QueueFeed, UnboundedReceiver<Word>) {
+    let (words, words_rx) = unbounded_channel();
     let shared = Arc::new(Shared {
         entries: Mutex::default(),
-        host: start.host,
         settings: Mutex::new(Settings::new(start.config)),
         said: Mutex::new(Said::starting(start.draft)),
     });
     (
         TabQueue {
             shared: Arc::clone(&shared),
-            posted,
+            words,
         },
         QueueFeed { shared },
-        posted_rx,
+        words_rx,
     )
 }
 
 impl TabQueue {
-    /// Shows at once and reaches the host before this returns, under the item
+    /// Shows at once and goes to the host ahead of all that is posted later, under the item
     /// returned. `None` when the session is stopping, and then it goes nowhere.
     pub(crate) fn push(&self, queued: QueuedInput) -> Option<QueueItemId> {
         let key = mint_key();
         let command = queued.command();
         let mut entries = self.shared.entries();
         let item = entries.list(&key, queued)?;
-        let _ = self.posted.send(Posted {
-            asked: Asked::Item(item.clone()),
-            ack: self.shared.host.post(key, command),
-        });
+        self.ask(key, command, Asked::Item(item.clone()));
         Some(item)
     }
 
@@ -678,7 +686,11 @@ impl TabQueue {
     /// more to a run. So all that is queued stays queued, for the session file.
     pub(crate) fn close(&self) {
         self.shared.entries().withdrawn = true;
-        self.shared.host.leave();
+        self.tell(Word::Leave);
+    }
+
+    pub(super) fn host_ends(&self) {
+        self.tell(Word::HostEnds);
     }
 
     /// Whether the tab sent what the host lists as sent by `by`.
@@ -845,7 +857,7 @@ impl TabQueue {
     /// For a command whose refusal changes nothing the tab shows: one that
     /// names what already left, or a session that ended.
     fn post(&self, command: Command) {
-        drop(self.shared.host.post(mint_key(), command));
+        self.ask(mint_key(), command, Asked::Nothing);
     }
 
     /// For a command that stops something. The tab shows it as over, so the user has to
@@ -857,8 +869,16 @@ impl TabQueue {
     /// For a command the tab shows as done already: its refusal comes back
     /// as what it undoes, see [`super::HostUpdate`].
     fn ask(&self, key: CommandKey, command: Command, asked: Asked) {
-        let ack = self.shared.host.post(key, command);
-        let _ = self.posted.send(Posted { asked, ack });
+        self.tell(Word::Send {
+            key,
+            command,
+            asked,
+        });
+    }
+
+    /// Nobody listens once the tab hears no more of its session.
+    fn tell(&self, word: Word) {
+        let _ = self.words.send(word);
     }
 
     /// A change that leaves what the tab shows as it is, like connecting
@@ -1029,16 +1049,6 @@ impl QueueFeed {
     /// The tab's commands reach the host as `id` from here on.
     pub(super) fn subscribed(&self, id: SubscriptionId) {
         self.shared.entries().own.push(id);
-    }
-
-    /// A hold goes with its subscription, so a new one needs it said again. That goes out
-    /// under the lock, or it could follow the word of the tab that it holds no more.
-    pub(super) fn hold_again(&self) {
-        let said = lock(&self.shared.said);
-        if said.is_holding_wakes() {
-            let hold = Command::HoldWakes { on: true };
-            drop(self.shared.host.post(mint_key(), hold));
-        }
     }
 
     /// The session's settings as the host announced them.
@@ -1218,14 +1228,15 @@ pub(crate) fn mint_key() -> CommandKey {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use maki_protocol::{CursorSide, MessageId};
     use maki_providers::ImageMediaType;
     use test_case::test_case;
 
-    use super::super::port::tests::{Takes, queue_to};
     use super::*;
+    use crate::app::session_state::blank_config;
 
+    const MODEL: &str = "test-model";
     const FIRST: &str = "first";
     const SECOND: &str = "second";
     const THIRD: &str = "third";
@@ -1235,6 +1246,31 @@ mod tests {
     const SESSION: &str = "session-stopping";
     const RUN_ENDS_FIRST: &str = "a run can end between two commands of one Esc";
     const NOT_KEPT_ONCE: &str = "a message that never ran is kept queued exactly once";
+
+    /// Takes note of what the host would get, and never answers.
+    pub(crate) struct Takes(Mutex<(UnboundedReceiver<Word>, Vec<Command>)>);
+
+    impl Takes {
+        pub(crate) fn commands(&self) -> Vec<Command> {
+            let mut taken = lock(&self.0);
+            let (words, commands) = &mut *taken;
+            while let Ok(word) = words.try_recv() {
+                if let Word::Send { command, .. } = word {
+                    commands.push(command);
+                }
+            }
+            commands.clone()
+        }
+    }
+
+    /// The queue of a tab on a session that has nothing yet.
+    pub(crate) fn queue_alone() -> (TabQueue, QueueFeed, Takes) {
+        let (queue, feed, words) = queue(Start {
+            config: blank_config(MODEL.into()),
+            draft: Draft::default(),
+        });
+        (queue, feed, Takes(Mutex::new((words, Vec::new()))))
+    }
 
     fn message(text: &str, drawn: bool) -> QueuedInput {
         QueuedInput {
@@ -1254,7 +1290,7 @@ mod tests {
     }
 
     fn detached() -> (TabQueue, QueueFeed) {
-        let (tx, feed, _posted) = queue_to(Arc::new(Takes::default()));
+        let (tx, feed, _) = queue_alone();
         (tx, feed)
     }
 
@@ -1528,15 +1564,14 @@ mod tests {
     #[test_case(true ; "of_a_run_the_tab_knows")]
     #[test_case(false ; "of_a_run_the_tab_has_yet_to_hear_of")]
     fn an_esc_stops_what_waits_ahead_of_the_run(is_heard: bool) {
-        let takes = Arc::new(Takes::default());
-        let (tab, feed, _posted) = queue_to(Arc::clone(&takes) as _);
+        let (tab, feed, takes) = queue_alone();
         let running = tab.push(message(FIRST, true)).unwrap();
         let covered = tab.push(message(SECOND, false)).unwrap();
         let run = run();
         if is_heard {
             started(&feed, &run, &running);
         }
-        takes.0.lock().unwrap().clear();
+        let before = takes.commands().len();
 
         tab.cancel(None, Vec::new());
 
@@ -1546,14 +1581,13 @@ mod tests {
         };
         let targets = [CancelTarget::Item { item: covered }, cut];
         let esc = targets.map(|target| Command::Cancel { target });
-        assert_eq!(*takes.0.lock().unwrap(), esc, "{RUN_ENDS_FIRST}");
+        assert_eq!(takes.commands()[before..], esc, "{RUN_ENDS_FIRST}");
     }
 
     /// It still has them if its host ends.
     #[test]
     fn a_prompt_goes_out_as_typed_with_its_pictures() {
-        let takes = Arc::new(Takes::default());
-        let (tab, _feed, _posted) = queue_to(Arc::clone(&takes) as _);
+        let (tab, _feed, takes) = queue_alone();
         let picture = ImageSource::new(ImageMediaType::Png, Arc::from(SECOND));
         let input = PromptInput {
             text: COMMAND_LINE.into(),
@@ -1571,7 +1605,7 @@ mod tests {
         let sent = Command::Prompt {
             input: input.clone(),
         };
-        assert_eq!(*takes.0.lock().unwrap(), [sent]);
+        assert_eq!(takes.commands(), [sent]);
         let unrun = tab.take_unrun(false).into_iter();
         let unrun = unrun.map(|(_, message)| PromptInput::from(&message));
         assert_eq!(unrun.collect::<Vec<_>>(), [input]);
@@ -1729,6 +1763,12 @@ mod tests {
                 message.is_some_and(|message| message.text == text)
             });
             says.map(|entry| entry.item.clone())
+        }
+
+        pub(in crate::agent) async fn until_heard(&self) {
+            let (told, heard) = oneshot::channel();
+            self.tell(Word::WhenHeard(told));
+            let _ = heard.await;
         }
 
         /// The rows of the panel the tab sent itself.

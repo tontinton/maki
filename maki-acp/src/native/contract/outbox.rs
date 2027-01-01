@@ -2,8 +2,9 @@
 //! that break at any byte, and against hosts the test speaks for.
 
 use std::collections::BTreeSet;
+use std::future::poll_fn;
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -13,7 +14,7 @@ use async_trait::async_trait;
 use futures::future::{BoxFuture, join};
 use futures::{FutureExt, StreamExt};
 use maki_agent::pick::PickDid;
-use maki_protocol::outbox::{CLOSED, OFFLINE, TAKEN_BACK, UNANSWERED};
+use maki_protocol::outbox::{Acked, OFFLINE, TAKEN_BACK, UNANSWERED};
 use maki_protocol::{
     ApiError, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
     LogEpoch, MessageId, Outbox, QueueItemId, RunId, Seq, Sequenced, SessionApi, SessionEvent,
@@ -30,7 +31,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::runtime::Builder;
-use tokio::sync::watch;
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::sleep;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -80,9 +81,79 @@ const NOT_RESENT: &str = "the client did not send the command again under its ke
 const NOT_TAKEN_BACK: &str = "a prompt taken back was not dropped at once";
 const EARLY: &str = "a kept command was settled while the host was away";
 const OVER_TOO_EARLY: &str = "a prompt passed for over while it may wait on the host";
+const CLOSED: &str = "the session was left before the host answered";
+const NEVER_ANSWERED: &str = "the outbox let go of a command without an answer";
 const FOLLOWED: &str = "the client follows the session until the test ends";
 
-type Acked = Result<CommandAck, ApiError>;
+/// An [`Outbox`] whose owner is a task, for tests that post from outside and look at each answer
+/// by itself.
+pub(super) struct Poster {
+    outbox: Arc<Mutex<Outbox<Reply>>>,
+    /// The task has to look again.
+    moved: Arc<Notify>,
+    _reader: AbortOnDropHandle<()>,
+}
+
+type Reply = oneshot::Sender<Acked>;
+
+impl Poster {
+    pub(super) fn new(outbox: Outbox<Reply>) -> Self {
+        let outbox = Arc::new(Mutex::new(outbox));
+        let moved = Arc::new(Notify::new());
+        let reads = read_answers(Arc::clone(&outbox), Arc::clone(&moved));
+        Self {
+            outbox,
+            moved,
+            _reader: AbortOnDropHandle::new(tokio::spawn(reads)),
+        }
+    }
+
+    /// What is answered at once is so as this returns.
+    fn then(&self, act: impl FnOnce(&mut Outbox<Reply>)) {
+        let mut outbox = lock(&self.outbox);
+        act(&mut outbox);
+        while let Some((reply, acked)) = outbox.next_answer().now_or_never() {
+            let _ = reply.send(acked);
+        }
+        self.moved.notify_one();
+    }
+
+    pub(super) fn post(&self, key: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
+        let (reply, answer) = oneshot::channel();
+        self.then(|outbox| outbox.post(key, command, reply));
+        async move { answer.await.expect(NEVER_ANSWERED) }.boxed()
+    }
+
+    pub(super) fn subscribed(&self, subscription: &Subscription) {
+        self.then(|outbox| outbox.subscribed(subscription));
+    }
+
+    fn close(&self, why: ApiError) {
+        self.then(|outbox| outbox.close(why));
+    }
+
+    /// Resolves once nothing waits for an answer that a tab that leaves waits for.
+    async fn drained(&self) {
+        while lock(&self.outbox).waiting() > 0 {
+            sleep(TICK).await;
+        }
+    }
+}
+
+async fn read_answers(outbox: Arc<Mutex<Outbox<Reply>>>, moved: Arc<Notify>) {
+    loop {
+        // Nobody has the lock while this waits.
+        let answer = poll_fn(|cx| {
+            let mut outbox = lock(&outbox);
+            let next = pin!(outbox.next_answer());
+            next.poll(cx)
+        });
+        tokio::select! {
+            (reply, acked) = answer => drop(reply.send(acked)),
+            () = moved.notified() => {}
+        }
+    }
+}
 
 /// Dials through [`Pipes`], and loses the link after so many bytes went one
 /// way. What came through before still reaches the host, so a loss on the way
@@ -242,7 +313,7 @@ struct Post {
 /// does.
 async fn follow(
     remote: Arc<RemoteHost>,
-    outbox: Arc<Outbox>,
+    outbox: Arc<Poster>,
     session: SessionId,
     subscription: Subscription,
     followed: watch::Sender<Followed>,
@@ -274,7 +345,7 @@ struct Rig {
     pipes: Arc<Pipes>,
     leaky: Arc<Leaky>,
     session: SessionId,
-    outbox: Arc<Outbox>,
+    outbox: Arc<Poster>,
     posts: Posts,
     followed: watch::Receiver<Followed>,
     beside: Watch,
@@ -754,18 +825,6 @@ async fn a_prompt_taken_back_offline_never_goes_out(take_back: fn(QueueItemId) -
     assert_eq!(rig.prompts(), [1], "{NOT_ONCE}");
 }
 
-/// Leaving the session tells whoever still waits for an ack.
-#[tokio::test(start_paused = true)]
-async fn a_dropped_outbox_answers_what_waits() {
-    let (dialer, [mut first]) = scripted::<1>();
-    let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
-    let outbox = outbox_on(&remote, &subscription);
-    let ack = outbox.post(key(FIRST), prompt());
-    take_send(&mut first).await;
-    drop(outbox);
-    assert_eq!(guarded(ack).await, Err(transport(CLOSED)));
-}
-
 /// An upgraded host refuses this client for good, and so is all that waits
 /// for it, and all that is posted after.
 #[tokio::test(start_paused = true)]
@@ -1004,7 +1063,7 @@ async fn subscribe_as(remote: &RemoteHost, host: &mut RawPeer, id: &str) -> Subs
 }
 
 /// The next link is up, and the caller subscribed again as it was.
-async fn come_back(remote: &RemoteHost, host: &mut RawPeer, outbox: &Outbox) -> Subscription {
+async fn come_back(remote: &RemoteHost, host: &mut RawPeer, outbox: &Poster) -> Subscription {
     guarded(greet(host)).await;
     let next = subscribe_as(remote, host, SUBSCRIPTION).await;
     outbox.subscribed(&next);

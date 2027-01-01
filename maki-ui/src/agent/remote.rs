@@ -1,5 +1,5 @@
 //! A tab on a session it reaches by [`SessionApi`] alone, whichever process the host is. Its
-//! commands wait in an [`Outbox`] while the host is out of reach, and its stream comes back
+//! commands wait in its [`TabTask`] while the host is out of reach, and its stream comes back
 //! once the host does. If that one ended meanwhile the tab is over too, and another one on the
 //! next host takes its place, see [`RemoteTab::starts_over`].
 //!
@@ -7,120 +7,28 @@
 //! of its own making. A prompt goes out as it was typed, and the host expands a command
 //! in it.
 
-use std::future::ready;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
 
 use futures::StreamExt;
-use futures::stream::iter;
 use maki_agent::channel::try_recv;
-use maki_agent::{CancelToken, CancelTrigger};
 use maki_protocol::{
-    ApiError, Command, CommandKey, EndReason, EventStream, HostLink, LinkState, Outbox,
-    ResumePoint, Sequenced, SessionApi, SessionEvent, SessionId, SessionView, SubscribeRequest,
-    Subscription, SubscriptionId, UiInput, is_for_a_plugin,
+    ApiError, EventStream, HostLink, Seq, Sequenced, SessionApi, SessionEvent, SessionId,
+    SessionView, Subscription,
 };
-use maki_providers::provider::BoxFuture;
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
-use tracing::{debug, warn};
+use tracing::warn;
 
-use super::host::{DROPPED, End, HOST_RESTARTED, HostUpdate, TabHost};
-use super::port::{Acked, SessionPort};
+use super::host::{DROPPED, HostUpdate, TabHost};
 use super::settings::told_draft;
-use super::shared_queue::{QueuedMessage, Start, TabQueue, mint_key, queue};
-use super::tui_subscriber;
+use super::shared_queue::{QueuedMessage, Start, TabQueue, queue};
+use super::task::{Over, TabTask, Unanswered, request};
 use crate::app::{App, Client};
 
-/// The wait after a subscribe a host in reach refused.
-const RETRY_AFTER: Duration = Duration::from_secs(1);
-/// How long a tab that goes waits for the answers to what it posted. Many round trips to
-/// a far host, and short enough for a user who quits.
-const LEAVE_WAIT: Duration = Duration::from_secs(3);
-const LEFT: &str = "the tab left before the host confirmed it";
 const BAD_ID: &str = "the host named a session no tab can be on";
 const NO_CONFIG: &str = "the host told no settings of the session";
-const CLOSED: &str = "another client closed it";
-pub(super) const DELETED: &str = "another client deleted it";
-const FAILED: &str = "it failed";
-const COMPLETED: &str = "it was done";
-
-/// A session of `host`, for as long as a tab is on it.
-struct RemotePort {
-    host: Arc<dyn SessionApi>,
-    link: Arc<dyn HostLink>,
-    session: SessionId,
-    subscription: Mutex<SubscriptionId>,
-    outbox: Outbox,
-    said_last: Mutex<SaidLast>,
-    leaving: CancelTrigger,
-    /// The host ends next, so the tab goes without a word to it.
-    host_ends: AtomicBool,
-    unanswered: Arc<Unanswered>,
-    /// Why the session ended, if the host told that last.
-    ended: Arc<Mutex<Option<EndReason>>>,
-    over: OnceLock<String>,
-    /// See [`RemoteTab::starts_over`].
-    starts_over: AtomicBool,
-}
-
-/// What the tab said last and says again. The lock is held as either goes out, or an older one
-/// said again could go out behind the newest.
-struct SaidLast {
-    /// A hold goes with its subscription, so each new one needs it said again.
-    holds_wakes: bool,
-    /// The size of the terminal, for which the same holds.
-    screen: Option<Command>,
-    /// What of the session is on it.
-    focus: Option<Command>,
-}
-
-fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
-    of.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Since when the host owes the tab an answer and gave none.
-#[derive(Default)]
-pub(crate) struct Unanswered(Mutex<Owed>);
-
-#[derive(Default)]
-struct Owed {
-    answers: usize,
-    /// Of the last answer, or of the first command since there was nothing to answer.
-    since: Option<Instant>,
-}
-
-impl Unanswered {
-    fn owed(&self) -> MutexGuard<'_, Owed> {
-        lock(&self.0)
-    }
-
-    /// Until the guard goes.
-    fn wait(self: &Arc<Self>) -> AwaitedAnswer {
-        let mut owed = self.owed();
-        owed.answers += 1;
-        owed.since.get_or_insert_with(Instant::now);
-        AwaitedAnswer(Arc::clone(self))
-    }
-
-    pub(crate) fn for_how_long(&self) -> Option<Duration> {
-        Some(self.owed().since?.elapsed())
-    }
-}
-
-struct AwaitedAnswer(Arc<Unanswered>);
-
-impl Drop for AwaitedAnswer {
-    fn drop(&mut self) {
-        let mut owed = self.0.owed();
-        owed.answers -= 1;
-        owed.since = (owed.answers > 0).then(Instant::now);
-    }
-}
 
 /// What the user has to hear of a session the tab left.
 #[derive(Default)]
@@ -140,7 +48,8 @@ pub(crate) struct RemoteTab {
     /// All the host tells the tab, in order: every event of the session, and
     /// right behind it what the tab has to do about it.
     pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
-    port: Arc<RemotePort>,
+    over: Arc<OnceLock<Over>>,
+    unanswered: Arc<Unanswered>,
     /// `true` once all the tab posted got there.
     task: AbortOnDropHandle<bool>,
 }
@@ -156,44 +65,25 @@ impl RemoteTab {
         let id = session.0.parse().map_err(|_| ApiError::Internal {
             message: format!("{BAD_ID}: {session}"),
         })?;
-        let (subscription, view) = attach(&*host, &session).await?;
+        let (subscription, told, view) = attach(&*host, &session).await?;
         let Some(config) = view.config.clone() else {
             let message = NO_CONFIG.into();
             return Err(ApiError::Internal { message });
         };
-        let outbox = Outbox::new(Arc::clone(&host), Arc::clone(&link), &subscription);
-        let port = Arc::new(RemotePort {
-            outbox,
-            host,
-            link,
-            session,
-            subscription: Mutex::new(subscription.id.clone()),
-            said_last: Mutex::new(SaidLast {
-                holds_wakes: false,
-                screen: None,
-                focus: None,
-            }),
-            leaving: CancelToken::new().0,
-            host_ends: AtomicBool::new(false),
-            unanswered: Arc::default(),
-            ended: Arc::default(),
-            over: OnceLock::new(),
-            starts_over: AtomicBool::new(false),
-        });
-        let (queue, feed, posted) = queue(Start {
-            host: Arc::clone(&port) as _,
-            config,
-            draft: told_draft(&view),
-        });
+        let draft = told_draft(&view);
+        let (queue, feed, words) = queue(Start { config, draft });
         let (updates, host_rx) = unbounded_channel();
-        let tab = TabHost::new((feed, posted), updates);
-        let task = tokio::spawn(serve(tab, Arc::clone(&port), subscription));
+        let mut tab = TabHost::new(feed, updates);
+        tab.attached(subscription.id.clone(), &told, &view);
+        let seq = told.last().map_or(Seq(0), |told| told.seq);
+        let task = TabTask::new((host, link), session, (&subscription, seq), (tab, words));
         let tab = Self {
             session: id,
             queue,
             host_rx,
-            port,
-            task: AbortOnDropHandle::new(task),
+            over: Arc::clone(&task.over),
+            unanswered: Arc::clone(&task.unanswered),
+            task: AbortOnDropHandle::new(tokio::spawn(task.run(subscription.events))),
         };
         Ok((tab, view))
     }
@@ -205,7 +95,7 @@ impl RemoteTab {
     /// The app of the tab, whose host runs the session in `cwd`, with `view` as [`Self::open`]
     /// returned it.
     pub(crate) fn app(&self, cwd: &Path, view: SessionView, client: Client) -> App {
-        let unanswered = Arc::clone(&self.port.unanswered);
+        let unanswered = Arc::clone(&self.unanswered);
         let mut app = App::on(self.session(), cwd, client, self.queue.clone(), unanswered);
         app.show_told(view);
         app
@@ -214,7 +104,7 @@ impl RemoteTab {
     /// The host answered all that the tab posted so far.
     #[cfg(test)]
     pub(crate) async fn until_heard(&self) {
-        self.port.outbox.drained().await;
+        self.queue.until_heard().await;
     }
 
     /// The tab hears no more of the session: it left, the session is over or its host is
@@ -225,7 +115,10 @@ impl RemoteTab {
 
     /// Why the tab hears no more of the session, if its host said so.
     pub(crate) fn why_over(&self) -> Option<&str> {
-        self.port.over.get().map(String::as_str)
+        match self.over.get()? {
+            Over::Session(why) => Some(why),
+            Over::Host => None,
+        }
     }
 
     /// The host ended, and with it all it had only in memory. So the tab hears no more, and
@@ -233,7 +126,7 @@ impl RemoteTab {
     /// [`open_again`](crate::event_loop::open_again). Nobody heard of the prompts that
     /// [`TabQueue::take_unrun`] has.
     pub(crate) fn starts_over(&self) -> bool {
-        self.port.starts_over.load(Ordering::Relaxed)
+        matches!(self.over.get(), Some(Over::Host))
     }
 
     /// The host ends next, so as the tab leaves it only loses sight of its client. One that it
@@ -242,14 +135,14 @@ impl RemoteTab {
     ///
     /// Comes ahead of [`App::leave`], as the tab is on its way from there on.
     pub(crate) fn host_ends(&self) {
-        self.port.host_ends.store(true, Ordering::Relaxed);
+        self.queue.host_ends();
     }
 
     /// The session goes on without the tab. Waits a moment for what was posted to get
     /// there.
     pub(crate) async fn leave(mut self) -> Left {
         self.queue.close();
-        let is_told = self.task.await.unwrap_or_else(|error| {
+        let is_told = (&mut self.task).await.unwrap_or_else(|error| {
             warn!(%error, "the task of a remote tab failed");
             false
         });
@@ -264,7 +157,7 @@ impl RemoteTab {
             notes.extend(update.note().map(str::to_owned));
         }
         // Nobody opens the session again for them.
-        if self.port.starts_over.load(Ordering::Relaxed) {
+        if self.starts_over() {
             let unrun = self.queue.take_unrun(false).into_iter();
             notes.extend(unrun.map(|(_, QueuedMessage { text, .. })| format!("{DROPPED}: {text}")));
         }
@@ -274,38 +167,11 @@ impl RemoteTab {
     }
 }
 
-async fn serve(mut tab: TabHost, port: Arc<RemotePort>, subscription: Subscription) -> bool {
-    let subscription = port.noting(subscription);
-    let (is_told, gives_up) = tokio::select! {
-        biased;
-        _ = tab.listen(&*port, subscription) => {
-            port.note_over();
-            (false, Instant::now() + LEAVE_WAIT)
-        }
-        left = port.wind_down() => left,
-    };
-    let starts_over = port.starts_over.load(Ordering::Relaxed);
-    let why = if starts_over { HOST_RESTARTED } else { LEFT };
-    port.outbox.close(refused(why));
-    // The draft too is gone with a host that took it.
-    let is_lost = port.lost_its_queue();
-    let end = match is_lost {
-        _ if starts_over => End::Host,
-        true => End::Session,
-        false => End::Tab,
-    };
-    tab.settle(end).await;
-    if !port.host_ends.load(Ordering::Relaxed) {
-        port.detach(gives_up).await;
-    }
-    is_told && !is_lost
-}
-
-/// Subscribes and reads the catch-up, which the subscription then tells once more.
+/// Subscribes and reads the catch-up. Returns it with its fold.
 async fn attach(
     host: &dyn SessionApi,
     session: &SessionId,
-) -> Result<(Subscription, SessionView), ApiError> {
+) -> Result<(Subscription, Vec<Sequenced>, SessionView), ApiError> {
     let mut rebind = None;
     loop {
         let request = request(session, None, rebind);
@@ -318,8 +184,7 @@ async fn attach(
         for event in &told {
             view.apply(event);
         }
-        subscription.events = iter(told).chain(subscription.events).boxed();
-        return Ok((subscription, view));
+        return Ok((subscription, told, view));
     }
 }
 
@@ -336,197 +201,13 @@ async fn caught_up(events: &mut EventStream) -> Option<Vec<Sequenced>> {
     }
 }
 
-fn request(
-    session: &SessionId,
-    resume: Option<ResumePoint>,
-    rebind: Option<SubscriptionId>,
-) -> SubscribeRequest {
-    SubscribeRequest {
-        session: session.clone(),
-        subscriber: tui_subscriber(),
-        resume,
-        rebind,
-    }
-}
-
-/// Whether the host at the end of `link` takes no call of this client any more.
-pub(crate) fn is_refused(link: &dyn HostLink, error: &ApiError) -> bool {
-    matches!(error, ApiError::Incompatible { .. })
-        || matches!(*link.state().borrow(), LinkState::Gone(_))
-}
-
-fn refused(message: impl Into<String>) -> ApiError {
-    ApiError::Transport {
-        message: message.into(),
-    }
-}
-
-impl RemotePort {
-    fn subscription(&self) -> MutexGuard<'_, SubscriptionId> {
-        lock(&self.subscription)
-    }
-
-    /// `subscription`, without the word that its host exits. That ends no session: the
-    /// host has it stored, and opens it again once it is back. So the stream only breaks
-    /// off, as it does when the host crashes.
-    fn noting(&self, mut subscription: Subscription) -> Subscription {
-        let ended = Arc::clone(&self.ended);
-        let events = subscription.events.filter(move |told| {
-            ready(match &told.event {
-                SessionEvent::SessionEnded { reason, .. } if told.origin.is_none() => {
-                    *lock(&ended) = Some(reason.clone());
-                    *reason != EndReason::Shutdown
-                }
-                _ => true,
-            })
-        });
-        subscription.events = events.boxed();
-        subscription
-    }
-
-    /// The tab hears no more of the session. Leaves a reason that is known already.
-    fn note_over(&self) {
-        let why = lock(&self.ended).as_ref().and_then(|reason| match reason {
-            EndReason::Closed => Some(CLOSED),
-            EndReason::Deleted => Some(DELETED),
-            EndReason::Failed => Some(FAILED),
-            EndReason::Completed => Some(COMPLETED),
-            EndReason::Shutdown => None,
-        });
-        if let Some(why) = why {
-            let _ = self.over.set(why.to_owned());
-        }
-    }
-
-    /// Whether nothing on the host runs what it had queued. One that only lets this client
-    /// in no more goes on with it, and one of another version is a new process.
-    fn lost_its_queue(&self) -> bool {
-        lock(&self.ended).is_some()
-            || matches!(
-                *self.link.state().borrow(),
-                LinkState::Gone(ApiError::Incompatible { .. })
-            )
-    }
-
-    /// The host does not know the session. Unless it told of another end, the process that
-    /// ran it is gone.
-    fn has_lost_its_host(&self) -> bool {
-        let ended = lock(&self.ended);
-        ended
-            .as_ref()
-            .is_none_or(|reason| *reason == EndReason::Shutdown)
-    }
-
-    /// The user is told if the host owes `ack` for long.
-    fn awaited(&self, ack: BoxFuture<'static, Acked>) -> BoxFuture<'static, Acked> {
-        let awaited = self.unanswered.wait();
-        Box::pin(async move {
-            let _awaited = awaited;
-            ack.await
-        })
-    }
-
-    /// Right behind each new subscription of the outbox.
-    fn say_again(&self) {
-        let said = lock(&self.said_last);
-        for sight in [&said.screen, &said.focus].into_iter().flatten() {
-            drop(self.outbox.post(mint_key(), sight.clone()));
-        }
-        if said.holds_wakes {
-            let hold = Command::HoldWakes { on: true };
-            drop(self.outbox.post(mint_key(), hold));
-        }
-    }
-
-    /// Resolves once the tab left and all it posted is answered, or it waited for long
-    /// enough. Returns which of the two it is, and until when it may still wait.
-    async fn wind_down(&self) -> (bool, Instant) {
-        self.leaving.token().cancelled().await;
-        let gives_up = Instant::now() + LEAVE_WAIT;
-        let is_told = timeout_at(gives_up, self.outbox.drained()).await.is_ok();
-        (is_told, gives_up)
-    }
-
-    /// The host waits for this client no more, and asks somebody else.
-    async fn detach(&self, gives_up: Instant) {
-        let subscription = self.subscription().clone();
-        match timeout_at(gives_up, self.host.detach(&subscription)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => debug!(%error, "could not detach from a session"),
-            Err(_) => debug!("the host was out of reach as the tab left"),
-        }
-    }
-}
-
-impl SessionPort for RemotePort {
-    fn post(&self, key: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
-        let mut said = lock(&self.said_last);
-        match &command {
-            Command::HoldWakes { on } => said.holds_wakes = *on,
-            Command::Ui(UiInput::Screen { .. }) => said.screen = Some(command.clone()),
-            Command::Ui(UiInput::Focus { .. }) => said.focus = Some(command.clone()),
-            _ => {}
-        }
-        // A plugin may take its time, which is no trouble of the link.
-        let is_for_a_plugin = is_for_a_plugin(&command);
-        let ack = self.outbox.post(key, command);
-        match is_for_a_plugin {
-            true => ack,
-            false => self.awaited(ack),
-        }
-    }
-
-    fn leave(&self) {
-        self.leaving.handle().fire();
-    }
-
-    fn resubscribe(&self, resume: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
-        Box::pin(async move {
-            let _awaited = self.unanswered.wait();
-            loop {
-                let rebind = Some(self.subscription().clone());
-                let request = request(&self.session, Some(resume.clone()), rebind);
-                let error = match self.host.subscribe(request).await {
-                    Ok(subscription) => {
-                        *self.subscription() = subscription.id.clone();
-                        if subscription.epoch != resume.epoch {
-                            // Another client had the next host open the session already.
-                            self.starts_over.store(true, Ordering::Relaxed);
-                            return Err(refused(HOST_RESTARTED));
-                        }
-                        *lock(&self.ended) = None;
-                        self.outbox.subscribed(&subscription);
-                        self.say_again();
-                        return Ok(self.noting(subscription));
-                    }
-                    Err(error) => error,
-                };
-                let is_unknown =
-                    matches!(error, ApiError::Ended { .. } | ApiError::NotFound { .. });
-                if is_unknown && self.has_lost_its_host() {
-                    self.starts_over.store(true, Ordering::Relaxed);
-                    return Err(error);
-                }
-                if is_unknown || is_refused(&*self.link, &error) {
-                    self.note_over();
-                    let _ = self.over.set(error.describe(&self.host.info()));
-                    self.outbox.close(refused(error.to_string()));
-                    return Err(error);
-                }
-                warn!(%error, "could not subscribe again");
-                sleep(RETRY_AFTER).await;
-            }
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, HashSet, VecDeque};
     use std::fs;
-    use std::future::ready;
     use std::mem;
     use std::path::PathBuf;
+    use std::time::Duration;
 
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -538,13 +219,13 @@ mod tests {
     };
     use maki_lua::{PackCommand, PluginPermissions, PluginReach};
     use maki_protocol::{
-        Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CallState, CancelTarget, CommandInfo,
-        CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, Location,
-        MessageId, Mode, ModelInfo, ModelList, OpenSession, PermissionAnswer, PermissionAsk,
-        PermissionRule, PermissionRules, PlanAct, PlanFile, ProjectAnswers, Question,
-        QuestionOption, QueueItem, QueueItemId, QueuedWork, RejectCode, RuleEffect, RuleLayer,
-        SessionConfig, ShellEnd, ShellId, ShellUpdate, StartConfig, ToolBodyPatch, ToolCall,
-        ToolCallId, ToolStatus, UiCallId,
+        Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CallState, CancelTarget, Command,
+        CommandAck, CommandInfo, CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide,
+        FileSearch, LinkState, Location, MessageId, Mode, ModelInfo, ModelList, OpenSession,
+        PermissionAnswer, PermissionAsk, PermissionRule, PermissionRules, PlanAct, PlanFile,
+        ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork, RejectCode,
+        RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate, StartConfig,
+        SubscriptionId, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus, UiCallId,
     };
     use maki_providers::{
         ContentBlock, ImageMediaType, ImageSource, Message, Model, ModelTier, Role,
@@ -559,12 +240,12 @@ mod tests {
     use strum::IntoEnumIterator;
     use tempfile::TempDir;
     use test_case::test_case;
-    use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::{oneshot, watch};
+    use tokio::time::Instant;
 
     use super::super::host::Resync;
-    use super::super::port::Acked;
-    use super::super::shared_queue::{Posted, QueueFeed};
+    use super::super::shared_queue::{Asked, QueueFeed, Word};
+    use super::super::task::refused;
     use super::*;
     use crate::app::host::{YOLO_NOT_TAKEN_MSG, model_not_taken};
     use crate::app::session::policy;
@@ -632,38 +313,19 @@ mod tests {
     const MOVED_TO: &str = "/srv/other";
     const COPIED: &str = "only the fold has the messages";
 
-    /// The host's end, which takes note and refuses what `refuses` says.
-    #[derive(Default)]
-    struct Phony {
-        posted: Mutex<Vec<Command>>,
-        refuses: Option<ApiError>,
-    }
-
-    impl SessionPort for Phony {
-        fn post(&self, _: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
-            self.posted.lock().unwrap().push(command);
-            let acked = match &self.refuses {
-                Some(error) => Err(error.clone()),
-                None => Ok(maki_protocol::CommandAck::Accepted),
-            };
-            Box::pin(ready(acked))
-        }
-
-        fn leave(&self) {}
-
-        fn resubscribe(&self, _: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
-            Box::pin(std::future::pending())
-        }
-    }
-
     struct There {
         app: App,
         link: watch::Sender<LinkState>,
         unanswered: Arc<Unanswered>,
-        host: Arc<Phony>,
+        /// What the host says to each command, if it does not take them.
+        refuses: Option<ApiError>,
         queue: TabQueue,
         feed: QueueFeed,
-        posted: UnboundedReceiver<Posted>,
+        words: UnboundedReceiver<Word>,
+        /// What the host got and no test looked at yet.
+        got: Vec<Command>,
+        /// What the commands it got were for, oldest first.
+        asked: VecDeque<Asked>,
         laptop: TempDir,
     }
 
@@ -727,16 +389,19 @@ mod tests {
 
     impl There {
         fn open(view: SessionView) -> Self {
-            Self::on(Phony::default(), view)
+            Self::on(None, view)
         }
 
-        fn on(host: Phony, view: SessionView) -> Self {
-            Self::at(TempDir::new().unwrap(), host, view)
+        /// On a host that `refuses` whatever it gets.
+        fn on(refuses: Option<ApiError>, view: SessionView) -> Self {
+            Self {
+                refuses,
+                ..Self::at(TempDir::new().unwrap(), view)
+            }
         }
 
-        fn at(laptop: TempDir, host: Phony, view: SessionView) -> Self {
+        fn at(laptop: TempDir, view: SessionView) -> Self {
             let _runtime = enter_runtime();
-            let host = Arc::new(host);
             let storage = StateDir::from_path(laptop.path().to_path_buf());
             let link = watch::channel(LinkState::Up).0;
             let client = Client {
@@ -750,8 +415,7 @@ mod tests {
                 own_host: None,
             };
             let unanswered = Arc::<Unanswered>::default();
-            let (queue, feed, posted) = queue(Start {
-                host: Arc::clone(&host) as _,
+            let (queue, feed, words) = queue(Start {
                 config: view.config.clone().unwrap(),
                 draft: told_draft(&view),
             });
@@ -763,10 +427,12 @@ mod tests {
                 app,
                 link,
                 unanswered,
-                host,
+                refuses: None,
                 queue,
                 feed,
-                posted,
+                words,
+                got: Vec::new(),
+                asked: VecDeque::new(),
                 laptop,
             }
         }
@@ -784,7 +450,6 @@ mod tests {
             app.queue = MessageQueue::new(there.queue.clone());
             app.resync(Resync {
                 view: Box::new(view),
-                attached: true,
                 missed_end: false,
                 rewind_taken: None,
             });
@@ -799,7 +464,33 @@ mod tests {
             self.queue.follow_config(&mut self.app);
             self.app.sync_host();
             let _ = self.app.tell_plugins();
-            mem::take(&mut *self.host.posted.lock().unwrap())
+            self.sends();
+            mem::take(&mut self.got)
+        }
+
+        /// The host gets all that was sent.
+        fn sends(&mut self) {
+            while let Ok(word) = self.words.try_recv() {
+                if let Word::Send { command, asked, .. } = word {
+                    self.got.push(command);
+                    self.asked.push_back(asked);
+                }
+            }
+        }
+
+        /// The host answers all that was sent. Returns what the tab hears of that.
+        fn answers(mut self) -> (App, UnboundedReceiver<HostUpdate>) {
+            self.sends();
+            let (updates, heard) = unbounded_channel();
+            let mut tab = TabHost::new(self.feed, updates);
+            for asked in self.asked {
+                let acked = match &self.refuses {
+                    Some(error) => Err(error.clone()),
+                    None => Ok(CommandAck::Accepted),
+                };
+                tab.answered(asked, acked);
+            }
+            (self.app, heard)
         }
 
         fn changes(&mut self) -> Vec<ConfigChange> {
@@ -887,7 +578,6 @@ mod tests {
         fn fall_behind(&mut self) {
             self.app.resync(Resync {
                 view: Box::new(view_with(config())),
-                attached: false,
                 missed_end: false,
                 rewind_taken: None,
             });
@@ -1208,8 +898,7 @@ mod tests {
             text: PROMPT.into(),
             images: Vec::new(),
         });
-        let posted = there.posted.try_recv().unwrap();
-        let super::super::shared_queue::Asked::Change(key) = posted.asked else {
+        let Some(Asked::Change(key)) = there.asked.pop_front() else {
             panic!("{SAYS_NOTHING}");
         };
         let told = SessionConfig {
@@ -1255,7 +944,7 @@ mod tests {
         left.run(PROMPT, "");
         left.app.save_input_history();
 
-        let mut next = There::at(left.laptop, Phony::default(), view_with(config()));
+        let mut next = There::at(left.laptop, view_with(config()));
         next.app.update(Msg::Key(key(KeyCode::Up)));
 
         assert_eq!(next.app.input_box.buffer.value(), PROMPT);
@@ -1805,32 +1494,21 @@ mod tests {
             code: RejectCode::NotMovable,
             message: message.into(),
         });
-        let host = Phony {
-            refuses,
-            ..Phony::default()
-        };
         let mut view = running_call();
         view.config.as_mut().unwrap().model = KNOWN_MODEL.into();
-        let mut there = There::on(host, view.clone());
-        if is_here {
-            there = there.in_this_process(view.clone());
-            there.app.resync(Resync {
-                view: Box::new(view),
-                attached: false,
-                missed_end: false,
-                rewind_taken: None,
-            });
-        }
+        let there = There::on(refuses, view.clone());
+        let mut there = match is_here {
+            true => there.in_this_process(view),
+            false => there,
+        };
         assert_eq!(there.app.status, Status::Streaming);
         let press = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
         assert!(there.app.update(Msg::Key(press)).is_empty());
         let call = ToolCallId(CALL.into());
         assert_eq!(there.posts(), [Command::Background { call }]);
-        let (updates, _heard) = unbounded_channel();
-        let mut tab = TabHost::new((there.feed, there.posted), updates);
-        tab.settle(End::Tab).await;
-        let _ = there.app.tick();
-        assert_eq!(there.app.flash_text(), Some(told));
+        let (mut app, _heard) = there.answers();
+        let _ = app.tick();
+        assert_eq!(app.flash_text(), Some(told));
     }
 
     /// Told as it begins and as it ends, whatever closed the form, and not on each pass.
@@ -1844,19 +1522,6 @@ mod tests {
         there.app.close_all_overlays();
         assert_eq!(there.posts(), [hold(false)]);
         assert_eq!(there.posts(), []);
-    }
-
-    /// The host let go of a tab that was gone for too long, and of its hold with it.
-    #[test]
-    fn a_new_subscription_is_told_of_the_form_that_is_open() {
-        let mut there = There::open(view_with(config()));
-        let hold = |on| Command::HoldWakes { on };
-        there.feed.hold_again();
-        assert_eq!(there.posts(), []);
-        open_pack_review(&mut there.app);
-        assert_eq!(there.posts(), [hold(true)]);
-        there.feed.hold_again();
-        assert_eq!(there.posts(), [hold(true)]);
     }
 
     /// The host says ahead that a result starts a run, so the tab never reads as idle
@@ -2057,12 +1722,10 @@ mod tests {
         down(Some(SAID_BY_SSH), "reach for 2m: No route to host");
 
         there.link.send_replace(LinkState::Up);
-        let waits = there.unanswered.wait();
-        there.unanswered.owed().since = Some(ago(Duration::from_secs(7)));
+        there.unanswered.note(Some(ago(Duration::from_secs(7))));
         let screen = there.screen();
         assert!(screen.contains("waiting for box for 7s"), "{screen}");
-        drop(waits);
-        assert_eq!(there.unanswered.for_how_long(), None);
+        there.unanswered.note(None);
 
         let gone = LinkState::Gone(refused(REASON));
         there.link.send_replace(gone);
