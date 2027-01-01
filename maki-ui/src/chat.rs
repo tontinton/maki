@@ -811,6 +811,10 @@ impl Chat {
         self.messages_panel.streaming_thinking_is_empty()
     }
 
+    pub(crate) fn pending_text_renders(&self) -> usize {
+        self.messages_panel.pending_text_renders()
+    }
+
     #[cfg(test)]
     pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
         self.messages_panel.tool_turn_usage(tool_id)

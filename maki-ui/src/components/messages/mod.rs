@@ -713,6 +713,14 @@ impl MessagesPanel {
         self.streaming_thinking.is_empty()
     }
 
+    pub(crate) fn pending_text_renders(&self) -> usize {
+        self.cache
+            .segments()
+            .iter()
+            .filter(|seg| seg.awaiting_highlight())
+            .count()
+    }
+
     #[cfg(test)]
     pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
         self.messages.iter().rev().find_map(|msg| match &msg.role {
