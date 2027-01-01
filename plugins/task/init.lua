@@ -357,6 +357,9 @@ local function run_task(input, ctx, token)
   if out.is_error then
     out.body = failure_body(out.llm_output, ctx, card:get_lines())
   else
+    -- Saved with the reply, so the row ends with them too when it is drawn
+    -- again. Numbers only: with a text in it no output hook would see the reply.
+    out.state = counts
     out.body = result_body(out.llm_output, ctx, counts)
   end
   if foreground_note then
@@ -400,7 +403,7 @@ local function restore(_input, output, is_error, ctx)
     end
     return failure_body(output, ctx)
   end
-  return result_body(output, ctx)
+  return result_body(output, ctx, ctx:state())
 end
 
 maki.api.register_tool({

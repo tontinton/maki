@@ -1,6 +1,6 @@
 use crate::theme;
 
-use maki_highlight::StyledSegment;
+use maki_highlight::{StyledSegment, pool};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 
@@ -34,10 +34,13 @@ pub(crate) fn refresh_syntax_theme() {
 /// goes out by the names of its scopes. A style that a plugin mixed from it has
 /// no name, and gets a color of the terminal's own palette, which can be read in
 /// all themes.
+///
+/// Loads the languages in the background, or the first rows would go out without colors.
 pub fn highlight_for_clients() {
     maki_highlight::name_scopes(theme::colored_structure());
     let theme = theme::bundled(TERMINAL_COLORS_THEME).expect(TERMINAL_COLORS_LOADS);
     maki_highlight::set_theme(theme.syntax);
+    pool::spawn(maki_highlight::warmup);
 }
 
 fn ui_style(style: Style) -> maki_highlight::UiStyle {
@@ -96,6 +99,7 @@ mod tests {
     use super::*;
     use maki_agent::types::{InlineStyle, SpanColor};
     use maki_agent::{SYNTAX_DIM, SpanStyle, syntax_style_name};
+    use maki_highlight::pool::{Lane, run_async};
     use maki_highlight::{SegmentColor, highlight_code};
     use ratatui::style::Color;
     use test_case::test_case;
@@ -133,6 +137,14 @@ mod tests {
         let style = convert_segment(&no_mods);
         assert_eq!(style.fg, Some(Color::Rgb(100, 100, 100)));
         assert!(style.add_modifier.is_empty());
+    }
+
+    /// The thread of the pool does one job after the other.
+    #[tokio::test]
+    async fn a_host_loads_the_languages_before_it_needs_them() {
+        highlight_for_clients();
+        run_async(Lane::Foreground, || ()).await;
+        assert!(is_ready());
     }
 
     /// A color of its own could be the background of the client's theme.

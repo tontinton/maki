@@ -760,7 +760,7 @@ impl TerminalMux {
 
 impl TerminalGuard {
     pub(crate) fn init(max_log_bytes: u64) -> Result<(Self, Tui)> {
-        let terminal = enter_tui().inspect_err(|_| ratatui::restore())?;
+        let terminal = enter_tui().inspect_err(|_| restore())?;
         // A grammar thread catches its own panics and reports them as errors,
         // so tearing down the screen for one would leave maki running without
         // a UI. Any other panic gets the screen back first, so its message
@@ -772,7 +772,7 @@ impl TerminalGuard {
                 return;
             }
             stderr::unmute();
-            ratatui::restore();
+            restore();
             restore_hook(info);
         }));
         write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
@@ -793,12 +793,18 @@ fn enter_tui() -> io::Result<Tui> {
     Terminal::new(Vs16SafeBackend(CrosstermBackend::new(stdout())))
 }
 
+/// `ratatui::restore` panics where it cannot say on stderr that it failed, as on a terminal
+/// that was closed, and nothing would be saved then.
+fn restore() {
+    let _ = ratatui::try_restore();
+}
+
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let started = Instant::now();
         pop_terminal_modes();
         stderr::unmute();
-        ratatui::restore();
+        restore();
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "terminal restored"

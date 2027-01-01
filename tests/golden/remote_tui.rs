@@ -63,6 +63,14 @@ const COLORS: (&str, &str) = ("COLORTERM", "truecolor");
 /// The first answer, the call and its answer, and the last one.
 const MODEL_REQUESTS: usize = 4;
 const LOCAL: &str = "local";
+/// The sequence by which a terminal learns how to open the session again, and its secret.
+const RESUME_REPORT: &str = "]7577;";
+const RESUME_TOKEN: (&str, &str) = ("OSC7577_TOKEN", "secret");
+const RESUME_COMMAND: &str = ":argv=";
+const LIST_THERE: &str = "local · Sessions";
+/// Filters every session out of the list.
+const NO_TITLE: &str = "zz";
+const NULL: &str = "/dev/null";
 /// 128 and the number of the signal, as a shell reports one.
 const HUNG_UP: i32 = 129;
 const TERMINATED: i32 = 143;
@@ -104,8 +112,12 @@ struct Screen {
     column: usize,
     /// The start of a sequence the last read cut.
     cut: String,
+    /// The last [`RESUME_REPORT`].
+    resume: String,
     /// Somebody asked where the cursor is, as the trust card does.
     is_asked: bool,
+    /// Nobody reads on.
+    is_closed: bool,
     ended: bool,
 }
 
@@ -116,7 +128,9 @@ impl Screen {
             row: 0,
             column: 0,
             cut: String::new(),
+            resume: String::new(),
             is_asked: false,
+            is_closed: false,
             ended: false,
         }
     }
@@ -164,8 +178,11 @@ impl Screen {
         self.cells.extend(repeat_n(' ', COLUMNS));
     }
 
-    /// Only what moves the cursor or clears, as nothing else changes the text.
+    /// Of the text only what moves the cursor or clears, as nothing else changes it.
     fn obey(&mut self, sequence: &str) {
+        if sequence.starts_with(RESUME_REPORT) {
+            sequence.clone_into(&mut self.resume);
+        }
         let Some(sequence) = sequence.strip_prefix('[') else {
             return;
         };
@@ -283,6 +300,21 @@ impl Tui {
         let left = self.until(NEVER_ENDED, |screen| screen.ended);
         (left, self.maki.wait().expect(NEVER_ENDED))
     }
+
+    /// The user closes the window in a run, whose spinner wakes the reader, which then lets go
+    /// of the terminal too.
+    fn closes(mut self) -> ExitStatus {
+        let (screen, _) = &*self.shown;
+        let mut screen = screen.lock().unwrap_or_else(PoisonError::into_inner);
+        screen.is_closed = true;
+        drop(screen);
+        self.until(NEVER_ENDED, |screen| screen.ended);
+        self.terminal = File::open(NULL).expect(NO_TERMINAL);
+        let maki = &mut self.maki;
+        let has_ended = poll(HANG_GUARD, || !matches!(maki.try_wait(), Ok(None)));
+        assert!(has_ended, "{NEVER_ENDED}");
+        self.maki.wait().expect(NEVER_ENDED)
+    }
 }
 
 /// However the test ends, no maki stays.
@@ -341,9 +373,10 @@ fn watch(mut output: File, shown: &Shown) {
             let at = format!("{ESCAPE}[{};{}R", screen.row + 1, screen.column + 1);
             let _ = output.write_all(at.as_bytes());
         }
-        screen.ended = len == 0;
+        let ended = len == 0 || screen.is_closed;
+        screen.ended = ended;
         changed.notify_all();
-        if len == 0 {
+        if ended {
             return;
         }
     }
@@ -687,6 +720,86 @@ fn what_was_typed_ahead_of_the_tui_goes_nowhere() {
     let asked = provider.requests()[0].to_string();
     assert!(asked.contains(FIRST), "{asked}");
     assert!(!asked.contains(TYPED_AHEAD), "{asked}");
+}
+
+/// Nobody asks for anything on the way to a host of this machine, as in a plain maki.
+#[test]
+fn what_was_typed_ahead_here_is_in_the_input() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut command = remote.command(&sandbox, &provider);
+    command
+        .args([REMOTE_FLAG, LOCAL, "-m", MODEL])
+        .env(COLORS.0, COLORS.1);
+    let mut far = Tui::start(command);
+    far.types(TYPED_AHEAD);
+    far.shows(READY);
+    far.types(ENTER);
+    far.shows(FIRST_ANSWER);
+
+    let asked = provider.requests()[0].to_string();
+    assert!(asked.contains(TYPED_AHEAD), "{asked}");
+}
+
+/// As the first thing its first tab does.
+#[test]
+fn a_bare_resume_opens_the_list_of_the_host() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let maki = |args: &[&str]| {
+        let mut command = remote.command(&sandbox, &provider);
+        command.args([REMOTE_FLAG, LOCAL]).args(args);
+        Tui::start(command)
+    };
+    let mut first = maki(&["-m", MODEL]);
+    first.shows(READY);
+    first.types(&format!("{FIRST}{ENTER}"));
+    first.shows(FIRST_ANSWER);
+    first.types(EXIT_LINE);
+    let (left, status) = first.exits();
+    assert!(status.success(), "{status}: {left}");
+
+    let mut again = maki(&["-r"]);
+    again.shows(LIST_THERE);
+    again.shows(FIRST);
+    again.types(NO_TITLE);
+
+    again.lacks(FIRST);
+    again.shows(LIST_THERE);
+}
+
+/// A maki with its host in the same process. What came of the answer is on disk, as after a
+/// quit. But a terminal that restarts still knows how to open the session again.
+#[test_case(Some(Signal::HUP), HUNG_UP ; "hung_up")]
+#[test_case(Some(Signal::TERM), TERMINATED ; "terminated")]
+#[test_case(None, HUNG_UP ; "its_terminal_closed")]
+fn a_run_that_a_signal_cuts_is_saved(signal: Option<Signal>, code: i32) {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Stall(CUT_ANSWER)]);
+    let mut command = sandbox.command(&provider);
+    command
+        .args(["-m", MODEL])
+        .env(RESUME_TOKEN.0, RESUME_TOKEN.1);
+    let mut here = Tui::start(command);
+    here.shows(READY);
+    here.types(&format!("{FIRST}{ENTER}"));
+    here.shows(CUT_ANSWER);
+    let shown = Arc::clone(&here.shown);
+
+    let status = match signal {
+        Some(signal) => {
+            kill_process(Pid::from_child(&here.maki), signal).expect(NEVER_ENDED);
+            here.exits().1
+        }
+        None => here.closes(),
+    };
+
+    assert_eq!((status.code(), status.signal()), (Some(code), None));
+    sandbox.assert_saved(&[FIRST, CUT_ANSWER]);
+    let screen = shown.0.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(screen.resume.contains(RESUME_COMMAND), "{}", screen.resume);
 }
 
 #[test]

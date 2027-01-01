@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::iter::once;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -308,8 +309,9 @@ impl StatusBar {
                     .sum::<usize>()
                     + CWD_MODEL_SEPARATOR.width();
                 let available = (area.width as usize).saturating_sub(reserved);
-                // The model says more than the place, which keeps the name of its folder.
-                let least = TRUNCATE_PREFIX.width() + name_of(ctx.folder).width();
+                // The model says more than the place, which keeps the names of its host and folder.
+                let host = self.host.as_deref().map_or(0, |host| ahead(host).width());
+                let least = host + TRUNCATE_PREFIX.width() + name_of(ctx.folder).width();
                 let model = truncate_tail(ctx.model_id, available - least.min(available / 2));
                 let room = available.saturating_sub(model.width());
                 let place = place(self.host.as_deref(), ctx.folder, ctx.branch, room);
@@ -359,16 +361,28 @@ fn name_of(folder: &str) -> &str {
     folder.rsplit(['/', '\\']).next().unwrap_or(folder)
 }
 
-/// `host:folder:branch` cut to `room`, without what is not there. The start of it goes first
-/// and then the branch, which says little without the name of its folder.
+fn ahead(host: &str) -> String {
+    format!("{host}:")
+}
+
+/// `host:folder:branch` cut to `room`, without what is not there. The host stays, since the
+/// user has to know which machine he works on. The start of the folder goes first and then the
+/// branch, which says little without the name of its folder.
 fn place(host: Option<&str>, folder: &str, branch: Option<&str>, room: usize) -> String {
+    let named = host.map(ahead).unwrap_or_default();
+    let left = room.saturating_sub(named.width());
+    if let Some(host) = host
+        && left < TRUNCATE_PREFIX.width()
+    {
+        return truncate_label(host, room);
+    }
     let cut = |branch: Option<&str>| {
-        let parts = host.into_iter().chain([folder]).chain(branch);
-        truncate_tail(&parts.collect::<Vec<_>>().join(":"), room).into_owned()
+        let parts = once(folder).chain(branch);
+        truncate_tail(&parts.collect::<Vec<_>>().join(":"), left).into_owned()
     };
     let fits =
         |branch: &&str| cut(Some(branch)).ends_with(&format!("{}:{branch}", name_of(folder)));
-    cut(branch.filter(fits))
+    named + &cut(branch.filter(fits))
 }
 
 #[cfg(test)]
@@ -562,13 +576,36 @@ mod tests {
         assert!(text.contains(&format!(" {expected} ")), "{text}");
     }
 
-    #[test_case(24, "box:~/work/app:main" ; "all_of_it")]
-    #[test_case(10, "..app:main" ; "without_its_start")]
-    #[test_case(9, "..ork/app" ; "without_the_branch")]
-    #[test_case(5, "..app" ; "the_name_of_the_folder")]
-    fn a_place_gives_up_its_start_and_then_the_branch(room: usize, expected: &str) {
-        let place = place(Some("box"), "~/work/app", Some("main"), room);
+    #[test_case(Some("box"), 24, "box:~/work/app:main" ; "all_of_it")]
+    #[test_case(Some("box"), 14, "box:..app:main" ; "without_the_start_of_the_folder")]
+    #[test_case(Some("box"), 13, "box:..ork/app" ; "without_the_branch")]
+    #[test_case(Some("box"), 9, "box:..app" ; "the_names_of_host_and_folder")]
+    #[test_case(Some("box"), 5, "box" ; "the_name_of_the_host")]
+    #[test_case(Some("box"), 2, "b\u{2026}" ; "the_start_of_that")]
+    #[test_case(None, 10, "..app:main" ; "here_without_its_start")]
+    #[test_case(None, 9, "..ork/app" ; "here_without_the_branch")]
+    #[test_case(None, 5, "..app" ; "here_the_name_of_the_folder")]
+    fn a_place_keeps_its_host_and_gives_up_the_start_of_the_rest(
+        host: Option<&str>,
+        room: usize,
+        expected: &str,
+    ) {
+        let place = place(host, "~/work/app", Some("main"), room);
         assert_eq!(place, expected);
+    }
+
+    #[test]
+    fn a_long_folder_leaves_the_name_of_the_host() {
+        let mut bar = StatusBar::new(FLASH_TTL);
+        bar.name_host(&"box".into());
+        let folder = LONG_FOLDER.repeat(3);
+        let mut ctx = context(&Status::Idle, None, false, false);
+        (ctx.folder, ctx.branch) = (folder.as_str(), Some(LONG_BRANCH));
+
+        let text = draw_bar(&bar, &ctx);
+
+        assert!(text.contains("box:.."), "{text}");
+        assert!(text.contains("repository:feature/branch "), "{text}");
     }
 
     /// The bar has room for either of them in full.

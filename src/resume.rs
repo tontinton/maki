@@ -132,7 +132,7 @@ pub async fn open(
 ) -> Result<Opened> {
     let source = match &cli.resume {
         Some(Some(raw)) => Some(Source::Named(parse_id(raw)?)),
-        Some(None) if cli.print || cli.fork_session || cli.remote.is_some() => {
+        Some(None) if cli.print || cli.fork_session => {
             return Err(eyre!(PICKER_NEEDS_ID));
         }
         // A fresh session for the picker to open over.
@@ -231,32 +231,30 @@ async fn why_here(refused: Report, storage: &StateDir) -> Report {
     if let Some(ApiError::Internal { message }) = refused.downcast_ref() {
         return eyre!(message.clone());
     }
-    let missing = match refused.downcast_ref() {
+    let session = match refused.downcast_ref() {
+        // One without a message has no file yet, and another maki can have it all the same.
         Some(ApiError::NotFound { session }) => Some(session),
-        _ => None,
+        _ => {
+            let unopened = refused.downcast_ref::<Refused>();
+            unopened.map(|refused| &refused.session)
+        }
     };
-    let unopened = refused.downcast_ref::<Refused>();
-    let session = missing.or(unopened.map(|refused| &refused.session));
     let Some(Ok(id)) = session.map(|session| session.0.parse::<MakiId>()) else {
         return refused;
     };
-    let is_missing = missing.is_some();
     let Err(why) = StoredSession::claim_and_load(id, storage) else {
         return refused;
     };
-    if let SessionError::Busy { owner, .. } = &why {
-        let folder = match *owner {
-            Some(owner) => folder_of_host(owner, storage).await,
-            None => None,
-        };
-        let here = Target::Local { folder: None };
-        let there = folder.map(|folder| here.resume_command(&id.to_string(), &folder));
-        return eyre!(ways_out(&why, there.as_deref()));
-    }
-    match is_missing {
-        true => eyre!("{why}"),
-        false => refused,
-    }
+    let SessionError::Busy { owner, .. } = &why else {
+        return refused;
+    };
+    let folder = match *owner {
+        Some(owner) => folder_of_host(owner, storage).await,
+        None => None,
+    };
+    let here = Target::Local { folder: None };
+    let there = folder.map(|folder| here.resume_command(&id.to_string(), &folder));
+    eyre!(ways_out(&why, there.as_deref()))
 }
 
 /// Opens a tab again that the UI before a `/reload` left. Its session comes from the writer
@@ -465,7 +463,8 @@ mod tests {
     const MALFORMED_SESSION_ID: &str = "not-a-session-id";
     const UNUSED_SESSION_ID: &str = "01965087-4c71-7f00-8000-000000000000";
     const INVALID_ID_ERROR: &str = "invalid session id";
-    const NOT_FOUND_ERROR: &str = "not found";
+    /// The id as it was typed, and the words of a tab on another host.
+    const NO_SESSION_ERROR: &str = "no session 01965087-4c71-7f00-8000-000000000000";
     const FRESH_MODEL: &str = "anthropic/claude-fresh";
     const CONTEXT_SIZE: u32 = 4_242;
     const ID_PLACEHOLDER: &str = "{id}";
@@ -735,7 +734,7 @@ mod tests {
     /// on the same terminal looks exactly like the history was lost.
     #[test_case(&["-r", MALFORMED_SESSION_ID], INVALID_ID_ERROR ; "a malformed id to resume")]
     #[test_case(&["--session-id", MALFORMED_SESSION_ID], INVALID_ID_ERROR ; "a malformed id to write under")]
-    #[test_case(&["-r", UNUSED_SESSION_ID], NOT_FOUND_ERROR ; "an id nothing was written for")]
+    #[test_case(&["-r", UNUSED_SESSION_ID], NO_SESSION_ERROR ; "an id nothing was written for")]
     #[test_case(&["-r", "--print"], PICKER_NEEDS_ID ; "no picker in print mode")]
     #[test_case(&["-r", "--print", "--input-format", "stream-json"], PICKER_NEEDS_ID ; "no picker in sdk mode")]
     #[test_case(&["-r", "--fork-session"], PICKER_NEEDS_ID ; "no picker for a fork")]
@@ -899,8 +898,9 @@ mod tests {
     #[test_case(&["-r", HEX_SESSION_ID, "--fork-session"], Asked::Fork { source: HEX_SESSION_ID.into(), id: None } ; "fork")]
     #[test_case(&["-r", HEX_SESSION_ID, "--session-id", UNUSED_SESSION_ID], Asked::Fork { source: HEX_SESSION_ID.into(), id: Some(UNUSED_SESSION_ID.into()) } ; "a_redirect_forks_under_the_chosen_id")]
     #[test_case(&["-c"], Asked::Resume(NEWEST_ID.into()) ; "continue_resumes_the_one_the_host_names")]
+    #[test_case(&["--remote", "box", "-r"], Asked::New(None) ; "the_list_of_a_remote_tui_opens_over_a_new_one")]
     #[tokio::test]
-    async fn a_headless_run_asks_its_host_for_what_the_flags_name(args: &[&str], expected: Asked) {
+    async fn a_run_asks_its_host_for_what_the_flags_name(args: &[&str], expected: Asked) {
         let host = Recorder::listing(vec![listed(OLDER_ID, 1), listed(NEWEST_ID, 2)]);
         let cli = Cli::parse_from(std::iter::once("maki").chain(args.iter().copied()));
 

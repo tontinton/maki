@@ -150,9 +150,22 @@ pub fn terminal_width() -> Option<u16> {
 pub use event_loop::EventLoopParams;
 pub use terminal::set_resume_token;
 
+/// What becomes of keys that were typed on the plain terminal before the screen came up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypedAhead {
+    /// They are for the input.
+    Keep,
+    /// Another machine may have asked for them, as for a password.
+    Forget,
+}
+
 /// Leaves the plain terminal alone until each tab has its session, so the user can read why
 /// one has none. Ends no session: whoever made the host does, if it is of this process.
-pub async fn run(mut params: EventLoopParams, initial_prompt: Option<String>) -> Result<LeftUi> {
+pub async fn run(
+    mut params: EventLoopParams,
+    initial_prompt: Option<String>,
+    typed: TypedAhead,
+) -> Result<LeftUi> {
     let tabs = mem::take(&mut params.tabs).into_iter();
     let open = |tab| FirstTab::open(Arc::clone(&params.host), Arc::clone(&params.link), tab);
     let Ok(opened) = params.stop.race(try_join_all(tabs.map(open))).await else {
@@ -164,9 +177,8 @@ pub async fn run(mut params: EventLoopParams, initial_prompt: Option<String>) ->
         });
     };
     let opened = opened.map_err(|error| eyre!(error.describe(&params.host.info())))?;
-    if params.own_host.is_none() {
-        // Not sooner, as another host decides how long the user looks at the plain terminal, and
-        // he may have typed a password for it.
+    if typed == TypedAhead::Forget {
+        // Not sooner, as the other host decides how long the user looks at the plain terminal.
         tty_probe::forget_typed();
     }
     let (_guard, mut terminal) = match terminal::TerminalGuard::init(params.max_log_bytes) {

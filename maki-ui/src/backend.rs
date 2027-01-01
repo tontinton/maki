@@ -58,8 +58,11 @@ impl<B: Backend> Backend for Vs16SafeBackend<B> {
         self.0.hide_cursor()
     }
 
+    /// Never fails. A `Terminal` calls it as it drops, and panics where it cannot say on
+    /// stderr that it failed, as on a terminal that was closed.
     fn show_cursor(&mut self) -> Result<(), Self::Error> {
-        self.0.show_cursor()
+        let _ = self.0.show_cursor();
+        Ok(())
     }
 
     fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
@@ -103,6 +106,8 @@ impl<W: Write> Write for Vs16SafeBackend<W> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, ErrorKind, Write};
+
     use ratatui::backend::{Backend, CrosstermBackend};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
@@ -119,6 +124,25 @@ mod tests {
     const PLAIN_ROW: &str = "about 128 req/s|";
     const SHIFTED_WARNING_ROW: &str = "ab⚠️ against 30|";
     const NARROW_WARNING_SCREEN: &str = "⚠️  against 300 |";
+
+    /// A terminal that was closed.
+    struct Gone;
+
+    impl Write for Gone {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn a_closed_terminal_fails_no_drop() {
+        let mut backend = Vs16SafeBackend(CrosstermBackend::new(Gone));
+        assert!(backend.show_cursor().is_ok());
+    }
 
     /// A tiny terminal for one row that draws a VS16 emoji `vs16_width`
     /// columns wide. A covered column holds "", and writing over half of a

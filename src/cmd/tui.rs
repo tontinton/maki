@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
-use color_eyre::eyre::Context;
 #[cfg(not(unix))]
 use color_eyre::eyre::bail;
+use color_eyre::eyre::{Context, eyre};
 use futures::future::try_join_all;
 
 use maki_agent::permissions::PermissionManager;
@@ -23,7 +23,9 @@ use maki_server::{
 use maki_storage::id::MakiId;
 use maki_storage::sessions::SAVE_FAILED;
 use maki_storage::{StateDir, eprintln};
-use maki_ui::{AppSession, EventLoopParams, Exit, LeftUi, OpenedTab, OwnHost, PluginEnds, TabLeft};
+use maki_ui::{
+    AppSession, EventLoopParams, Exit, LeftUi, OpenedTab, OwnHost, PluginEnds, TabLeft, TypedAhead,
+};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::FAILURE_EXIT_CODE;
@@ -31,6 +33,7 @@ use crate::FAILURE_EXIT_CODE;
 use crate::bootstrap::report_warnings;
 use crate::bootstrap::{self, Bootstrap, Launch, Mode, Stack};
 use crate::cli::Cli;
+use crate::interrupt::Interrupt;
 use crate::print;
 use crate::provider_scripts;
 use crate::remote::Target;
@@ -186,11 +189,27 @@ struct Reloaded {
     mailboxes: Vec<SessionMailbox>,
 }
 
+/// A signal ends the UI and its host as a quit does, so each session is saved, whether a screen
+/// is up, was not yet, or is away for a `/reload`.
+async fn run_ui(mut boot: Bootstrap, legacy_notice: Option<String>) -> Result<()> {
+    let prompt = read_initial_prompt(boot.launch.cli.initial_prompt.take())?;
+    // Not sooner, or Ctrl+C would no longer end that read.
+    let interrupt = Interrupt::for_tui();
+    let ended = run_rounds(boot, prompt, legacy_notice, &interrupt.stop()).await;
+    interrupt.exit_if_caught().await;
+    ended
+}
+
 /// Each round has a stack of its own, a host that runs the sessions on it, and a UI that shows
 /// them. The host outlives its UI, and ends before the next round.
-async fn run_ui(boot: Bootstrap, mut legacy_notice: Option<String>) -> Result<()> {
+async fn run_rounds(
+    boot: Bootstrap,
+    mut initial_prompt: Option<String>,
+    mut legacy_notice: Option<String>,
+    stop: &CancelToken,
+) -> Result<()> {
     let Bootstrap {
-        mut launch,
+        launch,
         mut trust,
         mut stack,
         mut teardown,
@@ -204,7 +223,6 @@ async fn run_ui(boot: Bootstrap, mut legacy_notice: Option<String>) -> Result<()
         launch.storage.clone(),
         unbounded_channel().0,
     ));
-    let mut initial_prompt = read_initial_prompt(launch.cli.initial_prompt.take())?;
     let mut pick_session = matches!(launch.cli.resume, Some(None));
     let mut reloaded: Option<Reloaded> = None;
 
@@ -243,20 +261,22 @@ async fn run_ui(boot: Bootstrap, mut legacy_notice: Option<String>) -> Result<()
         }));
 
         let focused = reloaded.as_ref().map_or(0, |last| last.focused);
-        let opened = match reloaded.take() {
-            Some(last) => {
-                let exit_on_done = launch.cli.exit_on_done;
-                let opened = reopen_tabs(&host, &last.tabs, exit_on_done).await;
-                drop(last.mailboxes);
-                let unsent = last.unsent.into_iter();
-                opened.map(|(tabs, lost)| (tabs, Vec::from_iter(unsent.chain(lost))))
-            }
-            None => {
-                let opened = first_tab(&host, &launch, &stack).await;
-                opened.map(|(tab, notice)| (vec![tab], Vec::from_iter(notice)))
+        let opening = async {
+            match reloaded.take() {
+                Some(last) => {
+                    let exit_on_done = launch.cli.exit_on_done;
+                    let opened = reopen_tabs(&host, &last.tabs, exit_on_done).await;
+                    drop(last.mailboxes);
+                    let unsent = last.unsent.into_iter();
+                    opened.map(|(tabs, lost)| (tabs, Vec::from_iter(unsent.chain(lost))))
+                }
+                None => {
+                    let opened = first_tab(&host, &launch, &stack).await;
+                    opened.map(|(tab, notice)| (vec![tab], Vec::from_iter(notice)))
+                }
             }
         };
-        let left = match opened {
+        let left = match until_stopped(stop, opening).await {
             Ok((tabs, notices)) => {
                 let plugins = &stack.plugin_host;
                 let own_host = OwnHost {
@@ -303,9 +323,9 @@ async fn run_ui(boot: Bootstrap, mut legacy_notice: Option<String>) -> Result<()
                     ui_config: stack.config.ui.clone(),
                     input_history_size: stack.config.storage.input_history_size,
                     max_log_bytes: stack.config.storage.max_log_bytes,
-                    stop: CancelToken::none(),
+                    stop: stop.clone(),
                 };
-                let left = maki_ui::run(params, initial_prompt.take()).await;
+                let left = maki_ui::run(params, initial_prompt.take(), TypedAhead::Keep).await;
                 left.context("run UI")
             }
             Err(refused) => Err(refused),
@@ -319,9 +339,7 @@ async fn run_ui(boot: Bootstrap, mut legacy_notice: Option<String>) -> Result<()
         } = end_host(&host, &factory.mcp, goes_on).await;
         drop(host);
         if !goes_on {
-            for unsaved in storage_writer.shutdown(QUIT_WAIT).await {
-                eprintln!("{SAVE_FAILED}{unsaved}");
-            }
+            finish_writes(&storage_writer).await;
         }
         let LeftUi {
             mut tabs,
@@ -363,7 +381,7 @@ async fn run_ui(boot: Bootstrap, mut legacy_notice: Option<String>) -> Result<()
         // Re-read the store: a `/trust` grant, or a `maki trust add`
         // run in another terminal, only takes effect from here.
         trust = launch.resolve_trust();
-        let (new_stack, new_warnings, pack_report) = bootstrap::rebuild(
+        let rebuilding = bootstrap::rebuild(
             &launch,
             stack,
             &mut teardown,
@@ -371,8 +389,13 @@ async fn run_ui(boot: Bootstrap, mut legacy_notice: Option<String>) -> Result<()
             was_trusted,
             pack,
             Some(last_good),
-        )
-        .await?;
+        );
+        let rebuilt = until_stopped(stop, rebuilding).await;
+        if rebuilt.is_err() {
+            // There is no next round to write what no disk took yet.
+            finish_writes(&storage_writer).await;
+        }
+        let (new_stack, new_warnings, pack_report) = rebuilt?;
         stack = new_stack;
         if let Some(report) = pack_report {
             notice = report.changed().then(|| report.summary());
@@ -390,6 +413,19 @@ async fn run_ui(boot: Bootstrap, mut legacy_notice: Option<String>) -> Result<()
             unsent,
             mailboxes,
         });
+    }
+}
+
+/// Nobody reads the error of a stop, as maki exits by the signal.
+async fn until_stopped<T>(stop: &CancelToken, work: impl Future<Output = Result<T>>) -> Result<T> {
+    let done = stop.race(work).await;
+    done.unwrap_or_else(|stopped| Err(eyre!(stopped)))
+}
+
+/// The last writes of the process, and what never got to a disk.
+async fn finish_writes(writer: &StorageWriter) {
+    for unsaved in writer.shutdown(QUIT_WAIT).await {
+        eprintln!("{SAVE_FAILED}{unsaved}");
     }
 }
 

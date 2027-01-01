@@ -28,7 +28,7 @@ use maki_protocol::{ApiError, StartConfig};
 use maki_server::persist::StorageWriter;
 use maki_storage::last_remote::{persist_last_remote, read_last_remote};
 use maki_storage::{StateDir, paths};
-use maki_ui::{EventLoopParams, LeftUi};
+use maki_ui::{EventLoopParams, LeftUi, TypedAhead};
 use rustix::process::{Pid, Signal, kill_process, setsid};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 use tokio::io::{
@@ -572,7 +572,7 @@ pub async fn tui(mut cli: Cli, target: Option<Target>) -> Result<()> {
     let client = Client::load(cli.no_jit).await?;
     let here = env::current_dir().context(CWD_GONE)?;
     client.log_to(&here);
-    let interrupt = Interrupt::for_remote_tui();
+    let interrupt = Interrupt::for_tui();
     let modes = TerminalModes::now();
     // ssh ignores Ctrl+C, so a stop during its login ends the dial here.
     let opening = open_tui(&client, &cli, &target, &here, interrupt.stop());
@@ -580,7 +580,7 @@ pub async fn tui(mut cli: Cli, target: Option<Target>) -> Result<()> {
         Ok(opened) => {
             let params = opened?;
             let writer = Arc::clone(&params.storage_writer);
-            let left = maki_ui::run(params, prompt).await;
+            let left = maki_ui::run(params, prompt, typed_ahead(&target)).await;
             // Of no session, which it would return.
             let _ = writer.shutdown(QUIT_WAIT).await;
             left
@@ -599,6 +599,16 @@ pub async fn tui(mut cli: Cli, target: Option<Target>) -> Result<()> {
     });
     interrupt.exit_if_caught().await;
     result
+}
+
+/// A host of this machine has no word on the plain terminal. Any other one can ask for a
+/// password there, by the banner of ssh, the stderr of a container or what a port warns of, and
+/// in the input it would get the answer. A kept login or secret does not change that.
+fn typed_ahead(target: &Target) -> TypedAhead {
+    match target {
+        Target::Local { .. } => TypedAhead::Keep,
+        Target::Ssh { .. } | Target::Container { .. } | Target::Port { .. } => TypedAhead::Forget,
+    }
 }
 
 /// Says which one it is, as the user did not.
@@ -653,7 +663,7 @@ async fn open_tui(
         tabs: vec![session.info.into()],
         focused: 0,
         needs_login: false,
-        pick_session: false,
+        pick_session: matches!(cli.resume, Some(None)),
         exit_on_done: false,
         background_wait: None,
         asked_yolo: cli.yolo,
@@ -1429,6 +1439,15 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
                 "maki: Not sent: hi\n{RESUME_WITH}  maki --remote '{HOST}:/srv/; reboot #' -r {SESSION}\n"
             )
         );
+    }
+
+    #[test_case("local", TypedAhead::Keep ; "here")]
+    #[test_case("local:/srv/app", TypedAhead::Keep ; "here_in_another_folder")]
+    #[test_case(HOST, TypedAhead::Forget ; "over_ssh")]
+    #[test_case(CONTAINER, TypedAhead::Forget ; "in_a_container")]
+    #[test_case("maki://box", TypedAhead::Forget ; "at_a_port")]
+    fn another_machine_gets_nothing_typed_ahead(target: &str, expected: TypedAhead) {
+        assert_eq!(typed_ahead(&target.parse().unwrap()), expected);
     }
 
     #[test_case("slow", "box: slow\n" ; "one_line")]

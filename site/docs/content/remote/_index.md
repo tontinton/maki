@@ -73,6 +73,7 @@ While you are connected, every command, plugin and session in that folder can lo
 maki --remote devbox                           # a new session there, in the same folder as here
 maki --remote devbox:src/app                   # in ~/src/app there
 maki --remote devbox:/srv/app -c               # the newest session of /srv/app
+maki --remote devbox -r                        # pick one from the list of that folder
 maki --remote devbox -r <id>                   # one by id
 maki --remote devbox:/srv/app "fix the tests"  # with a first prompt
 maki --remote -c                               # the newest session where you were last
@@ -161,14 +162,11 @@ Maki says so when you try something that does not work on a remote session yet:
 |---------|---------|
 | `/login`, `/trust`, `/packupdate`, `/packdel` | Run Maki on the host |
 | `/cd`, `/reload` | Quit and open the other folder, or run `maki serve stop` on the host |
-| `/rename`, `/memory` | Run Maki on the host |
-| Rename and delete in `/sessions` | Run Maki on the host |
-| Delete in `/tasks`, and the jobs, times and costs it lists on this machine | Run Maki on the host |
 | Tiers in `/model`, `/context model` | Run Maki on the host |
 
-The host's plugins run there with their tools and hooks. Their windows, keymaps, hint lines, commands and `@` sources never show in a remote TUI.
+The host's plugins run there, and your TUI draws their windows, lists, keymaps, hint lines and commands. Plugins of this machine do not run in a remote session. `@` opens the file picker, without the sources of plugins.
 
-When a host opens a stored session, its plugins draw the newest 100 calls again, so they look as they did before. They fill in shortly after the session shows. Older calls show their output as plain text. Notes that a plugin put beside a result, like the number of matches of a `grep`, are not stored and become a count of lines.
+When a host opens a stored session, its plugins draw a call again once its row comes into view, so it looks as it did before. In a very long session the oldest calls show their output as plain text. Notes that a plugin put beside a result, like the number of matches of a `grep`, are not stored and become a count of lines. The same goes for a session that a plain `maki -c` opens. The lines an edit added and removed, and the turns and calls of a subagent that ended in its turn, stay.
 
 ## Containers
 

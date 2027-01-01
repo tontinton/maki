@@ -279,6 +279,16 @@ fn counted(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// Whether the state a plugin saves can repeat its output. The keys are its own words.
+fn holds_text(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(_) => true,
+        serde_json::Value::Array(items) => items.iter().any(holds_text),
+        serde_json::Value::Object(fields) => fields.values().any(holds_text),
+        _ => false,
+    }
+}
+
 /// Saturating arithmetic so callers can't overflow with any combination of inputs.
 fn lines_remaining_after(total: usize, start_line: usize, shown: usize) -> usize {
     let end = start_line.saturating_add(shown).saturating_sub(1);
@@ -386,10 +396,11 @@ impl ToolOutput {
     }
 
     /// The text a [`HookStage::Output`] hook may read and rewrite, or `None`
-    /// when the output has none to lend. Only a plain-text shape with no
-    /// `state` qualifies: the other variants render from their own fields, and
-    /// a `state` sidecar is saved with the session and re-rendered on restore,
-    /// so text a hook redacted would come back verbatim after a restart.
+    /// when the output has none to lend. Only a plain-text shape with no text
+    /// in its `state` qualifies: the other variants render from their own
+    /// fields, and a `state` sidecar is saved with the session and re-rendered
+    /// on restore, so text a hook redacted would come back verbatim after a
+    /// restart. Numbers, like how many calls a task made, hold none.
     ///
     /// One accessor for both directions, so a getter and a setter can never
     /// drift into letting a hook read text it cannot write back.
@@ -397,7 +408,9 @@ impl ToolOutput {
     /// [`HookStage::Output`]: crate::tools::HookStage::Output
     pub fn filterable_text_mut(&mut self) -> Option<&mut String> {
         match self {
-            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) if t.state.is_none() => {
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t)
+                if !t.state.as_ref().is_some_and(holds_text) =>
+            {
                 Some(&mut t.text)
             }
             _ => None,
@@ -1925,10 +1938,12 @@ mod tests {
     }
 
     fn text_with_state() -> TextOutput {
+        text_beside(serde_json::json!({ "text": FILTERABLE_TEXT }))
+    }
+
+    fn text_beside(state: serde_json::Value) -> TextOutput {
         TextOutput {
-            text: FILTERABLE_TEXT.into(),
-            instructions: None,
-            state: Some(serde_json::json!({ "text": FILTERABLE_TEXT })),
+            state: Some(state),
             ..FILTERABLE_TEXT.into()
         }
     }
@@ -1936,6 +1951,8 @@ mod tests {
     #[test_case(ToolOutput::Plain(FILTERABLE_TEXT.into()),   Some(FILTERABLE_TEXT) ; "plain_without_state_lends_text")]
     #[test_case(ToolOutput::Plain(text_with_state()),        None                  ; "plain_with_state_withholds_text")]
     #[test_case(ToolOutput::Markdown(text_with_state()),     None                  ; "markdown_with_state_withholds_text")]
+    #[test_case(ToolOutput::Plain(text_beside(serde_json::json!([{ "deep": [FILTERABLE_TEXT] }]))), None ; "text_deep_in_the_state_withholds_text")]
+    #[test_case(ToolOutput::Markdown(text_beside(serde_json::json!({ "calls": 2, "seen": [true, null] }))), Some(FILTERABLE_TEXT) ; "counts_in_the_state_lend_text")]
     #[test_case(ToolOutput::Plain(text_with_images(&[PIXELS])), Some(FILTERABLE_TEXT) ; "plain_with_images_lends_text")]
     #[test_case(ToolOutput::ReadDir(FILTERABLE_TEXT.into()), Some(FILTERABLE_TEXT) ; "read_dir_without_state_lends_text")]
     #[test_case(ToolOutput::Diff { path: "a.rs".into(), before: String::new(), after: String::new(), summary: FILTERABLE_TEXT.into() }, None ; "diff_withholds_text")]

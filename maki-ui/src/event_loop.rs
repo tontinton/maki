@@ -1300,6 +1300,8 @@ impl<'t> EventLoop<'t> {
             Wake::OpenedThere(opened) => self.finish_open_there(*opened),
             Wake::Stop => {
                 self.stop = CancelToken::none();
+                // A terminal that goes away brings the session back by the report.
+                self.program_resume = None;
                 let actions = self.focused_app().quit_with(ExitRequest::Success);
                 self.dispatch(self.focused, actions);
             }

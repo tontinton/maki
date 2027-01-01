@@ -22,11 +22,14 @@ use common::{
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{ToolContext, ToolRegistry};
 use maki_agent::{
-    AgentEvent, AgentMode, BufferSnapshot, CancelToken, Cutter, Envelope, SharedBuf, SpanStyle,
-    ToolDoneEvent, ToolOutput,
+    AgentEvent, AgentMode, BufferSnapshot, CancelToken, Cutter, Envelope, EventSender, SharedBuf,
+    SpanStyle, ToolDoneEvent, ToolOutput,
 };
+use maki_config::ToolOutputLines;
 use maki_lua::test_support::{BundledLoad, FINISHED_MARK, load_source_as_bundled, runtime};
-use maki_lua::{MoveOutcome, PluginError, PluginHost, SessionEndReason, UiAction};
+use maki_lua::{
+    MoveOutcome, PluginError, PluginHost, RestoreItem, RestoreReason, SessionEndReason, UiAction,
+};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
@@ -35,7 +38,7 @@ use maki_providers::{
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::paths::{session_data_dir, state_dir};
 use serde_json::{Deserializer, Value, json};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const TASK_PLUGIN: &str = "task";
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
@@ -1343,6 +1346,8 @@ const PEEK_ANNOTATION: &str = "1 line";
 const STATS_MARK: &str = "⋯ ";
 /// The stats row a run that ended badly leaves on top of its card.
 const CUT_SHORT_STATS: &str = "⋯ 1 turn · 1 call";
+/// The last row of a run with one call and an answer.
+const TOOK: &str = "2 turns · 1 call";
 
 /// A subagent tool that draws its own header, so a card showing it cannot be
 /// showing a name the host made up.
@@ -1940,4 +1945,41 @@ fn a_finished_task_shows_its_verdict_once(turns: Vec<Turn>, card_kept: bool, ver
     if card_kept {
         assert_eq!(body.starts_with(&shown.join("\n")), failed, "{body}");
     }
+}
+
+/// A host draws the row again from the reply in the session file.
+#[test]
+fn a_row_drawn_again_says_what_the_task_took() {
+    let (reg, host) = load_live_host();
+    let chat = Chat::live();
+    let (_run, run) = CancelToken::new();
+    let turns = vec![Turn::Call(peek_call()), Turn::Answer(LIVE_ANSWER)];
+    let mut call = start_live_task(&reg, &chat, &run, scripted(turns));
+    let done = call.finish();
+    let live = bodies_of(&mut call.events, LIVE_CALL_ID);
+    assert!(live[0].ends_with(TOOK), "{live:?}");
+
+    let (events, mut drawn) = unbounded_channel();
+    let handle = host.event_handle();
+    handle.request_restore(
+        RestoreItem {
+            tool: Arc::from(TASK_TOOL),
+            tool_use_id: LIVE_CALL_ID.to_owned(),
+            output: done.output.as_text(),
+            input: task_input(LIVE_NAME, None),
+            is_error: done.is_error,
+            tool_output_lines: ToolOutputLines::default(),
+            theme_gen: None,
+            clicks: Vec::new(),
+            state: done.output.state().cloned(),
+            task_id: None,
+            session_id: None,
+            reason: RestoreReason::Load,
+        },
+        EventSender::new(events, 0),
+    );
+    handle.wait_restore_complete_for_test();
+
+    let drawn = bodies_of(&mut drawn, LIVE_CALL_ID);
+    assert_eq!(drawn.last(), live.last());
 }

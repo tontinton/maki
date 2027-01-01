@@ -342,6 +342,8 @@ For JSON output, stdin prompts and the SDK wire format, see [Headless Mode](/doc
 
 ## Resume after a terminal restart
 
+If the terminal closes during a run, or a SIGTERM ends Maki, the run stops as it does when you quit. The answer so far and its cost are saved, and `maki -c` in the same directory opens the session again.
+
 Some terminals can reopen your session after the terminal itself restarts. They need to support the [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume) (OSC 7577). tmux, GNU screen and Zellij do not.
 
 Maki has nothing to configure. The terminal runs `maki -r <id>` in the same directory and keeps `--allowed-tools` and `--disallowed-tools`. All other flags are lost, so a session started with `--yolo` asks for permission again, and one with its own system prompt comes back with the default prompt.

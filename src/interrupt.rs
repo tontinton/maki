@@ -1,13 +1,14 @@
-//! SIGINT and SIGTERM in the modes without a terminal UI. By default a signal
-//! kills maki on the spot: the processes its tools started keep running as
-//! orphans, and no result is printed. Here the first signal stops the
-//! session instead, which stops that work, and maki exits as the signal would
-//! have once it is torn down. A second signal exits at once, in case the stop
-//! wedges. A signal the parent started maki with ignored stays ignored, as
-//! with `maki -p ... &` in a script.
+//! The signals that end maki. By default one kills it on the spot: the
+//! processes its tools started keep running as orphans, no result is printed,
+//! and the answer so far is lost. Here the first signal stops the session
+//! instead, which stops that work, and maki exits as the signal would have once
+//! it is torn down. In case the stop wedges, a second signal exits at once, and
+//! a TUI does by itself. A signal the parent started maki with ignored stays
+//! ignored, as with `maki -p ... &` in a script.
 
 use std::io::{self, Write as _};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use futures::future::select_all;
 use maki_agent::{CancelToken, CancelTrigger};
@@ -15,6 +16,7 @@ use maki_agent::{CancelToken, CancelTrigger};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 #[cfg(not(unix))]
 use tokio::signal::windows::{CtrlC, ctrl_c};
+use tokio::time::sleep;
 use tracing::{info, warn};
 
 #[cfg(unix)]
@@ -31,6 +33,9 @@ const WATCHED_BY_TUI: [SignalKind; 3] = [
 const CTRL_C_NUMBER: i32 = 2;
 /// A shell reports a process a signal killed as 128 plus the signal number.
 const SIGNAL_EXIT_BASE: i32 = 128;
+/// A TUI that is well is gone in a few seconds, as each step of its end has a limit. One that
+/// hangs would stay for good with no terminal to see it on.
+const TUI_END_LIMIT: Duration = Duration::from_secs(30);
 const FORCED_EXIT: &str = "maki: signalled again, exiting without stopping background work";
 
 #[cfg(unix)]
@@ -53,11 +58,14 @@ impl Interrupt {
         Self::watching(signals, true)
     }
 
-    /// For the TUI on another host, which stops nothing as it goes and is gone in seconds.
-    /// So a second signal need not force it.
-    #[cfg(unix)]
-    pub fn for_remote_tui() -> Self {
-        Self::watching(watched(&WATCHED_BY_TUI), false)
+    /// For a TUI. A second signal does not force it, since a terminal that closes sends two
+    /// and the first needs the time to save. [`TUI_END_LIMIT`] does.
+    pub fn for_tui() -> Self {
+        #[cfg(unix)]
+        let signals = watched(&WATCHED_BY_TUI);
+        #[cfg(not(unix))]
+        let signals = watched();
+        Self::watching(signals, false)
     }
 
     fn watching(signals: Vec<(i32, SignalStream)>, forces: bool) -> Self {
@@ -123,8 +131,11 @@ async fn watch(
     info!(signal = first, "signal caught, stopping the session");
     let _ = caught.set(first);
     trigger.cancel();
-    // Kept, since a signal nobody watches any more kills as before.
-    while !forces && next_signal(&mut signals).await.is_some() {}
+    if !forces {
+        sleep(TUI_END_LIMIT).await;
+        warn!(limit = ?TUI_END_LIMIT, "the end hangs, exiting without it");
+        crate::exit_at_once(exit_code(first));
+    }
     if let Some(second) = next_signal(&mut signals).await {
         let _ = writeln!(io::stderr(), "{FORCED_EXIT}");
         crate::exit_at_once(exit_code(second));
