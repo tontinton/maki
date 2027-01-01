@@ -350,7 +350,7 @@ pub fn refuse_sent_images(model: &Model, messages: &[Message]) -> usize {
 pub fn forgive_refused_images(model: &Model, messages: &[Message]) -> usize {
     messages
         .iter()
-        .flat_map(|message| &message.content)
+        .flat_map(|message| message.content.iter())
         .filter(
             |block| matches!(block, ContentBlock::Image { source, .. } if source.forgive(model)),
         )
@@ -387,29 +387,10 @@ pub async fn adapt_images_for_model<'a>(
     if edits.is_empty() {
         return Cow::Borrowed(messages);
     }
-    // A settled image hands its cached verdict back, so once anything here
-    // needed repairing `edits` is non-empty on every later turn too. The owned
-    // slice a provider takes has to carry every message, so the untouched ones
-    // are still cloned, but only a message an edit lands on is rebuilt, and it
-    // is rebuilt out of the blocks it keeps rather than cloned whole and then
-    // written over. History keeps the originals on purpose: see above.
-    // The walk above ran newest-first, so reversing the edits lines them up
-    // with a single forward pass.
-    let mut edits = edits.into_iter().rev().peekable();
-    let mut adapted = Vec::with_capacity(messages.len());
-    for (m, message) in messages.iter().enumerate() {
-        if edits.peek().is_none_or(|&(edited, ..)| edited != m) {
-            adapted.push(message.clone());
-            continue;
-        }
-        let mut content = Vec::with_capacity(message.content.len());
-        for (b, block) in message.content.iter().enumerate() {
-            match edits.next_if(|&(edited, at, _)| (edited, at) == (m, b)) {
-                Some((.., replacement)) => content.push(replacement),
-                None => content.push(block.clone()),
-            }
-        }
-        adapted.push(message.with_content(content));
+    // History keeps the originals on purpose: see above.
+    let mut adapted = messages.to_vec();
+    for (message, block, edit) in edits {
+        Arc::make_mut(&mut adapted[message].content)[block] = edit;
     }
     Cow::Owned(adapted)
 }
@@ -742,7 +723,10 @@ pub enum TaskAnswer {
 #[serde(try_from = "RawMessage")]
 pub struct Message {
     pub role: Role,
-    pub content: Vec<ContentBlock>,
+    /// Shared, since the agent, the file and every client of a session hold the same
+    /// messages, and so does a fork. Look before [`Arc::make_mut`]: it copies what another
+    /// one holds, even if nothing changes.
+    pub content: Arc<Vec<ContentBlock>>,
     pub display_text: Option<String>,
     pub kind: MessageKind,
     /// Calls whose results here are background receipts: each moved, and a
@@ -784,7 +768,7 @@ pub struct CompactionMark {
 #[derive(Deserialize)]
 struct RawMessage {
     role: Role,
-    content: Vec<ContentBlock>,
+    content: Arc<Vec<ContentBlock>>,
     #[serde(default)]
     display_text: Option<String>,
     #[serde(default)]
@@ -927,7 +911,8 @@ impl Message {
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: EMPTY_RESPONSE_MARKER.into(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }
@@ -937,38 +922,9 @@ impl Message {
     pub fn observation(text: String) -> Self {
         Self {
             role: Role::User,
-            content: vec![ContentBlock::Text { text }],
+            content: vec![ContentBlock::Text { text }].into(),
             kind: MessageKind::Observation,
             ..Default::default()
-        }
-    }
-
-    /// This message with {content} in place of its own, which is never
-    /// cloned. Takes every field apart, so a new one cannot be left behind.
-    pub fn with_content(&self, content: Vec<ContentBlock>) -> Self {
-        let Self {
-            role,
-            content: _,
-            display_text,
-            kind,
-            receipts,
-            answers,
-            markdown,
-            created_at,
-            compaction,
-            message_id,
-        } = self;
-        Self {
-            role: role.clone(),
-            content,
-            display_text: display_text.clone(),
-            kind: kind.clone(),
-            receipts: receipts.clone(),
-            answers: answers.clone(),
-            markdown: *markdown,
-            created_at: *created_at,
-            compaction: compaction.clone(),
-            message_id: message_id.clone(),
         }
     }
 
@@ -994,7 +950,7 @@ impl Message {
     pub fn context_update(text: String, update: FactsUpdate) -> Self {
         Self {
             role: Role::User,
-            content: vec![ContentBlock::Text { text }],
+            content: vec![ContentBlock::Text { text }].into(),
             kind: MessageKind::ContextUpdate(Arc::new(update)),
             ..Default::default()
         }
@@ -1027,7 +983,7 @@ impl Message {
     pub fn user(text: String) -> Self {
         Self {
             role: Role::User,
-            content: vec![ContentBlock::Text { text }],
+            content: vec![ContentBlock::Text { text }].into(),
             ..Default::default()
         }
     }
@@ -1035,7 +991,7 @@ impl Message {
     pub fn user_display(ai_text: String, display: String) -> Self {
         Self {
             role: Role::User,
-            content: vec![ContentBlock::Text { text: ai_text }],
+            content: vec![ContentBlock::Text { text: ai_text }].into(),
             display_text: Some(display),
             ..Default::default()
         }
@@ -1048,7 +1004,7 @@ impl Message {
         }
         Self {
             role: Role::User,
-            content,
+            content: content.into(),
             ..Default::default()
         }
     }
@@ -1056,7 +1012,7 @@ impl Message {
     pub fn synthetic(text: String) -> Self {
         Self {
             role: Role::User,
-            content: vec![ContentBlock::Text { text }],
+            content: vec![ContentBlock::Text { text }].into(),
             display_text: Some(String::new()),
             ..Default::default()
         }
@@ -1129,8 +1085,11 @@ impl LoggedMessage for Message {
     }
 
     fn without_thinking(&self) -> Self {
-        let kept = self.content.iter().filter(|block| !block.is_thinking());
-        self.with_content(kept.cloned().collect())
+        let mut message = self.clone();
+        if message.content.iter().any(ContentBlock::is_thinking) {
+            Arc::make_mut(&mut message.content).retain(|block| !block.is_thinking());
+        }
+        message
     }
 }
 
@@ -2325,7 +2284,8 @@ mod tests {
                         ImageMediaType::Png,
                         INTERNED_DATA.into(),
                     )),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
@@ -2355,7 +2315,8 @@ mod tests {
                         input_error: Some(STORED_INPUT_ERROR.into()),
                     },
                     ContentBlock::Unknown(json!({"type": STORED_NEWER_BLOCK, "payload": [1, 2]})),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
@@ -2372,7 +2333,8 @@ mod tests {
                         source: ImageSource::new(ImageMediaType::Png, INTERNED_DATA.into()),
                         tool_use_id: Some(TASK_ID.into()),
                     },
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
@@ -2420,7 +2382,7 @@ mod tests {
         });
 
         let mut read_back = transcript;
-        for block in &mut read_back[STORED_ASSISTANT_INDEX].content {
+        for block in Arc::make_mut(&mut read_back[STORED_ASSISTANT_INDEX].content) {
             if let ContentBlock::ToolUse { input_error, .. } = block {
                 *input_error = None;
             }
@@ -2445,8 +2407,8 @@ mod tests {
     #[test_case(|_: &mut Message| {}, true ; "as_built")]
     #[test_case(|m: &mut Message| m.role = Role::Assistant, false ; "from_assistant")]
     #[test_case(|m: &mut Message| m.display_text = Some(PROMPT.into()), false ; "visible")]
-    #[test_case(|m: &mut Message| m.content = vec![ContentBlock::tool_result("t1", PROMPT, false)], false ; "tool_result")]
-    #[test_case(|m: &mut Message| m.content.push(ContentBlock::Text { text: PROMPT.into() }), false ; "two_blocks")]
+    #[test_case(|m: &mut Message| m.content = vec![ContentBlock::tool_result("t1", PROMPT, false)].into(), false ; "tool_result")]
+    #[test_case(|m: &mut Message| Arc::make_mut(&mut m.content).push(ContentBlock::Text { text: PROMPT.into() }), false ; "two_blocks")]
     #[test_case(|m: &mut Message| m.kind = MessageKind::Turn, false ; "not_an_update")]
     fn host_context_update_is_the_constructed_shape(change: fn(&mut Message), expected: bool) {
         let mut message = Message::context_update(UPDATE_TEXT.into(), plan_mode_facts());
@@ -2550,12 +2512,12 @@ mod tests {
     fn user_with(content: Vec<ContentBlock>) -> Message {
         Message {
             role: Role::User,
-            content,
+            content: content.into(),
             ..Default::default()
         }
     }
 
-    async fn adapt(model: &Model, content: Vec<ContentBlock>) -> Vec<ContentBlock> {
+    async fn adapt(model: &Model, content: Vec<ContentBlock>) -> Arc<Vec<ContentBlock>> {
         let messages = [user_with(content)];
         adapt_images_for_model(model, &messages).await[0]
             .content
@@ -2816,7 +2778,7 @@ mod tests {
             user_with(vec![png_block(32)]),
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::Text { text: "ok".into() }],
+                content: vec![ContentBlock::Text { text: "ok".into() }].into(),
                 ..Default::default()
             },
             user_with(vec![png_block(32)]),

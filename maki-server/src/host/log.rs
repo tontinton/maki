@@ -1188,7 +1188,7 @@ mod tests {
                     id: MessageId(id.to_string()),
                     message: Message {
                         role: Role::Assistant,
-                        content,
+                        content: content.into(),
                         ..Message::default()
                     }
                     .into(),

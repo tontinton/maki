@@ -227,7 +227,7 @@ async fn a_run_that_asks_is_saved_with_its_call_answered() {
 
         let stored = client.leave(&storage).await;
 
-        let blocks = stored.messages().iter().flat_map(|message| &message.content);
+        let blocks = stored.messages().iter().flat_map(|message| message.content.iter());
         let is_answer = |block: &ContentBlock| {
             matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == GUARDED_CALL)
         };

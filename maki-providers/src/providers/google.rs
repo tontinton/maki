@@ -289,7 +289,7 @@ impl Provider for Google {
 fn convert_messages(messages: &[Message]) -> Vec<Value> {
     let tool_names: std::collections::HashMap<&str, &str> = messages
         .iter()
-        .flat_map(|m| &m.content)
+        .flat_map(|m| m.content.iter())
         .filter_map(|b| match b {
             ContentBlock::ToolUse { id, name, .. } => Some((id.as_str(), name.as_str())),
             _ => None,
@@ -314,7 +314,7 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
             .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
         let mut image_parts: Vec<Value> = Vec::new();
 
-        for block in &msg.content {
+        for block in msg.content.iter() {
             match block {
                 ContentBlock::Text { text } => {
                     parts.push(json!({"text": text}));
@@ -882,7 +882,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "hi there".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ];
@@ -903,7 +904,8 @@ mod tests {
                 signature: Some("sig123".into()),
                 reasoning_id: None,
                 progress_update: false,
-            }],
+            }]
+            .into(),
             ..Default::default()
         }];
         let result = convert_messages(&messages);
@@ -921,12 +923,13 @@ mod tests {
                     "call_1",
                     "read_file",
                     json!({"path": "/tmp/a"}),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("call_1", "file contents", false)],
+                content: vec![ContentBlock::tool_result("call_1", "file contents", false)].into(),
                 ..Default::default()
             },
         ];
@@ -946,12 +949,12 @@ mod tests {
         let messages = vec![
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("call_1", "read", json!({}))],
+                content: vec![ContentBlock::tool_use("call_1", "read", json!({}))].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("call_1", content, false)],
+                content: vec![ContentBlock::tool_result("call_1", content, false)].into(),
                 ..Default::default()
             },
         ];
@@ -967,12 +970,12 @@ mod tests {
         let messages = vec![
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("call_1", "read", json!({}))],
+                content: vec![ContentBlock::tool_use("call_1", "read", json!({}))].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("call_1", "boom", true)],
+                content: vec![ContentBlock::tool_result("call_1", "boom", true)].into(),
                 ..Default::default()
             },
         ];
@@ -994,7 +997,8 @@ mod tests {
                 input: json!({"path": "/tmp/a"}),
                 thought_signature: Some(SIG.into()),
                 input_error: None,
-            }],
+            }]
+            .into(),
             ..Default::default()
         }];
         let result = convert_messages(&messages);
@@ -1017,7 +1021,8 @@ mod tests {
                     crate::ImageMediaType::Png,
                     std::sync::Arc::from("aGVsbG8="),
                 )),
-            ],
+            ]
+            .into(),
             ..Default::default()
         }];
         let result = convert_messages(&messages);
@@ -1050,7 +1055,8 @@ mod tests {
                     crate::ImageMediaType::Webp,
                     std::sync::Arc::from("aGVsbG8="),
                 )),
-            ],
+            ]
+            .into(),
             ..Default::default()
         }];
         let result = convert_messages(&messages);

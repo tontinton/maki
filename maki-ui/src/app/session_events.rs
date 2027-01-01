@@ -86,7 +86,7 @@ fn left_its_receipt(thread: &ThreadView, call: &ToolCall) -> bool {
     let mut blocks = thread
         .transcript
         .iter()
-        .flat_map(|told| &told.message.content);
+        .flat_map(|told| told.message.content.iter());
     blocks.any(|block| {
         matches!(
             block,
@@ -1924,7 +1924,8 @@ mod tests {
                 ContentBlock::Text {
                     text: PROMPT.into(),
                 },
-            ],
+            ]
+            .into(),
             ..Message::default()
         };
         from_subagent(
@@ -2219,7 +2220,7 @@ mod tests {
         AgentEvent::HistoryAppended {
             message: Box::new(Message {
                 role,
-                content,
+                content: content.into(),
                 ..Message::default()
             }),
         }
@@ -2351,7 +2352,7 @@ mod tests {
             id: MessageId(REPLY.into()),
             message: Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use(CALL, SLOW_TOOL, json!({}))],
+                content: vec![ContentBlock::tool_use(CALL, SLOW_TOOL, json!({}))].into(),
                 created_at: Some(CALLED_AT_MS),
                 ..Message::default()
             }

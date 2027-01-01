@@ -1808,7 +1808,8 @@ mod tests {
                         role: Role::Assistant,
                         content: vec![ContentBlock::Text {
                             text: ANSWER.into(),
-                        }],
+                        }]
+                        .into(),
                         ..Default::default()
                     },
                     stop_reason: Some(StopReason::EndTurn),

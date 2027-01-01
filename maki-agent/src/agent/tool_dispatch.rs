@@ -3873,7 +3873,8 @@ mod tests {
                 content: ids
                     .iter()
                     .map(|id| ContentBlock::tool_use(*id, PROBE_TOOL, json!({ "id": id })))
-                    .collect(),
+                    .collect::<Vec<_>>()
+                    .into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -3925,7 +3926,8 @@ mod tests {
                     "bad",
                     PROBE_TOOL,
                     PARSE_ERROR.to_owned(),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             ..Default::default()

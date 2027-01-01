@@ -390,7 +390,7 @@ impl Chat {
     }
 
     fn reply_images(&mut self, reply: &Message) {
-        for block in &reply.content {
+        for block in reply.content.iter() {
             if let ContentBlock::Image { source, .. } = block {
                 self.messages_panel.flush();
                 self.messages_panel.push(DisplayMessage::with_images(
@@ -405,7 +405,7 @@ impl Chat {
     /// An image that names a call with no result here has no row to go to.
     fn results_committed(&mut self, message: &Message) {
         let mut holds_results = false;
-        for block in &message.content {
+        for block in message.content.iter() {
             let ContentBlock::ToolResult {
                 tool_use_id: call, ..
             } = block
@@ -884,7 +884,7 @@ pub fn history_to_display<M: Borrow<Message>>(
                 display.extend(shell_row(msg, tool_output_lines));
             }
             Role::Assistant => {
-                for block in &msg.content {
+                for block in msg.content.iter() {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
                             display.push(DisplayMessage::new(DisplayRole::Assistant, text.clone()));
@@ -1056,7 +1056,7 @@ fn build_tool_results_map<M: Borrow<Message>>(messages: &[M]) -> HashMap<&str, (
         if !matches!(msg.role, Role::User) || msg.is_from_host() {
             continue;
         }
-        for block in &msg.content {
+        for block in msg.content.iter() {
             if let ContentBlock::ToolResult {
                 tool_use_id,
                 content,
@@ -1117,20 +1117,21 @@ mod tests {
     #[test_case("", IMAGE_PLACEHOLDER ; "image_only")]
     fn history_delivers_images_without_synthetic_or_tool_attachments(text: &str, expected: &str) {
         let mut hidden = Message::synthetic(USER_TEXT.into());
-        hidden.content.push(ContentBlock::image(image()));
+        Arc::make_mut(&mut hidden.content).push(ContentBlock::image(image()));
         let mut observation = Message::observation(USER_TEXT.into());
-        observation.content.push(ContentBlock::image(image()));
+        Arc::make_mut(&mut observation.content).push(ContentBlock::image(image()));
         let tool_result = Message {
             role: Role::User,
             content: vec![
                 ContentBlock::tool_result(TASK_ID, USER_TEXT, false),
                 ContentBlock::image(image()),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let assistant = Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::image(image())],
+            content: vec![ContentBlock::image(image())].into(),
             ..Default::default()
         };
         let display = history_to_display(
@@ -1378,7 +1379,8 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text {
                 text: String::new(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         }];
         assert!(
@@ -1510,12 +1512,12 @@ mod tests {
         vec![
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", tool, input)],
+                content: vec![ContentBlock::tool_use("t1", tool, input)].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t1", result, is_error)],
+                content: vec![ContentBlock::tool_result("t1", result, is_error)].into(),
                 ..Default::default()
             },
         ]
@@ -1617,19 +1619,21 @@ mod tests {
                         text: "Sure, let me help.".into(),
                     },
                     ContentBlock::tool_use("t1", "bash", serde_json::json!({"command": "echo hi"})),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t1", "hi", false)],
+                content: vec![ContentBlock::tool_result("t1", "hi", false)].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "Done!".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ];
@@ -1793,7 +1797,8 @@ mod tests {
                     text: "answer".into(),
                 },
                 ContentBlock::RedactedThinking { data: "x".into() },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }];
         let display = history_to_display(
@@ -2172,7 +2177,7 @@ mod tests {
     fn assistant(content: Vec<ContentBlock>) -> Message {
         Message {
             role: Role::Assistant,
-            content,
+            content: content.into(),
             ..Message::default()
         }
     }
@@ -2746,7 +2751,8 @@ mod tests {
                     source: image(),
                     tool_use_id: Some(CALL.into()),
                 },
-            ],
+            ]
+            .into(),
             ..Message::default()
         });
 

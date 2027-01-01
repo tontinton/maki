@@ -1300,7 +1300,8 @@ mod tests {
                     progress_update: false,
                 },
                 ContentBlock::Text { text: REPLY.into() },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }];
 
@@ -1321,7 +1322,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "reply".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
             Message::user("latest".into()),

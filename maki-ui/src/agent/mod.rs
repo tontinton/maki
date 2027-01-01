@@ -451,7 +451,7 @@ maki.api.register_tool({
 
         let quit = world.quit();
 
-        let blocks = quit.saved.messages().iter().flat_map(|m| &m.content);
+        let blocks = quit.saved.messages().iter().flat_map(|m| m.content.iter());
         let told = blocks.filter_map(|block| match block {
             ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
             _ => None,
@@ -467,7 +467,7 @@ maki.api.register_tool({
     fn a_run_draws_what_it_commits() {
         let mut calling = call(ECHO_CALL, ECHO_TOOL, json!({}));
         let image = picture();
-        let content = &mut calling.message.content;
+        let content = Arc::make_mut(&mut calling.message.content);
         content.insert(0, ContentBlock::image(image.clone()));
         let steps = [answer(FIRST_ANSWER), calling, answer(LAST_ANSWER)];
         let mut world = world(steps.map(Step::new));
@@ -1492,7 +1492,7 @@ maki.api.register_tool({
         if repaired {
             let orphan = ContentBlock::tool_result(ECHO_CALL, FIRST_ANSWER, false);
             old.push_message(Message {
-                content: vec![orphan],
+                content: vec![orphan].into(),
                 ..Default::default()
             });
         }

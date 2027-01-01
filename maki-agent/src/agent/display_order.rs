@@ -101,7 +101,7 @@ mod tests {
             Step::Prompt(text) => Message::user(text.into()),
             Step::Reply => Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::Text { text: REPLY.into() }],
+                content: vec![ContentBlock::Text { text: REPLY.into() }].into(),
                 ..Default::default()
             },
             Step::Cancelled => Message::synthetic(USER_CANCEL_MARKER.into()),

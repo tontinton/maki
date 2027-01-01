@@ -79,7 +79,8 @@ fn helper_reply() -> Message {
         role: Role::Assistant,
         content: vec![ContentBlock::Text {
             text: HELPER_REPLY.into(),
-        }],
+        }]
+        .into(),
         ..Message::default()
     }
 }

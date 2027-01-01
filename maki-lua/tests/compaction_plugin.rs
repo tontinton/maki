@@ -135,7 +135,8 @@ fn text(role: Role, body: &str) -> Message {
         role,
         content: vec![ContentBlock::Text {
             text: body.to_owned(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     }
 }
@@ -151,12 +152,12 @@ fn tool_pair(id: &str) -> [Message; 2] {
     [
         Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(id, TOOL, json!({ "command": "ls" }))],
+            content: vec![ContentBlock::tool_use(id, TOOL, json!({ "command": "ls" }))].into(),
             ..Default::default()
         },
         Message {
             role: Role::User,
-            content: vec![ContentBlock::tool_result(id, "ok", false)],
+            content: vec![ContentBlock::tool_result(id, "ok", false)].into(),
             ..Default::default()
         },
     ]
@@ -188,7 +189,8 @@ fn served_pair() -> Vec<Message> {
             ContentBlock::Text {
                 text: SUMMARY.to_owned(),
             },
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     vec![text(Role::User, QUESTION), reply]

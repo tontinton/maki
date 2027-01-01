@@ -1130,9 +1130,8 @@ impl Summarizer<'_> {
                         // the transcript may have too.
                         let call_ids = CallIds::default();
                         call_ids.claim(&messages);
-                        let tool_results: Vec<ContentBlock> = msg
-                            .content
-                            .iter_mut()
+                        let called = Arc::make_mut(&mut msg.content).iter_mut();
+                        let tool_results: Vec<ContentBlock> = called
                             .filter_map(|b| match b {
                                 ContentBlock::ToolUse { id, .. } => {
                                     *id = call_ids.take(id);
@@ -1152,7 +1151,7 @@ impl Summarizer<'_> {
                         });
                         messages.push(Message {
                             role: Role::User,
-                            content,
+                            content: content.into(),
                             ..Default::default()
                         });
                     }
@@ -1162,7 +1161,7 @@ impl Summarizer<'_> {
                     warn!(attempt, model = %model.id, "compaction summary cut at its output limit, asking for a shorter one");
                     if let Some(ContentBlock::Text { text }) = messages
                         .last_mut()
-                        .and_then(|prompt| prompt.content.last_mut())
+                        .and_then(|prompt| Arc::make_mut(&mut prompt.content).last_mut())
                     {
                         text.push_str(SHORTER_SUMMARY);
                     }
@@ -1348,12 +1347,10 @@ fn finish_compact(
     } = answered;
     if response.stop_reason == Some(StopReason::Refusal) {
         // As in a turn, what came before the refusal is void.
-        response.message.content.clear();
+        Arc::make_mut(&mut response.message.content).clear();
     }
     let called_tools = response.message.has_tool_calls();
-    response
-        .message
-        .content
+    Arc::make_mut(&mut response.message.content)
         .retain(|block| matches!(block, ContentBlock::Text { .. }));
     let summary = (!called_tools)
         .then(|| response.message.first_text_content().map(str::to_owned))
@@ -1545,8 +1542,12 @@ pub(super) fn is_overflow(context_tokens: u64, model: &Model, config: &AgentConf
 
 fn strip_images(messages: &mut [Message]) {
     for msg in messages {
-        for block in &mut msg.content {
-            if matches!(block, ContentBlock::Image { .. }) {
+        let is_image = |block: &ContentBlock| matches!(block, ContentBlock::Image { .. });
+        if !msg.content.iter().any(is_image) {
+            continue;
+        }
+        for block in Arc::make_mut(&mut msg.content) {
+            if is_image(block) {
                 *block = ContentBlock::Text {
                     text: IMAGE_PLACEHOLDER.into(),
                 };
@@ -1610,7 +1611,9 @@ fn apply_collapse(
 ) -> bool {
     let mut collapsed = false;
     for (&(m, b), _) in positions.iter().zip(collapse).filter(|(_, c)| **c) {
-        if let ContentBlock::ToolResult { content, .. } = &mut messages[m].content[b] {
+        if let ContentBlock::ToolResult { content, .. } =
+            &mut Arc::make_mut(&mut messages[m].content)[b]
+        {
             collapsed |= content != TOOL_RESULT_PLACEHOLDER;
             *content = TOOL_RESULT_PLACEHOLDER.into();
         }
@@ -1768,7 +1771,8 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
                     text: "summarized".into(),
-                }],
+                }]
+                .into(),
                 created_at: Some(100),
                 ..Default::default()
             },
@@ -1776,7 +1780,8 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
                     text: "first kept".into(),
-                }],
+                }]
+                .into(),
                 created_at: Some(1_000),
                 ..Default::default()
             },
@@ -1784,7 +1789,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "kept".into(),
-                }],
+                }]
+                .into(),
                 created_at: Some(2_000),
                 ..Default::default()
             },
@@ -1793,7 +1799,8 @@ mod tests {
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: "the summary".into(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
 
@@ -1825,7 +1832,7 @@ mod tests {
 
     /// The mark is set after pairing, so it counts the head that landed.
     #[test_case(vec![Message::user(KEPT_TEXT.into()), tool_use(CUT_ID)] ; "trailing_call_is_closed")]
-    #[test_case(vec![Message { role: Role::User, content: vec![tool_result(CUT_ID)], ..Default::default() }, Message::user(KEPT_TEXT.into())] ; "orphan_result_is_dropped")]
+    #[test_case(vec![Message { role: Role::User, content: vec![tool_result(CUT_ID)].into(), ..Default::default() }, Message::user(KEPT_TEXT.into())] ; "orphan_result_is_dropped")]
     fn rebuild_history_pairs_a_cut_head(result: Vec<Message>) {
         let carried = [Message::user(CARRIED.into())];
         let (rebuilt, lead) = rebuild_history(result, &carried, 0, None, None);
@@ -1853,7 +1860,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "the summary".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ];
@@ -2130,7 +2138,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "reply".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ]);
@@ -2200,7 +2209,7 @@ mod tests {
             Ok(StreamResponse {
                 message: Message {
                     role: Role::Assistant,
-                    content: content.clone(),
+                    content: content.clone().into(),
                     ..Default::default()
                 },
                 usage: TokenUsage {
@@ -2310,7 +2319,8 @@ mod tests {
                             "compact",
                             serde_json::json!({"instructions": "summarize"}),
                         ),
-                    ],
+                    ]
+                    .into(),
                     ..Default::default()
                 },
                 usage,
@@ -2449,7 +2459,7 @@ mod tests {
         let replies = [Reply::ToolCall, Reply::Summary];
         let provider = MockProvider::new(replies.iter().map(scripted).collect());
         let answered = Message {
-            content: vec![tool_result(REPEATED_CALL)],
+            content: vec![tool_result(REPEATED_CALL)].into(),
             ..Message::default()
         };
         let mut history = History::new(vec![
@@ -2476,7 +2486,7 @@ mod tests {
             .flat_map(|m| m.tool_uses().map(|(id, ..)| id))
             .collect();
         let results: Vec<&str> = retry
-            .flat_map(|m| &m.content)
+            .flat_map(|m| m.content.iter())
             .filter_map(|block| match block {
                 ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
                 _ => None,
@@ -2881,7 +2891,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: SUMMARY.into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
             usage,
@@ -3662,7 +3673,8 @@ mod tests {
                     progress_update: false,
                 },
                 ContentBlock::Text { text: text.into() },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }
     }
@@ -3785,7 +3797,7 @@ mod tests {
         let prompt = sent.last().unwrap().first_text_content().unwrap();
         assert!(prompt.starts_with(FORK_TEXT_ONLY));
         assert_eq!(
-            history.as_slice()[1].content,
+            *history.as_slice()[1].content,
             [ContentBlock::Text {
                 text: SUMMARY.into()
             }]
@@ -3868,7 +3880,7 @@ mod tests {
 
     fn tool_call_reply() -> Result<StreamResponse, AgentError> {
         let mut reply = thinking_reply(SUMMARY);
-        reply.content.extend(tool_use(LIVE_TOOL).content);
+        Arc::make_mut(&mut reply.content).extend_from_slice(&tool_use(LIVE_TOOL).content);
         Ok(StreamResponse {
             message: reply,
             ..text_response(StopReason::ToolUse)
@@ -4117,15 +4129,15 @@ mod tests {
             ContentBlock::image(ImageSource::new(ImageMediaType::Png, Arc::from("aGVsbG8=")));
         let mut orphan = Message {
             role: Role::User,
-            content: vec![tool_result("orphan"), image.clone()],
+            content: vec![tool_result("orphan"), image.clone()].into(),
             ..Default::default()
         };
-        orphan.content.push(ContentBlock::Text {
+        Arc::make_mut(&mut orphan.content).push(ContentBlock::Text {
             text: "keep text".into(),
         });
         let chat_image = Message {
             role: Role::User,
-            content: vec![image],
+            content: vec![image].into(),
             ..Default::default()
         };
         let mut history = History::new(vec![orphan, chat_image]);
@@ -4136,7 +4148,7 @@ mod tests {
         assert!(
             !request
                 .iter()
-                .flat_map(|message| &message.content)
+                .flat_map(|message| message.content.iter())
                 .any(|block| matches!(
                     block,
                     ContentBlock::ToolResult { .. } | ContentBlock::Image { .. }
@@ -4145,10 +4157,10 @@ mod tests {
         assert!(
             request
                 .iter()
-                .flat_map(|message| &message.content)
+                .flat_map(|message| message.content.iter())
                 .any(|block| matches!(block, ContentBlock::Text { text } if text == "keep text"))
         );
-        assert!(request.iter().flat_map(|message| &message.content).any(
+        assert!(request.iter().flat_map(|message| message.content.iter()).any(
             |block| matches!(block, ContentBlock::Text { text } if text == IMAGE_PLACEHOLDER)
         ));
     }
@@ -4238,7 +4250,8 @@ mod tests {
                     model: None,
                     data: "opaque".into(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }];
         strip_thinking(&mut messages);
@@ -4258,7 +4271,8 @@ mod tests {
                 ContentBlock::Text {
                     text: KEPT_TEXT.into(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }];
         collapse_tool_results(&mut messages, budget);
@@ -4285,7 +4299,8 @@ mod tests {
                 content: vec![
                     ContentBlock::tool_use("t1", TOOL, json!({})),
                     ContentBlock::tool_use("t2", TOOL, json!({})),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
@@ -4293,7 +4308,8 @@ mod tests {
                 content: vec![
                     ContentBlock::tool_result("t1", OLD_RESULT, false),
                     ContentBlock::tool_result("t2", NEW_RESULT, true),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
         ];
@@ -4331,7 +4347,7 @@ mod tests {
     fn tool_use(id: &str) -> Message {
         Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(id, "bash", serde_json::json!({}))],
+            content: vec![ContentBlock::tool_use(id, "bash", serde_json::json!({}))].into(),
             ..Default::default()
         }
     }
@@ -4343,7 +4359,7 @@ mod tests {
     #[track_caller]
     fn assert_tool_results_have_calls(messages: &[Message]) {
         for (index, message) in messages.iter().enumerate() {
-            for block in &message.content {
+            for block in message.content.iter() {
                 let ContentBlock::ToolResult { tool_use_id, .. } = block else {
                     continue;
                 };
@@ -4372,7 +4388,7 @@ mod tests {
             tool_use(TOOL_USE_ID),
             Message {
                 role: Role::User,
-                content: vec![tool_result(TOOL_USE_ID)],
+                content: vec![tool_result(TOOL_USE_ID)].into(),
                 ..Default::default()
             },
             Message::user("prompt".into()),
@@ -4383,17 +4399,17 @@ mod tests {
         assert_eq!(requests.len(), 3);
         assert!(requests[0]
             .iter()
-            .flat_map(|message| &message.content)
+            .flat_map(|message| message.content.iter())
             .any(|block| matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == TOOL_USE_ID)));
         // Attempt 1 only collapses the result, attempt 2 drops the round.
         assert!(requests[1]
             .iter()
-            .flat_map(|message| &message.content)
+            .flat_map(|message| message.content.iter())
             .any(|block| matches!(block, ContentBlock::ToolResult { content, .. } if content == TOOL_RESULT_PLACEHOLDER)));
         assert!(
             !requests[2]
                 .iter()
-                .flat_map(|message| &message.content)
+                .flat_map(|message| message.content.iter())
                 .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
         );
     }
@@ -4479,7 +4495,7 @@ mod tests {
         let carried = |messages: &[Message]| {
             messages
                 .iter()
-                .flat_map(|message| &message.content)
+                .flat_map(|message| message.content.iter())
                 .any(|block| matches!(block, ContentBlock::Text { text } if text == CARRIED))
         };
         assert!(
@@ -4502,7 +4518,7 @@ mod tests {
             tool_use("x"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("x")],
+                content: vec![tool_result("x")].into(),
                 ..Default::default()
             },
             Message::user(TAIL_TEXT.into()),
@@ -4512,7 +4528,7 @@ mod tests {
     fn contains_text(messages: &[Message], text: &str) -> bool {
         messages
             .iter()
-            .flat_map(|message| &message.content)
+            .flat_map(|message| message.content.iter())
             .any(|block| matches!(block, ContentBlock::Text { text: at } if at == text))
     }
 
@@ -4543,13 +4559,13 @@ mod tests {
             tool_use("x"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("x")],
+                content: vec![tool_result("x")].into(),
                 ..Default::default()
             },
             tool_use("y"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("y")],
+                content: vec![tool_result("y")].into(),
                 ..Default::default()
             },
         ];
@@ -4565,12 +4581,12 @@ mod tests {
             tool_use("x"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("x")],
+                content: vec![tool_result("x")].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![tool_result("y")],
+                content: vec![tool_result("y")].into(),
                 ..Default::default()
             },
         ];
@@ -4586,7 +4602,7 @@ mod tests {
             tool_use("x"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("x")],
+                content: vec![tool_result("x")].into(),
                 ..Default::default()
             },
             Message::synthetic("save your notes first".into()),
@@ -4751,13 +4767,13 @@ mod tests {
             tool_use("x"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("x")],
+                content: vec![tool_result("x")].into(),
                 ..Default::default()
             },
             tool_use("y"),
             Message {
                 role: Role::User,
-                content: vec![tool_result("y")],
+                content: vec![tool_result("y")].into(),
                 ..Default::default()
             },
         ]);
@@ -4849,7 +4865,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "I will fix it".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ]);
@@ -4872,7 +4889,8 @@ mod tests {
                     ContentBlock::Text {
                         text: "keep me".into(),
                     },
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message::user("prompt".into()),
@@ -4905,12 +4923,12 @@ mod tests {
         let mut messages = vec![
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))],
+                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t1", "output", false)],
+                content: vec![ContentBlock::tool_result("t1", "output", false)].into(),
                 ..Default::default()
             },
             Message::user("keep me".into()),
@@ -4928,7 +4946,7 @@ mod tests {
         let mut messages = vec![
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))],
+                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))].into(),
                 ..Default::default()
             },
             Message::user("no tool result".into()),
@@ -4956,7 +4974,8 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "reply".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
             Message::user("keep me".into()),
@@ -4978,17 +4997,18 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "plain reply".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))],
+                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))].into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("t1", "output", false)],
+                content: vec![ContentBlock::tool_result("t1", "output", false)].into(),
                 ..Default::default()
             },
             Message::user("keep me".into()),

@@ -635,7 +635,8 @@ mod tests {
         role: Role::Assistant,
         content: vec![ContentBlock::Text {
             text: SAMPLE_TEXT.into(),
-        }],
+        }]
+        .into(),
         ..Default::default()
     });
 

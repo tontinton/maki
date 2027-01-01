@@ -41,7 +41,8 @@ pub(crate) fn tool_load_turn() -> Vec<Message> {
                     progress_update: false,
                 },
                 ContentBlock::tool_use(TOOL_USE_ID, TOOL_SEARCH, json!({})),
-            ],
+            ]
+            .into(),
             ..Default::default()
         },
         Message {
@@ -51,7 +52,8 @@ pub(crate) fn tool_load_turn() -> Vec<Message> {
                 content: String::new(),
                 is_error: false,
                 loaded_tools: vec![LOADED_TOOL.into()],
-            }],
+            }]
+            .into(),
             ..Default::default()
         },
     ]
@@ -68,7 +70,8 @@ pub(crate) fn image_result(tool_use_id: Option<&str>) -> Vec<Message> {
                 source: ImageSource::new(ImageMediaType::Png, IMAGE_DATA.into()),
                 tool_use_id: tool_use_id.map(str::to_owned),
             },
-        ],
+        ]
+        .into(),
         ..Default::default()
     }]
 }

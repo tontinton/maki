@@ -237,7 +237,7 @@ fn response(block: ContentBlock, stop_reason: StopReason) -> StreamResponse {
     StreamResponse {
         message: Message {
             role: Role::Assistant,
-            content: vec![block],
+            content: vec![block].into(),
             ..Message::default()
         },
         usage: TokenUsage {

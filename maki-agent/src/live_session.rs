@@ -1835,7 +1835,7 @@ mod tests {
         let mailbox = SessionMailbox::register(MakiId::generate());
         let call = Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(TASK_ID, TOOL, serde_json::json!({}))],
+            content: vec![ContentBlock::tool_use(TASK_ID, TOOL, serde_json::json!({}))].into(),
             ..Default::default()
         };
         let history = if in_history { vec![call] } else { Vec::new() };

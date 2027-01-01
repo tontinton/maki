@@ -571,7 +571,7 @@ impl History {
         let thinking = self
             .as_slice()
             .iter()
-            .flat_map(|m| &m.content)
+            .flat_map(|m| m.content.iter())
             .filter(|b| b.is_thinking())
             .count();
         if thinking > 0 {
@@ -587,7 +587,7 @@ impl History {
         if self
             .as_slice()
             .iter()
-            .flat_map(|m| &m.content)
+            .flat_map(|m| m.content.iter())
             .any(is_bound)
         {
             self.rewrite(|msgs| unbind_thinking(msgs));
@@ -702,23 +702,19 @@ pub(super) fn remove_orphaned_tool_results(messages: &mut Vec<Message>) -> bool 
             Vec::new()
         };
 
-        let content_len = messages[i].content.len();
-        let (mut had_results, mut kept_results) = (false, false);
-        messages[i].content.retain(|b| match b {
-            ContentBlock::ToolResult { tool_use_id, .. } => {
-                had_results = true;
-                let keep = valid_ids.iter().any(|id| id == tool_use_id);
-                kept_results |= keep;
-                keep
+        let is_result = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { .. });
+        let is_orphan = |b: &ContentBlock| match b {
+            ContentBlock::ToolResult { tool_use_id, .. } => !valid_ids.contains(tool_use_id),
+            _ => false,
+        };
+        if messages[i].content.iter().any(is_orphan) {
+            let content = Arc::make_mut(&mut messages[i].content);
+            content.retain(|b| !is_orphan(b));
+            if !content.iter().any(is_result) {
+                content.retain(|b| !matches!(b, ContentBlock::Image { .. }));
             }
-            _ => true,
-        });
-        if had_results && !kept_results {
-            messages[i]
-                .content
-                .retain(|b| !matches!(b, ContentBlock::Image { .. }));
+            changed = true;
         }
-        changed |= messages[i].content.len() != content_len;
 
         if messages[i].content.is_empty() {
             messages.remove(i);
@@ -735,8 +731,12 @@ pub(super) fn remove_orphaned_tool_results(messages: &mut Vec<Message>) -> bool 
 /// prefix, so whatever voids one voids the other.
 pub(super) fn strip_thinking(messages: &mut [Message]) {
     for msg in messages {
-        msg.content.retain(|block| !block.is_thinking());
-        for block in &mut msg.content {
+        if !msg.content.iter().any(|b| b.is_thinking() || is_bound(b)) {
+            continue;
+        }
+        let content = Arc::make_mut(&mut msg.content);
+        content.retain(|block| !block.is_thinking());
+        for block in content {
             if let ContentBlock::ToolUse {
                 thought_signature, ..
             } = block
@@ -764,9 +764,12 @@ fn is_bound(block: &ContentBlock) -> bool {
 /// A redacted block is nothing but its binding, so it goes whole.
 pub fn unbind_thinking(messages: &mut [Message]) {
     for msg in messages {
-        msg.content
-            .retain(|block| !matches!(block, ContentBlock::RedactedThinking { .. }));
-        for block in &mut msg.content {
+        if !msg.content.iter().any(is_bound) {
+            continue;
+        }
+        let content = Arc::make_mut(&mut msg.content);
+        content.retain(|block| !matches!(block, ContentBlock::RedactedThinking { .. }));
+        for block in content {
             match block {
                 ContentBlock::Thinking { signature, .. } => *signature = None,
                 ContentBlock::ToolUse {
@@ -849,7 +852,7 @@ fn dangling_results(messages: &[Message], note: &str) -> Option<Message> {
         .collect();
     Some(Message {
         role: Role::User,
-        content: error_results,
+        content: error_results.into(),
         display_text: Some(String::new()),
         ..Default::default()
     })
@@ -905,7 +908,8 @@ mod tests {
             content: ids
                 .iter()
                 .map(|id| ContentBlock::tool_use(*id, "read", serde_json::json!({})))
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
             ..Default::default()
         }
     }
@@ -916,7 +920,8 @@ mod tests {
             content: ids
                 .iter()
                 .map(|id| ContentBlock::tool_result(id.to_string(), "ok", false))
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
             display_text: Some(String::new()),
             ..Default::default()
         }
@@ -1032,7 +1037,7 @@ mod tests {
     #[test_case(
         vec![
             Message::user("hello".into()),
-            Message { role: Role::Assistant, content: vec![ContentBlock::Text { text: "hi".into() }], ..Default::default() },
+            Message { role: Role::Assistant, content: vec![ContentBlock::Text { text: "hi".into() }].into(), ..Default::default() },
         ],
         0,
         3,
@@ -1143,7 +1148,7 @@ mod tests {
 
         history.push(Message {
             role: Role::Assistant,
-            content: vec![],
+            content: vec![].into(),
             created_at: Some(7),
             ..Default::default()
         });
@@ -1170,7 +1175,7 @@ mod tests {
     fn text_msg(role: Role, text: &str) -> Message {
         Message {
             role,
-            content: vec![ContentBlock::Text { text: text.into() }],
+            content: vec![ContentBlock::Text { text: text.into() }].into(),
             ..Default::default()
         }
     }
@@ -1215,14 +1220,14 @@ mod tests {
             std::sync::Arc::from("aGVsbG8="),
         ));
         let mut orphaned = make_tool_result_msg(&["orphan"]);
-        orphaned.content.push(image_block.clone());
+        Arc::make_mut(&mut orphaned.content).push(image_block.clone());
         let history = History::restored(vec![Message::user("go".into()), orphaned]);
         assert_eq!(history.len(), 1);
 
         // Chat-pasted image (no tool results) is untouched.
         let history = History::restored(vec![Message {
             role: Role::User,
-            content: vec![image_block],
+            content: vec![image_block].into(),
             ..Default::default()
         }]);
         assert_eq!(history.len(), 1);
@@ -1235,11 +1240,12 @@ mod tests {
     #[test]
     fn sanitize_restored_keeps_image_when_any_result_survives() {
         let mut msg = make_tool_result_msg(&["t1", "orphan"]);
-        msg.content
-            .push(ContentBlock::image(maki_providers::ImageSource::new(
+        Arc::make_mut(&mut msg.content).push(ContentBlock::image(
+            maki_providers::ImageSource::new(
                 maki_providers::ImageMediaType::Png,
                 std::sync::Arc::from("aGVsbG8="),
-            )));
+            ),
+        ));
         let history = History::restored(vec![
             Message::user("go".into()),
             make_tool_use_msg(&["t1"]),
@@ -1257,7 +1263,7 @@ mod tests {
     #[test]
     fn remove_orphaned_tool_results_reports_content_change() {
         let mut result = make_tool_result_msg(&["orphan"]);
-        result.content.push(ContentBlock::Text {
+        Arc::make_mut(&mut result.content).push(ContentBlock::Text {
             text: "keep me".into(),
         });
         let mut messages = vec![result];
@@ -1279,13 +1285,13 @@ mod tests {
         let mut call = make_tool_use_msg(&["t1"]);
         let ContentBlock::ToolUse {
             thought_signature, ..
-        } = &mut call.content[0]
+        } = &mut Arc::make_mut(&mut call.content)[0]
         else {
             unreachable!()
         };
         *thought_signature = Some(SIGNATURE.into());
         if with_thinking {
-            call.content.insert(
+            Arc::make_mut(&mut call.content).insert(
                 0,
                 ContentBlock::Thinking {
                     thinking: GO.into(),
@@ -1328,7 +1334,8 @@ mod tests {
                     data: SIGNATURE.into(),
                 },
                 tool_use(Some(SIGNATURE)),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let mut history = History::new(vec![Message::user(GO.into()), call]);
@@ -1336,7 +1343,7 @@ mod tests {
         history.unbind_thinking();
 
         assert_eq!(
-            history.as_slice()[1].content,
+            *history.as_slice()[1].content,
             [thinking(None), tool_use(None)]
         );
     }
@@ -1346,10 +1353,10 @@ mod tests {
     fn sanitize_restored_keeps_unknown_blocks() {
         let unknown = ContentBlock::Unknown(serde_json::json!({ "type": UNKNOWN_BLOCK_TYPE }));
         let mut orphaned = make_tool_result_msg(&["orphan"]);
-        orphaned.content.push(unknown.clone());
+        Arc::make_mut(&mut orphaned.content).push(unknown.clone());
         let history = History::restored(vec![Message::user(GO.into()), orphaned]);
 
-        assert_eq!(history.as_slice()[1].content, [unknown]);
+        assert_eq!(*history.as_slice()[1].content, [unknown]);
     }
 
     #[test]

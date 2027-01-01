@@ -1833,7 +1833,7 @@ mod tests {
     fn assistant(text: &str) -> Message {
         Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::Text { text: text.into() }],
+            content: vec![ContentBlock::Text { text: text.into() }].into(),
             ..Default::default()
         }
     }
@@ -1841,7 +1841,7 @@ mod tests {
     fn calling(id: &str, tool: &str) -> Message {
         Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(id, tool, json!({}))],
+            content: vec![ContentBlock::tool_use(id, tool, json!({}))].into(),
             ..Default::default()
         }
     }
@@ -2084,7 +2084,8 @@ mod tests {
                 ContentBlock::Text {
                     text: PARTIAL.into(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         vec![

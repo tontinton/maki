@@ -2,6 +2,7 @@
 //! gets all of it, as one in the host's process does.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use maki_agent::session::StoredSession;
 use maki_protocol::{
@@ -53,7 +54,8 @@ fn long_transcript() -> Vec<Message> {
             },
             content: vec![ContentBlock::Text {
                 text: LETTER.into(),
-            }],
+            }]
+            .into(),
             display_text: Some(LETTER.repeat(MIB)),
             ..Message::default()
         })
@@ -64,7 +66,7 @@ fn long_transcript() -> Vec<Message> {
         reasoning_id: None,
         progress_update: false,
     };
-    messages[1].content.insert(0, thought);
+    Arc::make_mut(&mut messages[1].content).insert(0, thought);
     messages
 }
 

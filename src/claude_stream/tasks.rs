@@ -311,7 +311,8 @@ mod tests {
                 input: Value::Null,
                 thought_signature: None,
                 input_error: None,
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }

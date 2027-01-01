@@ -446,7 +446,8 @@ mod tests {
                 id,
                 IMAGE_TOOL,
                 serde_json::json!({}),
-            )],
+            )]
+            .into(),
             ..Default::default()
         }
     }
@@ -485,7 +486,8 @@ mod tests {
                 content: vec![
                     ContentBlock::tool_result(IMAGE_CALL, IMAGE_RESULT, false),
                     linked.clone(),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
         ]);

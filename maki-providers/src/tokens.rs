@@ -77,7 +77,7 @@ pub fn prompt_observation(messages: &[Message], system: &str, tools: &Value) -> 
 /// redacted and encrypted blobs count for neither, because a provider that
 /// never replays them would size the prompt above what is sent.
 fn content_stats(messages: &[Message]) -> (usize, usize, u32) {
-    messages.iter().flat_map(|m| &m.content).fold(
+    messages.iter().flat_map(|m| m.content.iter()).fold(
         (0usize, 0usize, 0u32),
         |(bytes, reasoning, images), block| match block {
             ContentBlock::Text { text } => (bytes + text.len(), reasoning, images),
@@ -279,7 +279,8 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text {
                 text: "x".repeat(len),
-            }],
+            }]
+            .into(),
             ..Default::default()
         }
     }
@@ -290,7 +291,8 @@ mod tests {
             content: vec![ContentBlock::image(ImageSource::new(
                 ImageMediaType::Png,
                 "".into(),
-            ))],
+            ))]
+            .into(),
             ..Default::default()
         }
     }
@@ -571,7 +573,7 @@ mod tests {
         }
         let messages = [Message {
             role: Role::Assistant,
-            content,
+            content: content.into(),
             ..Default::default()
         }];
 
@@ -600,7 +602,8 @@ mod tests {
                     model: None,
                     data: "d".repeat(BLOB),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }];
         let (text_bytes, _) = prompt_observation(&messages, "", &json!([]));

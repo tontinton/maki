@@ -1646,7 +1646,7 @@ mod tests {
     fn reply() -> Message {
         Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::Text { text: REPLY.into() }],
+            content: vec![ContentBlock::Text { text: REPLY.into() }].into(),
             ..Message::default()
         }
     }
@@ -1654,14 +1654,14 @@ mod tests {
     fn calling(id: &str) -> Message {
         Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(id, TOOL, json!({}))],
+            content: vec![ContentBlock::tool_use(id, TOOL, json!({}))].into(),
             ..Message::default()
         }
     }
 
     fn result_of(id: &str) -> Message {
         Message {
-            content: vec![ContentBlock::tool_result(id, OUTPUT, false)],
+            content: vec![ContentBlock::tool_result(id, OUTPUT, false)].into(),
             ..Message::default()
         }
     }
@@ -1948,7 +1948,7 @@ mod tests {
 
         let stored = rig.stored().await;
         assert_eq!(texts(&stored), [PROMPT, SECOND_PROMPT]);
-        let orphan = stored.messages().iter().flat_map(|m| &m.content);
+        let orphan = stored.messages().iter().flat_map(|m| m.content.iter());
         assert!(
             !orphan
                 .into_iter()

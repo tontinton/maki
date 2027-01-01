@@ -118,7 +118,7 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
     content.extend(images);
     Message {
         role: Role::User,
-        content,
+        content: content.into(),
         receipts,
         ..Default::default()
     }

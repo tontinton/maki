@@ -485,7 +485,7 @@ fn turn_complete(usage: TokenUsage, model: &str, cost: Option<f64>) -> AgentEven
 fn tool_results_submitted() -> AgentEvent {
     AgentEvent::HistoryAppended {
         message: Box::new(Message {
-            content: vec![ContentBlock::tool_result(TASK_ID, TOOL_OUTPUT_LINE, false)],
+            content: vec![ContentBlock::tool_result(TASK_ID, TOOL_OUTPUT_LINE, false)].into(),
             ..Message::default()
         }),
     }
@@ -637,7 +637,8 @@ fn a_notice_line_keeps_its_history_position(live: &[LiveStep], saved: &[SavedSte
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: NOTICE_REPLY.into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         })
@@ -4541,7 +4542,8 @@ fn checkpoint_persists_observations_without_using_them_as_title() {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: "I will fix it".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         ],
@@ -5636,7 +5638,8 @@ fn seed_rewind_session(session: &mut AppSession) {
                     text: "response 1".into(),
                 },
                 ContentBlock::tool_use("tool-1", "bash", serde_json::json!({})),
-            ],
+            ]
+            .into(),
             ..Default::default()
         },
         Message::user("second prompt".into()),
@@ -5644,7 +5647,8 @@ fn seed_rewind_session(session: &mut AppSession) {
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: "response 2".into(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         },
         Message::user("third prompt".into()),
@@ -6472,7 +6476,8 @@ fn streaming_app_with_history() -> App {
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
                 text: "world".into(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         },
     ];
@@ -11239,7 +11244,8 @@ fn turn_response_normalizes_text_and_truncates_unicode() {
                 progress_update: false,
             },
             ContentBlock::Text { text: long },
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
     let response = turn_response(&message).unwrap();
@@ -11260,7 +11266,8 @@ fn turn_response_stops_after_bounded_large_input() {
             ContentBlock::Text {
                 text: "not reached".into(),
             },
-        ],
+        ]
+        .into(),
         ..Default::default()
     };
 
@@ -11362,7 +11369,7 @@ fn plan_form_on_a_subtask_leaves_keys_alone_but_still_wants_attention() {
 fn tool_use_msg(id: &str) -> Message {
     Message {
         role: Role::Assistant,
-        content: vec![ContentBlock::tool_use(id, "read", serde_json::json!({}))],
+        content: vec![ContentBlock::tool_use(id, "read", serde_json::json!({}))].into(),
         ..Default::default()
     }
 }
@@ -11370,7 +11377,7 @@ fn tool_use_msg(id: &str) -> Message {
 fn tool_result_msg(id: &str, text: &str) -> Message {
     Message {
         role: Role::User,
-        content: vec![ContentBlock::tool_result(id, text, false)],
+        content: vec![ContentBlock::tool_result(id, text, false)].into(),
         display_text: Some(String::new()),
         ..Default::default()
     }
@@ -12243,12 +12250,13 @@ fn moved_call_history(receipt: bool, notice: Option<(bool, bool)>) -> Vec<Messag
                 MOVED_ID,
                 "bash",
                 serde_json::json!({}),
-            )],
+            )]
+            .into(),
             ..Default::default()
         },
         Message {
             role: Role::User,
-            content: vec![ContentBlock::tool_result(MOVED_ID, MOVE_RECEIPT, false)],
+            content: vec![ContentBlock::tool_result(MOVED_ID, MOVE_RECEIPT, false)].into(),
             receipts: receipt.then(|| MOVED_ID.into()).into_iter().collect(),
             ..Default::default()
         },

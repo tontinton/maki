@@ -739,7 +739,7 @@ impl ThreadView {
         for block in self
             .transcript
             .iter()
-            .flat_map(|told| &told.message.content)
+            .flat_map(|told| told.message.content.iter())
         {
             match block {
                 ContentBlock::ToolUse { id, .. } => {
@@ -1144,7 +1144,7 @@ mod tests {
     fn calling() -> CommittedMessage {
         let reply = Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(CALL, TOOL, Value::Null)],
+            content: vec![ContentBlock::tool_use(CALL, TOOL, Value::Null)].into(),
             ..Message::default()
         };
         committed(CALLING, reply)
@@ -1152,7 +1152,7 @@ mod tests {
 
     fn answered() -> CommittedMessage {
         let results = Message {
-            content: vec![ContentBlock::tool_result(CALL, OUTPUT_LINE, false)],
+            content: vec![ContentBlock::tool_result(CALL, OUTPUT_LINE, false)].into(),
             ..Message::default()
         };
         committed(ANSWERED, results)

@@ -660,7 +660,7 @@ impl EventParser {
         StreamResponse {
             message: Message {
                 role: Role::Assistant,
-                content: self.content_blocks,
+                content: self.content_blocks.into(),
                 ..Default::default()
             },
             usage: self.usage,
@@ -821,7 +821,8 @@ mod tests {
                 ContentBlock::Text {
                     text: "answer".into(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
 

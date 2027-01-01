@@ -331,7 +331,10 @@ async fn session_export(
 /// The serde shape, nulls as `maki.NIL`. An image block is built around a
 /// handle on its payload, which is never copied, not even into JSON.
 pub(crate) fn message_table(lua: &Lua, message: &Message) -> LuaResult<Value> {
-    let envelope = message.with_content(Vec::new());
+    let envelope = Message {
+        content: Arc::default(),
+        ..message.clone()
+    };
     let json = serde_json::to_value(&envelope).map_err(mlua::Error::external)?;
     let table = lua.unpack::<Table>(json_to_lua_exact(lua, &json)?)?;
     let content = lua.create_table_with_capacity(message.content.len(), 0)?;
@@ -1769,7 +1772,8 @@ mod tests {
                     role: Role::Assistant,
                     content: vec![ContentBlock::Text {
                         text: ANSWER.into(),
-                    }],
+                    }]
+                    .into(),
                     ..Default::default()
                 },
             ],
@@ -1994,14 +1998,14 @@ mod tests {
     fn assistant(content: Vec<ContentBlock>) -> Message {
         Message {
             role: Role::Assistant,
-            content,
+            content: content.into(),
             ..Default::default()
         }
     }
 
     fn user(content: Vec<ContentBlock>) -> Message {
         Message {
-            content,
+            content: content.into(),
             ..Default::default()
         }
     }
@@ -2050,7 +2054,7 @@ mod tests {
                     cwd: Some(FACTS_CWD.into()),
                     ..Default::default()
                 })),
-                content: vec![ContentBlock::Text { text: TEXT.into() }],
+                content: vec![ContentBlock::Text { text: TEXT.into() }].into(),
                 ..Default::default()
             },
             Message {
@@ -2059,7 +2063,8 @@ mod tests {
                 content: vec![
                     image(),
                     ContentBlock::Unknown(json!({ "type": "audio", "id": 1 })),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             assistant(vec![ContentBlock::Text { text: TEXT.into() }]),

@@ -1296,7 +1296,7 @@ mod tests {
             tool_use_id: Some(CALL.into()),
         };
         let message = Message {
-            content: vec![ContentBlock::tool_result(CALL, PROMPT, false), picture],
+            content: vec![ContentBlock::tool_result(CALL, PROMPT, false), picture].into(),
             ..Message::default()
         };
         let told = CommittedMessage {
@@ -1466,7 +1466,7 @@ mod tests {
             id: MessageId(CALL.into()),
             message: Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use(CALL, BASH, Value::Null)],
+                content: vec![ContentBlock::tool_use(CALL, BASH, Value::Null)].into(),
                 ..Message::default()
             }
             .into(),

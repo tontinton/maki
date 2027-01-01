@@ -253,7 +253,8 @@ fn reply_with_null_and_image() -> Message {
         content: vec![
             ContentBlock::tool_use("t1", "read", serde_json::json!({ "path": null })),
             ContentBlock::image(ImageSource::new(ImageMediaType::Png, IMAGE_BASE64.into())),
-        ],
+        ]
+        .into(),
         ..Default::default()
     }
 }
@@ -2309,7 +2310,7 @@ const COMPACTION_OVER: &str = "the compaction is over";
 fn text_message(role: Role, text: &str) -> Message {
     Message {
         role,
-        content: vec![ContentBlock::Text { text: text.into() }],
+        content: vec![ContentBlock::Text { text: text.into() }].into(),
         ..Default::default()
     }
 }
@@ -2611,7 +2612,8 @@ fn rich_transcript() -> Vec<Message> {
                     progress_update: false,
                 },
                 ContentBlock::tool_use(TOOL_ID, "bash", serde_json::json!({ "n": BIG_INPUT })),
-            ],
+            ]
+            .into(),
             ..Default::default()
         },
         Message {
@@ -2619,7 +2621,8 @@ fn rich_transcript() -> Vec<Message> {
             content: vec![
                 ContentBlock::tool_result(TOOL_ID, "ok", false),
                 ContentBlock::image(ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))),
-            ],
+            ]
+            .into(),
             ..Default::default()
         },
         text_message(Role::Assistant, TRANSCRIPT[3].1),

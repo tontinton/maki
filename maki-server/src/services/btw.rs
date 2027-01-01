@@ -272,7 +272,7 @@ mod tests {
     fn history(frame: Option<StoredFrame>, fitted_for: Option<String>) -> HistorySnapshot {
         let mut snapshot = HistorySnapshot::new(vec![Message {
             role: Role::Assistant,
-            content: vec![thought(Some(SIGNATURE))],
+            content: vec![thought(Some(SIGNATURE))].into(),
             ..Default::default()
         }]);
         snapshot.frame = frame.map(Arc::new);
@@ -336,20 +336,20 @@ mod tests {
         let sent = ask(Some(&snapshot), opts).await;
         assert_eq!(sent.tools, tools);
         assert_eq!(sent.opts.thinking, thinking);
-        assert_eq!(sent.messages[0].content, [thought(signature)]);
+        assert_eq!(*sent.messages[0].content, [thought(signature)]);
     }
 
     #[tokio::test]
     async fn side_question_closes_a_dangling_tool_call() {
         let calling = Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(CALL_ID, TOOL, Value::Null)],
+            content: vec![ContentBlock::tool_use(CALL_ID, TOOL, Value::Null)].into(),
             ..Default::default()
         };
         let snapshot = HistorySnapshot::new(vec![calling]);
         let sent = ask(Some(&snapshot), RequestOptions::default()).await;
         let closed = ContentBlock::tool_result(CALL_ID, UNAVAILABLE_RESULT, true);
-        assert_eq!(sent.messages[1].content, [closed]);
+        assert_eq!(*sent.messages[1].content, [closed]);
         assert_eq!(sent.messages[2], btw_question(Q));
     }
 

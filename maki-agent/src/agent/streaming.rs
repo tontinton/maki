@@ -1,4 +1,5 @@
 use std::slice::from_ref;
+use std::sync::Arc;
 use std::time::Duration;
 
 use maki_providers::provider::Provider;
@@ -41,7 +42,7 @@ pub(crate) fn canonical_tool_name(name: &str) -> &str {
 }
 
 fn canonicalize_tool_names(message: &mut Message) {
-    for block in &mut message.content {
+    for block in Arc::make_mut(&mut message.content) {
         if let ContentBlock::ToolUse { name, .. } = block {
             *name = canonical_tool_name(name).to_owned();
         }
@@ -71,7 +72,7 @@ impl Streamed {
         let text = (!self.text.is_empty()).then(|| ContentBlock::Text { text: self.text });
         Message {
             role: Role::Assistant,
-            content: thinking.into_iter().chain(text).collect(),
+            content: Arc::new(thinking.into_iter().chain(text).collect()),
             ..Default::default()
         }
     }
@@ -799,7 +800,8 @@ mod tests {
                 ContentBlock::tool_use("t1", "functions.bash", json!({})),
                 ContentBlock::tool_use("t2", "read", json!({})),
                 ContentBlock::tool_use("t3", "my_functions.x", json!({})),
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         canonicalize_tool_names(&mut message);

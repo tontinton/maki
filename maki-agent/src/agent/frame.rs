@@ -613,7 +613,8 @@ mod tests {
                     progress_update: false,
                 },
                 ContentBlock::Text { text: REPLY.into() },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }
     }

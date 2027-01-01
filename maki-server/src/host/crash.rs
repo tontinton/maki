@@ -287,7 +287,7 @@ impl Provider for Script {
                 return Ok(StreamResponse {
                     message: Message {
                         role: Role::Assistant,
-                        content,
+                        content: content.into(),
                         ..Message::default()
                     },
                     usage: bill(),

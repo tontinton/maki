@@ -455,7 +455,8 @@ mod tests {
                         source: image().into(),
                         tool_use_id: Some(CALL.into()),
                     },
-                ],
+                ]
+                .into(),
                 ..Message::default()
             }
             .into(),

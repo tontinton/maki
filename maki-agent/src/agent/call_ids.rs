@@ -151,7 +151,7 @@ impl ReplyIds {
     /// One that never streamed gets its id now. What only a failed attempt
     /// announced never ran, so it is free again.
     pub(super) fn settle(mut self, message: &mut Message) {
-        for block in &mut message.content {
+        for block in Arc::make_mut(&mut message.content) {
             let ContentBlock::ToolUse { id, .. } = block else {
                 continue;
             };
@@ -202,7 +202,8 @@ mod tests {
             content: ids
                 .iter()
                 .map(|id| ContentBlock::tool_use(*id, TOOL, json!({})))
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
             ..Default::default()
         }
     }

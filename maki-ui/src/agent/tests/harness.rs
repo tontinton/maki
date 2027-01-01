@@ -105,7 +105,7 @@ impl SeenRequest {
     pub(super) fn tool_result(&self, id: &str) -> Option<(&str, bool)> {
         self.messages
             .iter()
-            .flat_map(|message| &message.content)
+            .flat_map(|message| message.content.iter())
             .find_map(|block| match block {
                 ContentBlock::ToolResult {
                     tool_use_id,
@@ -181,7 +181,7 @@ fn response(content: Vec<ContentBlock>, stop_reason: StopReason) -> StreamRespon
     StreamResponse {
         message: Message {
             role: Role::Assistant,
-            content,
+            content: content.into(),
             ..Default::default()
         },
         usage: TokenUsage {

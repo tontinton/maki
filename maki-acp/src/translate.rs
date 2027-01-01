@@ -421,7 +421,7 @@ fn call_results(message: &Message) -> (Vec<CallResult<'_>>, Vec<Picture<'_>>) {
         })
         .collect();
     let mut attached = Vec::new();
-    for block in &message.content {
+    for block in message.content.iter() {
         if let MsgBlock::Image {
             source,
             tool_use_id,
@@ -613,7 +613,7 @@ fn replay_assistant(
     cwd: &Path,
     home: Option<&Path>,
 ) {
-    for block in &msg.content {
+    for block in msg.content.iter() {
         match block {
             MsgBlock::Text { text } => updates.push(text_delta(as_streamed(text))),
             MsgBlock::Thinking {
@@ -894,7 +894,7 @@ mod tests {
     fn assistant(content: Vec<MsgBlock>) -> Message {
         Message {
             role: MsgRole::Assistant,
-            content,
+            content: content.into(),
             display_text: None,
             ..Default::default()
         }
@@ -950,7 +950,7 @@ mod tests {
             ]),
             Message {
                 role: MsgRole::User,
-                content: vec![MsgBlock::tool_result("tu-1", "file.rs", false)],
+                content: vec![MsgBlock::tool_result("tu-1", "file.rs", false)].into(),
                 display_text: None,
                 ..Default::default()
             },
@@ -1023,7 +1023,7 @@ mod tests {
     fn replay_failed_tool_result_maps_to_failed_status() {
         let msg = Message {
             role: MsgRole::User,
-            content: vec![MsgBlock::tool_result("tu-err", "boom", true)],
+            content: vec![MsgBlock::tool_result("tu-err", "boom", true)].into(),
             display_text: None,
             ..Default::default()
         };
@@ -1060,7 +1060,8 @@ mod tests {
                     source: pixels(),
                     tool_use_id: linked.map(str::to_owned),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }
     }

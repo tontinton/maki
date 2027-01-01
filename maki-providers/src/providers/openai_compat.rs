@@ -470,7 +470,7 @@ pub fn convert_messages(messages: &[Message], system: &str) -> Vec<Value> {
                 let mut text_parts: Vec<&str> = Vec::new();
                 let mut image_parts = Vec::new();
 
-                for block in &msg.content {
+                for block in msg.content.iter() {
                     match block {
                         ContentBlock::Text { text } => text_parts.push(text.as_str()),
                         ContentBlock::Image { source, .. } => {
@@ -516,7 +516,7 @@ pub fn convert_messages(messages: &[Message], system: &str) -> Vec<Value> {
                 let mut reasoning_text = String::new();
                 let mut tool_calls = Vec::new();
 
-                for block in &msg.content {
+                for block in msg.content.iter() {
                     match block {
                         ContentBlock::Text { text: t } => text.push_str(t),
                         ContentBlock::Thinking { thinking, .. } => {
@@ -791,7 +791,7 @@ pub(crate) fn assistant_response(
     StreamResponse {
         message: Message {
             role: Role::Assistant,
-            content,
+            content: content.into(),
             ..Default::default()
         },
         usage,
@@ -1317,12 +1317,13 @@ data: [DONE]\n\n";
                         text: "thinking...".to_string(),
                     },
                     ContentBlock::tool_use("tc_1", "bash", json!({"command": "ls"})),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("tc_1", "file.txt", false)],
+                content: vec![ContentBlock::tool_result("tc_1", "file.txt", false)].into(),
                 ..Default::default()
             },
         ];
@@ -1353,7 +1354,8 @@ data: [DONE]\n\n";
                     "tc_1",
                     "bash",
                     json!({"command": "ls"}),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
         ];
@@ -1601,7 +1603,8 @@ data: [DONE]\n\n";
             content: vec![
                 ContentBlock::tool_result("t1", "[image: pic.png 1KB]", false),
                 ContentBlock::image(ImageSource::new(ImageMediaType::Png, Arc::from("abc123"))),
-            ],
+            ]
+            .into(),
             ..Default::default()
         }];
         let result = convert_messages(&msgs, "system");
@@ -1625,7 +1628,7 @@ data: [DONE]\n\n";
     fn convert_messages_blank_tool_result_gets_marker(blank: &str) {
         let msgs = vec![Message {
             role: Role::User,
-            content: vec![ContentBlock::tool_result("t1", blank, false)],
+            content: vec![ContentBlock::tool_result("t1", blank, false)].into(),
             ..Default::default()
         }];
         let result = convert_messages(&msgs, "system");
@@ -1654,7 +1657,8 @@ data: [DONE]\n\n";
                 ContentBlock::Text {
                     text: "Hello".into(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         }];
         let wire = convert_messages(&messages, "");
@@ -1673,7 +1677,8 @@ data: [DONE]\n\n";
                 signature: None,
                 reasoning_id: None,
                 progress_update: false,
-            }],
+            }]
+            .into(),
             ..Default::default()
         }];
         let wire = convert_messages(&messages, "");

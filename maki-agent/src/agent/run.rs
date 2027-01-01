@@ -821,7 +821,8 @@ impl<'h> Agent<'h> {
                             role: Role::Assistant,
                             content: vec![ContentBlock::Text {
                                 text: format!("{text}\n\n{note}"),
-                            }],
+                            }]
+                            .into(),
                             message_id,
                             ..Default::default()
                         });
@@ -856,7 +857,7 @@ impl<'h> Agent<'h> {
         if refused {
             // What came before the refusal is void, and a tool call in it
             // must not run.
-            response.message.content.clear();
+            Arc::make_mut(&mut response.message.content).clear();
         }
         let has_tools = response.message.has_tool_calls();
         info!(
@@ -1638,7 +1639,8 @@ pub(crate) mod testing {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: RESPONSE_TEXT.into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
             usage: TokenUsage::default(),
@@ -1788,11 +1790,8 @@ mod tests {
         fn thinking(&self) -> Vec<ContentBlock> {
             self.messages
                 .iter()
-                .flat_map(|m| {
-                    serde_json::from_value::<Message>(m.clone())
-                        .unwrap()
-                        .content
-                })
+                .map(|m| serde_json::from_value::<Message>(m.clone()).unwrap())
+                .flat_map(|m| Arc::unwrap_or_clone(m.content))
                 .filter(ContentBlock::is_thinking)
                 .collect()
         }
@@ -1947,7 +1946,7 @@ mod tests {
 
     fn thought_response() -> StreamResponse {
         let mut response = text_response(StopReason::EndTurn);
-        response.message.content.insert(
+        Arc::make_mut(&mut response.message.content).insert(
             0,
             ContentBlock::Thinking {
                 thinking: THOUGHT.into(),
@@ -1973,7 +1972,7 @@ mod tests {
         StreamResponse {
             message: Message {
                 role: Role::Assistant,
-                content,
+                content: content.into(),
                 ..Default::default()
             },
             usage: TokenUsage::default(),
@@ -2714,7 +2713,8 @@ mod tests {
                     tool_id,
                     tool_name,
                     serde_json::json!({"pattern": "*.nonexistent_test_xyz", "path": "/tmp"}),
-                )],
+                )]
+                .into(),
                 ..Default::default()
             },
             usage: TokenUsage::default(),
@@ -2727,7 +2727,7 @@ mod tests {
         StreamResponse {
             message: Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", tool_name, input)],
+                content: vec![ContentBlock::tool_use("t1", tool_name, input)].into(),
                 ..Default::default()
             },
             usage: TokenUsage::default(),
@@ -2762,7 +2762,7 @@ mod tests {
         let result = history
             .as_slice()
             .iter()
-            .flat_map(|m| &m.content)
+            .flat_map(|m| m.content.iter())
             .find(|b| matches!(b, ContentBlock::ToolResult { .. }))
             .cloned()
             .unwrap();
@@ -4768,7 +4768,7 @@ mod tests {
             history
                 .as_slice()
                 .iter()
-                .flat_map(|m| &m.content)
+                .flat_map(|m| m.content.iter())
                 .any(|b| matches!(b, ContentBlock::Text { text } if text == PENDING_PROMPT)),
             "{PROMPT_KEPT_MSG}"
         );
@@ -4909,7 +4909,7 @@ mod tests {
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             let thinking = messages
                 .iter()
-                .flat_map(|m| &m.content)
+                .flat_map(|m| m.content.iter())
                 .any(ContentBlock::is_thinking);
             Box::pin(async move {
                 if self.always || thinking {
@@ -4943,7 +4943,8 @@ mod tests {
                 ContentBlock::Text {
                     text: "done".into(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         });
         let (mut agent, mut event_rx) =
@@ -4957,7 +4958,7 @@ mod tests {
             history
                 .as_slice()
                 .iter()
-                .flat_map(|m| &m.content)
+                .flat_map(|m| m.content.iter())
                 .all(|b| !b.is_thinking()),
             "{message}"
         );
@@ -5031,7 +5032,7 @@ mod tests {
     fn carries_image(messages: &[Message], data: &str) -> bool {
         messages
             .iter()
-            .flat_map(|m| &m.content)
+            .flat_map(|m| m.content.iter())
             .any(|b| matches!(b, ContentBlock::Image { source, .. } if *source.data == *data))
     }
 
@@ -5167,7 +5168,7 @@ mod tests {
             history
                 .as_slice()
                 .iter()
-                .flat_map(|m| &m.content)
+                .flat_map(|m| m.content.iter())
                 .any(|b| matches!(b, ContentBlock::Text { text } if text.contains(QUEUED_INPUT))),
             "{QUEUED_KEPT_MSG}"
         );
@@ -5809,7 +5810,7 @@ mod tests {
     fn result_ids(messages: &[Message]) -> Vec<&str> {
         messages
             .iter()
-            .flat_map(|m| &m.content)
+            .flat_map(|m| m.content.iter())
             .filter_map(|block| match block {
                 ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
                 _ => None,
@@ -6015,7 +6016,8 @@ mod tests {
                     REPEATED_ID,
                     MOVING_RECEIPT,
                     false,
-                )],
+                )]
+                .into(),
                 ..Default::default()
             };
             [assistant_response(vec![call]).message, result]

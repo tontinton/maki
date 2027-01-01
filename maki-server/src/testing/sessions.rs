@@ -525,7 +525,7 @@ impl Helper {
         let inner = format!("{INNER}{}", next_name());
         let calling = Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(inner.as_str(), WORK, json!({}))],
+            content: vec![ContentBlock::tool_use(inner.as_str(), WORK, json!({}))].into(),
             ..Message::default()
         };
         let mut transcript = vec![Message::user(format!("for {id}")), calling.clone()];

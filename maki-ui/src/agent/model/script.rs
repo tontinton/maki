@@ -152,7 +152,7 @@ impl Script {
             let _ = asked.tell.send(Tell::End(Box::new(Ok(StreamResponse {
                 message: Message {
                     role: Role::Assistant,
-                    content,
+                    content: content.into(),
                     ..Message::default()
                 },
                 usage: bill(),

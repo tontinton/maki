@@ -787,7 +787,8 @@ mod tests {
                         source: ImageSource::new(ImageMediaType::Png, IMAGE_DATA.into()),
                         tool_use_id: Some(CALL.into()),
                     },
-                ],
+                ]
+                .into(),
                 ..Message::default()
             }
             .into(),

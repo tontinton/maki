@@ -1086,7 +1086,7 @@ fn live_transcript(session: MakiId, messages: Vec<Message>) -> SharedMessages {
 fn called(tool: &str, input: Value) -> Message {
     Message {
         role: Role::Assistant,
-        content: vec![ContentBlock::tool_use("toolu_1", tool, input)],
+        content: vec![ContentBlock::tool_use("toolu_1", tool, input)].into(),
         ..Message::default()
     }
 }

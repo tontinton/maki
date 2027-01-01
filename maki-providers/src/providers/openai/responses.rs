@@ -108,7 +108,7 @@ pub(crate) fn convert_input(
     for msg in messages {
         match msg.role {
             Role::User => {
-                for block in &msg.content {
+                for block in msg.content.iter() {
                     match block {
                         ContentBlock::Text { text } => {
                             input.push(json!({
@@ -150,7 +150,7 @@ pub(crate) fn convert_input(
                 let mut text_parts = Vec::new();
                 let mut tool_calls = Vec::new();
 
-                for block in &msg.content {
+                for block in msg.content.iter() {
                     match block {
                         ContentBlock::Thinking {
                             thinking,
@@ -973,12 +973,13 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
                         text: "thinking...".to_string(),
                     },
                     ContentBlock::tool_use("tc_1", "bash", json!({"command": "ls"})),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result("tc_1", "file.txt", false)],
+                content: vec![ContentBlock::tool_result("tc_1", "file.txt", false)].into(),
                 ..Default::default()
             },
         ];
@@ -1035,7 +1036,8 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
                     thought_signature: None,
                     input_error: None,
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let messages = [Message::user("count".to_string()), assistant];
@@ -1069,7 +1071,8 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
                 ContentBlock::Text {
                     text: "answer".to_string(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let messages = [Message::user("count".to_string()), assistant];
@@ -1117,7 +1120,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"o
         blocks.push(ContentBlock::Text {
             text: "pong".to_string(),
         });
-        assert_eq!(resp.message.content, blocks);
+        assert_eq!(resp.message.content, blocks.into());
     }
 
     #[tokio::test]
@@ -1169,7 +1172,8 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"o
                 ContentBlock::Text {
                     text: "answer".to_string(),
                 },
-            ],
+            ]
+            .into(),
             ..Default::default()
         };
         let messages = [Message::user("hello".to_string()), assistant(None)];
@@ -1211,7 +1215,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"o
     fn convert_input_blank_tool_result_gets_marker() {
         let messages = vec![Message {
             role: Role::User,
-            content: vec![ContentBlock::tool_result("tc_1", "", false)],
+            content: vec![ContentBlock::tool_result("tc_1", "", false)].into(),
             ..Default::default()
         }];
 

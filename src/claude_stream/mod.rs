@@ -812,6 +812,8 @@ fn context_tokens(usage: &TokenUsage) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use maki_protocol::{
         CompactionStage, EndReason, FailureKind, RejectCode, RunId, Seq, SubagentEnd,
         SubagentStatus, UiEvent,
@@ -937,7 +939,7 @@ mod tests {
     fn assistant(text: &str) -> Message {
         Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::Text { text: text.into() }],
+            content: vec![ContentBlock::Text { text: text.into() }].into(),
             ..Message::default()
         }
     }
@@ -1024,7 +1026,7 @@ mod tests {
     #[test]
     fn a_compaction_before_the_rest_keeps_the_start_of_the_answer() {
         let results = Message {
-            content: vec![ContentBlock::tool_result(TOOL_CALL, "", false)],
+            content: vec![ContentBlock::tool_result(TOOL_CALL, "", false)].into(),
             ..Message::default()
         };
         let compaction = |stage| SessionEvent::Compaction { stage };
@@ -1323,7 +1325,7 @@ mod tests {
             };
             Message {
                 role: Role::User,
-                content: vec![ContentBlock::tool_result(TOOL_CALL, ANSWER, false), image],
+                content: vec![ContentBlock::tool_result(TOOL_CALL, ANSWER, false), image].into(),
                 ..Message::default()
             }
         };
@@ -1341,7 +1343,7 @@ mod tests {
     #[test]
     fn a_turn_commits_as_one_assistant_message_with_its_usage() {
         let mut message = assistant(ANSWER);
-        message.content.push(ContentBlock::ToolUse {
+        Arc::make_mut(&mut message.content).push(ContentBlock::ToolUse {
             id: TOOL_CALL.into(),
             name: MAKI_TOOL.into(),
             input: Value::Null,

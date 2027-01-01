@@ -457,7 +457,7 @@ impl McpSession {
     pub fn new(handle: McpHandle, history: &[Message]) -> Self {
         let loaded = history
             .iter()
-            .flat_map(|m| &m.content)
+            .flat_map(|m| m.content.iter())
             .flat_map(|block| match block {
                 ContentBlock::ToolUse { name, .. } => std::slice::from_ref(name),
                 ContentBlock::ToolResult { loaded_tools, .. } => loaded_tools.as_slice(),
@@ -825,7 +825,7 @@ impl McpHandle {
             .map(|PromptMessage { role, text }| match role {
                 PromptRole::Assistant => Message {
                     role: Role::Assistant,
-                    content: vec![ContentBlock::Text { text }],
+                    content: vec![ContentBlock::Text { text }].into(),
                     ..Default::default()
                 },
                 PromptRole::User => Message::user(text),
@@ -2104,7 +2104,7 @@ mod tests {
     fn new_seeds_loads_only_from_wire_names_in_history(content: Vec<ContentBlock>) {
         let (_inner, session) = setup(vec![fake_entry("srv", FakeTransport::new())]);
         let history = vec![Message {
-            content,
+            content: content.into(),
             ..Default::default()
         }];
         let restored = McpSession::new(session.handle.clone(), &history);
@@ -2267,7 +2267,7 @@ mod tests {
         let (_inner, session) = setup(vec![entry_with_tools("srv", defs)]);
         let history = vec![Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use("t", "srv__do__thing", json!({}))],
+            content: vec![ContentBlock::tool_use("t", "srv__do__thing", json!({}))].into(),
             display_text: None,
             ..Default::default()
         }];

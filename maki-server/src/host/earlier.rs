@@ -640,7 +640,8 @@ maki.api.register_tool({
             content: ids
                 .iter()
                 .map(|id| ContentBlock::tool_use(*id, TOOL, json!({ "of": id })))
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
             ..Message::default()
         }
     }
@@ -1370,11 +1371,11 @@ maki.api.register_tool({
         let mut stored = StoredSession::new(MODEL, ROOT);
         stored.push_message(Message {
             role: Role::Assistant,
-            content: calls.to_vec(),
+            content: calls.to_vec().into(),
             ..Message::default()
         });
         stored.push_message(Message {
-            content: results.to_vec(),
+            content: results.to_vec().into(),
             receipts: vec![MOVED.into()],
             ..Message::default()
         });

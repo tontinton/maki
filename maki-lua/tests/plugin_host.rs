@@ -9387,7 +9387,8 @@ impl Provider for TurnThenPark {
                         PAID_TOOL_USE_ID,
                         PAID_TOOL_NAME,
                         json!({}),
-                    )],
+                    )]
+                    .into(),
                     ..Default::default()
                 },
                 usage: TokenUsage {
@@ -9897,7 +9898,7 @@ impl Provider for CallOnce {
             Ok(StreamResponse {
                 message: Message {
                     role: Role::Assistant,
-                    content: vec![block],
+                    content: vec![block].into(),
                     ..Default::default()
                 },
                 usage: TokenUsage::default(),
@@ -9915,7 +9916,7 @@ impl Provider for CallOnce {
 fn tool_result_text(request: &[Message]) -> &str {
     request
         .iter()
-        .flat_map(|m| &m.content)
+        .flat_map(|m| m.content.iter())
         .find_map(|b| match b {
             ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
             _ => None,

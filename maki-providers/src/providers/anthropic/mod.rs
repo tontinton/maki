@@ -1300,7 +1300,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
     fn message(role: Role, content: Vec<ContentBlock>) -> Message {
         Message {
             role,
-            content,
+            content: content.into(),
             ..Default::default()
         }
     }
@@ -1434,7 +1434,8 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
                     crate::ImageMediaType::Png,
                     std::sync::Arc::from("aGVsbG8="),
                 )),
-            ],
+            ]
+            .into(),
             ..Default::default()
         }];
         let wire = build_wire_messages(&messages, &json!([]));
@@ -1475,7 +1476,8 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
                 content: SEARCH_TEXT.into(),
                 is_error: false,
                 loaded_tools: loaded.iter().map(|s| s.to_string()).collect(),
-            }],
+            }]
+            .into(),
             ..Default::default()
         }]
     }
@@ -1506,7 +1508,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
     fn set_result<F: FnOnce(&mut String, &mut bool)>(messages: &mut [Message], f: F) {
         let ContentBlock::ToolResult {
             content, is_error, ..
-        } = &mut messages[0].content[0]
+        } = &mut Arc::make_mut(&mut messages[0].content)[0]
         else {
             unreachable!()
         };
@@ -1601,7 +1603,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
             .unwrap()
             .push(json!({"name": OTHER_DEFERRED, "input_schema": {}, "defer_loading": true}));
         let mut messages = search_result(&[DEFERRED_TOOL]);
-        messages[0].content.push(ContentBlock::ToolResult {
+        Arc::make_mut(&mut messages[0].content).push(ContentBlock::ToolResult {
             tool_use_id: "t2".into(),
             content: OTHER_TEXT.into(),
             is_error: false,

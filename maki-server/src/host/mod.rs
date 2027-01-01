@@ -461,6 +461,7 @@ mod tests {
 
     use futures::future::join_all;
     use futures::{FutureExt, StreamExt};
+    use maki_agent::agent::live_history;
     use maki_agent::headless::{Connector, SessionSetup};
     use maki_agent::permissions::PermissionCheck;
     use maki_agent::session::tool_use_ids;
@@ -539,6 +540,8 @@ mod tests {
     /// Real time, since the test that waits on it runs on an unpaused clock.
     const HANG_GUARD: Duration = Duration::from_secs(10);
     const ANSWERED: &str = "m-answered";
+    const NOT_TOLD: &str = "the stream ended before the transcript";
+    const COPIED: &str = "a message is in memory twice";
     const KEPT_CONTEXT: u32 = 4321;
     const FORK_MEASURED_ALL: &str = "a fork at a cursor kept the source's whole measure";
     const NOT_CUT: &str = "the stream ended before the rewind's cut and its measure";
@@ -1669,7 +1672,7 @@ maki.api.register_tool({
                 Ok(StreamResponse {
                     message: Message {
                         role: Role::Assistant,
-                        content: vec![block],
+                        content: vec![block].into(),
                         ..Message::default()
                     },
                     stop_reason: Some(stop_reason),
@@ -2061,7 +2064,7 @@ maki.api.register_tool({{
             Box::pin(ready(Ok(StreamResponse {
                 message: Message {
                     role: Role::Assistant,
-                    content: vec![ContentBlock::Text { text: REPLY.into() }],
+                    content: vec![ContentBlock::Text { text: REPLY.into() }].into(),
                     ..Message::default()
                 },
                 stop_reason: Some(StopReason::EndTurn),
@@ -2748,7 +2751,8 @@ maki.api.register_tool({{
                 input: json!({ REPLY: REPLY }),
                 thought_signature: None,
                 input_error: None,
-            }],
+            }]
+            .into(),
             ..Message::default()
         };
         vec![
@@ -2813,7 +2817,8 @@ maki.api.register_tool({{
                 GUARDED_CALL,
                 GUARDED_CALL,
                 Value::Null,
-            )],
+            )]
+            .into(),
             ..Message::default()
         };
         let stored = vec![
@@ -2918,6 +2923,71 @@ maki.api.register_tool({{
         assert_eq!(forked_ids(&host, &resumed.id).await, canonical);
     }
 
+    /// What everybody who has the transcript of `session` holds: the file's side, the agent,
+    /// the fold of the host and a client in this process.
+    async fn holders(host: &LocalHost, session: &SessionId) -> Vec<Vec<Message>> {
+        let hosted = host.live(session).unwrap();
+        let told = hosted.look(Driver::transcript).await.unwrap();
+        let stored = told.kept.unwrap().messages().to_vec();
+        let agent = live_history(session_ref(session).unwrap().id()).unwrap();
+        let mut client = attach(host, session, interactive()).await;
+        let heard = loop {
+            let next = client.events.next().await.expect(NOT_TOLD);
+            if let SessionEvent::HistoryReset { messages, .. } = next.event {
+                break messages;
+            }
+        };
+        let heard = heard.iter().map(|told| Message::clone(&told.message));
+        vec![stored, agent.to_vec(), told.messages, heard.collect()]
+    }
+
+    /// Whoever copies the blocks of a message pays for all of a long session once more, in
+    /// each tab. The messages have no ids yet, and the repair has something to drop.
+    #[tokio::test]
+    async fn a_session_and_its_fork_hold_each_message_once() {
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let orphans = vec![ContentBlock::tool_result(CALLING, REPLY, false)];
+        let orphans = Message {
+            role: Role::User,
+            content: orphans.into(),
+            ..Message::default()
+        };
+        let mut messages = vec![Message::user(REPLY.into()), orphans];
+        messages.extend(mid_call());
+        let result = vec![ContentBlock::tool_result(GUARDED_CALL, REPLY, false)];
+        messages.push(Message {
+            role: Role::User,
+            content: result.into(),
+            ..Message::default()
+        });
+        let stored = store(&storage, state.path(), messages);
+        let host = scripted_host(Vec::new(), &state);
+        let session = resume_id(&host, SessionId(stored.id.to_string())).await;
+        let fork = OpenSession::Fork {
+            source: session.clone(),
+            id: None,
+            cwd: None,
+            at: None,
+            policy: policy(),
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        let fork = host.open(fork).await.unwrap().id;
+
+        let held_of_fork = holders(&host, &fork).await;
+        let mut holders = holders(&host, &session).await;
+        holders.extend(held_of_fork);
+        let first = holders[0].clone();
+        assert_eq!(first.len(), stored.messages().len() - 1);
+        for held in &holders {
+            assert_eq!(*held, first);
+            for (one, other) in held.iter().zip(&first) {
+                assert!(Arc::ptr_eq(&one.content, &other.content), "{COPIED}");
+            }
+        }
+    }
+
     /// A live source forks from its own copy, so what it holds that storage
     /// has not yet (a tool's output, the context it measured) comes along.
     #[test]
@@ -2936,7 +3006,7 @@ maki.api.register_tool({{
         );
         let answer = Message {
             role: Role::User,
-            content: vec![ContentBlock::tool_result(GUARDED_CALL, REPLY, false)],
+            content: vec![ContentBlock::tool_result(GUARDED_CALL, REPLY, false)].into(),
             ..Message::default()
         };
         let mut messages = mid_call();
@@ -2973,14 +3043,14 @@ maki.api.register_tool({{
         messages.push(named(
             ANSWERED,
             Message {
-                content: vec![result],
+                content: vec![result].into(),
                 ..Message::default()
             },
         ));
         messages.push(named(SECOND, Message::user(REPLY.into())));
         let calling = |call: &str| Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(call, GUARDED_CALL, Value::Null)],
+            content: vec![ContentBlock::tool_use(call, GUARDED_CALL, Value::Null)].into(),
             ..Message::default()
         };
         // The id of each, the call it ran under and the one it made.
@@ -3068,7 +3138,7 @@ maki.api.register_tool({{
         let state = TempDir::new().unwrap();
         let storage = StateDir::from_path(state.path().to_path_buf());
         let result = Message {
-            content: vec![ContentBlock::tool_result(GUARDED_CALL, REPLY, false)],
+            content: vec![ContentBlock::tool_result(GUARDED_CALL, REPLY, false)].into(),
             ..Message::default()
         };
         let untold = Message {
@@ -3077,7 +3147,8 @@ maki.api.register_tool({{
                 UNTOLD_CALL,
                 GUARDED_CALL,
                 Value::Null,
-            )],
+            )]
+            .into(),
             ..Message::default()
         };
         let mut messages = mid_call();
@@ -3121,7 +3192,7 @@ maki.api.register_tool({{
         let storage = StateDir::from_path(state.path().to_path_buf());
         let receipt = Message {
             receipts: vec![GUARDED_CALL.into()],
-            content: vec![ContentBlock::tool_result(GUARDED_CALL, REPLY, false)],
+            content: vec![ContentBlock::tool_result(GUARDED_CALL, REPLY, false)].into(),
             ..Message::default()
         };
         let answer = Message {

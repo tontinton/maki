@@ -1557,7 +1557,7 @@ impl Provider for Scripted {
             Ok(StreamResponse {
                 message: Message {
                     role: Role::Assistant,
-                    content,
+                    content: content.into(),
                     ..Default::default()
                 },
                 usage: TokenUsage::default(),

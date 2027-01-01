@@ -3213,7 +3213,8 @@ mod tests {
                         role: Role::Assistant,
                         content: vec![ContentBlock::Text {
                             text: CHILD_RESPONSE.into(),
-                        }],
+                        }]
+                        .into(),
                         ..Default::default()
                     },
                     stop_reason: Some(StopReason::EndTurn),
@@ -3364,7 +3365,8 @@ mod tests {
                         role: Role::Assistant,
                         content: vec![ContentBlock::Text {
                             text: CHILD_RESPONSE.into(),
-                        }],
+                        }]
+                        .into(),
                         ..Default::default()
                     },
                     stop_reason: Some(StopReason::EndTurn),
@@ -3479,7 +3481,7 @@ mod tests {
                 Ok(StreamResponse {
                     message: Message {
                         role: Role::Assistant,
-                        content,
+                        content: content.into(),
                         ..Default::default()
                     },
                     stop_reason: Some(StopReason::EndTurn),
@@ -3546,7 +3548,7 @@ mod tests {
         assert!(second.starts_with(first), "earlier messages were edited");
         let answered: Vec<_> = second
             .iter()
-            .flat_map(|m| &m.content)
+            .flat_map(|m| m.content.iter())
             .filter_map(|b| match b {
                 ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
                 _ => None,
@@ -4652,7 +4654,7 @@ mod tests {
                 Ok(StreamResponse {
                     message: Message {
                         role: Role::Assistant,
-                        content: vec![ContentBlock::Text { text: text.into() }],
+                        content: vec![ContentBlock::Text { text: text.into() }].into(),
                         ..Default::default()
                     },
                     stop_reason: Some(StopReason::EndTurn),
@@ -4818,7 +4820,7 @@ mod tests {
         };
         let _root = History::new(vec![Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::tool_use(HANG_CALL_ID, HANG_TOOL, json!({}))],
+            content: vec![ContentBlock::tool_use(HANG_CALL_ID, HANG_TOOL, json!({}))].into(),
             ..Default::default()
         }])
         .with_call_ids(used);
@@ -5189,7 +5191,8 @@ mod tests {
                                     message: IGNORED_ERROR.into(),
                                 })?
                                 .into(),
-                        }],
+                        }]
+                        .into(),
                         ..Default::default()
                     },
                     stop_reason: Some(StopReason::EndTurn),
@@ -5283,7 +5286,7 @@ mod tests {
         StreamResponse {
             message: Message {
                 role: Role::Assistant,
-                content: vec![ContentBlock::Text { text: text.into() }],
+                content: vec![ContentBlock::Text { text: text.into() }].into(),
                 ..Default::default()
             },
             stop_reason: Some(stop_reason),
@@ -5293,10 +5296,11 @@ mod tests {
 
     fn tool_response(text: &str) -> StreamResponse {
         let mut response = response(text, StopReason::ToolUse);
-        response
-            .message
-            .content
-            .push(ContentBlock::tool_use(CALL_ID, OTHER_TOOL, json!({})));
+        Arc::make_mut(&mut response.message.content).push(ContentBlock::tool_use(
+            CALL_ID,
+            OTHER_TOOL,
+            json!({}),
+        ));
         response
     }
 
@@ -5639,7 +5643,8 @@ mod tests {
                         progress_update: false,
                     },
                     ContentBlock::tool_use(CALL_ID, SHARED_TOOL, json!({})),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
         ]);
@@ -5698,10 +5703,11 @@ mod tests {
         let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
         let origin = origin_chat(&mut ctx, true);
         let mut calling = response(FIRST_REPLY, StopReason::ToolUse);
-        calling
-            .message
-            .content
-            .push(ContentBlock::tool_use(REQUEST_ID, tool, json!({})));
+        Arc::make_mut(&mut calling.message.content).push(ContentBlock::tool_use(
+            REQUEST_ID,
+            tool,
+            json!({}),
+        ));
         let replies = [calling, response(CHILD_RESPONSE, StopReason::EndTurn)];
         ctx.provider = Arc::new(ResponseProvider(AsyncMutex::new(replies.into())));
         let sess = open_fork(&lua, &ctx, &origin, opts).await;
@@ -5715,7 +5721,7 @@ mod tests {
                 .history
                 .as_slice()
                 .iter()
-                .flat_map(|m| &m.content)
+                .flat_map(|m| m.content.iter())
                 .find_map(|block| match block {
                     ContentBlock::ToolResult {
                         tool_use_id,
@@ -5758,7 +5764,7 @@ mod tests {
         let (kept, added) = first.messages.split_at(origin.snapshot.messages.len());
         assert_eq!(kept, origin.snapshot.messages.as_slice());
         assert_eq!(
-            added[0].content,
+            *added[0].content,
             [ContentBlock::tool_result(CALL_ID, UNAVAILABLE_RESULT, true)]
         );
         assert!(
