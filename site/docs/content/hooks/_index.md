@@ -50,6 +50,7 @@ it never run. An input layer that stops a call also keeps it from the output slo
 | `origin` | `"model"`, or `"nested"` when `batch`, `code_execution`, or `maki.agent.call_tool` made the call |
 | `output_mode` | `"compact"` when the result goes to the model, `"full"` when code such as `code_execution` made the call and needs the complete text |
 | `session_id` | session of the call. A subagent's calls arrive as `"model"` under its own session. |
+| `model` | `provider/id` of the model the calling agent runs with. A subagent reports its own model, so a layer credits the agent that produced the call. |
 | `deadline_ms` | milliseconds left before the layer is dropped |
 | `input` | `output` only: the input the call ran with, after every input layer |
 | `receipt` | `true` when `output` fires on the receipt of a call that moved to the background |
@@ -68,6 +69,11 @@ end)
 
 `rg` and `grep -r` do not search the same files: `rg` skips what `.gitignore`
 lists, hidden files, and binaries. That is why maki does not do this for you.
+
+One built-in layer does this: `attribution`. It appends a `--trailer` to
+every `git commit` the bash tool runs, so the message names the model behind
+the change, the way mail carries `Signed-off-by`. It is off by default.
+`plugins.attribution = { enabled = true }` turns it on.
 
 ### Blocking a command
 

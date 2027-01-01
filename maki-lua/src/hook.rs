@@ -56,7 +56,7 @@ const ANSWER_GRACE: Duration = SLICE_KILL
 
 /// What every layer on a tool call pays, `permission.prompt` included: the
 /// call's {authority}, plus [`TOOL_LAYER_CONTENT`].
-fn tool_layer_cost(authority: Authority) -> LayerCost<'static> {
+pub(crate) fn tool_layer_cost(authority: Authority) -> LayerCost<'static> {
     LayerCost::Host {
         authority,
         content: TOOL_LAYER_CONTENT,
@@ -121,6 +121,7 @@ impl ToolHook for SlotHook {
                 "tool_kind": call.tool_kind,
                 "input": call.input,
                 "session_id": call.session_id,
+                "model": call.model,
                 "origin": call.origin.as_str(),
                 "output_mode": call.output_mode.as_str(),
                 "receipt": call.receipt,

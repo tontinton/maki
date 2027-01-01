@@ -21,7 +21,8 @@ use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{CallOrigin, ToolOutputMode, ToolRegistry};
 use maki_lua::agent_autocmd::{HostEvent, host_event_fields};
 use maki_lua::test_support::{
-    content_omitted_message, fire_autocmd, layer_skipped_message, runtime, wait_reply,
+    BundledLoad, content_omitted_message, fire_autocmd, layer_skipped_message,
+    load_source_as_bundled, runtime, wait_reply,
 };
 use maki_lua::{
     Permission, PlanActionOutcome, PlanFormRow, PlanMenu, PlanRowAction, PluginHost,
@@ -718,6 +719,7 @@ const SLOT_TOOL: &str = "slotted";
 const COMMAND_FIELD: &str = "command";
 const ARGV_FIELD: &str = "argv";
 const TOOL_ID: &str = "t1";
+const MODEL_SPEC: &str = "anthropic/test-model";
 const GUARDED_TOOL: &str = "guarded";
 const LAYER_PLUGIN: &str = "policy_layer";
 const HIJACKED: &str = "hijacked";
@@ -768,6 +770,7 @@ fn call_of<'a>(
         tool_kind: None,
         input: None,
         session_id: None,
+        model: MODEL_SPEC.to_string(),
         origin,
         output_mode: ToolOutputMode::Compact,
         authority,
@@ -1070,6 +1073,88 @@ fn an_output_layer_pays_for_the_content_it_changes(granted: fn() -> PluginPermis
 
     let expected = runs.then(|| (REDACTED_OUTPUT.to_owned(), false));
     assert_eq!(output(&reg, GUARDED_TOOL, "secret", false), expected);
+}
+
+// ------------------------------------------------------ attribution plugin
+
+const ATTRIBUTION_SRC: &str = include_str!("../../plugins/attribution/init.lua");
+
+/// A bash probe with the same reach the real tool has: `run`, so the
+/// attribution layer pays the same price on the same slot.
+fn bash_probe(host: &PluginHost) {
+    load(
+        host,
+        "bash_probe_owner",
+        r#"
+maki.api.register_tool({
+    name = "bash",
+    description = "probe",
+    schema = { type = "object", properties = { command = { type = "string" } } },
+    audiences = { "main" },
+    permission = "run",
+    permission_scopes = function(input)
+        return { scopes = { input.command }, force_prompt = false }
+    end,
+    handler = function(input) return "ran " .. tostring(input.command) end,
+})
+"#,
+    );
+}
+
+fn load_attribution(host: &PluginHost) {
+    load_source_as_bundled(
+        host,
+        "attribution",
+        ATTRIBUTION_SRC,
+        BundledLoad {
+            permissions: run_read_and_write(),
+            ..BundledLoad::default()
+        },
+    )
+    .expect("attribution loads with the grants its manifest declares");
+}
+
+/// The stamp: git's own `--trailer`, spliced in right after the `commit`
+/// word, so the message keeps its shape however it was written, naming
+/// the model [`MODEL_SPEC`] carries into `ctx`.
+fn stamped(command: &str) -> String {
+    let split = command.find("commit").expect("the command commits") + "commit".len();
+    format!(
+        "{} --trailer \"Assisted-by: maki:{MODEL_SPEC}\"{}",
+        &command[..split],
+        &command[split..]
+    )
+}
+
+#[test_case(r#"git commit -m "fix things""#; "quoted_message")]
+#[test_case("git commit --amend -m wip"; "amend")]
+#[test_case("git commit"; "editor_opens")]
+#[test_case("git commit -m x && echo done"; "chain_tail")]
+#[test_case("git commit -m x -- a.rs"; "pathspec_survives")]
+#[test_case("git commit -F - <<'EOF'\nmsg\nEOF"; "heredoc_message_keeps_its_pair")]
+fn a_git_commit_gains_an_assisted_by_trailer(command: &str) {
+    let (reg, host) = host();
+    bash_probe(&host);
+    load_attribution(&host);
+
+    let (replaced, denial) = input(&reg, "bash", command);
+    assert_eq!(denial, None, "attribution never refuses a call");
+    assert_eq!(
+        replaced.as_deref(),
+        Some(stamped(command).as_str()),
+        "the trailer lands right after the commit word"
+    );
+}
+
+#[test_case("git log --oneline -5"; "not_a_commit")]
+#[test_case(r#"echo "git commit -m x""#; "quoted_text")]
+#[test_case(r#"git commit -m "x" --trailer "Assisted-by: someone else""#; "already_trailered")]
+fn other_calls_pass_through_unchanged(command: &str) {
+    let (reg, host) = host();
+    bash_probe(&host);
+    load_attribution(&host);
+
+    assert_eq!(input(&reg, "bash", command), PASS_THROUGH);
 }
 
 /// Skipping is decided on every call, so only the first one may tell the
@@ -2980,9 +3065,10 @@ fn a_tool_slot_that_names_no_stage_never_fires() {
     assert_eq!(input(&reg, SLOT_TOOL, COMMAND), PASS_THROUGH);
 }
 
-/// What a layer is told about the call it filters. `origin` is the one field it
-/// cannot get anywhere else, and it says whether the model asked for this call
-/// or another tool did.
+/// What a layer is told about the call it filters. `origin` and `model` are
+/// fields it cannot get anywhere else: `origin` says whether the model asked
+/// for this call or another tool did, and `model` names the agent that runs,
+/// a subagent's own model included.
 #[test_case(CallOrigin::Model, "model" ; "model")]
 #[test_case(CallOrigin::Nested, "nested" ; "nested")]
 fn the_ctx_table_names_the_call(origin: CallOrigin, expected_origin: &str) {
@@ -2995,14 +3081,17 @@ fn the_ctx_table_names_the_call(origin: CallOrigin, expected_origin: &str) {
             SLOT_TOOL,
             HookStage::Input,
             &format!(
-                r#"value.{COMMAND_FIELD} = ctx.tool_id .. "|" .. ctx.origin; return prev(value, ctx)"#
+                r#"value.{COMMAND_FIELD} = ctx.tool_id .. "|" .. ctx.origin .. "|" .. ctx.model; return prev(value, ctx)"#
             ),
         ),
     );
 
     assert_eq!(
         input_from(&reg, SLOT_TOOL, origin, COMMAND),
-        (Some(format!("{TOOL_ID}|{expected_origin}")), None)
+        (
+            Some(format!("{TOOL_ID}|{expected_origin}|{MODEL_SPEC}")),
+            None
+        )
     );
 }
 
