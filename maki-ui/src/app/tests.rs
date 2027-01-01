@@ -1,4 +1,3 @@
-use super::agent_events::ANSWER_LOST;
 use super::host::PluginEnds;
 use super::mouse::FLASH_COPIED;
 use super::session::{FORK_EMPTY_MSG, turn_writers};
@@ -60,12 +59,13 @@ use maki_lua::{
     PluginPermissions, Split, TextEdit, UiAction, WinCommand,
 };
 use maki_protocol::{
-    Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CommandInfo, CommandKey, CommittedMessage,
-    Cursor, CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, HostLink, MessageId,
-    Mode as SessionMode, ModelInfo, ModelList, ModelProvider, OpenSession as HostedSession,
-    PermissionAsk, PlanAct, PlanFile, PlanOffer, ProjectAnswers, ProviderState, Question,
-    QueueItemId, RunCause, RunId, RunOutcome, SameProcess, Seq, Sequenced, SessionEvent,
-    SessionTotals, SessionView, ShellEnd, ShellUpdate, TaskOwner, ToolCallId,
+    Ask, AskAnswer, AskId, AskKinds, AskResolver, AttachedClient, BackgroundTask, ClientInfo,
+    ClientKind, CommandInfo, CommandKey, CommittedMessage, Cursor, CursorSide,
+    DoneReason as WireDoneReason, Failure, FailureKind, HostLink, MessageId, Mode as SessionMode,
+    ModelInfo, ModelList, ModelProvider, OpenSession as HostedSession, Origin, PermissionAsk,
+    PlanAct, PlanFile, PlanOffer, ProjectAnswers, ProviderState, Question, QueueItemId, RunCause,
+    RunId, RunOutcome, SameProcess, Seq, Sequenced, SessionEvent, SessionId, SessionTotals,
+    SessionView, ShellEnd, ShellUpdate, Subscriber, SubscriptionId, TaskOwner, ToolCallId,
     ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
 };
 use maki_providers::{
@@ -177,6 +177,7 @@ const FIRST_ASK: &str = "ask-a";
 const SECOND_ASK: &str = "ask-b";
 const ASK_NOT_ANSWERED: &str = "the key must answer the host's ask it names, once";
 const HELD_Y_ANSWERED: &str = "the held y answered the prompt";
+const PHONE: &str = "phone";
 const ANSWERED_ELSEWHERE: &str = "answered on phone";
 const HALF_TYPED: &str = "use the fixture";
 const ASKED_TOOL: &str = "bash";
@@ -5864,35 +5865,43 @@ fn retry_clears_subagent_in_progress_tools() {
     assert!(app.retry_info.is_none());
 }
 
+/// The host asks {asked} for the session, or for the subagent the call {subagent} opened.
+fn host_raises(app: &mut App, ask: &AskId, asked: Ask, subagent: Option<&str>) {
+    let mut told = told_alone(SessionEvent::Ask {
+        id: ask.clone(),
+        ask: asked,
+    });
+    told.origin = subagent.map(|call| {
+        let mut subagents = app.view.subagents.values().map(|it| &it.origin);
+        let known = subagents.find(|it| it.parent_tool_call.0 == *call);
+        known.cloned().unwrap_or_else(|| Origin {
+            parent_tool_call: ToolCallId(call.into()),
+            child: SessionId(call.into()),
+            depth: 1,
+        })
+    });
+    app.follow(told, |_| {});
+}
+
 /// The host asks to sign in again, for the session or for the subagent the call
 /// `task` opened, which names the ask then.
 fn login_lapses(app: &mut App, task: Option<&str>) -> AskId {
     let id = AskId(task.unwrap_or(FIRST_ASK).into());
     let provider = TEST_MODEL_SPEC.into();
-    let asked = SessionEvent::Ask {
-        id: id.clone(),
-        ask: Ask::Auth { provider },
-    };
-    let mut told = told_alone(asked);
-    let mut subagents = app.view.subagents.values().map(|it| &it.origin);
-    told.origin = task.map(|task| {
-        let origin = subagents.find(|it| it.parent_tool_call.0 == *task);
-        origin.unwrap().clone()
-    });
-    app.follow(told, |_| {});
+    host_raises(app, &id, Ask::Auth { provider }, task);
     id
+}
+
+fn host_settles(app: &mut App, ask: &AskId, resolver: AskResolver, by: Option<&str>) {
+    let id = ask.clone();
+    let mut told = told_alone(SessionEvent::AskResolved { id, resolver });
+    told.by = by.map(|by| SubscriptionId(by.into()));
+    app.follow(told, |_| {});
 }
 
 /// The host settled `ask` without this tab.
 fn login_settles(app: &mut App, ask: &AskId) {
-    app.follow(
-        told_alone(SessionEvent::AskResolved {
-            id: ask.clone(),
-            resolver: AskResolver::Withdrawn,
-        }),
-        |_| {},
-    );
-    app.ask_resolved(ask, None);
+    host_settles(app, ask, AskResolver::Withdrawn, None);
 }
 
 /// Enter sent the host the word to try again for each of `asks`, in order.
@@ -5945,9 +5954,9 @@ fn permission_ask(call: &str, tool: &str) -> PermissionAsk {
 
 /// The host asks about {call}, under an ask named {call} too.
 pub(crate) fn host_asks(app: &mut App, call: &str, tool: &str, subagent: Option<&str>) {
+    let permission = Box::new(permission_ask(call, tool));
     let ask = AskId(call.into());
-    let permission = permission_ask(call, tool);
-    app.host_permission(ask, subagent.map(str::to_owned), permission);
+    host_raises(app, &ask, Ask::Permission(permission), subagent);
 }
 
 #[track_caller]
@@ -5999,6 +6008,22 @@ fn only_the_hosts_ask_opens_the_prompt() {
     assert!(!app.permission_prompt.is_open(), "{ASK_NOT_ANSWERED}");
 }
 
+fn phone_attaches(app: &mut App) {
+    let phone = AttachedClient {
+        subscription: SubscriptionId(PHONE.into()),
+        subscriber: Subscriber {
+            asks: AskKinds::default(),
+            client: ClientInfo {
+                name: PHONE.into(),
+                version: String::new(),
+                kind: ClientKind::Tui,
+            },
+        },
+    };
+    let clients = vec![phone];
+    app.follow(told_alone(SessionEvent::Clients { clients }), |_| {});
+}
+
 /// Another client answered the ask on screen: it closes saying where, and
 /// the guidance the user was typing for it joins the input as a draft.
 #[test_case("", HALF_TYPED.to_owned() ; "into_an_empty_input")]
@@ -6010,44 +6035,46 @@ fn an_ask_answered_elsewhere_keeps_what_was_typed(input: &str, kept: String) {
     app.update(Msg::Key(key(KeyCode::Char('n'))));
     type_keys(&mut app, HALF_TYPED);
 
-    app.ask_resolved(&AskId(FIRST_ASK.into()), Some(ANSWERED_ELSEWHERE.into()));
+    phone_attaches(&mut app);
+    let ask = AskId(FIRST_ASK.into());
+    host_settles(&mut app, &ask, AskResolver::Answered, Some(PHONE));
 
     assert!(!app.permission_prompt.is_open());
     assert_eq!(app.status_bar.flash_text(), Some(ANSWERED_ELSEWHERE));
     assert_eq!(app.input_box.buffer.value(), kept);
 }
 
-fn its_answer_won(app: &mut App) {
-    app.ask_resolved(&AskId(FIRST_ASK.into()), None);
-}
-
-fn another_answer_won(app: &mut App) {
-    let ask = AskId(FIRST_ASK.into());
-    app.ask_resolved(&ask, Some(ANSWERED_ELSEWHERE.into()));
-    app.answer_lost(&ask);
-}
-
-fn refused_before_it_settled(app: &mut App) {
-    let ask = AskId(FIRST_ASK.into());
-    app.answer_lost(&ask);
-    app.ask_resolved(&ask, Some(ANSWERED_ELSEWHERE.into()));
-}
-
 /// The tab's own answer already took the ask off the screen. When it won,
 /// the ask settles quietly. When another client's answer came first, the
-/// user hears theirs did not count, once, from whichever the host says
-/// first: the ask settled by that client, or the refusal of the tab's.
-#[test_case(its_answer_won, None ; "its_answer_won")]
-#[test_case(another_answer_won, Some(ANSWERED_ELSEWHERE) ; "another_answer_won")]
-#[test_case(refused_before_it_settled, Some(ANSWER_LOST) ; "refused_before_it_settled")]
-fn an_ask_the_tab_answered_says_only_if_it_lost(settle: fn(&mut App), told: Option<&str>) {
+/// user hears theirs did not count.
+#[test_case(AskResolver::Answered, None, None ; "its_answer_won")]
+#[test_case(AskResolver::Answered, Some(PHONE), Some(ANSWERED_ELSEWHERE) ; "another_answer_won")]
+#[test_case(AskResolver::Withdrawn, Some(PHONE), None ; "the_phone_stopped_the_run")]
+fn an_ask_the_tab_answered_says_only_if_it_lost(
+    resolver: AskResolver,
+    by: Option<&str>,
+    told: Option<&str>,
+) {
     let mut app = test_app();
+    phone_attaches(&mut app);
     host_asks(&mut app, FIRST_ASK, ASKED_TOOL, None);
     app.update(Msg::Key(key(KeyCode::Char('y'))));
 
-    settle(&mut app);
+    host_settles(&mut app, &AskId(FIRST_ASK.into()), resolver, by);
 
     assert_eq!(app.status_bar.flash_text(), told);
+}
+
+/// The host rebuilt a catch-up from its fold, which has only the `standing` asks.
+fn fall_behind(app: &mut App, standing: &[&str]) {
+    let mut view = app.view.clone();
+    view.asks.retain(|it| standing.contains(&&*it.id.0));
+    app.resync(Resync {
+        view: Box::new(view),
+        attached: false,
+        missed_end: false,
+        rewind_taken: None,
+    });
 }
 
 /// After a catch-up the host rebuilt from its fold, an ask it no longer
@@ -6059,11 +6086,23 @@ fn a_rebuilt_catch_up_drops_the_asks_settled_away() {
     host_asks(&mut app, FIRST_ASK, ASKED_TOOL, None);
     host_asks(&mut app, SECOND_ASK, ASKED_TOOL, None);
 
-    app.asks_standing(&[AskId(SECOND_ASK.into())]);
+    fall_behind(&mut app, &[SECOND_ASK]);
 
     assert!(!app.permission_prompt.holds(&AskId(FIRST_ASK.into())));
     assert!(app.permission_prompt.holds(&AskId(SECOND_ASK.into())));
     assert_eq!(app.status_bar.flash_text(), None);
+}
+
+/// The host still announces the one whose answer is on its way.
+#[test]
+fn a_rebuilt_catch_up_asks_nothing_that_was_answered() {
+    let mut app = test_app();
+    host_asks(&mut app, FIRST_ASK, ASKED_TOOL, None);
+    app.update(Msg::Key(key(KeyCode::Char('y'))));
+
+    fall_behind(&mut app, &[FIRST_ASK]);
+
+    assert!(!app.permission_prompt.is_open());
 }
 
 #[test]
@@ -7212,9 +7251,10 @@ const ASK_REASON: &str = "plugin wants a human to look";
 #[test]
 fn permission_request_reason_reaches_the_prompt() {
     let mut app = test_app();
-    let mut permission = permission_ask(FIRST_ASK, ASKED_TOOL);
+    let mut permission = Box::new(permission_ask(FIRST_ASK, ASKED_TOOL));
     permission.reason = Some(ASK_REASON.into());
-    app.host_permission(AskId(FIRST_ASK.into()), None, permission);
+    let ask = AskId(FIRST_ASK.into());
+    host_raises(&mut app, &ask, Ask::Permission(permission), None);
 
     assert!(app.permission_prompt.is_asking(FIRST_ASK));
     assert!(rendered(&mut app).contains(ASK_REASON));
@@ -13080,7 +13120,7 @@ fn open_host_form(app: &mut App) {
         questions,
         tool_call: None,
     };
-    app.host_form(AskId(MONITOR_ID.into()), asked);
+    host_raises(app, &AskId(MONITOR_ID.into()), asked, None);
 }
 
 const NOTICE: &str = "Question waiting";

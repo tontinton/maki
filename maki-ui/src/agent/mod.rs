@@ -1332,7 +1332,9 @@ maki.api.register_tool({
     /// The user answers the ask of the one guarded call the model makes, with `keys`. Without
     /// any, nothing may ask him. Returns once the queue drained.
     fn run_guarded(app: &mut App, handles: &mut Hosted, keys: &[char]) {
-        let asks = |update: &HostUpdate| matches!(update, HostUpdate::Ask { .. });
+        let asks = |update: &HostUpdate| {
+            is_told(update, |event| matches!(event, SessionEvent::Ask { .. }))
+        };
         submit(app, FIRST_PROMPT, Vec::new());
         if !keys.is_empty() {
             let said = told_until(handles, asks);

@@ -1,13 +1,16 @@
-//! The asks of the host, beside its stream, which [`App::follow`] draws.
+//! What the host asks the user, as its fold has it.
 
 use maki_config::ToolKey;
-use maki_protocol::{Ask, AskId, PendingAsk, PermissionAsk, ProjectAnswers, SessionId};
+use maki_protocol::{
+    Ask, AskId, AskResolver, PendingAsk, PermissionAsk, SessionId, SubscriptionId,
+};
 
 use super::{App, MAIN_CHAT};
+use crate::agent::shared_queue::name_of;
 use crate::components::permission_prompt::Asker;
 use crate::components::{DisplayMessage, DisplayRole};
 
-pub(super) const ANSWER_LOST: &str = "answered elsewhere first, your answer did not count";
+const ANSWERED_ON: &str = "answered on";
 
 impl App {
     /// The subagent the call `call` opened, the running one of several.
@@ -34,33 +37,50 @@ impl App {
         self.show_logins(|_, chat| chat == idx);
     }
 
-    fn ask_permission(
-        &mut self,
-        asker: Asker,
-        tool: ToolKey,
-        scopes: Vec<String>,
-        reason: Option<String>,
-        project_answers: ProjectAnswers,
-    ) {
-        self.open_prompt(|app| {
-            app.permission_prompt
-                .push(asker, tool, scopes, project_answers, reason);
-        });
+    fn knows_ask(&self, ask: &AskId) -> bool {
+        self.answered_asks.contains(ask)
+            || self.permission_prompt.holds(ask)
+            || self.host_forms.holds(ask)
     }
 
-    /// The host asks about a call of the session, or of the subagent the
-    /// call `subagent` opened. The answer goes back as a command, so every
-    /// client sees it settled. A resubscribe can announce an ask again, even
-    /// one whose answer is on its way.
-    pub(crate) fn host_permission(
-        &mut self,
-        ask: AskId,
-        subagent: Option<String>,
-        permission: PermissionAsk,
-    ) {
-        if self.permission_prompt.holds(&ask) || self.answered_asks.contains(&ask) {
-            return;
+    /// Puts up what the fold says stands. An ask that is over goes off the screen, and the
+    /// guidance the user was typing for it stays as a draft in the input. One that `is_new` gets
+    /// its prompt, unless it has one or its answer is on its way: the host can announce an ask
+    /// again.
+    pub(super) fn follow_asks(&mut self, is_new: impl Fn(&AskId) -> bool) {
+        let asks = self.view.asks.clone();
+        let stands = |ask: &AskId| asks.iter().any(|pending| pending.id == *ask);
+        self.answered_asks.retain(&stands);
+        let held = self.permission_prompt.asks().chain(self.host_forms.asks());
+        let over: Vec<AskId> = held.filter(|ask| !stands(ask)).cloned().collect();
+        for ask in &over {
+            let withdrawn = self.permission_prompt.withdraw(ask);
+            let withdrawn = withdrawn.or_else(|| self.host_forms.withdraw(ask));
+            if let Some(draft) = withdrawn.and_then(|withdrawn| withdrawn.draft) {
+                self.keep_draft(&draft);
+            }
         }
+        for PendingAsk { id, ask, origin } in asks {
+            if !is_new(&id) || self.knows_ask(&id) {
+                continue;
+            }
+            match ask {
+                Ask::Permission(permission) => {
+                    let subagent = origin.map(|origin| origin.parent_tool_call.0);
+                    self.ask_permission(id, subagent, *permission);
+                }
+                asked @ Ask::Question { .. } => {
+                    self.open_prompt(|app| app.host_forms.push(id, asked));
+                }
+                // A row of its chat says it, see [`Self::show_logins`].
+                Ask::Auth { .. } => {}
+            }
+        }
+    }
+
+    /// About a call of the session, or of the subagent the call `subagent` opened. The answer
+    /// goes back as a command, so every client sees it settled.
+    fn ask_permission(&mut self, ask: AskId, subagent: Option<String>, permission: PermissionAsk) {
         let PermissionAsk {
             tool_call,
             tool,
@@ -75,58 +95,28 @@ impl App {
             subagent_id: subagent,
             ask,
         };
-        self.ask_permission(asker, tool, scopes, reason, project_answers);
+        self.open_prompt(|app| {
+            app.permission_prompt
+                .push(asker, tool, scopes, project_answers, reason);
+        });
     }
 
-    /// Any other ask of the host, for one of its forms.
-    pub(crate) fn host_form(&mut self, ask: AskId, asked: Ask) {
-        if self.host_forms.holds(&ask) || self.answered_asks.contains(&ask) {
-            return;
+    /// The fold has `ask` no more. When another client answered it while it was on screen, or
+    /// ahead of the tab's own answer, the user hears where.
+    pub(super) fn ask_resolved(
+        &mut self,
+        ask: &AskId,
+        resolver: &AskResolver,
+        by: Option<&SubscriptionId>,
+    ) {
+        let is_own = self.queue.tab.is_own(by);
+        if let Some(by) = by.filter(|by| !is_own && !by.is_plugins())
+            && matches!(resolver, AskResolver::Answered)
+            && self.knows_ask(ask)
+        {
+            self.flash(format!("{ANSWERED_ON} {}", name_of(by, &self.view)));
         }
-        self.open_prompt(|app| app.host_forms.push(ask, asked));
-    }
-
-    /// The host settled `ask`. When another client answered it while it was
-    /// on screen, or before the tab's own answer, `note` says where, and the
-    /// guidance the user was typing for it stays as a draft in the input.
-    pub(crate) fn ask_resolved(&mut self, ask: &AskId, note: Option<String>) {
-        let answered = self.answered_asks.remove(ask);
-        let withdrawn = self.permission_prompt.withdraw(ask);
-        let withdrawn = withdrawn.or_else(|| self.host_forms.withdraw(ask));
-        if !answered && withdrawn.is_none() {
-            return;
-        }
-        if let Some(draft) = withdrawn.and_then(|withdrawn| withdrawn.draft) {
-            self.keep_draft(&draft);
-        }
-        if let Some(note) = note {
-            self.flash(note);
-        }
-    }
-
-    /// The host refused the tab's answer to `ask`, which another answer
-    /// settled first. Said only when its `AskResolved` has not said it.
-    pub(crate) fn answer_lost(&mut self, ask: &AskId) {
-        if self.answered_asks.remove(ask) {
-            self.flash(ANSWER_LOST.to_owned());
-        }
-    }
-
-    /// A catch-up the host rebuilt from its fold announced `standing`, the
-    /// only asks still pending, so every other one was settled while the
-    /// tab was away.
-    pub(crate) fn asks_standing(&mut self, standing: &[AskId]) {
-        let settled: Vec<AskId> = self
-            .permission_prompt
-            .asks()
-            .chain(self.host_forms.asks())
-            .filter(|ask| !standing.contains(ask))
-            .cloned()
-            .collect();
-        for ask in &settled {
-            self.ask_resolved(ask, None);
-        }
-        self.answered_asks.retain(|ask| standing.contains(ask));
+        self.follow_asks(|_| false);
     }
 
     /// Joins `draft` to what the input holds, below it, so neither is lost.

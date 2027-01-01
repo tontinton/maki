@@ -14,10 +14,9 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
-    ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, CommandAck, CommandKey, DropReason, Mode,
-    Origin, PermissionAsk, PlanAct, QueueItemId, RejectCode, ResumePoint, RunRecord, Seq,
-    Sequenced, SessionConfig, SessionEvent, SessionId, SessionView, ShellId, Subscription,
-    SubscriptionId, ToolBodyPatch, is_unanswered, splice_lines,
+    ApiError, BtwId, BtwUpdate, CommandAck, CommandKey, DropReason, Mode, PlanAct, QueueItemId,
+    ResumePoint, RunRecord, Seq, Sequenced, SessionConfig, SessionEvent, SessionId, SessionView,
+    ShellId, Subscription, SubscriptionId, ToolBodyPatch, is_unanswered, splice_lines,
 };
 use maki_providers::provider::BoxFuture;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -38,7 +37,6 @@ const STOP: &str = "The stop";
 const ANSWER: &str = "The answer";
 const MAY_BE_LOST: &str = "may not have reached the host";
 const CHANGED_ON: &str = "changed on";
-const ANSWERED_ON: &str = "answered on";
 pub(super) const ANOTHER_CLIENT: &str = "another client";
 /// As the panel says it, behind "sent on".
 pub(super) const A_PLUGIN: &str = "behalf of a plugin";
@@ -107,19 +105,6 @@ pub(crate) enum HostUpdate {
     /// The tab's rewind never got to the host, or its answer got lost. Then only what the tab
     /// was told since says whether that cut.
     RewindLost { key: CommandKey, message: String },
-    /// The host asks the user about a call of the session, or of the
-    /// subagent the call `subagent` opened, and waits on its answer.
-    Ask {
-        id: AskId,
-        subagent: Option<String>,
-        permission: Box<PermissionAsk>,
-    },
-    /// The host asks the user something else, which a plugin or the binary asks for a
-    /// session of this process.
-    Form { id: AskId, ask: Ask },
-    /// The ask is settled, by any client or by the host. `note` says where
-    /// when another client answered it.
-    AskResolved { id: AskId, note: Option<String> },
     /// The host took `message`, typed for the subagent `child`, or it never reaches it for
     /// a `refusal`.
     SubagentAnswered {
@@ -130,12 +115,6 @@ pub(crate) enum HostUpdate {
     /// The host refused a command line of the user, or nobody can tell whether it got
     /// there. Then what the tab was told since says whether it ran.
     ShellRefused { id: ShellId, note: String },
-    /// The host refused the tab's answer to the ask, which another answer
-    /// settled first.
-    AnswerLost { id: AskId },
-    /// A catch-up the host rebuilt from its fold announced these asks, the
-    /// only ones still pending.
-    AsksStanding { asks: Vec<AskId> },
     /// No run will take the item: the host refused it, or it ended while the tab was
     /// behind. `note` says so when the user still waited on it and the host said why.
     ItemGone {
@@ -332,7 +311,7 @@ pub(super) struct TabHost {
     own: Vec<SubscriptionId>,
     /// The settings the host announced last.
     config: Option<SessionConfig>,
-    /// Who is attached, by subscription, to say who changed or answered what.
+    /// Who is attached, by subscription, to say who changed what.
     clients: HashMap<SubscriptionId, String>,
     /// What is read now was rebuilt from the host's fold, so it happened
     /// before and names no news.
@@ -616,7 +595,6 @@ impl TabHost {
         // Only the last end can have left nothing to run.
         let mut drain = None;
         let attached = catch_up.attaching;
-        let standing = catch_up.standing();
 
         self.tell(HostUpdate::Resync(Resync {
             view,
@@ -661,9 +639,6 @@ impl TabHost {
         }
         self.replaying = false;
         self.tell_gone(self.queue.drop_unnamed());
-        if let Some(asks) = standing {
-            self.tell(HostUpdate::AsksStanding { asks });
-        }
     }
 
     fn check_taken(&mut self) {
@@ -694,32 +669,6 @@ impl TabHost {
                 self.queue
                     .subagent(origin.parent_tool_call.0.clone(), child);
                 None
-            }
-            // A subagent's asks are the tab's to answer too, in its tab.
-            SessionEvent::Ask {
-                id,
-                ask: Ask::Permission(permission),
-            } => Some(host_ask(
-                told.origin.as_ref(),
-                id.clone(),
-                permission.clone(),
-            )),
-            SessionEvent::Ask {
-                id,
-                ask: ask @ Ask::Question { .. },
-            } => Some(HostUpdate::Form {
-                id: id.clone(),
-                ask: ask.clone(),
-            }),
-            SessionEvent::AskResolved { id, resolver } => {
-                let note = matches!(resolver, AskResolver::Answered)
-                    .then(|| self.elsewhere(by))
-                    .flatten()
-                    .map(|client| format!("{ANSWERED_ON} {client}"));
-                Some(HostUpdate::AskResolved {
-                    id: id.clone(),
-                    note,
-                })
             }
             _ if told.origin.is_some() => None,
             SessionEvent::RunStarted { run, cause } => {
@@ -899,13 +848,7 @@ impl TabHost {
                 });
                 Some(HostUpdate::UiAnswered { command, took })
             }
-            Asked::Answer(id) => match error {
-                ApiError::Rejected {
-                    code: RejectCode::AlreadyResolved,
-                    ..
-                } => Some(HostUpdate::AnswerLost { id }),
-                _ => is_lost.then(|| lost(ANSWER, &message)),
-            },
+            Asked::Answer => is_lost.then(|| lost(ANSWER, &message)),
             Asked::Stop => is_lost.then(|| lost(STOP, &message)),
             Asked::Cwd => match error {
                 ApiError::Ended { .. } => None,
@@ -968,29 +911,6 @@ impl CatchUp {
             rebuilt: !subscription.resumed,
             told: Vec::new(),
         }
-    }
-
-    /// The asks still pending. `None` for a tab that had none.
-    fn standing(&self) -> Option<Vec<AskId>> {
-        (!self.attaching).then(|| {
-            self.told
-                .iter()
-                .filter_map(|told| match &told.event {
-                    SessionEvent::Ask { id, .. } => Some(id.clone()),
-                    _ => None,
-                })
-                .collect()
-        })
-    }
-}
-
-/// A permission ask of the session, or of the subagent whose call
-/// `origin` names, for the tab to show in that subagent's tab.
-fn host_ask(origin: Option<&Origin>, id: AskId, permission: Box<PermissionAsk>) -> HostUpdate {
-    HostUpdate::Ask {
-        id,
-        subagent: origin.map(|origin| origin.parent_tool_call.0.clone()),
-        permission,
     }
 }
 
@@ -1098,9 +1018,9 @@ mod tests {
     use futures::stream;
     use maki_agent::SnapshotLine;
     use maki_protocol::{
-        ChunkKind, Command, CommandAck, CommittedMessage, DoneReason, DropReason, EndReason,
-        LogEpoch, MessageId, ProjectAnswers, PromptInput, QueueItem, QueuedWork, RunCause, RunId,
-        RunOutcome, SessionId, SessionTotals, ToolCallId,
+        Ask, AskId, ChunkKind, Command, CommandAck, CommittedMessage, DoneReason, DropReason,
+        EndReason, LogEpoch, MessageId, PermissionAsk, ProjectAnswers, PromptInput, QueueItem,
+        QueuedWork, RejectCode, RunCause, RunId, RunOutcome, SessionId, SessionTotals, ToolCallId,
     };
     use maki_providers::Message;
     use maki_server::testing::{LiveBody, body_edit, body_runner};
@@ -1130,9 +1050,7 @@ mod tests {
     const GONE: &str = "sub-gone";
     const PHONE: &str = "phone";
     const ASK: &str = "ask-1";
-    const STANDING: &str = "ask-standing";
     const ASKED_CALL: &str = "toolu_asked";
-    const SUBAGENT_CALL: &str = "toolu_subagent";
     const CHILD: &str = "child-1";
     const ASKED_TOOL: &str = "bash";
     const NOT_RUNNING: &str = "subagent not running";
@@ -1376,27 +1294,6 @@ mod tests {
         })
     }
 
-    fn subagents_origin() -> Origin {
-        Origin {
-            parent_tool_call: ToolCallId(SUBAGENT_CALL.into()),
-            child: SessionId(CHILD.into()),
-            depth: 1,
-        }
-    }
-
-    /// A subagent's ask shows in the tab of the call that opened it, and the
-    /// session's own in the main one.
-    #[test_case(None, None ; "the_sessions_own")]
-    #[test_case(Some(subagents_origin()), Some(SUBAGENT_CALL) ; "a_subagents")]
-    fn an_ask_goes_to_the_tab_it_is_from(origin: Option<Origin>, expected: Option<&str>) {
-        let update = host_ask(origin.as_ref(), AskId(ASK.into()), asked());
-
-        assert!(matches!(
-            update,
-            HostUpdate::Ask { id, subagent, .. } if id.0 == ASK && subagent.as_deref() == expected
-        ));
-    }
-
     /// A refused message says why in the host's own words, without the
     /// prefix every rejection carries. Any other refusal says what failed.
     #[test]
@@ -1422,29 +1319,22 @@ mod tests {
         }
     }
 
-    /// Only a catch-up the host rebuilt from its fold says which asks still
-    /// stand: it announces no other. A replay of the log settles the rest
-    /// itself.
-    #[test_case(true, None ; "a_replay_of_the_log")]
-    #[test_case(false, Some(STANDING) ; "a_prefix_of_the_fold")]
-    fn only_a_rebuilt_catch_up_says_which_asks_stand(resumed: bool, standing: Option<&str>) {
+    /// A catch-up the host rebuilt from its fold announces each ask that still stands, so any
+    /// other is over. A replay of the log goes on from what the tab knew.
+    #[test_case(true, true ; "a_replay_of_the_log")]
+    #[test_case(false, false ; "a_prefix_of_the_fold")]
+    fn an_ask_that_is_not_announced_again(resumed: bool, stands: bool) {
         let mut told = Hosted::new();
-        told.back(OWN, resumed);
         let ask = SessionEvent::Ask {
-            id: AskId(STANDING.into()),
+            id: AskId(ASK.into()),
             ask: Ask::Permission(asked()),
         };
-        for event in [ask, SessionEvent::ReplayComplete] {
-            told.host.hear(at(HEAD, event));
-        }
+        told.hear(RESUMED_AT, ask);
+        assert!(told.app.awaiting_input());
 
-        let updates = iter::from_fn(|| told.updates.try_recv().ok());
-        let said = updates.filter_map(|update| match update {
-            HostUpdate::AsksStanding { asks } => Some(asks),
-            _ => None,
-        });
-        let expected = standing.map(|id| vec![AskId(id.into())]);
-        assert_eq!(said.collect::<Vec<_>>(), Vec::from_iter(expected));
+        told.back(OWN, resumed);
+        told.hear(HEAD, SessionEvent::ReplayComplete);
+        assert_eq!(told.app.awaiting_input(), stands);
     }
 
     const PROMPT: &str = "run the tests";

@@ -539,7 +539,7 @@ mod tests {
     };
     use maki_lua::{PackCommand, PluginPermissions, PluginReach};
     use maki_protocol::{
-        Ask, AskAnswer, AskId, BackgroundTask, CallState, CancelTarget, CommandInfo,
+        Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CallState, CancelTarget, CommandInfo,
         CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, Location,
         MessageId, Mode, ModelInfo, ModelList, OpenSession, PermissionAsk, PermissionRule,
         PermissionRules, PlanAct, PlanFile, ProjectAnswers, Question, QuestionOption, QueueItem,
@@ -604,6 +604,9 @@ mod tests {
     const BASH: &str = "bash";
     const CALL: &str = "toolu_bash";
     const ASK: &str = "ask-1";
+    const OWN: &str = "s-own";
+    const ANOTHER: &str = "s-another";
+    const ANSWERED_BY_ANOTHER: &str = "answered on another client";
     const HOST: &str = "box";
     const REASON: &str = "No route to host";
     const SAID_BY_SSH: &str = "ssh: connect to host box port 22: No route to host";
@@ -859,6 +862,37 @@ mod tests {
                 event,
             };
             self.app.follow(event, |_| {});
+        }
+
+        fn raise(&mut self, asked: Ask) {
+            self.tell(SessionEvent::Ask {
+                id: ask(),
+                ask: asked,
+            });
+        }
+
+        /// The client `by` answered the ask.
+        fn hear_answer(&mut self, by: SubscriptionId) {
+            let event = Sequenced {
+                seq: maki_protocol::Seq(3),
+                origin: None,
+                by: Some(by),
+                event: SessionEvent::AskResolved {
+                    id: ask(),
+                    resolver: AskResolver::Answered,
+                },
+            };
+            self.app.follow(event, |_| {});
+        }
+
+        /// The host tells its fold anew, in which nothing is asked any more.
+        fn fall_behind(&mut self) {
+            self.app.resync(Resync {
+                view: Box::new(view_with(config())),
+                attached: false,
+                missed_end: false,
+                rewind_taken: None,
+            });
         }
 
         /// The host tells its settings, which reach the feed of the tab ahead of the screen.
@@ -1671,9 +1705,7 @@ mod tests {
             reason: None,
             project_answers: told,
         };
-        there
-            .app
-            .host_permission(AskId(ASK.into()), None, permission);
+        there.raise(Ask::Permission(Box::new(permission)));
         let screen = there.screen();
         assert!(screen.contains(shown), "{screen}");
         let title = format!("Permission Required on {HOST}");
@@ -1702,7 +1734,7 @@ mod tests {
             reason: None,
             project_answers: told,
         };
-        tab.app.host_permission(AskId(ASK.into()), None, permission);
+        tab.raise(Ask::Permission(Box::new(permission)));
         let screen = tab.screen();
         assert_eq!(screen.contains("not trusted"), warns, "{screen}");
         assert_eq!(screen.contains("/trust"), suggests_trust, "{screen}");
@@ -2445,6 +2477,10 @@ mod tests {
         AskId(ASK.into())
     }
 
+    fn another() -> SubscriptionId {
+        SubscriptionId(ANOTHER.into())
+    }
+
     /// It waited since before the tab opened. No login here would help, so the row
     /// names the machine to sign in on.
     #[test]
@@ -2477,7 +2513,7 @@ mod tests {
     #[test]
     fn a_question_can_be_put_aside() {
         let mut there = There::open(view_with(config()));
-        there.app.host_form(ask(), question());
+        there.raise(question());
         assert!(there.screen().contains(QUESTION));
         let aside = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT);
         there.app.update(Msg::Key(aside));
@@ -2500,7 +2536,7 @@ mod tests {
     #[test]
     fn an_esc_in_the_chat_keeps_a_question_put_aside() {
         let mut there = There::open(running_call());
-        there.app.host_form(ask(), question());
+        there.raise(question());
         let aside = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT);
         there.app.update(Msg::Key(aside));
         there.app.update(Msg::Key(key(KeyCode::Esc)));
@@ -2509,21 +2545,35 @@ mod tests {
         assert!(there.app.awaiting_input());
     }
 
-    #[test_case(|app| app.ask_resolved(&ask(), Some(HOST.into())) ; "answered_by_another_client")]
-    #[test_case(|app| app.asks_standing(&[]) ; "gone_while_the_tab_was_away")]
-    fn an_answer_elsewhere_closes_the_form(settles: fn(&mut App)) {
+    /// What he typed for it goes to the input.
+    #[test_case(|there| there.hear_answer(another()) ; "answered_by_another_client")]
+    #[test_case(There::fall_behind ; "gone_while_the_tab_was_away")]
+    fn an_answer_elsewhere_closes_the_form(settles: fn(&mut There)) {
         let mut there = There::open(view_with(config()));
-        there.app.host_form(ask(), question());
+        there.raise(question());
         for _ in OPTIONS {
             there.app.update(Msg::Key(key(KeyCode::Down)));
         }
         there.app.update(Msg::Key(key(KeyCode::Enter)));
         type_text(&mut there.app, TYPED);
-        settles(&mut there.app);
+        settles(&mut there);
         assert!(!there.app.awaiting_input());
         let screen = there.screen();
         assert!(!screen.contains(QUESTION), "{screen}");
         assert_eq!(there.app.input_box.buffer.value(), TYPED);
+    }
+
+    /// The answers of the tab come back under its subscription, and a plugin is no client.
+    #[test_case(SubscriptionId(OWN.into()), "" ; "its_own")]
+    #[test_case(SubscriptionId::plugins(), "" ; "of_a_plugin")]
+    #[test_case(another(), ANSWERED_BY_ANOTHER ; "of_one_that_left_since")]
+    fn only_the_answer_of_another_client_is_told(by: SubscriptionId, told: &str) {
+        let mut there = There::open(view_with(config()));
+        there.feed.subscribed(SubscriptionId(OWN.into()));
+        there.raise(question());
+        there.hear_answer(by);
+        assert!(!there.app.awaiting_input());
+        assert_eq!(there.flash(), told);
     }
 
     fn draws(click: Option<u32>, child: Option<SessionId>) -> Command {
@@ -2588,7 +2638,7 @@ mod tests {
             }],
             tool_call: None,
         };
-        there.app.host_form(ask(), asked);
+        there.raise(asked);
         assert!(there.screen().contains(QUESTION));
         let (column, row) = (10, 30);
         there.app.update(Msg::Scroll {

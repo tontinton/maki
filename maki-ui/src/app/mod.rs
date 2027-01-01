@@ -627,7 +627,7 @@ pub struct App {
     /// The other asks of a session on another host.
     pub(super) host_forms: HostForms,
     /// The host asks the tab answered, until they resolve, so an answer that
-    /// lost the race is told, see [`Self::ask_resolved`].
+    /// lost the race is told, see [`Self::follow_asks`].
     answered_asks: HashSet<AskId>,
     pub(super) permissions_picker: PermissionsPicker,
     pub(super) plan_form: PlanForm,

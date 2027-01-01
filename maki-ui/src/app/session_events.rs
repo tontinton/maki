@@ -154,8 +154,15 @@ impl App {
         self.view.apply(&told);
         #[cfg(test)]
         self.refresh();
-        if let SessionEvent::Ask { id, .. } = &told.event {
-            self.show_logins(|ask, _| ask == id);
+        match &told.event {
+            SessionEvent::Ask { id, .. } => {
+                self.show_logins(|ask, _| ask == id);
+                self.follow_asks(|ask| ask == id);
+            }
+            SessionEvent::AskResolved { id, resolver } => {
+                self.ask_resolved(id, resolver, told.by.as_ref());
+            }
+            _ => {}
         }
         let Sequenced {
             origin, event, by, ..
@@ -747,7 +754,8 @@ impl App {
             self.show_spend();
             self.follow_plan_file();
             self.follow_plan_offer();
-            return self.remake_host_windows();
+            self.remake_host_windows();
+            return self.follow_asks(|_| true);
         }
         self.show_spend();
         if let Some(asked) = &self.pending_rewind {
@@ -831,6 +839,7 @@ impl App {
         self.follow_plan_file();
         self.follow_plan_offer();
         self.remake_host_windows();
+        self.follow_asks(|_| true);
     }
 
     /// The host took the rewind `taken`. If that is the one the tab waits on and

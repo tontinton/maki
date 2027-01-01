@@ -138,8 +138,9 @@ pub(crate) enum Asked {
     },
     /// The command `line` as it was typed, which then never runs, or nobody can tell.
     Shell { id: ShellId, line: String },
-    /// The tab's answer to a host ask, which then did not count.
-    Answer(AskId),
+    /// The tab's answer to a host ask. Another one that came first settled it, which the host
+    /// told by then.
+    Answer,
     /// The folder the user went to. The process is there all the same.
     Cwd,
     /// What the user stopped or took back. A host refuses that only for what is over, so
@@ -224,6 +225,16 @@ pub(crate) fn is_of_a_plugin(queued: &HostItem) -> bool {
     queued.by.as_ref().is_some_and(SubscriptionId::is_plugins)
 }
 
+/// What the screen calls the client `by`, which is not this one.
+pub(crate) fn name_of<'a>(by: &SubscriptionId, told: &'a SessionView) -> &'a str {
+    let client = told.clients.iter().find(|it| it.subscription == *by);
+    match client {
+        Some(client) => &client.subscriber.client.name,
+        None if by.is_plugins() => A_PLUGIN,
+        None => ANOTHER_CLIENT,
+    }
+}
+
 /// A row of the panel.
 enum Row<'a> {
     Own(&'a Entry),
@@ -248,13 +259,8 @@ impl Row<'_> {
             QueuedWork::Prompt { input, .. } => prompt_entry(input.text.clone()),
             QueuedWork::Compact { instructions } => compact_entry(instructions.as_deref()),
         };
-        let mut clients = told.clients.iter();
-        let client = clients.find(|it| Some(&it.subscription) == queued.by.as_ref());
-        let unnamed = match is_of_a_plugin(queued) {
-            true => A_PLUGIN,
-            false => ANOTHER_CLIENT,
-        };
-        let client = client.map_or(unnamed, |it| it.subscriber.client.name.as_str());
+        let by = queued.by.as_ref();
+        let client = by.map_or(ANOTHER_CLIENT, |by| name_of(by, told));
         QueueEntry {
             text: Cow::Owned(one_line(&entry.text)),
             client: Some(one_line(client)),
@@ -827,8 +833,7 @@ impl TabQueue {
         self.stop(Command::Cancel { target });
     }
 
-    /// The user's answer to the host's permission ask {ask}. A refusal
-    /// means another answer won, see [`super::HostUpdate::AnswerLost`].
+    /// The user's answer to the host's permission ask {ask}.
     pub(crate) fn answer(&self, ask: AskId, answer: AgentAnswer) {
         self.answer_form(
             ask,
@@ -840,11 +845,8 @@ impl TabQueue {
 
     /// [`Self::answer`] for an ask of any other kind.
     pub(crate) fn answer_form(&self, ask: AskId, answer: AskAnswer) {
-        let command = Command::Answer {
-            ask: ask.clone(),
-            answer,
-        };
-        self.ask(mint_key(), command, Asked::Answer(ask));
+        let command = Command::Answer { ask, answer };
+        self.ask(mint_key(), command, Asked::Answer);
     }
 
     /// For a command whose refusal changes nothing the tab shows: one that

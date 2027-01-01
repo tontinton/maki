@@ -11,7 +11,7 @@ use maki_agent::{ImageMediaType, ImageSource, SnapshotLine};
 use maki_lua::test_support::wait_next;
 use maki_lua::{PluginHost, PluginPermissions, PluginReach, SLICE_WARN, UiAction};
 use maki_protocol::{
-    AskId, Command, CommandInfo, OpenPick, OpenWindow, PendingCall, PermissionAsk, ProjectAnswers,
+    Ask, Command, CommandInfo, OpenPick, OpenWindow, PendingCall, PermissionAsk, ProjectAnswers,
     SessionEvent, SessionId, SessionView, SubscriptionId, ToolBodyPatch, ToolCallId, UiAnswer,
     UiAsk, UiBinding, UiCallId, UiEvent, UiInput, UiKey, UiLists, WinId,
 };
@@ -20,15 +20,15 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::Instant;
 
 use super::{
-    ASK, BASH, CALL, HOST, LINE, LinkState, NEXT_PROMPT, PROMPT, REASON, Status, There, ask,
-    config, question, running_call, type_text, view_with,
+    BASH, CALL, HOST, LINE, LinkState, NEXT_PROMPT, PROMPT, REASON, Status, There, config,
+    question, running_call, type_text, view_with,
 };
 use crate::agent::host::{End, HostUpdate, TabHost};
 use crate::agent::shared_queue::Asked;
 use crate::agent::{NotTaken, Resync};
 use crate::app::plugin_calls::{EditedCopy, UNSURE};
 use crate::app::{
-    App, COMMAND_DEPTH_MSG, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED, MAX_COMMAND_DEPTH, Msg,
+    COMMAND_DEPTH_MSG, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED, MAX_COMMAND_DEPTH, Msg,
 };
 use crate::components::command::CommandPalette;
 use crate::components::{Action, key};
@@ -574,7 +574,7 @@ fn keys_the_host_refuses_are_not_sent_again(is_closed: bool, boxed: &str) {
     assert_eq!(there.boxed(), boxed);
 }
 
-fn asks_permission(app: &mut App) {
+fn asks_permission(there: &mut There) {
     let permission = PermissionAsk {
         tool_call: ToolCallId(CALL.into()),
         tool: BASH.into(),
@@ -583,15 +583,15 @@ fn asks_permission(app: &mut App) {
         reason: None,
         project_answers: ProjectAnswers::Saved,
     };
-    app.host_permission(AskId(ASK.into()), None, permission);
+    there.raise(Ask::Permission(Box::new(permission)));
 }
 
 /// It was open under the window as he typed, and the window closed with `a` on its way.
 #[test_case(asks_permission, KeyCode::Char('y') ; "a_permission")]
-#[test_case(|app| app.host_form(ask(), question()), KeyCode::Enter ; "a_question")]
-fn keys_for_a_closed_window_answer_no_prompt_under_it(asks: fn(&mut App), answers: KeyCode) {
+#[test_case(|there| there.raise(question()), KeyCode::Enter ; "a_question")]
+fn keys_for_a_closed_window_answer_no_prompt_under_it(asks: fn(&mut There), answers: KeyCode) {
     let mut there = There::in_a_window();
-    asks(&mut there.app);
+    asks(&mut there);
     type_text(&mut there.app, "a");
     there.sent();
     there.show(closed());
@@ -607,7 +607,7 @@ fn keys_that_come_back_answer_no_prompt() {
     let mut there = There::in_a_window();
     type_text(&mut there.app, "y");
     there.sent();
-    asks_permission(&mut there.app);
+    asks_permission(&mut there);
     there.show(closed());
     there.answer(Ok(0));
     assert!(there.app.awaiting_input());
@@ -1100,7 +1100,7 @@ fn a_list_out_of_reach_filters_and_keeps_what_acts() {
 #[test]
 fn a_list_has_the_keys_of_a_prompt_but_ctrl_c() {
     let mut there = There::in_a_list(There::on_plugins, list());
-    asks_permission(&mut there.app);
+    asks_permission(&mut there);
     there.type_key(KeyEvent::from(KeyCode::Char('y')));
     assert!(there.app.awaiting_input());
     let actions = there.app.update(Msg::Key(CTRL_C));
