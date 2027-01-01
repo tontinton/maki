@@ -131,8 +131,14 @@ mod tests {
 
         /// `is_served` as one that clients reach over a wire.
         fn of_a_tui(is_tui: bool, is_served: bool) -> Self {
+            Self::with_flag(false, is_tui, is_served)
+        }
+
+        /// The same of a maki that started with `--yolo`, if `flag`.
+        fn with_flag(flag: bool, is_tui: bool, is_served: bool) -> Self {
             let (cwd, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-            let stack = ScriptedStack::new(ScriptedProvider::new(vec![Turn::Text(REPLY)]));
+            let provider = ScriptedProvider::new(vec![Turn::Text(REPLY)]);
+            let stack = ScriptedStack::new(provider).with_yolo(flag);
             let storage = StateDir::from_path(state.path().to_path_buf());
             let folder = cwd.path().canonicalize().unwrap();
             let host = LocalHost::new(HostParams {
@@ -185,6 +191,18 @@ mod tests {
             stored.meta.workflow = true;
             stored.meta.yolo = Some(true);
             stored.meta.session_rules = vec![rule()];
+            self.save(stored)
+        }
+
+        /// One that says `yolo` and nothing else.
+        fn with_yolo(&self, yolo: Option<bool>) -> SessionId {
+            let mut stored = StoredSession::new(RAN_ON, &self.cwd.path().to_string_lossy());
+            stored.push_message(Message::user(REPLY.into()));
+            stored.meta.yolo = yolo;
+            self.save(stored)
+        }
+
+        fn save(&self, mut stored: StoredSession) -> SessionId {
             let claim = SessionClaim::acquire(stored.id, &self.storage()).unwrap();
             stored.save(&claim, &self.storage()).unwrap();
             SessionId(stored.id.to_string())
@@ -203,6 +221,17 @@ mod tests {
                 mcp_servers: Vec::new(),
             })
             .await
+        }
+
+        /// What its clients are told as it opens with `config`, and what its file has after
+        /// a run.
+        async fn resumed_yolo(&self, id: SessionId, config: StartConfig) -> (bool, Option<bool>) {
+            self.resume(id.clone(), config).await;
+            let mut watch = self.watch(&id, a_user()).await;
+            let told = watch.view.config.clone().unwrap().yolo;
+            self.prompt(&mut watch).await;
+            self.host.close(id.clone()).await.unwrap();
+            (told, self.load(&id).meta.yolo)
         }
 
         async fn prompt(&self, watch: &mut Watch) {
@@ -419,6 +448,39 @@ mod tests {
         let meta = rig.load(&session).meta;
         assert_eq!(meta.yolo, Some(true), "{RIGHTS_WIPED}");
         assert_eq!(meta.session_rules, [rule()], "{RIGHTS_WIPED}");
+    }
+
+    /// `maki -c`, with and without `--yolo`. That flag is for one run of maki, so it turns on
+    /// what says nothing of it, leaves no mark there, and what the user set stays.
+    #[test_case(false, None, false ; "no_flag_and_nothing_stored")]
+    #[test_case(false, Some(true), true ; "no_flag_and_on")]
+    #[test_case(false, Some(false), false ; "no_flag_and_off")]
+    #[test_case(true, None, true ; "the_flag_and_nothing_stored")]
+    #[test_case(true, Some(true), true ; "the_flag_and_on")]
+    #[test_case(true, Some(false), false ; "the_flag_and_off")]
+    #[tokio::test]
+    async fn a_stored_yolo_counts_over_the_flag(flag: bool, stored: Option<bool>, is_on: bool) {
+        let rig = Rig::with_flag(flag, true, false);
+        let session = rig.with_yolo(stored);
+        assert_eq!(
+            rig.resumed_yolo(session, StartConfig::default()).await,
+            (is_on, stored)
+        );
+    }
+
+    /// `maki attach --yolo`, whose user says it for the session and not for the host.
+    #[test_case(None ; "nothing_stored")]
+    #[test_case(Some(true) ; "on")]
+    #[test_case(Some(false) ; "off")]
+    #[tokio::test]
+    async fn a_yolo_asked_for_over_a_wire_leaves_the_stored_one(stored: Option<bool>) {
+        let rig = Rig::with_flag(false, false, true);
+        let session = rig.with_yolo(stored);
+        let config = StartConfig {
+            yolo: Some(true),
+            ..StartConfig::default()
+        };
+        assert_eq!(rig.resumed_yolo(session, config).await, (true, stored));
     }
 
     /// As in a TUI, whose user may only look at it.

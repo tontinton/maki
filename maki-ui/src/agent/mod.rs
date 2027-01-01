@@ -1056,22 +1056,11 @@ maki.api.register_tool({
         );
     }
 
-    /// When the user typed the prompt that is not to be cut. The one ahead of
-    /// the rewind is typed in plan mode, which it keeps.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Typed {
-        WhileIdle,
-        MidRun,
-        MidRunAheadOfTheRewind,
-    }
-
     /// The user goes on while the host still cuts, also when it has a run to
     /// stop first. The cut takes that run, and what was queued runs after it.
-    #[test_case(Typed::WhileIdle ; "idle")]
-    #[test_case(Typed::MidRun ; "mid_run")]
-    #[test_case(Typed::MidRunAheadOfTheRewind ; "ahead_of_it")]
-    fn a_rewind_leaves_the_prompts_that_wait(typed: Typed) {
-        let mid_run = typed != Typed::WhileIdle;
+    #[test_case(false ; "idle")]
+    #[test_case(true ; "mid_run")]
+    fn a_rewind_leaves_the_prompts_typed_behind_it(mid_run: bool) {
         let second = if mid_run {
             Step::stuck().streaming(PROBE_TEXT)
         } else {
@@ -1094,22 +1083,10 @@ maki.api.register_tool({
         });
         let _ = take(&mut app, &world.handles, said);
 
-        if typed == Typed::MidRunAheadOfTheRewind {
-            app.set_mode(Mode::Plan);
-            submit(&mut app, RESTORED_TEXT, vec![picture()]);
-            app.set_mode(Mode::Build);
-        }
         let to = ask_to_rewind(&mut app);
         app.send_rewind(to);
-        if typed != Typed::MidRunAheadOfTheRewind {
-            submit(&mut app, RESTORED_TEXT, vec![picture()]);
-        }
+        submit(&mut app, RESTORED_TEXT, vec![picture()]);
         let said = told_until(&mut world.handles, drains(&app));
-        let told = said.iter();
-        for mode in told.filter_map(|update| queued_mode(update, RESTORED_TEXT)) {
-            let is_plan = matches!(mode, SessionMode::Plan { .. });
-            assert_eq!(is_plan, typed == Typed::MidRunAheadOfTheRewind);
-        }
         let _ = take(&mut app, &world.handles, said);
 
         assert_eq!(bubbles(&mut app, RESTORED_TEXT), [1]);
@@ -1120,17 +1097,14 @@ maki.api.register_tool({
         assert!(!app.is_working());
     }
 
-    /// The mode the prompt `text` waits under, when `update` lists it.
-    fn queued_mode<'a>(update: &'a HostUpdate, text: &str) -> Option<&'a SessionMode> {
-        let HostUpdate::Session(told) = update else {
-            return None;
-        };
-        let SessionEvent::Queue { items } = &told.event else {
-            return None;
-        };
-        items.iter().find_map(|item| match &item.work {
-            QueuedWork::Prompt { input, mode, .. } if input.text == text => Some(mode),
-            _ => None,
+    /// Whether `update` lists the prompt `text` among what waits.
+    fn is_queued(update: &HostUpdate, text: &str) -> bool {
+        is_told(update, |event| match event {
+            SessionEvent::Queue { items } => items.iter().any(|item| match &item.work {
+                QueuedWork::Prompt { input, .. } => input.text == text,
+                QueuedWork::Compact { .. } => false,
+            }),
+            _ => false,
         })
     }
 
@@ -1181,7 +1155,7 @@ maki.api.register_tool({
         });
         submit(&mut app, RESTORED_TEXT, Vec::new());
         let said = told_until(&mut world.handles, |update| {
-            queued_mode(update, RESTORED_TEXT).is_some()
+            is_queued(update, RESTORED_TEXT)
         });
         let _ = take(&mut app, &world.handles, said);
         world.handles.until_heard();

@@ -87,6 +87,7 @@ pub struct ScriptedStack {
     config: AgentConfig,
     /// The trust store its sessions go by. `None` trusts every folder.
     consults: Option<StateDir>,
+    yolo: bool,
 }
 
 impl ScriptedStack {
@@ -103,6 +104,7 @@ impl ScriptedStack {
             model_policy: Arc::new(policy),
             config: AgentConfig::default(),
             consults: None,
+            yolo: false,
         }
     }
 
@@ -110,6 +112,11 @@ impl ScriptedStack {
     pub fn keeping(mut self, tail: u32) -> Self {
         self.config.compaction_keep_recent = tail;
         self
+    }
+
+    /// As with `--yolo`, if `on`.
+    pub fn with_yolo(self, on: bool) -> Self {
+        Self { yolo: on, ..self }
     }
 
     /// Its policy refuses `model`, and no other.
@@ -147,7 +154,7 @@ impl SessionFactory for ScriptedStack {
             mcp_error: None,
             initial_wd: cwd,
             resumed,
-            yolo: false,
+            yolo: self.yolo,
             host_prompt: HostPrompt::default(),
             defaults: SessionDefaults::default(),
             model_policy: Arc::clone(&self.model_policy),

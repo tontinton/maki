@@ -629,11 +629,7 @@ impl TabHost {
             }
             event @ (SessionEvent::HistoryReset { .. } | SessionEvent::Notice { .. }) => {
                 let own = (self.own.as_slice(), self.replaying);
-                let outcome = rewind_outcome(own, by, event);
-                if matches!(outcome, Some(HostUpdate::Rewound)) {
-                    self.queue.was_cut();
-                }
-                outcome.or_else(|| {
+                rewind_outcome(own, by, event).or_else(|| {
                     let cut = matches!(event, SessionEvent::HistoryReset { messages, .. } if messages.is_empty());
                     (cut && !self.replaying).then_some(HostUpdate::CutElsewhere)
                 })
@@ -1632,11 +1628,10 @@ mod tests {
         assert_eq!(told.rows().last().map(String::as_str), Some(LINE));
     }
 
-    /// Typed with a run going on it waits in the panel, and else it is on screen at once. One
-    /// that waited as the user asked runs behind the cut as well.
-    #[test_case(true, 2 ; "in_a_run")]
-    #[test_case(false, 1 ; "while_idle")]
-    fn a_prompt_typed_behind_a_rewind_is_not_cut(in_run: bool, drawn: usize) {
+    /// Typed with a run going on it waits in the panel, and else it is on screen at once.
+    #[test_case(true ; "in_a_run")]
+    #[test_case(false ; "while_idle")]
+    fn a_prompt_typed_behind_a_rewind_is_not_cut(in_run: bool) {
         let mut told = Hosted::new();
         let [first, second] = <[_; 2]>::try_from(told.sent.clone()).unwrap();
         told.hear(RESUMED_AT, started(RUN, &first));
@@ -1645,10 +1640,9 @@ mod tests {
             message: Message::user(PROMPT.into()).into(),
         };
         told.hear(RESUMED_AT, SessionEvent::MessageCommitted(prompt));
+        let (item, reason) = (second, DropReason::Cancelled);
+        told.hear(RESUMED_AT, SessionEvent::ItemDropped { item, reason });
         if !in_run {
-            let reason = DropReason::Cancelled;
-            let item = second;
-            told.hear(RESUMED_AT, SessionEvent::ItemDropped { item, reason });
             told.hear(RESUMED_AT, ended(RUN));
         }
 
@@ -1672,14 +1666,14 @@ mod tests {
         });
         told.take();
         let waiting = told.queue.items();
-        assert_eq!(waiting.len(), drawn);
+        assert_eq!(waiting.len(), 1);
 
         let cause = RunCause::Prompt { items: waiting };
         let run = RunId(NEXT_RUN.into());
         told.hear(RESUMED_AT, SessionEvent::RunStarted { run, cause });
 
         assert_eq!(told.app.status, Status::Streaming);
-        assert_eq!(told.rows(), vec![PROMPT; drawn]);
+        assert_eq!(told.rows(), [PROMPT]);
     }
 
     /// The link was gone for longer than the host keeps a subscription, so the

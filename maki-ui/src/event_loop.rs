@@ -2963,6 +2963,8 @@ mod tests {
     const NOT_ENDED: &str = "a session hangs as its host ends";
     const LOST: &str = "the user never hears of";
     const KNOWN_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
+    const OTHER_MODEL: &str = "anthropic/claude-opus-4-20250514";
+    const LEVEL: &str = "high";
     const HOSTS_MODEL: &str = "hosts-plugin/secret-1";
     const HOST: &str = "box";
     /// A prompt and its answer.
@@ -3403,6 +3405,32 @@ mod tests {
             assert_eq!(next.app.state.config.context_window, Some(CAP));
             rig.prompt(&mut next, USER_TEXT).await;
             assert_eq!(next.app.told().root.transcript.len(), A_TURN);
+        });
+    }
+
+    /// Typed in the same moment. The change goes by the task of the tab and the request on its
+    /// own, so the host can open the next session before it heard of the change.
+    #[test_case(ConfigChange::Model { model: OTHER_MODEL.into() } ; "a_model")]
+    #[test_case(ConfigChange::Thinking { thinking: Some(LEVEL.into()) } ; "a_level")]
+    #[test_case(ConfigChange::Yolo { on: true } ; "yolo")]
+    #[test_case(ConfigChange::Workflow { on: true } ; "workflow")]
+    #[test_case(ConfigChange::ContextWindow { tokens: Some(CAP) } ; "a_cap")]
+    fn a_change_goes_along_to_a_session_opened_right_behind_it(change: ConfigChange) {
+        runtime().block_on(async {
+            for line in ["/new", "/fork"] {
+                let rig = Rig::new();
+                let mut first = rig.first().await;
+                rig.prompt(&mut first, USER_TEXT).await;
+                let before = first.app.state.config.clone();
+
+                first.app.change(change.clone());
+                let actions = command(&mut first, line);
+                let (next, ..) = rig.follow(actions).await;
+
+                let told = next.app.told().config.as_ref().unwrap();
+                assert_ne!(*told, before, "{line}");
+                assert_eq!(*told, first.app.state.config, "{line}");
+            }
         });
     }
 

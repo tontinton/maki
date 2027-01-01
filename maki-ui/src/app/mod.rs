@@ -570,8 +570,7 @@ pub(super) struct PendingRewind {
     /// A rebuilt catch-up came since, which may have swallowed the host's word of
     /// the cut.
     resynced: bool,
-    /// What the tab had sent that was on screen as the user asked. It goes with the cut, and
-    /// what waits in the panel runs after it.
+    /// What the tab had sent that was on screen as the user asked. It goes with the cut.
     on_screen: Vec<QueueItemId>,
 }
 

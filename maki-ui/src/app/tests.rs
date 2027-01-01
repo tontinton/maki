@@ -1,6 +1,6 @@
 use super::host::PluginEnds;
 use super::mouse::FLASH_COPIED;
-use super::session::{FORK_EMPTY_MSG, turn_writers};
+use super::session::{FORK_EMPTY_MSG, PROMPT_WAITS_MSG, turn_writers};
 use super::view::NO_INPUT_TAB_HINT;
 use super::*;
 use crate::AppSession;
@@ -102,6 +102,7 @@ mod hosted;
 
 use self::alone::Alone;
 
+const WAITING_PROMPT: &str = "and run the tests";
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const NATIVE_OUTPUT_CAP: u32 = 8192;
 const ALL_LANDED: &str = "a drain that wrote everything reports nothing unsaved";
@@ -2760,6 +2761,37 @@ fn double_esc_idle_opens_rewind_picker() {
     app.last_esc = Some(Instant::now());
     app.update(Msg::Key(key(KeyCode::Esc)));
     assert!(app.rewind_picker.is_open());
+}
+
+/// The first Esc of two stops nothing by itself, and the second one has to go by what waits.
+#[test_case(Status::Idle ; "between_two_runs")]
+#[test_case(Status::error("overloaded".into()) ; "behind_a_run_that_failed")]
+fn double_esc_stops_a_prompt_that_waits_and_opens_no_picker(status: Status) {
+    let mut app = build_rewind_app();
+    app.queue_and_notify(queued_msg(WAITING_PROMPT));
+    app.status = status;
+
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+
+    assert!(!app.rewind_picker.is_open());
+    assert!(!app.queue.tab.awaits_run());
+}
+
+/// A command of a plugin sent it while the picker was open. A run could take it right before
+/// the cut.
+#[test]
+fn no_rewind_goes_out_while_a_prompt_waits() {
+    let mut app = build_rewind_app();
+    app.open_rewind_picker();
+    app.queue_and_notify(queued_msg(WAITING_PROMPT));
+
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(actions.is_empty());
+    assert!(app.pending_rewind.is_none());
+    assert_eq!(app.flash_text(), Some(PROMPT_WAITS_MSG));
+    assert_eq!(app.queue.tab.text_messages(), [WAITING_PROMPT]);
 }
 
 #[test]
@@ -7939,8 +7971,11 @@ fn a_focused_float_sized_to_nothing_leaves_the_keys_to_the_permission_prompt() {
     assert_prompt_answered(&app);
 }
 
+/// The host hears the answer.
 pub(crate) fn answer_permission(app: &mut App) {
-    app.permission_prompt.handle_key(key(KeyCode::Char('y')));
+    press(app, KeyCode::Char('y'));
+    let ask = AskId(PROMPTED_ASK.into());
+    host_settles(app, &ask, AskResolver::Answered, None);
 }
 
 fn open_alert(app: &mut App) {
@@ -11816,6 +11851,7 @@ fn background_key_asks_the_main_chats_running_calls_from_any_tab() {
     press_background(&mut app);
 
     assert_eq!(app.background_moves.pending.len(), 2);
+    app.alone().goes_away();
     assert_eq!(app.tick_background_moves(), Dirty::YES);
     assert_eq!(
         app.status_bar.flash_text(),

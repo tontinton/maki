@@ -252,16 +252,13 @@ pub(super) enum Fate {
 pub(super) struct Prompt {
     pub(super) text: String,
     pub(super) by_tab: bool,
-    /// Every item it went out under. A rewind sends it again.
+    /// Every item it went out under. The next process can send it again.
     pub(super) items: Vec<QueueItemId>,
     pub(super) fate: Option<Fate>,
     /// Another client dropped it, whatever the user did since.
     pub(super) was_dropped: bool,
     /// The tab said what became of it.
     pub(super) told: bool,
-    /// It waited as the user asked for a rewind, so it goes out again if a run
-    /// took it before the cut.
-    pub(super) awaits_cut: bool,
     /// The host had it at some rest, so no end of it loses the prompt.
     pub(super) has_rested: bool,
 }
@@ -275,7 +272,6 @@ impl Prompt {
             fate: None,
             was_dropped: false,
             told: false,
-            awaits_cut: false,
             has_rested: false,
         }
     }
@@ -608,8 +604,7 @@ impl Desk {
     }
 
     /// Esc stops the run on screen and all the user sent. The panel lets go of a
-    /// prompt before its bubble shows, so that is not only what is in sight, and
-    /// one behind a rewind does not go out again.
+    /// prompt before its bubble shows, so that is not only what is in sight.
     fn note_cancel(&mut self) {
         let view = self.app.told();
         let ended = view.root.runs.iter().filter(|it| it.ended.is_some());
@@ -626,7 +621,7 @@ impl Desk {
         self.stopped_items.extend(self.left_items.iter().cloned());
         let left = &self.left_items;
         for prompt in &mut self.prompts {
-            if prompt.awaits_cut || prompt.items.iter().any(|item| left.contains(item)) {
+            if prompt.items.iter().any(|item| left.contains(item)) {
                 prompt.doom(Fate::Cut);
             }
         }
@@ -815,7 +810,7 @@ impl Desk {
         self.rewinds += 1;
         self.note_stopped();
         self.dispatch(actions);
-        // What is on screen goes, and what waits in the panel runs after it.
+        // What is on screen goes, and nothing waits.
         let shown = chat_words(&mut self.app);
         for prompt in &mut self.prompts {
             self.stopped_items.extend(prompt.items.iter().cloned());
@@ -824,8 +819,6 @@ impl Desk {
             if !prompt.by_tab || is_there {
                 self.removed.extend(prompt.items.iter().cloned());
                 prompt.doom(Fate::Rewound);
-            } else {
-                prompt.awaits_cut = true;
             }
         }
     }
@@ -910,9 +903,6 @@ impl Desk {
                 // may say so later.
                 if matches!(update, HostUpdate::Rewound) {
                     self.waiting.retain(|item| !self.removed.contains(item));
-                }
-                for prompt in &mut self.prompts {
-                    prompt.awaits_cut = false;
                 }
             }
             _ => {}
@@ -1066,7 +1056,6 @@ impl Desk {
                 // One that goes out again does so behind what was typed since.
                 self.is_reordered |= !prompt.items.is_empty();
                 prompt.items.push(item);
-                prompt.awaits_cut = false;
                 if prompt.fate == Some(Fate::Censored) && !self.is_far {
                     // The run was cut that had it, so the tab takes it for lost.
                     prompt.fate = None;

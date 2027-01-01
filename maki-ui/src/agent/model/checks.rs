@@ -85,14 +85,22 @@ fn is_in_turn(queued: &[String]) -> bool {
 }
 
 /// `may_be_ahead` if the host may know more of the plan by now than the tab had heard as it
-/// left: that there is one, that it is offered, and in place of one nobody saw the next.
-fn check_plan(meta: &SessionMeta, plan: Option<&PlanFile>, may_be_ahead: bool) -> Checked {
+/// left: that there is one, that it is offered, and in place of one nobody saw the next. If he
+/// `plans_anew` the next is there in place of any.
+fn check_plan(
+    meta: &SessionMeta,
+    plan: Option<&PlanFile>,
+    (may_be_ahead, plans_anew): (bool, bool),
+) -> Checked {
     let kept = meta.plan_path.as_ref().map(|path| PlanFile {
         path: path.into(),
         shown: meta.plan_written,
     });
     let is_ahead = |kept: &PlanFile| {
-        plan.is_none_or(|plan| !plan.shown || plan.path == kept.path && kept.shown)
+        plan.is_none_or(|plan| {
+            let is_same = plan.path == kept.path;
+            !plan.shown || is_same && kept.shown || !is_same && plans_anew
+        })
     };
     check!(
         kept.as_ref() == plan || may_be_ahead && kept.as_ref().is_some_and(is_ahead),
@@ -384,7 +392,7 @@ impl World {
         );
         self.overheard.check(&stored)?;
         check_alone(&stored)?;
-        check_plan(&stored.meta, app.told().plan_file.as_ref(), false)
+        check_plan(&stored.meta, app.told().plan_file.as_ref(), (false, false))
     }
 
     /// The queue is the one the clients see, behind what only stands in the box. Returns how
@@ -482,7 +490,7 @@ impl World {
             check!(ids == told, "{OTHER_TRANSCRIPT}: {ids:?}, not {told:?}");
         }
         let plan = tab.desk.app.told().plan_file.as_ref();
-        check_plan(&stored.meta, plan, tab.has_planned)?;
+        check_plan(&stored.meta, plan, (tab.has_planned, tab.plans_anew))?;
         let untold = self.process.script.billed(id);
         self.overheard.check_ended(&stored, untold)?;
         self.check_held(tab)

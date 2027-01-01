@@ -98,8 +98,8 @@
 //!
 //! After a crash the next process finds a document the session once had. Without a cut in the
 //! last append it is no older than the gap between two writes, nothing that was flushed by
-//! then is gone, and every prompt is there, but for one that a plugin dropped or that a
-//! rewind would have sent again. The same goes for the prompts of the sessions behind it.
+//! then is gone, and every prompt is there, but for one that a plugin dropped. The same goes
+//! for the prompts of the sessions behind it.
 //!
 //! What the user names is stored at once. A task whose transcript no
 //! process ever got stays listed in the file, and no tab opens it.
@@ -568,8 +568,6 @@ fn a_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[Type, RunAll, Finish, RunAll, HearAll, PhoneRewind(0), RunAll, HearAll] ; "a_session_a_client_emptied_leaves_disk")]
 #[test_case(Feed::Kept, &[Type, Wait, Wait, HearAll, PhoneRewind(0), Wait, Rewind(0)] ; "a_session_emptied_ahead_of_a_rewind_leaves_disk")]
 #[test_case(Feed::Kept, &[Type, Wait, Wait, HearAll, Rewind(0), RunAll, New] ; "a_session_left_as_it_was_emptied_leaves_disk")]
-#[test_case(Feed::Kept, &[Type, PhoneCancelAll, Run(7), Run(5), HearAll, Type, Wait, Rewind(0), Type, RunAll, New] ; "a_session_left_in_a_rewind_keeps_what_waited")]
-#[test_case(Feed::Kept, &[Type, Cancel, Type, Wait, Type, RunAll, TypeInPlanMode, Pass, Type, PhonePrompt, Wait, Finish, RunAll, Rewind(0), HearAll, Cancel, Say] ; "esc_lets_go_of_what_waits_behind_a_rewind")]
 #[test_case(Feed::Blind, &[Type, Wait, Wait, Call(Held)] ; "a_resync_draws_a_pending_call_once")]
 #[test_case(Feed::Blind, &[Type, Wait, Wait, PhoneRewind(0), HearAll] ; "a_session_emptied_in_a_gap_leaves_disk")]
 #[test_case(Feed::Blind, &[TypeCompact, Run(8), PhoneRemove(0), PhonePrompt] ; "a_resync_into_a_run_tells_no_drain")]
@@ -634,7 +632,6 @@ fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
 #[test_case(Feed::Forgets, &[Type, Wait, Wait, Call(Task), Rest] ; "a_fold_lacks_the_last_spend_of_a_task")]
 #[test_case(Feed::Kept, &[Type, RunAll, Cancel, Run(1), Reload] ; "a_turn_the_reload_cuts_is_billed")]
 #[test_case(Feed::Kept, &[Type, Rest, Finish, Run(6), HearAll, Reload] ; "a_reload_ahead_of_the_bill")]
-#[test_case(Feed::Kept, &[Type, Cancel, Rest, Type, Type, Run(1), Rewind(0), New] ; "a_session_left_with_two_prompts_in_a_rewind")]
 #[test_case(Feed::Blind, &[Type, Run(3), Reload] ; "a_reload_as_a_run_took_a_prompt")]
 #[test_case(Feed::Kept, &[TypeCompact, RunAll, Type, Run(7), Remove(0), Reload] ; "a_reload_as_a_run_took_a_prompt_the_user_removed")]
 #[test_case(Feed::Drops, &[PhoneDraft, PhoneCancelAll, Type, Type, Run(5), New, Type] ; "a_session_left_before_a_client_dropped_its_prompt")]
@@ -650,6 +647,7 @@ fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
 #[test_case(Feed::Kept, &[PhonePrompt, Rest, New, Say, Load(0), New] ; "a_session_only_looked_at_as_it_works")]
 #[test_case(Feed::Kept, &[PhonePrompt, Rest, Finish, Rest, New, Rest, Load(0), Rest, New] ; "a_session_only_loaded_keeps_its_file")]
 #[test_case(Feed::Kept, &[Type, Rest, New, Type, Rest, Reload, Rest, Load(0), Rest, Type, Rest, Finish] ; "two_tabs_over_a_reload")]
+#[test_case(Feed::Kept, &[Type, RunAll, New, Type, Call(MovedTask), Run(2), Reload] ; "a_call_that_moves_as_the_process_ends")]
 #[test_case(Feed::Kept, &[Type, Draft, Reload, Draft, Reload] ; "a_prompt_and_a_draft_no_file_has")]
 #[test_case(Feed::Kept, &[PhonePrompt, PhoneDraft, Rest, Crash(None), New] ; "a_command_typed_over_the_stored_draft")]
 #[test_case(Feed::Kept, &[Type, Wait, TypeInPlanMode, Crash(None), New] ; "a_new_plan_file_is_no_reason_to_write")]
@@ -665,6 +663,7 @@ fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
 #[test_case(Feed::Kept, &[ShowPlan, RunAll, Type, HearAll, Reload] ; "a_plan_offered_ahead_of_the_next_word_of_the_tab")]
 #[test_case(Feed::Blind, &[TypeInPlanMode, HearAll, Reload] ; "a_plan_file_a_reload_did_not_hear_of")]
 #[test_case(Feed::Blind, &[ShowPlan, Hear, RunAll, Hear, PhonePrompt, PhoneCancelRun, New] ; "a_plan_offered_in_a_gap_as_the_tab_leaves")]
+#[test_case(Feed::Kept, &[ShowPlan, RunAll, TypeInPlanMode, HearAll, Cancel, New] ; "a_plan_file_asked_for_ahead_of_the_word_of_the_last")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, Call(Batch), Rest, ForgetTask(0), Reload, ForgetTask(2)] ; "a_batch_of_the_last_process_deleted")]
 fn a_session_is_stored_as_it_was(feed: Feed, steps: &[Step]) {
     replay(feed, steps);
@@ -722,7 +721,7 @@ fn a_deleted_task_stays_away(kind: Kind, nth: u8, opens: &[Step]) {
 #[test_case(Feed::Kept, &[PickThinking(3), HearAll, PickThinking(1), HungReload] ; "two_levels_a_hanging_host_never_heard_of")]
 #[test_case(Feed::Kept, &[Type, Type, New, TypeInPlanMode, Type, Run(1), HungReload] ; "two_modes_a_hanging_host_never_heard_of")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Task), Rest, Cancel, ForgetTask(0), HungReload] ; "a_task_deleted_as_the_host_hangs")]
-#[test_case(Feed::Kept, &[Type, Rest, Type, Rewind(0), HungReload, Rest] ; "a_rewind_a_hanging_host_never_heard_of")]
+#[test_case(Feed::Kept, &[Type, Rest, Rewind(0), HungReload, Rest] ; "a_rewind_a_hanging_host_never_heard_of")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Held), Rest, Type, New, Type, Rest, HungReload, Rest, Load(0)] ; "a_session_left_as_the_host_hangs")]
 #[test_case(Feed::Kept, &[ShowPlan, Type, HungReload] ; "a_first_plan_a_hanging_host_never_heard_of")]
 #[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, TypeInPlanMode, RunAll, HungReload] ; "a_mode_a_hanging_host_never_heard_of")]
@@ -735,8 +734,6 @@ fn a_deleted_task_stays_away(kind: Kind, nth: u8, opens: &[Step]) {
 #[test_case(Feed::Kept, &[Type, Deafen, Rest, Call(Task), Rest, Cancel, ForgetTask(0), Rest] ; "a_deleted_task_that_ignores_the_stop")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Task), Rest, Deafen, New, Load(0)] ; "a_load_waits_for_a_tool_that_ignores_the_stop")]
 #[test_case(Feed::Kept, &[Censors, Type, PhonePrompt, Reload, Remove(0), RunAll, Allow(0), Run(1), HungReload] ; "a_prompt_taken_back_as_the_host_hangs")]
-#[test_case(Feed::Kept, &[Type, Rest, Type, Rest, Finish, Run(2), Rewind(0), RunAll, Reload] ; "a_reload_ahead_of_the_word_that_a_rewind_took_a_prompt")]
-#[test_case(Feed::Kept, &[Type, Rest, Type, Rest, Finish, Run(2), Rewind(0), RunAll, Type, Reload] ; "a_reload_behind_one_typed_since_that_rewind")]
 #[test_case(Feed::Kept, &[PhonePrompt, Rest, Call(MovedTask), Run(2), HungReload, Type, Wait, ForgetTask(0), HungReload] ; "a_task_of_the_last_process_deleted_as_the_host_hangs")]
 #[test_case(Feed::Kept, &[HungReload, Type, Wait, Wait, Call(Moved), Rewind(0)] ; "a_call_of_the_next_session_moves_as_the_last_one_ends")]
 #[test_case(Feed::Kept, &[BlockDisk, Type, Rest, Finish, Rest, Type, Rest, Finish, Rest, Rewind(0), Rest, Reload, UnblockDisk, Rest] ; "a_rewind_as_the_disk_fails")]
@@ -784,7 +781,6 @@ fn a_session_left_and_loaded_goes_on(steps: &[Step]) {
 #[test_case(&[Type, Rest, Censors, Type, Rewind(0), Type, Rest] ; "one_of_two_whose_run_goes_on")]
 #[test_case(&[Type, Rest, Censors, Type, Call(MovedTask), Rest] ; "one_steered_in_whose_run_goes_on")]
 #[test_case(&[Type, Rest, Censors, Type, Finish, Run(6), Reload] ; "one_as_the_process_ends")]
-#[test_case(&[Type, Type, Rest, Finish, Wait, Censors, Call(Quick), Rewind(0)] ; "one_that_goes_out_again_behind_a_rewind")]
 #[test_case(&[Censors, Type, Type, Wait, RunAll, New, Crash(None)] ; "one_of_two_in_a_session_left_before_a_crash")]
 #[test_case(&[New, Type, RunAll, Censors, Type, RunAll, New, Crash(None)] ; "one_in_a_second_session_left_before_a_crash")]
 #[test_case(&[Censors, PhonePrompt, Type, Wait, Wait, New, Crash(None)] ; "one_beside_another_clients_in_a_session_left_before_a_crash")]

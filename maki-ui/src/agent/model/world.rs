@@ -105,6 +105,9 @@ pub(super) struct Tab {
     /// The user was in plan mode since the tab opened. Its host hears of the file, and
     /// offers the plan, ahead of the tab.
     pub(super) has_planned: bool,
+    /// He entered it again before the tab had heard of a file, which asks the host for a fresh
+    /// one. So the one the tab hears of then is not the last.
+    pub(super) plans_anew: bool,
     /// The other client heard the session to its end.
     pub(super) is_heard: bool,
     /// Its file as the process that had it ended, with `None` for none.
@@ -134,6 +137,7 @@ impl Tab {
             is_touched: false,
             rested: (1, 1),
             has_planned: false,
+            plans_anew: false,
             is_heard: false,
             sealed: None,
             desk,
@@ -224,6 +228,8 @@ impl Tab {
 
     /// The user changes the mode, which a host that hangs may be the last thing to hear of.
     fn set_mode(&mut self, mode: Mode) {
+        let is_blind = self.desk.app.plan_path().is_none();
+        self.plans_anew |= mode == Mode::Plan && self.has_planned && is_blind;
         self.has_planned |= mode == Mode::Plan;
         self.desk.app.set_mode(mode);
         let stored = match mode {

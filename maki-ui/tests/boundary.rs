@@ -17,7 +17,7 @@ const CRATES: &[(&str, usize)] = &[
     ("maki-lua", 33),
     ("maki-markdown", 6),
     ("maki-protocol", 40),
-    ("maki-providers", 24),
+    ("maki-providers", 20),
     ("maki-storage", 21),
 ];
 

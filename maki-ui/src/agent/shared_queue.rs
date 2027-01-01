@@ -311,10 +311,6 @@ struct Entries {
     /// What waits on the host, of every client. While another one has something there, no
     /// end of a run drains the queue.
     listed: Vec<QueueItemId>,
-    /// What waited as the tab asked for a rewind. A run may take it before the
-    /// cut and lose it to that. Its end takes the entry, and the screen hears of the cut
-    /// later, which sends this again. A session that ends first keeps it queued.
-    resend: Vec<(QueueItemId, QueuedInput)>,
     /// A run ended, and the tab has yet to hear that nothing is left.
     ended: bool,
     /// The prompts that never got to the host, as the way there is gone.
@@ -421,11 +417,6 @@ impl Entries {
         self.listed.retain(|item| !items.contains(item));
     }
 
-    /// It dropped, so it goes out no more.
-    fn forget_resend(&mut self, item: &QueueItemId) {
-        self.resend.retain(|(waited, _)| waited != item);
-    }
-
     /// Whether the tab hears now that the queue drained: no run is left, and it is told once
     /// per run that ended. What the tab posted and the host has not listed yet still counts,
     /// so that run's end is the one that drains.
@@ -441,7 +432,6 @@ impl Entries {
     /// The newest goes first and the run last. The host takes them one by one, and the run can
     /// end between two of them. It then starts all that still waits as one run.
     fn cancel(&mut self, shown: Option<&RunId>, of_plugins: Vec<QueueItemId>) -> Vec<Command> {
-        self.resend.clear();
         let mut covered: Vec<_> = self.live().map(|entry| entry.item.clone()).collect();
         covered.extend(of_plugins);
         // The screen may have yet to draw the run of one that is over.
@@ -538,11 +528,7 @@ impl TabQueue {
 
     /// The user takes `item` back, his own or that of another client.
     pub(crate) fn remove(&self, item: &QueueItemId) {
-        {
-            let mut entries = self.shared.entries();
-            entries.forget_resend(item);
-            entries.taken_back.insert(item.clone());
-        }
+        self.shared.entries().taken_back.insert(item.clone());
         self.withdraw(item.clone());
     }
 
@@ -989,19 +975,8 @@ impl TabQueue {
     /// Cuts the session back to `to` on the host. It answers with
     /// [`super::HostUpdate::Rewound`] or [`super::HostUpdate::RewindSkipped`].
     ///
-    /// What waits in the panel stays in the queue, runs after the cut and is kept until then,
-    /// see [`Self::take_resend`]. A prompt on screen goes with the cut, also when it still
-    /// waits behind a run the tab has yet to hear of.
+    /// No prompt of the tab waits by now, see [`App::rewind_to`](crate::app::App::rewind_to).
     pub(crate) fn rewind(&self, to: Cursor) -> CommandKey {
-        let mut entries = self.shared.entries();
-        let awaited = entries.awaited();
-        let awaited = awaited.map(|entry| (entry.item.clone(), entry.queued.clone()));
-        let (drawn, waiting): (Vec<_>, Vec<_>) = awaited.partition(|(_, queued)| queued.drawn);
-        entries.resend = waiting;
-        drop(entries);
-        for (item, _) in drawn {
-            self.withdraw(item);
-        }
         let key = mint_key();
         self.ask(
             key.clone(),
@@ -1009,12 +984,6 @@ impl TabQueue {
             Asked::Rewind(key.clone()),
         );
         key
-    }
-
-    /// What waited as the tab asked for the rewind that is settled now, and
-    /// neither the user nor another client took out since.
-    pub(crate) fn take_resend(&self) -> Vec<(QueueItemId, QueuedInput)> {
-        mem::take(&mut self.shared.entries().resend)
     }
 
     /// The prompts of the tab that the panel shows.
@@ -1079,19 +1048,8 @@ impl QueueFeed {
         if *reason != DropReason::SessionEnded {
             entries.end(slice::from_ref(item));
             entries.listed.retain(|listed| listed != item);
-            entries.forget_resend(item);
         }
         entries.drained()
-    }
-
-    /// The cut is there, so what still waits or runs by now was not in it.
-    pub(super) fn was_cut(&self) {
-        let mut entries = self.shared.entries();
-        let Entries { resend, sent, .. } = &mut *entries;
-        resend.retain(|(waited, _)| {
-            let mut live = sent.iter().filter(|entry| !entry.is_over);
-            live.all(|entry| entry.item != *waited)
-        });
     }
 
     /// What the tab still waited to run as `item`, unless the user took it back.
@@ -1229,7 +1187,6 @@ pub(crate) fn mint_key() -> CommandKey {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use maki_protocol::{CursorSide, MessageId};
     use maki_providers::ImageMediaType;
     use test_case::test_case;
 
@@ -1399,49 +1356,6 @@ pub(crate) mod tests {
         let entries = tab.shared.entries();
         assert!(entries.sent.is_empty());
         assert!(entries.stopped.is_empty() && entries.taken_back.is_empty());
-    }
-
-    fn untouched(_tab: &TabQueue, _feed: &QueueFeed, _item: &QueueItemId) {}
-
-    fn removed_by_the_user(tab: &TabQueue, _feed: &QueueFeed, item: &QueueItemId) {
-        tab.remove(item);
-    }
-
-    fn cut_by_esc(tab: &TabQueue, _feed: &QueueFeed, _item: &QueueItemId) {
-        tab.cancel(None, Vec::new());
-    }
-
-    fn dropped_elsewhere(_tab: &TabQueue, feed: &QueueFeed, item: &QueueItemId) {
-        feed.dropped(item, &DropReason::Cancelled);
-    }
-
-    /// A run took the prompt before the cut, and the session ends before the tab
-    /// hears of either. It stays queued, unless somebody took it out.
-    #[test_case(untouched, &[FIRST] ; "untouched")]
-    #[test_case(removed_by_the_user, &[] ; "removed_by_the_user")]
-    #[test_case(cut_by_esc, &[] ; "cut_by_esc")]
-    #[test_case(dropped_elsewhere, &[] ; "dropped_elsewhere")]
-    fn what_waits_behind_a_rewind_stays_queued(
-        act: fn(&TabQueue, &QueueFeed, &QueueItemId),
-        kept: &[&str],
-    ) {
-        let (tab, feed) = detached();
-        let item = tab.push(message(FIRST, false)).unwrap();
-        let to = Cursor {
-            message: MessageId(SESSION.into()),
-            side: CursorSide::Before,
-        };
-        tab.rewind(to);
-        act(&tab, &feed, &item);
-
-        let run = run();
-        let items = vec![item];
-        feed.run_started(run.clone(), RunCause::Prompt { items });
-        feed.run_ended(&run);
-
-        let again = tab.take_resend().into_iter();
-        let again = again.map(|(_, queued)| queued.prompt().unwrap());
-        assert_eq!(again.collect::<Vec<_>>(), kept);
     }
 
     #[test]
@@ -1736,7 +1650,6 @@ pub(crate) mod tests {
                 ("open", entries.open.is_some()),
                 ("listed", !entries.listed.is_empty()),
                 ("ended", entries.ended),
-                ("resend", !entries.resend.is_empty()),
                 ("names", names.any(|item| !entries.has_sent(item))),
             ]
             .into_iter()

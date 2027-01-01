@@ -95,6 +95,11 @@ impl Alone {
         }
     }
 
+    /// It answers nothing that the tab sent so far.
+    pub(in crate::app) fn goes_away(&self) {
+        self.host.commands();
+    }
+
     /// What the user did about the plan.
     pub(in crate::app) fn plan_acts(&self) -> Vec<PlanAct> {
         let sent = self.host.commands().into_iter();

@@ -148,12 +148,6 @@ impl RemoteTab {
         });
         let mut notes = Vec::new();
         while let Ok(update) = try_recv(&mut self.host_rx) {
-            if matches!(update, HostUpdate::Rewound) {
-                // The tab would have sent these again.
-                let cut = self.queue.take_resend().into_iter();
-                let cut = cut.filter_map(|(_, queued)| queued.prompt());
-                notes.extend(cut.map(|text| format!("{DROPPED}: {text}")));
-            }
             notes.extend(update.note().map(str::to_owned));
         }
         // Nobody opens the session again for them.

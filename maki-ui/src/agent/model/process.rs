@@ -285,11 +285,10 @@ impl Tab {
         sent.map(|prompt| prompt.text.clone()).collect()
     }
 
-    /// Of those, what no crash may take once the host had its time. One a run took goes out
-    /// again only as the tab hears of its rewind.
+    /// Of those, what no crash may take once the host had its time.
     fn sent_for_good(&self) -> Vec<String> {
         let sent = self.desk.prompts.iter();
-        let sent = sent.filter(|it| it.is_sent() && !it.awaits_cut && !it.was_dropped);
+        let sent = sent.filter(|it| it.is_sent() && !it.was_dropped);
         sent.map(|prompt| prompt.text.clone()).collect()
     }
 }
@@ -395,7 +394,8 @@ impl World {
         let gone = join_all(tabs).await.into_iter();
         let unsent = gone.flat_map(|Left { notes, .. }| notes).collect();
         let live = self.tabs().filter(|tab| tab.sealed.is_none());
-        live.for_each(|tab| stop_moved(tab.desk.id));
+        let live: Vec<_> = live.map(|tab| tab.desk.id).collect();
+        live.iter().copied().for_each(stop_moved);
         let host = Arc::clone(&self.process.host);
         let mut ended = match end {
             End::InTime => {
@@ -405,6 +405,10 @@ impl World {
             End::Hung => host.shutdown(plugins, HANGS).await,
         };
         ensure(ended.all_ended || end == End::Hung, || HELD_UP.into())?;
+        // The plugins end behind the host, and with them a call that moved as it ended.
+        if end == End::InTime {
+            live.into_iter().for_each(stop_moved);
+        }
         self.hear_plugins()?;
         while self.tap() {}
         for tab in &mut left {

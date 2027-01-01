@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use maki_agent::ImageSource;
 use maki_protocol::{
-    Cursor, DoneReason, QueueItemId, QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId,
-    SessionView, Unread, Waiting,
+    Cursor, QueueItemId, QueuedWork, RunCause, RunId, RunRecord, SessionId, SessionView, Unread,
+    Waiting,
 };
 
 use super::{Action, App, Status};
@@ -462,38 +462,6 @@ impl App {
         let key = self.queue.tab.rewind(to);
         if let Some(pending) = &mut self.pending_rewind {
             pending.key = Some(key);
-        }
-    }
-
-    /// Sends what the tab had waiting as it asked for the cut and a run took
-    /// just before, so it went with that run.
-    pub(super) fn resend_cut(&mut self) {
-        for (item, queued) in self.queue.tab.take_resend() {
-            if self.was_cut(&item) {
-                self.queue.tab.push(queued);
-            }
-        }
-    }
-
-    /// Whether a run had `item`, and the transcript shows nothing of it.
-    fn was_cut(&self, item: &QueueItemId) -> bool {
-        let root = &self.view.root;
-        let mut newest_first = root.runs.iter().rev();
-        let Some(record) = newest_first.find(|record| record.cause.items().contains(item)) else {
-            return false;
-        };
-        let Some(end) = &record.ended else {
-            return false;
-        };
-        match record.cause {
-            RunCause::Compact { .. } => matches!(
-                end.outcome,
-                RunOutcome::Done {
-                    reason: DoneReason::Cancelled,
-                    ..
-                }
-            ),
-            _ => !root.transcript.iter().any(|told| told.id.0 == item.0),
         }
     }
 

@@ -29,6 +29,7 @@ use super::{App, MAIN_CHAT, Mode, PendingRewind, Sending, Status};
 
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
 const REWIND_PENDING_MSG: &str = "A rewind is still on its way";
+pub(super) const PROMPT_WAITS_MSG: &str = "A prompt still waits to run, stop it ahead of a rewind";
 
 /// Every user turn was sent by the user or by a plugin that could send a
 /// prompt, and we do not keep which. So a turn that Enter would run rather
@@ -337,9 +338,17 @@ impl App {
     /// names, a run still open too. The tab changes nothing until the host
     /// says it cut, see [`Self::rewound`], so a rewind it refused or skipped
     /// leaves the tab as it was.
+    ///
+    /// A run could take a prompt that waits right before the cut and lose it to that, so none
+    /// may. Esc stops what waits before it opens the picker, but a command of a plugin can send
+    /// one while that is open.
     pub(crate) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
         if self.pending_rewind.is_some() {
             self.status_bar.flash(REWIND_PENDING_MSG.into());
+            return vec![];
+        }
+        if self.queue.tab.awaits_run() {
+            self.status_bar.flash(PROMPT_WAITS_MSG.into());
             return vec![];
         }
         let Some(cursor) = self.cursor_before(entry.turn_index) else {
@@ -434,7 +443,6 @@ impl App {
         self.deleted_tasks = deleted;
         self.deleted_tasks
             .extend(dropped.iter().map(|id| id.to_string()));
-        self.resend_cut();
         if self.queue.tab.awaits_run() {
             self.status = Status::Streaming;
         }
@@ -482,7 +490,6 @@ impl App {
     /// cut and the tab stays as it was.
     pub(crate) fn rewind_skipped(&mut self, message: String) {
         self.pending_rewind = None;
-        self.queue.tab.take_resend();
         self.flash(message);
     }
 
