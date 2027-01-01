@@ -386,6 +386,7 @@ mod tests {
         let ended = ended.map(|status| SubagentEnd {
             status,
             summary: None,
+            error: None,
             ended_at: Some(ENDED),
         });
         let event = SessionEvent::Subagent {

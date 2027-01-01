@@ -37,7 +37,7 @@ pub use event::{
     ProviderQuota, QueueItem, QueuedWork, QuotaLimit, QuotaState, RuleEffect, RuleLayer, RunCause,
     RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SpentOn, SteerKind,
     StopReason, SubagentEnd, SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall,
-    ToolInfo, ToolPart, ToolStatus, splice_lines,
+    ToolInfo, ToolPart, ToolStatus, Unread, splice_lines,
 };
 pub use ids::{
     AskId, BtwId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId,
@@ -802,6 +802,13 @@ mod tests {
         }
     }
 
+    fn unread() -> Unread {
+        Unread {
+            id: item(),
+            text: TEXT.into(),
+        }
+    }
+
     fn session_config() -> SessionConfig {
         SessionConfig {
             model: MODEL.into(),
@@ -854,6 +861,7 @@ mod tests {
         SubagentEnd {
             status: SubagentStatus::Done,
             summary: Some(TEXT.into()),
+            error: Some(TEXT.into()),
             ended_at: Some(1_700_000_060_000),
         }
     }
@@ -1189,6 +1197,7 @@ mod tests {
                 SessionEvent::TaskForgotten { call: call(), part: None },
                 SessionEvent::Queue { items: vec![queue_item()] },
                 SessionEvent::ItemDropped { item: item(), reason: DropReason::Cancelled },
+                SessionEvent::Inbox { messages: vec![unread()] },
                 SessionEvent::Usage {
                     message: message(),
                     model: MODEL.into(),
@@ -1464,6 +1473,7 @@ mod tests {
             ToolPart => [tool_part()],
             BackgroundTask => [background_task()],
             QueueItem => [queue_item(), QueueItem { by: None, steer: false, ..queue_item() }],
+            Unread => [unread()],
             TodoItem => [todo_item(), TodoItem { priority: TodoPriority::default(), ..todo_item() }],
             SessionConfig => [
                 session_config(),
@@ -1492,7 +1502,10 @@ mod tests {
             PermissionRule => [permission_rule(), PermissionRule { scope: None, ..permission_rule() }],
             Location => [location(), Location { branch: None, ..location() }],
             SubagentOptions => [subagent_options()],
-            SubagentEnd => [subagent_end(), SubagentEnd { summary: None, ended_at: None, ..subagent_end() }],
+            SubagentEnd => [
+                subagent_end(),
+                SubagentEnd { summary: None, error: None, ended_at: None, ..subagent_end() },
+            ],
             Failure => [failure()],
             StartConfig => [start_config(), StartConfig::default()],
             NameValue => [name_value(KEY)],
@@ -1576,7 +1589,7 @@ mod tests {
     #[test_case(|| reads_without(&tool_call(), &["header", "duration_ms", "moved_at", "ended_at"]) ; "tool_call")]
     #[test_case(|| reads_without(&text_output(), &["instructions", "state", "loaded_tools", "images"]) ; "text_output")]
     #[test_case(|| reads_without(&subagent(), &["plugin"]) ; "subagent")]
-    #[test_case(|| reads_without(&subagent_end(), &["ended_at"]) ; "subagent_end")]
+    #[test_case(|| reads_without(&subagent_end(), &["error", "ended_at"]) ; "subagent_end")]
     #[test_case(|| reads_without(&markdown_line(), &["layout"]) ; "styled_line")]
     #[test_case(|| reads_without(&draft(Some(DraftWriters::Agent)), &["writers"]) ; "draft")]
     #[test_case(|| reads_without(&set_draft(Some(DraftWriters::Agent)), &["writers"]) ; "set_draft")]

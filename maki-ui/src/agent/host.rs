@@ -144,12 +144,12 @@ pub(crate) enum HostUpdate {
     /// The ask is settled, by any client or by the host. `note` says where
     /// when another client answered it.
     AskResolved { id: AskId, note: Option<String> },
-    /// Why the host refused `text`, typed for the subagent `child`, which then
-    /// never reaches it.
-    SubagentRefused {
+    /// The host took `message`, typed for the subagent `child`, or it never reaches it for
+    /// a `refusal`.
+    SubagentAnswered {
         child: SessionId,
-        text: String,
-        reason: String,
+        message: QueueItemId,
+        refusal: Option<String>,
     },
     /// The host refused a command line of the user, or nobody can tell whether it got
     /// there. Then what the tab was told since says whether it ran.
@@ -964,6 +964,13 @@ impl TabHost {
                 self.tell(HostUpdate::RewindTaken(key));
             }
             Asked::Plan(PlanAct::Take) => self.tell(HostUpdate::PlanTaken),
+            Asked::SubagentSend { child, message } => {
+                self.tell(HostUpdate::SubagentAnswered {
+                    child,
+                    message,
+                    refusal: None,
+                });
+            }
             Asked::Move(told) => {
                 let _ = told.send(MoveOutcome::Moved);
             }
@@ -1022,12 +1029,12 @@ impl TabHost {
             }
             Asked::Rewind(key) if is_lost => Some(HostUpdate::RewindLost { key, message }),
             Asked::Rewind(_) => Some(HostUpdate::RewindSkipped { message }),
-            Asked::SubagentSend { child, text } => {
-                let reason = refusal(error);
-                Some(HostUpdate::SubagentRefused {
+            Asked::SubagentSend { child, message } => {
+                let refusal = Some(refusal(error));
+                Some(HostUpdate::SubagentAnswered {
                     child,
-                    text,
-                    reason,
+                    message,
+                    refusal,
                 })
             }
             Asked::Shell { id, line } => {

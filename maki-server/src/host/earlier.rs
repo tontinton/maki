@@ -556,7 +556,8 @@ impl Teller<'_> {
             context_tokens: None,
             ended: Some(SubagentEnd {
                 status,
-                summary: task.error.clone(),
+                summary: None,
+                error: task.error.clone(),
                 ended_at: ended_at.map(|at| at.max(started_at)),
             }),
             plugin: task.plugin.as_deref().map(str::to_owned),

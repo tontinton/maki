@@ -1215,6 +1215,7 @@ mod tests {
         let end = SubagentEnd {
             status: SubagentStatus::Done,
             summary: None,
+            error: None,
             ended_at: None,
         };
         let said = turn(ANSWER).into_iter().map(|event| Sequenced {

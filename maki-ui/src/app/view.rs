@@ -306,8 +306,7 @@ impl App {
             let queue_entries = self.active_queue_entries();
             let focus = self.queue.focus(&self.view);
             let focus = focus.filter(|_| self.is_main_chat());
-            let pops = self.pops_active_queue();
-            queue_panel::view(frame, layout.queue_area, &queue_entries, focus, pops);
+            queue_panel::view(frame, layout.queue_area, &queue_entries, focus);
             for &(idx, rect) in &layout.panel_windows {
                 self.float_mgr.view_panel(frame, idx, rect);
             }

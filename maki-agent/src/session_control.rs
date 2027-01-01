@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use maki_storage::id::MakiId;
 use thiserror::Error;
 use tokio::sync::Notify;
 
@@ -92,7 +93,8 @@ impl Turn {
 }
 
 struct ControlState {
-    inbox: VecDeque<AgentInput>,
+    /// Each by the name it waits under, see [`SessionControl::waiting`].
+    inbox: VecDeque<(String, AgentInput)>,
     activity: Activity,
     /// Only what [`SessionControl::end`] wrote down. Read through
     /// [`SessionControl::end_reason`], which also sees a cancel from above.
@@ -140,12 +142,22 @@ impl SessionControl {
     /// Checked under the lock the push takes, so a message is either queued
     /// or refused, never lost to an end landing in between.
     pub fn send(&self, input: AgentInput, delivery: Delivery) -> Result<(), EndReason> {
+        self.send_as(MakiId::generate().to_string(), input, delivery)
+    }
+
+    /// [`Self::send`] of a message that already has a `name`, which no other one has.
+    pub fn send_as(
+        &self,
+        name: String,
+        input: AgentInput,
+        delivery: Delivery,
+    ) -> Result<(), EndReason> {
         let mut state = self.lock();
         if let Some(reason) = self.end_reason(&state) {
             return Err(reason);
         }
         let cutter = Cutter::of(input.source);
-        state.inbox.push_back(input);
+        state.inbox.push_back((name, input));
         if delivery == Delivery::Interrupt && state.activity == Activity::Running {
             state.turn.cut_by.get_or_insert(cutter);
             state.turn.trigger.handle().fire();
@@ -234,7 +246,7 @@ impl SessionControl {
         let inputs = mem::take(&mut self.lock().inbox);
         inputs
             .into_iter()
-            .map(|input| {
+            .map(|(_, input)| {
                 let _ = event_tx.send(AgentEvent::QueueItemConsumed {
                     text: input.message.clone(),
                     images: input.images.clone(),
@@ -245,7 +257,24 @@ impl SessionControl {
     }
 
     pub fn remove(&self, index: usize) -> Option<AgentInput> {
-        self.lock().inbox.remove(index)
+        let (_, input) = self.lock().inbox.remove(index)?;
+        Some(input)
+    }
+
+    /// Drops the message `name`. `false` once somebody read it.
+    pub fn take_back(&self, name: &str) -> bool {
+        let mut state = self.lock();
+        let at = state.inbox.iter().position(|(waiting, _)| waiting == name);
+        at.and_then(|at| state.inbox.remove(at)).is_some()
+    }
+
+    /// The names and texts of what nobody read yet, oldest first.
+    pub fn waiting(&self) -> Vec<(String, String)> {
+        let state = self.lock();
+        let inbox = state.inbox.iter();
+        inbox
+            .map(|(name, input)| (name.clone(), input.message.clone()))
+            .collect()
     }
 
     pub fn len(&self) -> usize {
@@ -260,7 +289,7 @@ impl SessionControl {
         self.lock()
             .inbox
             .iter()
-            .map(|input| input.message.clone())
+            .map(|(_, input)| input.message.clone())
             .collect()
     }
 
@@ -310,7 +339,10 @@ impl InterruptSource for SessionControl {
         if state.turn.trigger.is_cancelled() {
             return None;
         }
-        let inputs: Vec<_> = state.inbox.drain(..).map(InterruptInput::from).collect();
+        let inputs = state.inbox.drain(..);
+        let inputs: Vec<_> = inputs
+            .map(|(_, input)| InterruptInput::from(input))
+            .collect();
         (!inputs.is_empty()).then_some(ExtractedCommand::Interrupt(inputs))
     }
 
@@ -385,6 +417,24 @@ mod tests {
         let texts: Vec<_> = inputs.into_iter().map(|i| i.input.message).collect();
         assert_eq!(texts, [FIRST, SECOND]);
         assert!(control.poll().is_none());
+    }
+
+    /// Whoever takes one back can be slower than the subagent, which read it and may have
+    /// another one by then.
+    #[test]
+    fn a_message_is_taken_back_by_its_name() {
+        let control = SessionControl::default();
+        for name in [FIRST, SECOND] {
+            let input = input(name, InputSource::Tui);
+            control
+                .send_as(name.into(), input, Delivery::NextTurn)
+                .unwrap();
+        }
+
+        assert!(control.take_back(FIRST));
+        assert!(!control.take_back(FIRST));
+
+        assert_eq!(control.waiting(), [(SECOND.to_owned(), SECOND.to_owned())]);
     }
 
     /// Firing a turn nobody runs would kill what tools left running past the

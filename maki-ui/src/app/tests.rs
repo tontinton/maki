@@ -64,8 +64,8 @@ use maki_protocol::{
     Cursor, CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, MessageId,
     Mode as SessionMode, PermissionAsk, PlanAct, PlanOffer, ProjectAnswers, Question, QueueItemId,
     RunCause, RunId, RunOutcome, Seq, Sequenced, SessionEvent, SessionTotals, SessionView,
-    ShellEnd, ShellUpdate, SpentOn, SubagentEnd, SubagentStatus, TaskOwner, ToolCallId,
-    ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
+    ShellEnd, ShellUpdate, SpentOn, TaskOwner, ToolCallId, ToolStatus as WireToolStatus, UiEvent,
+    UiKey, WinId,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -2594,15 +2594,9 @@ pub(crate) fn close_subagent_transcript(app: &mut App, id: &str) {
         tool_use_id: id.into(),
         messages: vec![],
     }));
-    // Every event of a subagent names the one control it has.
-    let mut info = subagent_info(id, RESEARCH_NAME);
-    let control = app.tab_of_call(None, id).map(|idx| &app.chats[idx].control);
-    if let Some(Some(control)) = control {
-        info.control = Arc::clone(control);
-    }
     app.update(Msg::Agent(Box::new(Envelope {
         event: AgentEvent::StreamClosed,
-        subagent: Some(info),
+        subagent: Some(subagent_info(id, RESEARCH_NAME)),
         run_id: 1,
     })));
 }
@@ -2657,8 +2651,14 @@ fn subagent_already_done_not_double_marked(terminate: fn(&mut App)) {
     assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
 
+/// Of the subagent chat `idx` shows.
+fn inbox_of(app: &App, idx: usize) -> Arc<SessionControl> {
+    let call = app.chats[idx].task_id().expect("the tab of a subagent");
+    app.alone.inbox(call).expect("a subagent's control")
+}
+
 fn report_failure(app: &mut App, reason: &str) {
-    let control = app.chats[1].control.clone().unwrap();
+    let control = inbox_of(app, 1);
     let reply = format!("{reason}\npartial answer");
     control.report(Err(reply), Some(reason.into()));
 }
@@ -2694,44 +2694,6 @@ fn an_error_the_prompt_already_showed_is_not_repeated(prompt_error: String) {
     plugin_event(&mut app, AgentEvent::StreamClosed);
     assert_eq!(app.chats[1].message_count(), shown);
     assert!(app.chats[1].last_message_text().starts_with(FAILED_LEAD));
-}
-
-/// A tab that never held the subagent's control has the end the host tells.
-#[test]
-fn an_error_the_host_reports_ends_the_tab() {
-    let mut app = app_with_subagent();
-    app.chats[1].control = None;
-    let ended = SubagentEnd {
-        status: SubagentStatus::Error,
-        summary: Some(FAILED_REASON.into()),
-        ended_at: None,
-    };
-    app.end_subagent(1, Some(&ended));
-    assert_eq!(app.chats[1].last_message_text(), FAILED_REASON);
-    assert_eq!(app.chats[1].finish_outcome(), Some(TaskOutcome::Error));
-}
-
-/// It was over before the tab heard of it, so there was no control left to read. The
-/// host stored why it failed, without the partial answer that comes with its end.
-#[test]
-fn a_subagent_that_failed_at_once_says_why() {
-    let mut app = app_with_subagent();
-    let reply = format!("{FAILED_REASON}\npartial answer");
-    let info = subagent_info(TASK_ID, RESEARCH_NAME);
-    let report = Err(reply.clone());
-    info.control.report(report, Some(FAILED_REASON.into()));
-    app.store_alone(&AgentEvent::StreamClosed, Some(&info));
-    app.chats[1].control = None;
-
-    let ended = SubagentEnd {
-        status: SubagentStatus::Error,
-        summary: Some(reply),
-        ended_at: None,
-    };
-    app.end_subagent(1, Some(&ended));
-
-    assert_eq!(app.chats[1].last_message_text(), FAILED_REASON);
-    assert_eq!(app.chats[1].finish_outcome(), Some(TaskOutcome::Error));
 }
 
 #[test]
@@ -11457,34 +11419,6 @@ fn esc_in_main_chat_with_active_subagent_no_cancel() {
     assert!(!matches!(&actions[0], Action::CancelSubagent { .. }));
 }
 
-fn new_session(app: &mut App) {
-    app.reset_session();
-}
-
-fn stop_in_its_tab(app: &mut App) {
-    app.focus_task(TASK_ID).unwrap();
-    app.last_esc = Some(Instant::now());
-    app.update(Msg::Key(key(KeyCode::Esc)));
-}
-
-/// The inbox lives on the chat, so whatever ends the chat or drops it lets go
-/// of the inbox, adopted or not.
-#[test_case(|_| {}, stop_in_its_tab         ; "stopped")]
-#[test_case(|_| {}, end_turn                ; "swept_at_turn_end")]
-#[test_case(|_| {}, new_session             ; "dropped_by_new_session")]
-#[test_case(receive_receipt, stop_in_its_tab ; "adopted_then_stopped")]
-#[test_case(receive_receipt, new_session     ; "adopted_then_new_session")]
-fn an_ended_task_lets_go_of_its_inbox(setup: fn(&mut App), end: fn(&mut App)) {
-    let mut app = app_with_subagent_id(TASK_ID);
-    let inbox = Arc::downgrade(app.chats[1].control.as_ref().unwrap());
-    setup(&mut app);
-    assert!(inbox.upgrade().is_some());
-
-    end(&mut app);
-
-    assert!(inbox.upgrade().is_none());
-}
-
 #[test]
 fn multiple_subagents_cancel_one_other_unaffected() {
     let mut app = app_with_subagent_id(TASK_ID);
@@ -11531,7 +11465,7 @@ fn subagent_cancel_then_navigate_back_main_unaffected() {
 /// does through `SubagentInfo`, with that chat in front.
 fn app_with_subagent_inbox() -> (App, Arc<SessionControl>) {
     let app = app_with_active_subagent();
-    let control = Arc::clone(app.chats[1].control.as_ref().expect("a subagent's control"));
+    let control = inbox_of(&app, 1);
     (app, control)
 }
 
@@ -11629,7 +11563,7 @@ fn finished_subagent_reports_undelivered_messages() {
     let (mut app, inbox) = app_with_subagent_inbox();
     type_and_submit(&mut app, "a");
     finish_subagent_task(&mut app, false);
-    assert!(app.chats[1].control.is_none());
+    assert_eq!(app.active_queue_len(), 0);
     assert_eq!(inbox.len(), 1);
     let notice = app.chats[1]
         .message_at(app.chats[1].message_count() - 2)
@@ -13496,11 +13430,9 @@ fn a_task_call_moved_before_its_subagent_spoke_gets_a_full_tab() {
     let mut app = streaming_app();
     app.update(agent_msg(tool_start(MOVED_ID, SLOW_TOOL)));
     app.update(agent_msg(moved_done(MOVED_ID)));
-    let control = Arc::new(SessionControl::default());
     let mut info = subagent_info(MOVED_ID, RESEARCH_NAME);
     info.model = Some(MOVED_MODEL.into());
     info.opts = Some(MOVED_OPTS);
-    info.control = Arc::clone(&control);
     info.prompt = Some(SUBAGENT_PROMPT.into());
 
     speak_after_the_move(&mut app, info.clone());
@@ -13508,11 +13440,7 @@ fn a_task_call_moved_before_its_subagent_spoke_gets_a_full_tab() {
 
     assert_eq!(app.chats.len(), 2);
     let tab = &app.chats[1];
-    assert!(
-        tab.control
-            .as_ref()
-            .is_some_and(|tab_control| Arc::ptr_eq(tab_control, &control))
-    );
+    assert!(tab.takes_messages());
     assert_eq!(tab.model_id.as_deref(), Some(MOVED_MODEL));
     assert_eq!(tab.opts, Some(MOVED_OPTS));
     assert_eq!(tab.task_status(), TaskStatus::Working);
@@ -13622,7 +13550,7 @@ fn a_receipt_landing_after_esc_still_opens_its_task(start: fn(&mut App) -> Optio
     );
 }
 
-/// Esc's ending took the tab's inbox, and the receipt that reopened the tab brought
+/// Esc's ending took the tab's input box, and the receipt that reopened the tab brought
 /// it back. The subagent's next word does not show the prompt a second time: the
 /// transcript already opens with it.
 #[test]
@@ -13638,7 +13566,7 @@ fn a_reopened_tab_does_not_show_its_prompt_again() {
     speak_after_the_move(&mut app, info);
 
     let tab = &app.chats[app.chat_of_task(MOVED_ID).unwrap()];
-    assert!(tab.control.is_some());
+    assert!(tab.takes_messages());
     let prompts = (0..tab.message_count())
         .filter_map(|i| tab.message_at(i))
         .filter(|m| m.role == DisplayRole::User)

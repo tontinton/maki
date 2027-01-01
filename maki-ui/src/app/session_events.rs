@@ -9,14 +9,13 @@ use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use maki_agent::ToolOutput;
 use maki_protocol::{
     CallBody, CallState, CommandKey, CommittedMessage, CompactionStage, EndReason, Origin,
     PromptInput, QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView,
-    Subagent, SubagentEnd, SubagentStatus, SubscriptionId, ThreadView, ToolBodyPatch, ToolCall,
-    ToolCallId, ToolStatus,
+    Subagent, SubagentEnd, SubscriptionId, ThreadView, ToolBodyPatch, ToolCall, ToolCallId,
+    ToolStatus,
 };
-use maki_providers::{ContentBlock, IMAGE_PLACEHOLDER, Role, TokenUsage};
+use maki_providers::{ContentBlock, TokenUsage};
 
 use super::session::cut_calls;
 use super::shell::{show_again, with_shells};
@@ -26,7 +25,7 @@ use crate::agent::{QueuedMessage, Resync, Told};
 use crate::chat::{
     Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT, cap_error_text, history_to_display,
 };
-use crate::components::messages::{CallFacts, CallRow};
+use crate::components::messages::CallRow;
 use crate::components::usage_modal::billed;
 use crate::components::{
     BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, RetryInfo, Status,
@@ -37,26 +36,19 @@ pub(super) enum EndOutput {
     /// It left no result, so this is still the receipt the model got when it
     /// moved.
     Receipt,
-    /// With what no event carries of it, see [`Recorder::late_result`].
-    ///
-    /// [`Recorder::late_result`]: maki_server::persist::Recorder::late_result
-    Result(Option<Arc<ToolOutput>>),
+    Result,
 }
 
 impl EndOutput {
-    /// What `ended` has left, given the call as it was known, with what the host has
-    /// `stored` of it. `None` unless the call ends right here.
-    fn of(
-        known: Option<&CallState>,
-        ended: &ToolCall,
-        stored: impl FnOnce() -> Option<Arc<ToolOutput>>,
-    ) -> Option<Self> {
+    /// What `ended` has left, given the call as it was known. `None` unless the call ends
+    /// right here.
+    fn of(known: Option<&CallState>, ended: &ToolCall) -> Option<Self> {
         let known = known.filter(|known| known.call.backgrounded)?;
         ended.ended_at?;
         Some(if known.call.output == ended.output {
             Self::Receipt
         } else {
-            Self::Result(stored())
+            Self::Result
         })
     }
 }
@@ -258,12 +250,9 @@ impl App {
                 self.queue.taken(item, Some(&input));
             }
             SessionEvent::ToolCall { call } => {
-                let origin = told.origin.as_ref();
-                let opened_by = origin.map(|origin| origin.parent_tool_call.0.as_str());
-                let thread = self.view.thread(origin);
+                let thread = self.view.thread(told.origin.as_ref());
                 let known = thread.and_then(|thread| thread.calls.get(&call.id));
-                let stored = || self.saved.late_result(opened_by, &call.id.0);
-                return EndOutput::of(known, call, stored);
+                return EndOutput::of(known, call);
             }
             // Only a cut sends no messages.
             SessionEvent::HistoryReset {
@@ -535,21 +524,13 @@ impl App {
     }
 
     pub(super) fn draw_call(&mut self, idx: usize, child: Option<&SessionId>, call: &ToolCall) {
-        let id = &call.id;
-        let subagent = subagent_of(&self.view, child, id);
-        let facts = CallFacts {
-            subagent,
-            stored: self.state.session.tool_outputs().get(&id.0),
-        };
-        self.chats[idx].tool_call(call, facts);
+        let subagent = subagent_of(&self.view, child, &call.id);
+        self.chats[idx].tool_call(call, subagent);
     }
 
     fn head_call(&mut self, idx: usize, child: Option<&SessionId>, call: &ToolCall) {
-        let facts = CallFacts {
-            subagent: subagent_of(&self.view, child, &call.id),
-            stored: None,
-        };
-        self.chats[idx].head_call(call, facts);
+        let subagent = subagent_of(&self.view, child, &call.id);
+        self.chats[idx].head_call(call, subagent);
     }
 
     /// A moved call's row and its task tab show the same body. The tab of a
@@ -595,7 +576,12 @@ impl App {
             }
             _ => return,
         };
-        self.chats[idx].mark_finished(outcome, text);
+        let subagents = self.view.tasks_of(&call.id);
+        let why = subagents.filter_map(|subagent| subagent.ended.as_ref()?.error.as_deref());
+        match why.last() {
+            Some(error) => self.chats[idx].mark_finished(TaskOutcome::Error, error),
+            None => self.chats[idx].mark_finished(outcome, text),
+        }
     }
 
     /// What the session says of a subagent: that it opened, or more of what it
@@ -616,7 +602,7 @@ impl App {
         if !self.follows_chat(idx) {
             return None;
         }
-        self.show_inbox(idx, id);
+        self.show_inbox(idx, child);
         let chat = &mut self.chats[idx];
         if chat.mirrors_body {
             chat.taken_by_subagent(id);
@@ -744,13 +730,8 @@ impl App {
         if chat.is_finished() {
             return;
         }
-        let failed = ended.filter(|ended| ended.status != SubagentStatus::Done);
-        // Its control says why too, but can be gone before the chat got hold of it.
-        let why = chat.task_id().filter(|_| failed.is_some());
-        let why = why.and_then(|call| self.saved.failure(call));
-        let told = failed.filter(|failed| failed.status == SubagentStatus::Error);
-        match why.or_else(|| told?.summary.clone()) {
-            Some(error) => chat.mark_finished(TaskOutcome::Error, &error),
+        match ended.and_then(|ended| ended.error.as_deref()) {
+            Some(error) => chat.mark_finished(TaskOutcome::Error, error),
             None => chat.mark_finished(TaskOutcome::Unknown, DONE_TEXT),
         }
         let badge = match chat.finish_outcome() {
@@ -971,7 +952,6 @@ impl App {
             if self.chats[idx].is_finished() {
                 continue;
             }
-            self.settle_missed(idx, &child, before);
             self.draw_thread(idx, Some(&child));
             // What the plugins hold of the old rows is unfolded as the user left it. Asked
             // for once the chat is seen, as when a session loads.
@@ -983,36 +963,6 @@ impl App {
             let ended = self.view.subagents.get(&child);
             let ended = ended.and_then(|subagent| subagent.ended.clone());
             self.end_subagent(idx, ended.as_ref());
-        }
-    }
-
-    /// The subagent `child` read messages of this tab in the gap, and its transcript has
-    /// them. One that was compacted since tells of none, and then all count as read.
-    fn settle_missed(&mut self, idx: usize, child: &SessionId, before: &SessionView) {
-        let Some(thread) = self.view.children.get(child) else {
-            return;
-        };
-        let chat = &mut self.chats[idx];
-        let known = before.children.get(child);
-        let missed = match known.and_then(|known| known.transcript.last()) {
-            None => &thread.transcript[..],
-            Some(last) => {
-                let mut ids = thread.transcript.iter().map(|told| &told.id);
-                let Some(at) = ids.position(|id| *id == last.id) else {
-                    chat.unread.clear();
-                    return;
-                };
-                &thread.transcript[at + 1..]
-            }
-        };
-        let read = missed.iter().map(|told| &told.message);
-        for message in read.filter(|message| message.role == Role::User) {
-            match message.user_text() {
-                // It was sent without a word.
-                Some(IMAGE_PLACEHOLDER) => chat.settle_unread(""),
-                Some(text) => chat.settle_unread(text),
-                None => {}
-            }
         }
     }
 
@@ -1048,8 +998,6 @@ impl App {
                 self.set_badge_outcome(tab, BackgroundOutcome::Done);
             }
         }
-        let opened_by = child.and_then(|child| self.view.subagents.get(child));
-        let opened_by = opened_by.map(|subagent| subagent.origin.parent_tool_call.0.clone());
         let is_receipt = |call: &ToolCall| {
             let thread = child.map_or(Some(&self.view.root), |child| self.view.children.get(child));
             thread.is_some_and(|thread| left_its_receipt(thread, call))
@@ -1061,17 +1009,16 @@ impl App {
             .collect();
         for state in moved {
             let id = &state.call.id;
-            let stored = || self.saved.late_result(opened_by.as_deref(), &id.0);
             let known = known.and_then(|thread| thread.calls.get(id));
             // One that moved and ended unheard left its result.
             let is_news = known.is_none_or(|known| known.call.moved_at.is_none());
             let left = if is_news && state.call.ended_at.is_some() {
                 Some(match receipts.contains(id) {
                     true => EndOutput::Receipt,
-                    false => EndOutput::Result(stored()),
+                    false => EndOutput::Result,
                 })
             } else {
-                EndOutput::of(known, &state.call, stored)
+                EndOutput::of(known, &state.call)
             };
             self.follow_call(idx, child, &state.call, left);
             match &state.body {
@@ -1103,14 +1050,9 @@ impl App {
             None => &view.shells[..],
             Some(_) => &[],
         };
-        let stored = self.state.session.tool_outputs();
-        let facts = |call: &ToolCall| CallFacts {
-            subagent: subagent_of(view, child, &call.id),
-            stored: stored.get(&call.id.0),
-        };
         let call_row = |id: &str| {
-            let state = thread.calls.get(&ToolCallId(id.to_owned()))?;
-            Some(CallRow::new(&state.call, facts(&state.call)))
+            let call = &thread.calls.get(&ToolCallId(id.to_owned()))?.call;
+            Some(CallRow::new(call, subagent_of(view, child, &call.id)))
         };
         let mut rows = history_to_display(
             &with_shells(&thread.transcript, shells),
@@ -1147,7 +1089,7 @@ impl App {
             let id = &state.call.id;
             // The row of one that is over has the rest already.
             if is_open(&state.call) {
-                chat.tool_call(&state.call, facts(&state.call));
+                chat.tool_call(&state.call, subagent_of(view, child, id));
             }
             if let Some(body) = &state.body {
                 chat.tool_body(&id.0, &whole(body));
@@ -1251,10 +1193,10 @@ mod tests {
     use maki_agent::types::ANNOTATION_SEP;
     use maki_agent::{
         AgentEvent, BufferSnapshot, DoneReason, Envelope, PartStatus, SharedBuf, SnapshotLine,
-        SubagentInfo, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput, ToolPart, TurnCompleteEvent,
+        SubagentInfo, TaskEnd, ToolDoneEvent, ToolOutput, ToolPart, TurnCompleteEvent,
     };
-    use maki_protocol::{AskId, CommittedMessage, MessageId, Seq, SpentOn};
-    use maki_providers::{ImageMediaType, ImageSource, Message};
+    use maki_protocol::{AskId, CommittedMessage, MessageId, Seq, SpentOn, SubagentStatus};
+    use maki_providers::{ImageMediaType, ImageSource, Message, Role};
     use maki_server::testing::{LiveBody, body_edit, body_runner};
     use proptest::collection::vec;
     use proptest::prop_assert_eq;
@@ -1289,8 +1231,6 @@ mod tests {
     const NESTED_ID: &str = "toolu_nested";
     const TASK: &str = "toolu_task";
     const ASK: &str = "ask-1";
-    const RECEIPT_STATE: &str = "still running";
-    const FINAL_STATE: &str = "usage and notes";
     const RESULT_NOTE: &str = "3 lines";
     const PART: &str = "1";
     const IMAGE_DATA: &str = "dGVzdA==";
@@ -1648,39 +1588,6 @@ mod tests {
         );
     }
 
-    fn stateful(id: &str, text: &str, state: &str, backgrounded: bool) -> ToolDoneEvent {
-        let output = ToolOutput::Plain(TextOutput {
-            state: Some(json!(state)),
-            ..text.into()
-        });
-        ToolDoneEvent {
-            backgrounded,
-            ..ToolDoneEvent::new(id.into(), SLOW_TOOL.into(), output, false)
-        }
-    }
-
-    fn receipt_with_state() -> AgentEvent {
-        AgentEvent::ToolDone(Box::new(stateful(
-            MOVED_ID,
-            MOVE_RECEIPT,
-            RECEIPT_STATE,
-            true,
-        )))
-    }
-
-    fn end_with_state() -> AgentEvent {
-        AgentEvent::MovedCallEnded {
-            id: MOVED_ID.into(),
-            end: TaskEnd::Finished,
-            done: Some(Box::new(stateful(
-                MOVED_ID,
-                FINAL_OUTPUT,
-                FINAL_STATE,
-                false,
-            ))),
-        }
-    }
-
     fn late_parts() -> AgentEvent {
         AgentEvent::ToolParts {
             id: MOVED_ID.into(),
@@ -1692,27 +1599,6 @@ mod tests {
                 body: None,
             }],
         }
-    }
-
-    /// The plugin draws the tab again from the state of the final result, after
-    /// a theme change or a click. The row the call left keeps its receipt's.
-    #[test_case(&[receipt_with_state, end_with_state] ; "receipt_first")]
-    #[test_case(&[end_with_state, receipt_with_state] ; "end_first")]
-    #[test_case(&[late_parts, receipt_with_state, end_with_state, late_parts] ; "a_part_reports_after_the_end")]
-    fn the_tab_of_a_moved_call_keeps_the_plugin_state_of_its_result(events: &[fn() -> AgentEvent]) {
-        let mut app = streaming_app();
-        from_run(&mut app, 1, tool_start(MOVED_ID, SLOW_TOOL));
-        for event in events {
-            from_run(&mut app, 1, event());
-        }
-
-        let state_in = |chat: usize| {
-            let row = app.chats[chat].tool_message(MOVED_ID)?;
-            row.tool_output?.state().cloned()
-        };
-        let tab = app.tab_of_call(None, MOVED_ID).unwrap();
-        assert_eq!(state_in(tab), Some(json!(FINAL_STATE)));
-        assert_eq!(state_in(MAIN_CHAT), Some(json!(RECEIPT_STATE)));
     }
 
     fn shown_in(app: &App, idx: usize, call: &str) -> Option<String> {
@@ -2159,7 +2045,7 @@ mod tests {
     /// The subagent speaks before it has a chat, and the tab reaches it all the same.
     #[test_case(Ahead::Nobody ; "in_step")]
     #[test_case(Ahead::Host ; "the_host_ahead")]
-    fn a_subagents_chat_gets_its_handles_and_bodies(ahead: Ahead) {
+    fn a_subagents_chat_takes_messages_and_shows_bodies(ahead: Ahead) {
         let mut app = streaming_app();
         let info = subagent_info(CALL, RESEARCH_NAME);
         let (live, _buf) = live_buf(NESTED_ID);
@@ -2175,67 +2061,26 @@ mod tests {
 
         let idx = app.chat_of_task(CALL).unwrap();
         assert!(app.chats[idx].takes_messages());
-        let inbox = app.chats[idx].control.as_ref().unwrap();
-        assert!(Arc::ptr_eq(inbox, &info.control));
         assert_eq!(row_of(&app, idx, NESTED_ID).body.as_deref(), Some(BODY));
     }
 
-    /// No event carries the state, so the tab asks what its host stored, which is there
-    /// by then. A catch-up tells of an end just as well.
-    #[test_case(false ; "told")]
-    #[test_case(true ; "missed")]
-    fn a_moved_calls_state_is_there_as_its_end_is_told(is_missed: bool) {
-        let mut app = streaming_app();
-        let mut projection = projection();
-        let moved = [tool_start(MOVED_ID, SLOW_TOOL), receipt_with_state()];
-        feed_on(&mut app, &mut projection, &moved.map(of_run), Ahead::Host);
-        let end = of_run(end_with_state());
-        app.store_alone(&end.event, None);
-
-        let told = project(&mut projection, end);
-        if is_missed {
-            let mut view = Box::new(app.told().clone());
-            told.iter().for_each(|told| view.apply(&told.event));
-            app.resync(Resync {
-                view,
-                run: Some(1),
-                attached: false,
-                missed_end: false,
-                rewind_taken: None,
-            });
-        } else {
-            told.into_iter().for_each(|told| app.follow(told, |_| {}));
-        }
-
-        let tab = app.tab_of_call(None, MOVED_ID).unwrap();
-        let row = app.chats[tab].tool_message(MOVED_ID).unwrap();
-        let output = row.tool_output.unwrap();
-        assert_eq!(output.state(), Some(&json!(FINAL_STATE)));
-    }
-
-    /// Both rows of a moved call show the plugin state of what they show, and
-    /// the tab goes on with the body its row had.
+    /// The tab goes on with the body its row had.
     #[test_case(Ahead::Nobody ; "in_step")]
     #[test_case(Ahead::Host ; "the_host_ahead")]
-    fn a_moved_call_keeps_its_state_and_body(ahead: Ahead) {
+    fn a_moved_call_keeps_its_body(ahead: Ahead) {
         let mut app = streaming_app();
         let (live, _buf) = live_buf(MOVED_ID);
+        let ended = moved_call_ended(MOVED_ID, TaskEnd::Finished, Some(FINAL_OUTPUT));
         let events = [
             tool_start(MOVED_ID, SLOW_TOOL),
             live,
-            receipt_with_state(),
-            end_with_state(),
+            moved_done(MOVED_ID),
+            ended,
         ];
 
         feed(&mut app, &events.map(of_run), ahead);
 
-        let state_in = |chat: usize| {
-            let row = app.chats[chat].tool_message(MOVED_ID)?;
-            row.tool_output?.state().cloned()
-        };
         let tab = app.tab_of_call(None, MOVED_ID).unwrap();
-        assert_eq!(state_in(MAIN_CHAT), Some(json!(RECEIPT_STATE)));
-        assert_eq!(state_in(tab), Some(json!(FINAL_STATE)));
         assert!(app.chats[tab].mirrors_body);
         assert_eq!(row_of(&app, tab, MOVED_ID).body.as_deref(), Some(BODY));
     }
@@ -2298,21 +2143,6 @@ mod tests {
             Ok(())
         });
         outcome.unwrap();
-    }
-
-    /// No tab shows the call, so nothing asks for its result any more.
-    #[test]
-    fn the_result_of_a_call_whose_tab_is_gone_is_let_go() {
-        let mut app = streaming_app();
-        for event in [tool_start(MOVED_ID, SLOW_TOOL), receipt_with_state()] {
-            from_run(&mut app, 1, event);
-        }
-        app.stop_task(MOVED_ID).unwrap();
-        app.host_forgets(MOVED_ID);
-
-        from_run(&mut app, 1, end_with_state());
-
-        assert!(app.saved.late_result(None, MOVED_ID).is_none());
     }
 
     /// Esc hit as the batch moved. Its subagent runs on under the old run id,
@@ -2539,7 +2369,8 @@ mod tests {
         task.origin.child = SessionId(REPLY.into());
         task.ended = Some(SubagentEnd {
             status: SubagentStatus::Error,
-            summary: Some(REPLY.into()),
+            summary: None,
+            error: Some(REPLY.into()),
             ended_at: Some(CALLED_AT_MS),
         });
         view.subagents.insert(task.origin.child.clone(), task);

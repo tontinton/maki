@@ -49,8 +49,7 @@ use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_agent::{
-    AgentMode, History, SessionControl, SessionDefaults, SessionEndReason, cut_size,
-    owe_cut_answers,
+    AgentMode, History, SessionDefaults, SessionEndReason, cut_size, owe_cut_answers,
 };
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_lua::{UiAction, sanitize_message};
@@ -80,7 +79,6 @@ use self::driver::{Carried, Driver, Opening, PendingCost};
 pub use self::driver::{WRITER_DRAIN, stored_title};
 #[cfg(any(test, feature = "testing"))]
 pub use self::earlier::stored_view;
-use self::inboxes::Inboxes;
 use self::lists::Lists;
 use self::paths::{Found, Plans, named_plan};
 use self::place::Place;
@@ -230,7 +228,6 @@ pub struct LocalSession {
     /// among the commands.
     model_policy: Arc<ModelPolicy>,
     plans: Arc<Plans>,
-    inboxes: Inboxes,
 }
 
 impl LocalSession {
@@ -308,13 +305,6 @@ impl LocalSession {
             }
             answer.await.map_err(|_| ended(&session))?
         }
-    }
-
-    /// The inbox of the running subagent the call `call` opened, for the frontend to
-    /// show what waits there. The host has it by the time it tells of the subagent.
-    /// What is typed for the subagent goes through [`Command::SubagentSend`].
-    pub fn inbox(&self, call: &str) -> Option<Arc<SessionControl>> {
-        self.inboxes.get(call).map(|(control, _)| control)
     }
 
     /// The frontend is stopping the session: the host takes nothing more
@@ -1780,8 +1770,9 @@ mod tests {
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, CancelTarget, ClientInfo, ClientKind, DraftWriters,
-        ExcludedTools, MessageId, Origin, PermissionAnswer, PlanFile, PromptInput, Sequenced,
-        SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall, ToolCallId, ToolStatus,
+        ExcludedTools, MessageId, Origin, PermissionAnswer, PlanFile, PromptInput, QueueItemId,
+        Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall, ToolCallId,
+        ToolStatus, Unread,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
@@ -1869,6 +1860,7 @@ mod tests {
     const BATCH_PLUGIN_SRC: &str = include_str!("../../../plugins/batch/init.lua");
     const DELEGATED_CALL: &str = "toolu_delegated";
     const TASK_PROMPT: &str = "find the cookie";
+    const HELPER_TOOL: &str = "helper";
     const STOPPED_BY_USER: &str = "stopped by user";
     /// Both of the task plugin's resume hints say it.
     const RESUME_CALL: &str = "call task with ";
@@ -2764,6 +2756,87 @@ maki.api.register_tool({
         ) -> ProviderFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
             Box::pin(ready(Ok(Arc::new(self.clone()) as Arc<dyn Provider>)))
         }
+    }
+
+    /// The model of the subagent never answers, so nothing it is sent is read. A client that
+    /// comes later sees it too, and any client can take it back.
+    ///
+    /// On the real clock, since Lua runs on its own thread.
+    #[tokio::test]
+    async fn what_waits_for_a_subagent_can_be_taken_back() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let registry = Arc::new(ToolRegistry::new());
+        let plugins = PluginHost::start(Arc::clone(&registry), Interaction::None, true).unwrap();
+        let source = format!(
+            r#"
+maki.api.register_tool({{
+  name = "{HELPER_TOOL}",
+  description = "Asks a subagent",
+  schema = {{ type = "object", properties = {{}} }},
+  audiences = {{ "main" }},
+  handler = function(_, ctx)
+    local helper = assert(maki.agent.session(ctx, {{ name = "Helper" }}))
+    return assert(helper:prompt("{TASK_PROMPT}")).text
+  end,
+}})
+"#
+        );
+        load_source_as_bundled(&plugins, HELPER_TOOL, &source, BundledLoad::default()).unwrap();
+        let provider = Delegating {
+            call: ContentBlock::tool_use(DELEGATED_CALL, HELPER_TOOL, json!({})),
+            hangs: false,
+        };
+        let host = LocalHost::new(HostParams {
+            lua: Some(LuaHost::shared(plugins.event_handle())),
+            ..HostParams::new(
+                Arc::new(ScriptedStack::with_registry(provider, registry)),
+                StateDir::from_path(state.path().to_path_buf()),
+            )
+        });
+        let (session, mut subscription) = detached(&host, &cwd).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        let mut heard = events_until(&mut subscription, |event| {
+            event.origin.is_some() && matches!(event.event, SessionEvent::RunStarted { .. })
+        })
+        .await;
+        let child = heard.pop().and_then(|event| event.origin).unwrap().child;
+
+        let input = PromptInput {
+            text: DRAFT.into(),
+            images: Vec::new(),
+        };
+        let message = Command::SubagentSend { child, input };
+        send(&host, &subscription, SECOND, message).await;
+
+        let unread = Unread {
+            id: QueueItemId(SECOND.into()),
+            text: DRAFT.into(),
+        };
+        let has = |event: &Sequenced, waiting: &[Unread]| {
+            let SessionEvent::Inbox { messages } = &event.event else {
+                return false;
+            };
+            messages == waiting
+        };
+        let waits = slice::from_ref(&unread);
+        events_until(&mut subscription, |event| has(event, waits)).await;
+        let mut late = attach(&host, &session, interactive()).await;
+        events_until(&mut late, |event| has(event, waits)).await;
+
+        let take_back = || Command::QueueRemove {
+            item: unread.id.clone(),
+        };
+        send(&host, &late, THIRD, take_back()).await;
+        events_until(&mut subscription, |event| has(event, &[])).await;
+        let again = host.send(&late.id, CommandKey(REPLY.into()), take_back());
+        let refused = again.await.unwrap_err();
+        let is_gone = matches!(
+            &refused,
+            ApiError::Rejected { code, .. } if *code == RejectCode::ItemNotQueued
+        );
+        assert!(is_gone, "{refused:?}");
+        host.close(session).await.unwrap();
     }
 
     /// Whether the call of a task holds up its run.

@@ -6,7 +6,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
-pub use self::call::{CallFacts, CallRow};
+pub use self::call::CallRow;
 pub use self::scroll::ScrollPos;
 
 use self::render::RenderCursor;

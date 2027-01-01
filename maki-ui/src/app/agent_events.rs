@@ -1,5 +1,4 @@
-//! What the tab gets beside the stream of its host, which [`App::follow`] draws: the
-//! inboxes of subagents. Then the asks of the host.
+//! The asks of the host, beside its stream, which [`App::follow`] draws.
 
 #[cfg(test)]
 use maki_agent::{AgentEvent, Envelope};
@@ -122,12 +121,13 @@ impl App {
 
     /// The tab without a host: each agent event is projected as the host would, and
     /// followed. `heard` is that of [`App::follow`].
-    pub(crate) fn hear(&mut self, envelope: Envelope, mut heard: impl FnMut(&SessionEvent)) {
+    pub(crate) fn hear(&mut self, mut envelope: Envelope, mut heard: impl FnMut(&SessionEvent)) {
+        if let Some(info) = &mut envelope.subagent {
+            info.control = self.alone.inbox_of(info);
+        }
         // Nothing here reorders runs, so all before the tab's own are left.
         self.first_live = self.first_live.max(self.run_id);
         self.store_alone(&envelope.event, envelope.subagent.as_ref());
-        // As the host does, whose subagents live on as it tells of them.
-        let _speaker = envelope.subagent.clone();
         // The host tells a missed rewind to the client that asked alone.
         if matches!(envelope.event, AgentEvent::RewindMissed) {
             return;
@@ -163,6 +163,7 @@ impl App {
         self.store_subagents();
         self.refresh();
         self.tell_spend_alone();
+        self.tell_inboxes_alone();
     }
 
     /// What the live tool bufs gained since the last look.
@@ -186,17 +187,18 @@ impl App {
             .map(|subagent| subagent.origin.child.clone())
     }
 
-    /// Has the queue panel of chat `idx` show what waits for the subagent `call` opened.
-    pub(super) fn show_inbox(&mut self, idx: usize, call: &str) {
-        let inbox = self.queue.inbox(call);
-        #[cfg(test)]
-        let inbox = inbox.or_else(|| self.alone.inbox(call));
-        self.chats[idx].show_inbox(inbox);
+    /// Has the queue panel of chat `idx` show what waits for the subagent `child`.
+    pub(super) fn show_inbox(&mut self, idx: usize, child: &SessionId) {
+        if let Some(thread) = self.view.children.get(child) {
+            self.chats[idx].show_inbox(&thread.inbox);
+        }
     }
 
     /// The chat of the subagent `call` opened was ended, and taken back since.
     pub(super) fn resume_chat(&mut self, idx: usize, call: &str) {
-        self.show_inbox(idx, call);
+        if let Some(child) = self.child_of(call) {
+            self.show_inbox(idx, &child);
+        }
         self.show_logins(|_, chat| chat == idx);
     }
 

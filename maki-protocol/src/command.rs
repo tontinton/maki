@@ -28,8 +28,9 @@ pub enum Command {
     Prompt {
         input: PromptInput,
     },
-    /// Rejected with `RejectCode::ItemNotQueued` once the item left the
-    /// queue. It never cuts a run. An item the run in flight took at a turn
+    /// Takes back a queued item, or a message that waits for a subagent, by its
+    /// `Unread::id`. Rejected with `RejectCode::ItemNotQueued` once it left the
+    /// queue or was read. It never cuts a run. An item the run in flight took at a turn
     /// boundary is rejected as already taken, and drops as removed only if
     /// the run is cut before it lands. To cut the run use
     /// `CancelTarget::Item`.
@@ -157,6 +158,8 @@ pub enum Command {
     HoldWakes {
         on: bool,
     },
+    /// The message waits in the subagent's `SessionEvent::Inbox`, under the
+    /// command's key, until its next turn boundary.
     SubagentSend {
         child: SessionId,
         input: PromptInput,

@@ -5,8 +5,8 @@ use std::mem;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::SnapshotLine;
 use maki_protocol::{
-    ApiError, Command, CommittedMessage, Origin, PromptInput, RejectCode, Seq, Sequenced,
-    SessionEvent, SessionId, SteerKind, SubagentEnd, SubagentStatus, ToolCall, ToolCallId,
+    ApiError, Command, Origin, PromptInput, QueueItemId, RejectCode, Seq, Sequenced, SessionEvent,
+    SessionId, SessionView, SteerKind, SubagentEnd, SubagentStatus, ToolCall, ToolCallId, Unread,
 };
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
@@ -17,7 +17,7 @@ use super::{
 };
 use crate::agent::host::{HostUpdate, TabHost};
 use crate::agent::{Resync, Told};
-use crate::app::{App, Msg, NOT_HERE_MSG};
+use crate::app::{App, Msg};
 use crate::components::{Action, key};
 
 /// Names its call and its child too.
@@ -56,6 +56,7 @@ fn subagent(name: &str, started_at: u64, ended: Option<SubagentStatus>) -> Sessi
         ended: ended.map(|status| SubagentEnd {
             status,
             summary: None,
+            error: None,
             ended_at: None,
         }),
         plugin: None,
@@ -74,7 +75,10 @@ fn tell_child(there: &mut There, event: SessionEvent) {
 
 /// The user typed [`LINE`] in the tab of a subagent at work.
 fn typed_to_a_subagent(host: Phony) -> There {
-    let mut there = There::on(host, running_call());
+    typed_in(There::on(host, running_call()))
+}
+
+fn typed_in(mut there: There) -> There {
     there.tell(subagent(FIRST, 0, None));
     let heard = said(&[PROMPT]).remove(0);
     tell_child(&mut there, SessionEvent::MessageCommitted(heard));
@@ -84,10 +88,21 @@ fn typed_to_a_subagent(host: Phony) -> There {
     there
 }
 
-/// No command takes it back, so the panel offers no key for that.
-#[test]
-fn a_message_to_a_subagent_shows_until_it_is_read() {
-    let mut there = typed_to_a_subagent(Phony::default());
+/// The one message the tab sent, by the name it goes by on the host.
+fn sent_to_the_subagent(there: &There) -> Unread {
+    let chat = &there.app.chats[1];
+    let unread: Vec<&Unread> = chat.unread().collect();
+    let [message] = unread[..] else {
+        panic!("{unread:?}");
+    };
+    message.clone()
+}
+
+/// It shows ahead of any word of the host, and once however often that tells of it.
+#[test_case(There::open ; "of_another_host")]
+#[test_case(There::here ; "of_this_process")]
+fn a_message_to_a_subagent_shows_until_it_is_read(open: fn(SessionView) -> There) {
+    let mut there = typed_in(open(running_call()));
     let sent = Command::SubagentSend {
         child: SessionId(FIRST.into()),
         input: PromptInput {
@@ -96,13 +111,13 @@ fn a_message_to_a_subagent_shows_until_it_is_read() {
         },
     };
     assert!(there.posts().contains(&sent));
+    let messages = vec![sent_to_the_subagent(&there)];
+    tell_child(&mut there, SessionEvent::Inbox { messages });
     let screen = there.screen();
-    assert!(screen.contains(QUEUE), "{screen}");
-    assert!(screen.contains(LINE), "{screen}");
-    assert!(!screen.contains(TAKES_BACK), "{screen}");
-    press(&mut there, ctrl('q'));
-    assert_eq!(there.flash(), NOT_HERE_MSG);
-    assert!(there.screen().contains(QUEUE));
+    for shown in [QUEUE, TAKES_BACK] {
+        assert!(screen.contains(shown), "{screen}");
+    }
+    assert_eq!(screen.matches(LINE).count(), 1, "{screen}");
 
     let read = SessionEvent::Steered {
         kind: SteerKind::Interrupted,
@@ -110,9 +125,56 @@ fn a_message_to_a_subagent_shows_until_it_is_read() {
         item: None,
     };
     tell_child(&mut there, read);
+    let messages = Vec::new();
+    tell_child(&mut there, SessionEvent::Inbox { messages });
     let screen = there.screen();
     assert!(!screen.contains(QUEUE), "{screen}");
     assert!(screen.contains(LINE), "{screen}");
+}
+
+/// Another client sent it, or a plugin.
+#[test_case(There::open ; "of_another_host")]
+#[test_case(There::here ; "of_this_process")]
+fn ctrl_q_takes_back_what_waits_for_a_subagent_of_a_host(open: fn(SessionView) -> There) {
+    let mut there = open(running_call());
+    there.tell(subagent(FIRST, 0, None));
+    let ids = [QUEUE, DROPPED].map(|id| QueueItemId(id.into()));
+    let messages = ids.iter().zip([LINE, PROMPT]).map(|(id, text)| Unread {
+        id: id.clone(),
+        text: text.into(),
+    });
+    let messages = messages.collect();
+    tell_child(&mut there, SessionEvent::Inbox { messages });
+    there.app.focus_task(FIRST).unwrap();
+    there.posts();
+
+    press(&mut there, ctrl('q'));
+
+    let [item, _] = ids;
+    assert_eq!(there.posts(), [Command::QueueRemove { item }]);
+    let screen = there.screen();
+    assert!(!screen.contains(LINE), "{screen}");
+    assert!(screen.contains(PROMPT), "{screen}");
+}
+
+/// The report of a failed subagent can go on with half an answer, which its chat has.
+#[test_case(There::open ; "of_another_host")]
+#[test_case(There::here ; "of_this_process")]
+fn a_subagent_that_failed_says_why(open: fn(SessionView) -> There) {
+    let mut there = open(running_call());
+    there.tell(subagent(FIRST, 0, None));
+    let mut failed = subagent(FIRST, 0, Some(SubagentStatus::Error));
+    if let SessionEvent::Subagent {
+        ended: Some(end), ..
+    } = &mut failed
+    {
+        end.summary = Some(format!("{REASON}\n{PROMPT}"));
+        end.error = Some(REASON.into());
+    }
+
+    there.tell(failed);
+
+    assert_eq!(there.app.chats[1].last_message_text(), REASON);
 }
 
 #[test]
@@ -138,19 +200,33 @@ async fn a_message_the_host_refused_waits_no_more() {
     let (updates, mut heard) = unbounded_channel();
     let mut tab = TabHost::remote((there.feed, there.posted), updates);
     tab.settle(false).await;
-    let Ok(HostUpdate::SubagentRefused {
+    let Ok(HostUpdate::SubagentAnswered {
         child,
-        text,
-        reason,
+        message,
+        refusal,
     }) = heard.try_recv()
     else {
         panic!("{NOT_REFUSED}");
     };
-    let unread = |app: &App| app.chats.iter().any(|chat| !chat.unread.is_empty());
-    assert!(unread(&app));
-    app.message_refused(&child, &text, &reason);
-    assert!(!unread(&app));
+    assert_eq!(app.chats[1].unread().count(), 1);
+    app.message_answered(&child, &message, refusal.as_deref());
+    assert_eq!(app.chats[1].unread().count(), 0);
     assert!(app.flash_text().unwrap().contains(REASON));
+}
+
+/// The link lost it, and nobody wants it any more.
+#[test]
+fn a_message_taken_back_on_its_way_is_not_missed() {
+    let mut there = typed_to_a_subagent(Phony::default());
+    let Unread { id, .. } = sent_to_the_subagent(&there);
+
+    press(&mut there, ctrl('q'));
+
+    let item = id.clone();
+    assert!(there.posts().contains(&Command::QueueRemove { item }));
+    let child = SessionId(FIRST.into());
+    there.app.message_answered(&child, &id, Some(REASON));
+    assert_eq!(there.flash(), "");
 }
 
 /// A chat nobody looks at costs the host nothing.
@@ -242,15 +318,13 @@ fn a_call_of_a_subagent_that_is_over_gets_its_header() {
     assert!(screen.contains(&format!("{BASH}> {LINE}")), "{screen}");
 }
 
-/// The tab heard of no read, so the transcript has to tell.
-#[test_case(|_| {}, true ; "of_none")]
-#[test_case(|told| told.extend(said(&[PROMPT, LINE]).pop()), false ; "of_the_message")]
-#[test_case(|told| told.clear(), false ; "of_a_compaction")]
-fn a_transcript_tells_after_a_gap(gap: fn(&mut Vec<CommittedMessage>), waits: bool) {
+/// What the host told in the gap is in its fold. What it has not answered to still waits.
+#[test_case(false, true ; "of_no_word")]
+#[test_case(true, false ; "of_the_answer")]
+fn a_fold_tells_what_waits_after_a_gap(is_answered: bool, waits: bool) {
     let mut there = typed_to_a_subagent(Phony::default());
-    let mut view = there.app.told().clone();
-    let thread = view.children.entry(SessionId(FIRST.into())).or_default();
-    gap(&mut thread.transcript);
+    let Unread { id, .. } = sent_to_the_subagent(&there);
+    let view = there.app.told().clone();
     there.app.resync(Resync {
         view: Box::new(view),
         run: None,
@@ -258,6 +332,10 @@ fn a_transcript_tells_after_a_gap(gap: fn(&mut Vec<CommittedMessage>), waits: bo
         missed_end: false,
         rewind_taken: None,
     });
+    if is_answered {
+        let child = SessionId(FIRST.into());
+        there.app.message_answered(&child, &id, None);
+    }
     let screen = there.screen();
     assert_eq!(screen.contains(QUEUE), waits, "{screen}");
 }

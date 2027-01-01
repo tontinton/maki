@@ -2850,9 +2850,14 @@ maki.api.register_tool({
         // A timeout needs the runtime as it is made.
         let arrived = async { timeout(LONG_TIMEOUT, control.wait_nonempty()).await };
         runtime().block_on(arrived).expect(NEVER_REACHED_IT);
-        assert_eq!(control.texts(), [SECOND_PROMPT]);
-        let shown = app.chats[1].control.as_ref().unwrap();
-        assert!(Arc::ptr_eq(shown, &control));
+        let told = |event: &SessionEvent| matches!(event, SessionEvent::Inbox { .. });
+        let said = told_until(&mut handles, |update| is_told(update, told));
+        take(&mut app, &handles, said);
+        let waiting = control.waiting();
+        let shown = app.chats[1].unread();
+        let shown: Vec<_> = shown.map(|it| (it.id.0.clone(), it.text.clone())).collect();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(shown, waiting);
     }
 
     /// Every round of the tab's session has one row in its ledger: its runs', its

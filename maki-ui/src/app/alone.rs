@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use maki_agent::{
     AgentEvent, AgentInput, AgentMode, Delivery, Envelope, HistorySnapshot, InputSource,
@@ -18,7 +18,7 @@ use maki_protocol::{
 };
 use maki_providers::{Message, ThinkingConfig};
 use maki_server::persist::{Keep, Recorder, Recording};
-use maki_server::projection::spent_by_model;
+use maki_server::projection::{Projected, changed_inboxes, spent_by_model};
 use maki_server::stored_message_id;
 use maki_server::testing::stored_view;
 use maki_storage::sessions::{SessionClaim, StoredThinking, StoredWriters};
@@ -35,8 +35,8 @@ pub(crate) struct Alone {
     pub(crate) claimed: Option<Claimed>,
     /// What the agent published, as the recorder reads it.
     transcript: SharedMessages,
-    /// The inbox of each subagent, by the call that opened it.
-    inboxes: HashMap<String, Weak<SessionControl>>,
+    /// The inbox of each subagent, by the call that opened it, until its session closes.
+    inboxes: HashMap<String, Arc<SessionControl>>,
     /// A real host has the session.
     pub(crate) is_hosted: bool,
     /// What the user did about the plan.
@@ -44,17 +44,15 @@ pub(crate) struct Alone {
 }
 
 impl Alone {
-    /// Tests give each event a control of its own, so the first that lives on stays.
-    fn note_inbox(&mut self, info: &SubagentInfo) {
+    /// The one inbox of the subagent `info` is of. Tests give each event another, so the
+    /// first stays.
+    pub(super) fn inbox_of(&mut self, info: &SubagentInfo) -> Arc<SessionControl> {
         let inbox = self.inboxes.entry(info.parent_tool_use_id.clone());
-        let inbox = inbox.or_default();
-        if inbox.strong_count() == 0 {
-            *inbox = Arc::downgrade(&info.control);
-        }
+        Arc::clone(inbox.or_insert_with(|| Arc::clone(&info.control)))
     }
 
     pub(super) fn inbox(&self, call: &str) -> Option<Arc<SessionControl>> {
-        self.inboxes.get(call)?.upgrade()
+        self.inboxes.get(call).cloned()
     }
 }
 
@@ -198,8 +196,14 @@ impl App {
     /// What the host stores of an event, ahead of telling it.
     pub(super) fn store_alone(&mut self, event: &AgentEvent, subagent: Option<&SubagentInfo>) {
         self.keep_alone();
-        if let Some(info) = subagent {
-            self.alone.note_inbox(info);
+        match (event, subagent) {
+            (AgentEvent::StreamClosed, Some(info)) => {
+                self.alone.inboxes.remove(&info.parent_tool_use_id);
+            }
+            (_, Some(info)) => {
+                self.alone.inbox_of(info);
+            }
+            _ => {}
         }
         if !self.alone.is_hosted {
             self.saved.record(event, subagent, &self.view);
@@ -235,7 +239,28 @@ impl App {
         if let Err(reason) = inbox.send(message, Delivery::NextTurn) {
             self.subagent_refused(&reason.to_string());
         }
+        self.tell_inboxes_alone();
         true
+    }
+
+    /// The host drops a message that a subagent has yet to read.
+    pub(super) fn take_back_alone(&mut self, message: &QueueItemId) {
+        let mut inboxes = self.alone.inboxes.values();
+        let _ = inboxes.any(|inbox| inbox.take_back(&message.0));
+    }
+
+    /// What the host tells of the inboxes after each step.
+    pub(super) fn tell_inboxes_alone(&mut self) {
+        let changed = changed_inboxes(&self.view, |call| self.alone.inbox(call));
+        for Projected { origin, event } in changed {
+            let event = Sequenced {
+                seq: Seq(0),
+                origin,
+                by: None,
+                event,
+            };
+            self.follow(Told { event, run: None }, |_| {});
+        }
     }
 
     fn tell_alone(&mut self, event: SessionEvent) {

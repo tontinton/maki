@@ -4,20 +4,19 @@
 use std::borrow::Cow;
 use std::mem;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
-use maki_agent::{ImageSource, SessionControl};
+use maki_agent::ImageSource;
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     CommandKey, Cursor, DoneReason, PermissionRule, PromptInput, QueueItem as HostItem,
     QueueItemId, QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId, SessionView,
-    ShellId, SubscriptionId, ToolCallId, UiInput,
+    ShellId, SubscriptionId, ToolCallId, UiInput, Unread,
 };
 use maki_server::persist::{Leaving, Waiting};
 use tokio::sync::oneshot::{Receiver, channel};
 
-use super::{Action, App, NOT_HERE_MSG, Status};
+use super::{Action, App, Status};
 
 use crate::agent::DRAFT_GAP;
 use crate::agent::shared_queue::{QueuedInput, TabQueue, Work};
@@ -552,14 +551,19 @@ impl MessageQueue {
         }
     }
 
-    /// See [`TabQueue::inbox`].
-    pub(super) fn inbox(&self, call: &str) -> Option<Arc<SessionControl>> {
-        self.shared.as_ref()?.inbox(call)
+    /// See [`TabQueue::send_to_subagent`]. `None` without a host.
+    pub(crate) fn send_to_subagent(
+        &self,
+        child: SessionId,
+        input: PromptInput,
+    ) -> Option<QueueItemId> {
+        Some(self.shared.as_ref()?.send_to_subagent(child, input))
     }
 
-    pub(crate) fn send_to_subagent(&self, child: SessionId, input: PromptInput) {
+    /// The user takes back a message no subagent read yet.
+    fn take_from_subagent(&self, message: QueueItemId) {
         if let Some(shared) = &self.shared {
-            shared.send_to_subagent(child, input);
+            shared.withdraw(message);
         }
     }
 
@@ -643,22 +647,30 @@ impl App {
         if self.deliver_alone(&call, &msg.text) {
             return vec![];
         }
-        if let Some(child) = self.child_of(&call) {
-            if self.elsewhere.is_some() {
-                self.chats[self.active_chat].unread.push(msg.text.clone());
-            }
-            self.queue.send_to_subagent(child, (&msg).into());
+        if let Some(child) = self.child_of(&call)
+            && let Some(id) = self.queue.send_to_subagent(child, (&msg).into())
+        {
+            let text = msg.text;
+            self.chats[self.active_chat].sent(Unread { id, text });
         }
         vec![]
     }
 
-    /// The host refused `text`, typed for the subagent `child`.
-    pub(crate) fn message_refused(&mut self, child: &SessionId, text: &str, reason: &str) {
+    /// The host took `message`, typed for the subagent `child`, or refused it for a
+    /// `refusal`, which the user hears unless he took it back or read already that it was
+    /// dropped.
+    pub(crate) fn message_answered(
+        &mut self,
+        child: &SessionId,
+        message: &QueueItemId,
+        refusal: Option<&str>,
+    ) {
         let subagent = self.view.subagents.get(child);
-        if let Some(idx) = subagent.and_then(|it| self.chat_of_subagent(&it.origin)) {
-            self.chats[idx].settle_unread(text);
+        let idx = subagent.and_then(|it| self.chat_of_subagent(&it.origin));
+        let was_awaited = idx.is_none_or(|idx| self.chats[idx].heard_of(message));
+        if let Some(reason) = refusal.filter(|_| was_awaited) {
+            self.subagent_refused(reason);
         }
-        self.subagent_refused(reason);
     }
 
     /// The subagent's session refused a message typed for it, which then
@@ -668,21 +680,12 @@ impl App {
     }
 
     /// The panel above the input shows the queue of the chat in front: the
-    /// session's for the main chat, the subagent's inbox otherwise. Another host
-    /// does not tell of that one, so there it is what this tab sent.
+    /// session's for the main chat, the subagent's inbox otherwise.
     pub(super) fn active_queue_len(&self) -> usize {
-        if self.is_main_chat() {
-            return self.queue.panel_len(&self.view);
+        match self.is_main_chat() {
+            true => self.queue.panel_len(&self.view),
+            false => self.chats[self.active_chat].unread().count(),
         }
-        let chat = &self.chats[self.active_chat];
-        let inbox = chat.control.as_ref();
-        inbox.map_or(chat.unread.len(), |control| control.len())
-    }
-
-    /// Whether what the panel shows first can be taken back. No command takes a
-    /// message from the inbox of a subagent on another host.
-    pub(super) fn pops_active_queue(&self) -> bool {
-        self.is_main_chat() || self.chats[self.active_chat].control.is_some()
     }
 
     pub(super) fn active_queue_entries(&self) -> Vec<QueueEntry<'static>> {
@@ -690,13 +693,10 @@ impl App {
             return self.queue.panel_entries(&self.view);
         }
         let color = theme::current().foreground;
-        let chat = &self.chats[self.active_chat];
-        let inbox = chat.control.as_ref();
-        inbox
-            .map_or_else(|| chat.unread.clone(), |control| control.texts())
-            .into_iter()
-            .map(|text| QueueEntry {
-                text: Cow::Owned(text),
+        let unread = self.chats[self.active_chat].unread();
+        unread
+            .map(|message| QueueEntry {
+                text: Cow::Owned(message.text.clone()),
                 color,
                 client: None,
             })
@@ -707,10 +707,10 @@ impl App {
         if self.is_main_chat() {
             return self.queue.remove_at(0, &self.view);
         }
-        if let Some(ref control) = self.chats[self.active_chat].control {
-            control.remove(0);
-        } else if self.active_queue_len() > 0 {
-            self.flash(NOT_HERE_MSG.into());
+        if let Some(message) = self.chats[self.active_chat].take_back() {
+            #[cfg(test)]
+            self.take_back_alone(&message);
+            self.queue.take_from_subagent(message);
         }
     }
 

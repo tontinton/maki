@@ -15,7 +15,8 @@ use crate::event::{
     AttachedClient, BackgroundTask, ChunkKind, CommandInfo, CommittedMessage, CompactionStage,
     Location, McpServer, ModelInfo, Origin, PermissionRules, PlanOffer, ProviderQuota, QueueItem,
     RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SpentOn,
-    SubagentEnd, SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, splice_lines,
+    SubagentEnd, SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, Unread,
+    splice_lines,
 };
 use crate::ids::{
     AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId, UiCallId, WinId,
@@ -113,6 +114,8 @@ pub struct ThreadView {
     pub totals: SessionTotals,
     /// The message the last `Usage` named, which may never commit.
     pub last_usage: Option<MessageId>,
+    /// Of a subagent, see `SessionEvent::Inbox`.
+    pub inbox: Vec<Unread>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -790,6 +793,7 @@ impl ThreadView {
                 self.totals.clone_from(totals);
                 self.last_usage = Some(message.clone());
             }
+            SessionEvent::Inbox { messages } => self.inbox.clone_from(messages),
             SessionEvent::Retry { .. } => {
                 self.streaming.clear();
                 self.fail_open_calls();
@@ -1012,6 +1016,7 @@ mod tests {
             ended: ended.then_some(SubagentEnd {
                 status: SubagentStatus::Done,
                 summary: None,
+                error: None,
                 ended_at: None,
             }),
             plugin: plugin.map(str::to_owned),

@@ -68,7 +68,7 @@ use crate::asks::{AskRouter, RaisedQuestion, Waiter};
 use crate::clock::{epoch_ms, now_ms, until};
 use crate::lua::LuaHost;
 use crate::persist::{Draft, Recorder, StorageWriter};
-use crate::projection::{self, Child, Input, Projected, Projection};
+use crate::projection::{self, Child, Input, Projected, Projection, changed_inboxes};
 use crate::runtime::{JoinKey, RuntimeEvents, SessionRuntime, Steering};
 use crate::services::btw::BtwRequest;
 use crate::services::commands::{Attached, Queued, SessionCommands};
@@ -682,6 +682,7 @@ impl Driver {
             if !self.root_running() {
                 self.tell_wakes();
             }
+            self.tell_inboxes();
             self.offer_due_plan();
             self.moves.settle(&self.log.view, &mut self.acks);
             self.shells.settle(&self.log.view);
@@ -854,18 +855,13 @@ impl Driver {
         }
     }
 
-    /// For a frontend in this process. It holds a subagent by the time the log tells of
-    /// it.
-    pub(super) fn inboxes(&self) -> Inboxes {
-        self.inboxes.clone()
-    }
-
     /// Hands `input` to the inbox of the running subagent `child`, read at
     /// its next turn boundary under the subagent's own settings, the way a
     /// message typed in its tab always went. A subagent that ended, or was
     /// never announced, is not running.
     fn send_to_subagent(
         &mut self,
+        key: &CommandKey,
         child: &SessionId,
         input: PromptInput,
         by: &SubscriptionId,
@@ -897,9 +893,18 @@ impl Driver {
             message.fast = opts.fast;
         }
         control
-            .send(message, Delivery::NextTurn)
+            .send_as(key.0.clone(), message, Delivery::NextTurn)
             .map_err(|reason| rejected(RejectCode::NotRunning, &reason.to_string()))?;
+        self.tell_inboxes();
         Ok(CommandAck::Accepted)
+    }
+
+    /// Asked after each step, since nothing says that a plugin put a message in.
+    fn tell_inboxes(&mut self) {
+        let inbox_of = |call: &str| self.inboxes.get(call).map(|(control, _)| control);
+        for Projected { origin, event } in changed_inboxes(&self.log.view, inbox_of) {
+            self.log.publish(origin, None, event);
+        }
     }
 
     /// Ends the subagent `call` opened, as stopped by the user. The runtime's
@@ -1728,7 +1733,10 @@ impl Driver {
                 self.enqueue(by, key, work, false, is_frontends)
             }
             Command::QueueRemove { item } => {
-                self.unqueue(item, DropReason::Removed, by)?;
+                match self.inboxes.take_back(&item.0) {
+                    true => self.tell_inboxes(),
+                    false => self.unqueue(item, DropReason::Removed, by)?,
+                }
                 Ok(CommandAck::Accepted)
             }
             Command::EndInput => {
@@ -1771,7 +1779,7 @@ impl Driver {
                 self.log.hold_wakes(by, on);
                 Ok(CommandAck::Accepted)
             }
-            Command::SubagentSend { child, input } => self.send_to_subagent(&child, input, by),
+            Command::SubagentSend { child, input } => self.send_to_subagent(key, &child, input, by),
             Command::Btw { id, question } => self.ask_btw(id, question, by),
             Command::Shell {
                 command,

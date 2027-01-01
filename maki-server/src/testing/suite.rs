@@ -2655,6 +2655,7 @@ fn cut_as(reason: ControlEnd) -> SubagentEnd {
     SubagentEnd {
         status: SubagentStatus::Cancelled,
         summary: Some(reason.to_string()),
+        error: None,
         ended_at: None,
     }
 }

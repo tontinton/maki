@@ -819,6 +819,10 @@ impl Prefix {
                 },
             );
         }
+        if !thread.inbox.is_empty() {
+            let messages = thread.inbox.clone();
+            self.push(origin, SessionEvent::Inbox { messages });
+        }
         for streaming in &thread.streaming {
             for chunk in &streaming.chunks {
                 self.push(
@@ -849,7 +853,7 @@ mod tests {
         AskKinds, ClientInfo, ClientKind, CommittedMessage, DraftWriters, Location, McpServer,
         McpStatus, MessageId, PermissionRules, ProviderQuota, QueueItemId, QuotaState, RunCause,
         RunId, SessionId, ShellEnd, ShellId, SpentOn, SteerKind, ToolCall, ToolCallId, ToolPart,
-        ToolStatus, UiAsk, UiCallId, WinId,
+        ToolStatus, UiAsk, UiCallId, Unread, WinId,
     };
     use maki_providers::{ContentBlock, Message, Role};
     use proptest::collection::vec;
@@ -1257,6 +1261,7 @@ mod tests {
     #[test_case(SessionEvent::Mcp { servers: vec![mcp_server()], error: None } ; "mcp_servers")]
     #[test_case(SessionEvent::Mcp { servers: Vec::new(), error: Some(TITLE.into()) } ; "mcp_error_alone")]
     #[test_case(SessionEvent::Spend { models: vec![SpentOn { model: TITLE.into(), spent: SessionTotals::default() }] } ; "spend")]
+    #[test_case(SessionEvent::Inbox { messages: vec![Unread { id: QueueItemId(CALL.into()), text: TITLE.into() }] } ; "inbox")]
     #[test_case(SessionEvent::Quota { providers: vec![ProviderQuota { provider: TITLE.into(), provider_name: None, state: QuotaState::Loading }] } ; "quota")]
     #[test_case(SessionEvent::PermissionRules(PermissionRules { rules: Vec::new(), project_read_only: false, error: None }) ; "no_permission_rules")]
     #[test_case(task_forgotten(None) ; "forgotten_task")]

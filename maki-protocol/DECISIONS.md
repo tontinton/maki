@@ -851,6 +851,9 @@ that already came.
   a message typed in its TUI tab always did. A subagent that ended or was never
   announced gets `NotRunning`, so no client waits on a message nobody reads. A host
   that runs it advertises `subagent_send`.
+- `Inbox { messages }` under the subagent's origin has all that waits there, also what a
+  plugin or another client sent. Each goes by the key of its command, so any client takes one
+  back with `QueueRemove`. What the subagent never read as it ended stays in the last list.
 
 ## 26. The native wire
 
@@ -1282,6 +1285,8 @@ events, for as long as the transcript shows it:
   final result.
 - `SubagentEnd::ended_at: Option<u64>` is when the subagent ended, in epoch milliseconds by
   the host's clock.
+- `SubagentEnd::error: Option<String>` is why it failed, for whoever sees its transcript. The
+  `summary` is the report of its call, which can go on with the partial answer.
 - `SessionView` drops the settled calls a `HistoryReset` leaves without a name in the
   transcript.
 

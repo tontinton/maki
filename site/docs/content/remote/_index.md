@@ -162,7 +162,6 @@ Maki says so when you try something that does not work on a remote session yet:
 | `/rename`, `/memory` | Run Maki on the host |
 | Rename and delete in `/sessions` | Run Maki on the host |
 | Delete in `/tasks`, and the jobs, times and costs it lists on this machine | Run Maki on the host |
-| `Ctrl+Q` on a message to a subagent | The message shows above the input until the subagent reads it. Only what you sent from this terminal shows |
 | Tiers in `/model`, `/context model` | Run Maki on the host |
 
 The host's plugins run there with their tools and hooks. Their windows, keymaps, hint lines, commands and `@` sources never show in a remote TUI.

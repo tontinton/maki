@@ -25,8 +25,8 @@ use maki_lua::changed_lines;
 use maki_protocol::{
     ChunkKind, CommittedMessage, CompactionStage, DoneReason, EndReason, Failure, FailureKind,
     MessageId, Origin, QueueItemId, RunCause, RunId, RunOutcome, SessionEvent, SessionId,
-    SessionTotals, SpentOn, SteerKind, Subagent, SubagentEnd, SubagentOptions, SubagentStatus,
-    ToolBodyPatch, ToolCall, ToolCallId, ToolPart, ToolStatus,
+    SessionTotals, SessionView, SpentOn, SteerKind, Subagent, SubagentEnd, SubagentOptions,
+    SubagentStatus, ToolBodyPatch, ToolCall, ToolCallId, ToolPart, ToolStatus, Unread,
 };
 use maki_providers::{Message, RequestOptions, Role, TokenUsage};
 
@@ -74,16 +74,48 @@ pub struct Child<'a> {
 /// after a stop or cancel is how the stop reached it, so it reads as
 /// cancelled. A close with no report, or with no end written down, reads as
 /// done.
-fn subagent_end(control: &SessionControl) -> (SubagentStatus, Option<String>) {
+fn subagent_end(control: &SessionControl) -> SubagentEnd {
     let ended = control.ended().unwrap_or(ControlEnd::Closed);
     let stopped = matches!(ended, ControlEnd::Stopped(_) | ControlEnd::Cancelled);
-    match control.result() {
+    let (status, summary) = match control.result() {
         Some(Ok(answer)) => (SubagentStatus::Done, Some(answer)),
         Some(Err(why)) if stopped => (SubagentStatus::Cancelled, Some(why)),
         Some(Err(why)) => (SubagentStatus::Error, Some(why)),
         None if ended == ControlEnd::Closed => (SubagentStatus::Done, None),
         None => (SubagentStatus::Cancelled, Some(ended.to_string())),
+    };
+    SubagentEnd {
+        status,
+        summary,
+        error: control.failure(),
+        ended_at: None,
     }
+}
+
+/// The subagents whose inbox, as `inbox_of` knows it by the call that opened them, is not as
+/// `view` was told.
+pub fn changed_inboxes(
+    view: &SessionView,
+    inbox_of: impl Fn(&str) -> Option<Arc<SessionControl>>,
+) -> Vec<Projected> {
+    let subagents = view.subagents.values();
+    let running = subagents.filter(|subagent| subagent.ended.is_none());
+    let changed = running.filter_map(|Subagent { origin, .. }| {
+        let waiting = inbox_of(&origin.parent_tool_call.0)?.waiting().into_iter();
+        let messages: Vec<Unread> = waiting
+            .map(|(id, text)| Unread {
+                id: QueueItemId(id),
+                text,
+            })
+            .collect();
+        let thread = view.children.get(&origin.child);
+        let told = thread.map_or(&[][..], |thread| &thread.inbox);
+        (messages != told).then(|| Projected {
+            origin: Some(origin.clone()),
+            event: SessionEvent::Inbox { messages },
+        })
+    });
+    changed.collect()
 }
 
 /// A projected event and the subagent session it belongs to. The host's log
@@ -689,8 +721,8 @@ impl<M: FnMut() -> String> Projection<M> {
                         self.enter(child, &mut out);
                         if matches!(event, AgentEvent::StreamClosed) {
                             let key = child.info.parent_tool_use_id.as_str();
-                            let (status, summary) = subagent_end(&child.info.control);
-                            self.close(key, status, summary, at, &mut out);
+                            let end = subagent_end(&child.info.control);
+                            self.close(key, end, at, &mut out);
                         } else {
                             self.agent(event, at, session, &mut out);
                         }
@@ -722,9 +754,14 @@ impl<M: FnMut() -> String> Projection<M> {
             .collect();
         open.sort_unstable();
         for (_, key) in open {
-            let summary = Some(ControlEnd::Cancelled.to_string());
+            let cut = SubagentEnd {
+                status: SubagentStatus::Cancelled,
+                summary: Some(ControlEnd::Cancelled.to_string()),
+                error: None,
+                ended_at: None,
+            };
             let mut out = Out::default();
-            self.close(&key, SubagentStatus::Cancelled, summary, at, &mut out);
+            self.close(&key, cut, at, &mut out);
             projected.extend(self.stamp(Some(&key), out));
         }
         let mut out = Out::default();
@@ -1018,14 +1055,7 @@ impl<M: FnMut() -> String> Projection<M> {
     /// its one `RunEnded`. The end of a call it moved would only come after
     /// the close, so that is told here too. Every end of a subagent comes
     /// through here.
-    fn close(
-        &mut self,
-        key: &str,
-        status: SubagentStatus,
-        summary: Option<String>,
-        at: u64,
-        out: &mut Out,
-    ) {
+    fn close(&mut self, key: &str, end: SubagentEnd, at: u64, out: &mut Out) {
         let Some(subagent) = self
             .subagents
             .get(key)
@@ -1044,9 +1074,8 @@ impl<M: FnMut() -> String> Projection<M> {
         if let Some(subagent) = self.subagents.get_mut(key) {
             let announced = &mut subagent.announced;
             announced.ended = Some(SubagentEnd {
-                status,
-                summary,
                 ended_at: Some(announced.started_at.max(at)),
+                ..end
             });
             out.push_root(subagent.event());
         }
@@ -1596,7 +1625,7 @@ mod tests {
     };
     use maki_config::ToolKey;
     use maki_protocol::testing::fixtures::{Fixture, RECORD};
-    use maki_protocol::{Seq, Sequenced, SessionView, StopReason};
+    use maki_protocol::{Seq, Sequenced, StopReason};
     use maki_providers::{ContentBlock, StopReason as ProviderStopReason, TokenUsage};
     use serde_json::json;
     use test_case::test_case;
@@ -1701,6 +1730,8 @@ mod tests {
     const NOTICE_KIND: &str = "notice";
     const OBSERVATION_KIND: &str = "observation";
     const STEERED: &str = "steered";
+    /// Without the partial answer that a report goes on with.
+    const SAID_WHY: &str = "out of turns";
     const PROMPT_PROGRESS: &str = "prompt_progress";
     const SUBAGENT: &str = "subagent";
     const SESSION_ENDED: &str = "session_ended";
@@ -3016,7 +3047,7 @@ mod tests {
         match report {
             Some(report) => {
                 let report = report.map(str::to_owned).map_err(str::to_owned);
-                explorer.control.report(report, None);
+                explorer.control.report(report, Some(SAID_WHY.into()));
             }
             None => {
                 explorer.control.end(ControlEnd::Cancelled);
@@ -3039,6 +3070,8 @@ mod tests {
             panic!("the subagent never ended: {closed:?}");
         };
         assert_eq!((&end.status, end.ended_at), (&status, Some(ended_at)));
+        let why = (status == SubagentStatus::Error).then_some(SAID_WHY);
+        assert_eq!(end.error.as_deref(), why);
     }
 
     #[test]

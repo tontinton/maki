@@ -15,16 +15,6 @@ use crate::app::shell::{SHELL_TOOL, shell_code};
 use crate::app::tasks::first_line;
 use crate::components::{BackgroundBadge, BackgroundOutcome, ToolStatus};
 
-/// What a call's row shows that the call itself does not say.
-#[derive(Clone, Copy, Default)]
-pub struct CallFacts<'a> {
-    /// The subagent the call opened, which names the row.
-    pub subagent: Option<&'a Subagent>,
-    /// What the tab keeps of the call's output: its result, or the receipt of
-    /// one that moved. It has the plugin state, which never crosses the wire.
-    pub stored: Option<&'a Arc<ToolOutput>>,
-}
-
 pub struct CallRow {
     pub(super) id: String,
     pub(super) tool: Arc<str>,
@@ -42,9 +32,10 @@ pub struct CallRow {
 }
 
 impl CallRow {
-    pub fn new(call: &ToolCall, facts: CallFacts<'_>) -> Self {
-        let name = facts.subagent.map(|subagent| &subagent.name);
-        let model = facts.subagent.and_then(|subagent| subagent.model.clone());
+    /// The `subagent` that the call opened names the row.
+    pub fn new(call: &ToolCall, subagent: Option<&Subagent>) -> Self {
+        let name = subagent.map(|subagent| &subagent.name);
+        let model = subagent.and_then(|subagent| subagent.model.clone());
         Self {
             id: call.id.0.clone(),
             tool: Arc::from(call.tool.as_str()),
@@ -58,10 +49,7 @@ impl CallRow {
             annotation: notes(call, model),
             input: None,
             raw_input: call.raw_input.clone(),
-            output: call
-                .output
-                .as_ref()
-                .map(|output| row_output(call, output, facts.stored)),
+            output: call.output.clone(),
             badge: badge(call),
         }
     }
@@ -151,27 +139,4 @@ fn badge(call: &ToolCall) -> Option<BackgroundBadge> {
             .ended_at
             .map(|_| BackgroundOutcome::of_ended_call(&call.status)),
     })
-}
-
-/// Shares what is stored for a call that never moved. For one that did, that
-/// can be the receipt while `output` is the result.
-fn row_output(
-    call: &ToolCall,
-    output: &Arc<ToolOutput>,
-    stored: Option<&Arc<ToolOutput>>,
-) -> Arc<ToolOutput> {
-    let Some(stored) = stored else {
-        return Arc::clone(output);
-    };
-    if call.moved_at.is_none() {
-        return Arc::clone(stored);
-    }
-    let mut output = Arc::clone(output);
-    if let Some(state) = stored.state()
-        && let ToolOutput::Plain(text) | ToolOutput::Markdown(text) | ToolOutput::ReadDir(text) =
-            Arc::make_mut(&mut output)
-    {
-        text.state = Some(state.clone());
-    }
-    output
 }

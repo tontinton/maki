@@ -292,7 +292,7 @@ impl RemoteTab {
                 HostUpdate::Refused { message }
                 | HostUpdate::RewindSkipped { message }
                 | HostUpdate::RewindLost { message, .. } => Some(message),
-                HostUpdate::SubagentRefused { reason, .. } => Some(reason),
+                HostUpdate::SubagentAnswered { refusal, .. } => refusal,
                 HostUpdate::ShellRefused { note, .. } => Some(note),
                 _ => None,
             });

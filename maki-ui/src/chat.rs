@@ -10,7 +10,7 @@ use crate::app::shell::{SHELL_TOOL, command_of, shell_code};
 use crate::app::tasks::{TaskOutcome, TaskParent, TaskStatus};
 use crate::components::input::Draft;
 use crate::components::messages::{
-    CallFacts, CallRow, ClickOutcome, MessagesPanel, PromptProgress, RowAsk, ScrollPos,
+    CallRow, ClickOutcome, MessagesPanel, PromptProgress, RowAsk, ScrollPos,
 };
 use crate::components::tool_display::format_timestamp;
 use crate::components::{
@@ -24,12 +24,12 @@ use jiff::Timestamp;
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
 use maki_agent::types::append_annotation;
 use maki_agent::user_shell::read_told;
-use maki_agent::{DisplayItem, SessionControl, ToolOutput, display_order, observation_detail};
+use maki_agent::{DisplayItem, ToolOutput, display_order, observation_detail};
 use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
 use maki_lua::{ChatItem, WinView};
 use maki_protocol::{
-    ChunkKind, CommandInfo, CompactionStage, RunOutcome, SessionEvent, SessionId, ShellRun,
-    SteerKind, Subagent, TaskEnd, ToolBodyPatch, ToolCall,
+    ChunkKind, CommandInfo, CompactionStage, QueueItemId, RunOutcome, SessionEvent, SessionId,
+    ShellRun, SteerKind, Subagent, TaskEnd, ToolBodyPatch, ToolCall, Unread,
 };
 use maki_providers::{ContentBlock, ImageSource, Message, RequestOptions, Role, format_tokens};
 use maki_storage::id::MakiId;
@@ -107,13 +107,10 @@ pub struct Chat {
     /// A subagent's own settings; `None` on the main chat, which reads the
     /// session's.
     pub opts: Option<RequestOptions>,
-    /// The inbox of a running subagent of this process, for the queue panel. The
-    /// host delivers what is typed for one, see `App::queue_for_subagent`. Taken
-    /// when the chat finishes, since nothing would drain it after that.
-    pub(crate) control: Option<Arc<SessionControl>>,
-    /// What this tab sent the subagent of another host and that one has yet to read, oldest
-    /// first. On this machine `control` has it.
-    pub(crate) unread: Vec<String>,
+    /// What waits for the subagent, as its host told last, oldest first.
+    inbox: Vec<Unread>,
+    /// What this tab sent it behind that. The host has yet to say a word of it.
+    sent: Vec<Unread>,
     /// Whether a subagent speaks here, so its host delivers what is typed.
     has_inbox: bool,
     /// Parked while another chat is in front, see `App::set_active_chat`.
@@ -153,8 +150,8 @@ impl Chat {
             context_size: 0,
             model_id: None,
             opts: None,
-            control: None,
-            unread: Vec::new(),
+            inbox: Vec::new(),
+            sent: Vec::new(),
             has_inbox: false,
             draft: Draft::default(),
             pending_turn_usage: None,
@@ -203,18 +200,39 @@ impl Chat {
             && self.messages_panel.session_id() == Some(session)
     }
 
-    /// An ending takes the inbox along. A chat that has one keeps it.
-    pub(crate) fn show_inbox(&mut self, inbox: Option<Arc<SessionControl>>) {
-        if self.control.is_none() && !self.is_finished() {
-            self.control = inbox;
+    /// An ending said already what nobody read.
+    pub(crate) fn show_inbox(&mut self, told: &[Unread]) {
+        if !self.is_finished() {
+            let is_told = |id: &QueueItemId| told.iter().any(|told| told.id == *id);
+            self.sent.retain(|sent| !is_told(&sent.id));
+            self.inbox = told.to_vec();
         }
     }
 
-    /// `text` waits no more, if this tab sent it.
-    pub(crate) fn settle_unread(&mut self, text: &str) {
-        if let Some(at) = self.unread.iter().position(|sent| sent == text) {
-            self.unread.remove(at);
-        }
+    pub(crate) fn sent(&mut self, message: Unread) {
+        self.sent.push(message);
+    }
+
+    /// The host answered to `message`, and tells itself whether it waits. `false` if the
+    /// user took it back meanwhile.
+    pub(crate) fn heard_of(&mut self, message: &QueueItemId) -> bool {
+        let before = self.sent.len();
+        self.sent.retain(|sent| sent.id != *message);
+        self.sent.len() < before
+    }
+
+    pub(crate) fn unread(&self) -> impl Iterator<Item = &Unread> {
+        self.inbox.iter().chain(&self.sent)
+    }
+
+    /// Takes the oldest one off the panel, for the host to drop.
+    pub(crate) fn take_back(&mut self) -> Option<QueueItemId> {
+        let from = match self.inbox.is_empty() {
+            true => &mut self.sent,
+            false => &mut self.inbox,
+        };
+        let is_any = !from.is_empty();
+        is_any.then(|| from.remove(0).id)
     }
 
     /// `subagent` speaks here, and its host delivers what is typed.
@@ -274,6 +292,7 @@ impl Chat {
                 markdown,
                 end,
             } => self.observation(text.clone(), detail.clone(), *markdown, end.as_ref()),
+            SessionEvent::Inbox { messages } => self.show_inbox(messages),
             SessionEvent::Compaction { stage } => self.compaction(stage),
             SessionEvent::Notice { text } => self.notice(text.clone()),
             SessionEvent::PromptProgress {
@@ -301,8 +320,8 @@ impl Chat {
     }
 
     /// The row of a call of this thread, from its whole state.
-    pub fn tool_call(&mut self, call: &ToolCall, facts: CallFacts<'_>) {
-        let row = CallRow::new(call, facts);
+    pub fn tool_call(&mut self, call: &ToolCall, subagent: Option<&Subagent>) {
+        let row = CallRow::new(call, subagent);
         let id = call.id.0.as_str();
         if row.is_settled() {
             self.running_calls.retain(|call| call.id != id);
@@ -316,8 +335,8 @@ impl Chat {
     }
 
     /// The header of `call`, on its row and as the name of the tab it moved to.
-    pub fn head_call(&mut self, call: &ToolCall, facts: CallFacts<'_>) {
-        let row = CallRow::new(call, facts);
+    pub fn head_call(&mut self, call: &ToolCall, subagent: Option<&Subagent>) {
+        let row = CallRow::new(call, subagent);
         if self.mirrors_body {
             self.name = row.title().to_owned();
         }
@@ -327,10 +346,10 @@ impl Chat {
     /// The moved call this tab opened with ended, so the row it opened with
     /// shows the final result. The tab of an adopted subagent shows its
     /// transcript, which has no such row.
-    pub fn moved_call_ended(&mut self, call: &ToolCall, facts: CallFacts<'_>) {
+    pub fn moved_call_ended(&mut self, call: &ToolCall) {
         if self.messages_panel.opens_with_tool(&call.id.0) {
             self.messages_panel
-                .tool_call(CallRow::new(call, facts).without_badge());
+                .tool_call(CallRow::new(call, None).without_badge());
         }
     }
 
@@ -467,7 +486,6 @@ impl Chat {
             SteerKind::CompactDeferred => COMPACT_DEFERRED_PREFIX,
             SteerKind::CompactContinued => COMPACT_CONTINUED_PREFIX,
             SteerKind::Interrupted => {
-                self.settle_unread(text);
                 return self.show_user_message(text, Vec::new());
             }
         };
@@ -699,22 +717,13 @@ impl Chat {
             return;
         }
         self.messages_panel.flush();
-        let control = self.control.take();
-        let undelivered =
-            control.as_ref().map_or(0, |control| control.len()) + self.unread.drain(..).count();
+        let undelivered = self.inbox.drain(..).count() + self.sent.drain(..).count();
         if undelivered > 0 {
             self.messages_panel.push(DisplayMessage::new(
                 DisplayRole::Error,
                 format!("{undelivered}{INBOX_DROPPED_SUFFIX}"),
             ));
         }
-        let reported = control
-            .filter(|_| outcome != TaskOutcome::Cancelled)
-            .and_then(|control| control.failure());
-        let (outcome, text) = match &reported {
-            Some(error) => (TaskOutcome::Error, error.as_str()),
-            None => (outcome, text),
-        };
         let ending = DisplayMessage::new(outcome.role(), cap_error_text(text));
         let panel = &mut self.messages_panel;
         let shown = panel.last_message_text();
@@ -1303,7 +1312,7 @@ mod tests {
         let told = stored_view(&session, |_| None);
         move |id: &str| {
             let state = told.root.calls.get(&ToolCallId(id.into()))?;
-            Some(CallRow::new(&state.call, CallFacts::default()))
+            Some(CallRow::new(&state.call, None))
         }
     }
 
@@ -1367,7 +1376,7 @@ mod tests {
                 match event {
                     _ if origin.is_some() != self.stamp.is_some() => {}
                     SessionEvent::ToolCall { call } => {
-                        self.chat.tool_call(&call, CallFacts::default());
+                        self.chat.tool_call(&call, None);
                     }
                     SessionEvent::ToolBody { call, body } => {
                         self.chat.tool_body(&call.0, &body);
@@ -2663,7 +2672,7 @@ mod tests {
     }
 
     fn show(chat: &mut Chat, call: &ToolCall) {
-        chat.tool_call(call, CallFacts::default());
+        chat.tool_call(call, None);
     }
 
     fn row_status(chat: &Chat) -> ToolStatus {
@@ -2708,7 +2717,7 @@ mod tests {
         let mut tab = task_tab();
         assert_eq!(row_status(&tab), ToolStatus::InProgress);
 
-        tab.moved_call_ended(&ended(WireStatus::Done), CallFacts::default());
+        tab.moved_call_ended(&ended(WireStatus::Done));
 
         assert_eq!(row_status(&tab), ToolStatus::Success);
         let row = tab.tool_message(CALL).unwrap();
@@ -2721,7 +2730,7 @@ mod tests {
     fn a_moved_subagents_transcript_gets_no_row_of_its_call() {
         let mut tab = task_tab();
         tab.load_messages(Vec::new());
-        tab.moved_call_ended(&ended(WireStatus::Done), CallFacts::default());
+        tab.moved_call_ended(&ended(WireStatus::Done));
         assert_eq!(tab.message_count(), 0);
     }
 
@@ -2744,17 +2753,13 @@ mod tests {
             ended: None,
             plugin: None,
         };
-        let facts = CallFacts {
-            subagent: Some(&subagent),
-            stored: None,
-        };
         let noted = |annotation: &str| ToolCall {
             annotation: Some(annotation.into()),
             allowed_by: Some(format!("{PLUGIN} · {OTHER_PLUGIN}")),
             ..wire_call(WireStatus::Running)
         };
-        chat.tool_call(&noted(DEADLINE), facts);
-        chat.tool_call(&noted(NOTE), facts);
+        chat.tool_call(&noted(DEADLINE), Some(&subagent));
+        chat.tool_call(&noted(NOTE), Some(&subagent));
 
         let row = chat.tool_message(CALL).unwrap();
         assert_eq!(row.text, SUBAGENT_NAME);

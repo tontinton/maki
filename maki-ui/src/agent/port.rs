@@ -1,9 +1,7 @@
 //! A session as its tab reaches it, whichever process runs it.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
-use maki_agent::SessionControl;
 use maki_protocol::{ApiError, Command, CommandAck, CommandKey, ResumePoint, Subscription};
 use maki_providers::provider::BoxFuture;
 use maki_server::LocalSession;
@@ -27,11 +25,6 @@ pub(crate) trait SessionPort: Send + Sync {
         posts
             .map(|(key, command)| self.post(key, command))
             .collect()
-    }
-
-    /// See [`LocalSession::inbox`].
-    fn inbox(&self, _call: &str) -> Option<Arc<SessionControl>> {
-        None
     }
 
     /// The tab goes and posts no prompt any more.
@@ -69,10 +62,6 @@ impl SessionPort for LocalSession {
     fn post_all(&self, posts: Vec<(CommandKey, Command)>) -> Vec<BoxFuture<'static, Acked>> {
         let acks = self.post_all(posts).into_iter();
         acks.map(|ack| Box::pin(ack) as _).collect()
-    }
-
-    fn inbox(&self, call: &str) -> Option<Arc<SessionControl>> {
-        self.inbox(call)
     }
 
     fn leave(&self) {

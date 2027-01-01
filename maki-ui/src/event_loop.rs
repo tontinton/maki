@@ -685,11 +685,11 @@ pub(crate) fn follow_host(
         } => app.host_permission(id, subagent, *permission),
         HostUpdate::Form { id, ask } => app.host_form(id, ask),
         HostUpdate::AskResolved { id, note } => app.ask_resolved(&id, note),
-        HostUpdate::SubagentRefused {
+        HostUpdate::SubagentAnswered {
             child,
-            text,
-            reason,
-        } => app.message_refused(&child, &text, &reason),
+            message,
+            refusal,
+        } => app.message_answered(&child, &message, refusal.as_deref()),
         HostUpdate::ShellRefused { id, note } => app.shell_refused(&id, &note),
         HostUpdate::AnswerLost { id } => app.answer_lost(&id),
         HostUpdate::AsksStanding { asks } => app.asks_standing(&asks),

@@ -426,8 +426,6 @@ struct Record {
     /// It waits for a rewind on its way, and work that ends meanwhile was still
     /// at it when a compaction took its call.
     outlived: Vec<String>,
-    /// Why the subagents of this process failed, by the call that opened them.
-    failures: HashMap<String, String>,
     /// See [`Recorder::late_result`]. By the call that opened the subagent whose call it
     /// was, `None` for one of the session itself, and the call. Each goes with its call.
     late: HashMap<(Option<String>, String), Arc<ToolOutput>>,
@@ -586,7 +584,6 @@ impl Recorder {
             unborn,
             cut: HashSet::new(),
             outlived: Vec::new(),
-            failures: HashMap::new(),
             late: HashMap::new(),
             waits: Vec::new(),
             refused: Vec::new(),
@@ -773,17 +770,10 @@ impl Recorder {
 
     /// What `call` of the session, or of the subagent the call `under` opened, ended with
     /// after it moved to the background, if its plugin draws from a state in there. No
-    /// event carries that, and the file has only the receipt. For a tab alone.
+    /// event carries that, and the file has only the receipt.
     pub fn late_result(&self, under: Option<&str>, call: &str) -> Option<Arc<ToolOutput>> {
         let key = (under.map(str::to_owned), call.to_owned());
         self.with(|record| record.late.get(&key).cloned()).flatten()
-    }
-
-    /// Why the subagent `call` opened failed, for whoever has its transcript. The word of
-    /// the fold can go on with the partial answer.
-    pub fn failure(&self, call: &str) -> Option<String> {
-        self.with(|record| record.failures.get(call).cloned())
-            .flatten()
     }
 
     /// Takes in one event of the agent, ahead of the fold hearing of it, so
@@ -1042,11 +1032,7 @@ impl Record {
                 id,
                 done: Some(done),
                 ..
-            } if self.keep == Keep::Tab
-                && done.output.state().is_some()
-                && !from_gone
-                && !self.cut.contains(id) =>
-            {
+            } if done.output.state().is_some() && !from_gone && !self.cut.contains(id) => {
                 let under = subagent.map(|info| info.parent_tool_use_id.clone());
                 // Only the first end of a call is told.
                 let late = self.late.entry((under, id.clone()));
@@ -1061,15 +1047,6 @@ impl Record {
                     messages.clone(),
                     tool_use_ids,
                 );
-            }
-            // The fold only has the whole report, which can go on with the partial
-            // answer that is in the transcript already.
-            AgentEvent::StreamClosed if !from_gone => {
-                let failure = subagent.and_then(|info| Some((info, info.control.failure()?)));
-                if let Some((info, why)) = failure {
-                    let id = info.parent_tool_use_id.clone();
-                    self.failures.insert(id, capped(&why));
-                }
             }
             _ => {}
         }
@@ -1230,7 +1207,7 @@ impl Record {
         }
         let options = subagent.options.as_ref();
         let ended = subagent.ended.as_ref();
-        let has_failed = ended.is_some_and(|end| end.status == SubagentStatus::Error);
+        let failed = ended.filter(|end| end.status == SubagentStatus::Error);
         let mut subagents = self.session.subagents().to_vec();
         let kept = subagents.iter_mut().find(|kept| kept.tool_use_id == *id);
         let known = kept.as_ref().and_then(|kept| kept.plugin.clone());
@@ -1253,7 +1230,7 @@ impl Record {
             ended_at: ended
                 .and_then(|end| end.ended_at)
                 .map(|at| at / MS_PER_SECOND),
-            error: has_failed.then(|| self.failures.get(id).cloned()).flatten(),
+            error: failed.and_then(|end| end.error.as_deref()).map(capped),
         };
         match kept {
             Some(kept) => *kept = stored,
@@ -2755,13 +2732,13 @@ mod tests {
         assert!(stored.subagent_messages().is_empty());
     }
 
-    /// The file has the receipt of a moved call. What it ended with is for the tab of this
-    /// process, which draws from the state in there, and nobody asks another host for it.
+    /// The file has the receipt of a moved call. What it ended with is for its plugin, which
+    /// draws the row of any client from the state in there.
     #[test_case(Keep::Tab, None ; "of_the_session")]
     #[test_case(Keep::Tab, Some(OTHER_TASK) ; "of_a_subagent")]
     #[test_case(Keep::Headless, None ; "without_a_tab")]
     #[tokio::test(start_paused = true)]
-    async fn a_tab_has_what_a_moved_call_ended_with(keep: Keep, under: Option<&str>) {
+    async fn a_host_has_what_a_moved_call_ended_with(keep: Keep, under: Option<&str>) {
         let mut rig = rig(keep);
         rig.prompt(PROMPT);
         let task = under.map(|under| subagent(under, None, Some(HELPER)));
@@ -2771,8 +2748,7 @@ mod tests {
         rig.tell(moved_call_ended(CALL), task.as_ref());
 
         let late = rig.recorder.late_result(under, CALL);
-        assert_eq!(late.is_some(), keep == Keep::Tab);
-        assert!(late.is_none_or(|late| late.state() == output().state()));
+        assert!(late.is_some_and(|late| late.state() == output().state()));
         let elsewhere = under.xor(Some(OTHER_TASK));
         assert!(rig.recorder.late_result(elsewhere, CALL).is_none());
         let stored = rig.recorder.session().unwrap();

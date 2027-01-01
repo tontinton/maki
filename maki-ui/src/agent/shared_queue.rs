@@ -12,8 +12,8 @@ use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use maki_agent::ImageSource;
 use maki_agent::permissions::PermissionAnswer as AgentAnswer;
-use maki_agent::{ImageSource, SessionControl};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
@@ -135,8 +135,11 @@ pub(crate) enum Asked {
     /// A rewind, which the tab applies only once the host cut, by its command's
     /// key.
     Rewind(CommandKey),
-    /// `text`, typed in the tab of the subagent `child`, which then never reaches it.
-    SubagentSend { child: SessionId, text: String },
+    /// What the user typed in the tab of the subagent `child`, which then never reaches it.
+    SubagentSend {
+        child: SessionId,
+        message: QueueItemId,
+    },
     /// The command `line` as it was typed, which then never runs, or nobody can tell.
     Shell { id: ShellId, line: String },
     /// The tab's answer to a host ask, which then did not count.
@@ -777,18 +780,16 @@ impl TabQueue {
         key
     }
 
-    /// See [`SessionPort::inbox`].
-    pub(crate) fn inbox(&self, call: &str) -> Option<Arc<SessionControl>> {
-        self.shared.host()?.inbox(call)
-    }
-
-    /// A message typed in a subagent's tab, for its inbox.
-    pub(crate) fn send_to_subagent(&self, child: SessionId, input: PromptInput) {
+    /// A message typed in a subagent's tab, for its inbox. Returns what it goes by there.
+    pub(crate) fn send_to_subagent(&self, child: SessionId, input: PromptInput) -> QueueItemId {
+        let key = mint_key();
+        let message = QueueItemId(key.0.clone());
         let asked = Asked::SubagentSend {
             child: child.clone(),
-            text: input.text.clone(),
+            message: message.clone(),
         };
-        self.ask(mint_key(), Command::SubagentSend { child, input }, asked);
+        self.ask(key, Command::SubagentSend { child, input }, asked);
+        message
     }
 
     /// Has the host run what the user typed as `line`, with `!` or `!!`.

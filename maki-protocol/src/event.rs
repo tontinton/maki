@@ -175,6 +175,11 @@ pub enum SessionEvent {
         item: QueueItemId,
         reason: DropReason,
     },
+    /// What waits for the subagent its origin names, oldest first, replacing the last list. One
+    /// it reads comes as a `Steered` too. It never reads what is left as it ends.
+    Inbox {
+        messages: Vec<Unread>,
+    },
     /// What the assistant turn `message` spent. It comes before the turn's
     /// `MessageCommitted`, which reuses the id. A turn history does not keep,
     /// like a compaction's summary, never commits under it.
@@ -602,6 +607,14 @@ pub struct QueueItem {
     pub steer: bool,
 }
 
+/// A message that waits for a subagent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Unread {
+    /// The key of its `Command::SubagentSend`, or one of the host for a plugin's.
+    pub id: QueueItemId,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum QueuedWork {
@@ -887,6 +900,10 @@ pub struct SubagentOptions {
 pub struct SubagentEnd {
     pub status: SubagentStatus,
     pub summary: Option<String>,
+    /// Why it did not get done, if anybody said. `summary` can go on with a partial answer,
+    /// which its transcript has already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// Epoch milliseconds, never before its `started_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,

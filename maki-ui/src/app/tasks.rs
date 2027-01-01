@@ -27,7 +27,6 @@ use crate::agent::Told;
 use crate::app::session_events::EndOutput;
 use crate::app::{App, MAIN_CHAT};
 use crate::chat::{CANCELLED_TEXT, Chat, DONE_TEXT, ERROR_TEXT, LOST_TEXT};
-use crate::components::messages::CallFacts;
 use crate::components::tool_display::without_timeout;
 use crate::components::{
     Action, BackgroundOutcome, DisplayMessage, DisplayRole, ToolRole, ToolStatus,
@@ -388,12 +387,8 @@ impl App {
             self.end_task(tab, told);
         }
         let chat = &mut self.chats[tab];
-        if let Some(EndOutput::Result(stored)) = &left {
-            let facts = CallFacts {
-                stored: stored.as_ref(),
-                ..CallFacts::default()
-            };
-            chat.moved_call_ended(call, facts);
+        if matches!(left, Some(EndOutput::Result)) {
+            chat.moved_call_ended(call);
         }
         let outcome = match chat.finish_outcome() {
             Some(TaskOutcome::Cancelled) => BackgroundOutcome::Cancelled,

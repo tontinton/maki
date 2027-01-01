@@ -137,7 +137,7 @@ fn call(id: &str, tool: &str, status: WireStatus) -> ToolCall {
 }
 
 fn show(panel: &mut MessagesPanel, call: &ToolCall) {
-    panel.tool_call(CallRow::new(call, CallFacts::default()));
+    panel.tool_call(CallRow::new(call, None));
 }
 
 fn pending(panel: &mut MessagesPanel, id: &str, tool: &str) {
@@ -3004,11 +3004,11 @@ fn receive_receipt(panel: &mut MessagesPanel, receipt: &str) {
     show(panel, &moved);
 }
 
-/// The session keeps the output the row shows, so the images of the committed
+/// The fold keeps the output the row shows, so the images of the committed
 /// result make a copy only when that output has none.
 #[test_case(true ; "that_has_its_images")]
 #[test_case(false ; "that_has_none")]
-fn a_stored_output_is_copied_only_to_add_images(has_images: bool) {
+fn an_output_is_copied_only_to_add_images(has_images: bool) {
     let source = ImageSource::new(ImageMediaType::Png, Arc::from(UNDECODABLE_IMAGE));
     let images = [source];
     let stored = Arc::new(ToolOutput::Plain(TextOutput {
@@ -3020,11 +3020,11 @@ fn a_stored_output_is_copied_only_to_add_images(has_images: bool) {
         ..RECEIPT.into()
     }));
     let mut panel = panel_with_tools(&[(MOVABLE_ID, BASH_TOOL_NAME)]);
-    let facts = CallFacts {
-        stored: Some(&stored),
-        ..CallFacts::default()
+    let call = ToolCall {
+        output: Some(Arc::clone(&stored)),
+        ..finished(MOVABLE_ID)
     };
-    panel.tool_call(CallRow::new(&finished(MOVABLE_ID), facts));
+    show(&mut panel, &call);
 
     for returned in [&[][..], &images] {
         assert!(shares_output(&panel, &stored));
@@ -3035,15 +3035,6 @@ fn a_stored_output_is_copied_only_to_add_images(has_images: bool) {
     let shown = panel.messages[0].tool_output.as_ref().unwrap();
     assert_eq!(shown.images().len(), images.len());
     assert_eq!(stored.images().len(), usize::from(has_images));
-}
-
-/// As in a tab whose session is on another host.
-#[test]
-fn a_row_with_nothing_stored_shares_the_output_of_its_call() {
-    let mut panel = panel_with_tools(&[(MOVABLE_ID, BASH_TOOL_NAME)]);
-    let call = finished(MOVABLE_ID);
-    show(&mut panel, &call);
-    assert!(shares_output(&panel, call.output.as_ref().unwrap()));
 }
 
 fn shares_output(panel: &MessagesPanel, stored: &Arc<ToolOutput>) -> bool {
