@@ -534,6 +534,7 @@ mod tests {
     use jiff::Timestamp;
 
     const PROMPT: &str = "run the build";
+    const STEERED: &str = "and the tests";
     const NEXT_PROMPT: &str = "never mind, run the tests";
     const STALE_TEXT: &str = "Started the bu";
     const OVERLOADED: &str = "overloaded";
@@ -1884,14 +1885,18 @@ mod tests {
     }
 
     /// The fold still has the run as its last one.
-    #[test_case(false ; "as_the_tab_hears_of_the_cut")]
-    #[test_case(true ; "drawn_from_the_fold")]
-    fn a_cut_takes_the_failure_of_its_run_along(is_missed: bool) {
+    #[test_case(false, &[] ; "as_the_tab_hears_of_the_cut")]
+    #[test_case(true, &[] ; "drawn_from_the_fold")]
+    #[test_case(false, &[PROMPT] ; "as_the_tab_hears_of_a_cut_in_the_run")]
+    #[test_case(true, &[PROMPT] ; "cut_in_the_run_and_drawn_from_the_fold")]
+    fn a_cut_takes_the_failure_of_its_run_along(is_missed: bool, kept: &[&str]) {
         let mut app = test_app();
         let run = RunId(CALL.into());
-        let prompt = CommittedMessage {
-            id: MessageId(PROMPT.into()),
-            message: Message::user(PROMPT.into()).into(),
+        let prompt = |text: &str| {
+            SessionEvent::MessageCommitted(CommittedMessage {
+                id: MessageId(text.into()),
+                message: Message::user(text.into()).into(),
+            })
         };
         let failure = Failure {
             message: OVERLOADED.into(),
@@ -1901,10 +1906,11 @@ mod tests {
             SessionEvent::RunStarted {
                 run: run.clone(),
                 cause: RunCause::Prompt {
-                    items: vec![QueueItemId(PROMPT.into())],
+                    items: [PROMPT, STEERED].map(|id| QueueItemId(id.into())).into(),
                 },
             },
-            SessionEvent::MessageCommitted(prompt),
+            prompt(PROMPT),
+            prompt(STEERED),
             SessionEvent::RunEnded {
                 run,
                 outcome: RunOutcome::Error(failure),
@@ -1914,12 +1920,12 @@ mod tests {
         for event in events {
             tell(&mut app, event);
         }
-        assert_eq!(rows(app.main_chat()), [PROMPT, OVERLOADED]);
+        assert_eq!(rows(app.main_chat()), [PROMPT, STEERED, OVERLOADED]);
 
         tell(
             &mut app,
             SessionEvent::HistoryReset {
-                keep_through: None,
+                keep_through: kept.last().map(|id| MessageId((*id).into())),
                 messages: Vec::new(),
             },
         );
@@ -1928,7 +1934,7 @@ mod tests {
             app.resync(view);
         }
 
-        assert!(rows(app.main_chat()).is_empty());
+        assert_eq!(rows(app.main_chat()), kept);
     }
 
     /// The fold cannot say when the next attempt comes, or whether it came.

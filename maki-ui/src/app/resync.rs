@@ -400,8 +400,13 @@ impl App {
             show_again(chat, shell);
         }
         let last = thread.runs.last().filter(|run| match child {
-            // No fold says whether a cut took a run without a prompt along.
-            None => run.cause.items().iter().any(|item| is_told(view, item)),
+            // A cut that took any prompt of it along took the newest. No fold says whether one
+            // took a run without a prompt.
+            None => run
+                .cause
+                .items()
+                .last()
+                .is_some_and(|item| is_told(view, item)),
             // A subagent of the turn has its failure from its call.
             Some(_) => chat.plugin.is_some(),
         });
