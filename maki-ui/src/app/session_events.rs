@@ -1,7 +1,19 @@
-//! What the host says of the session, folded into [`App::view`] and drawn.
-//! Rows own what they show, since the fold lets go of settled calls that are
-//! still on screen. It is read for the call, the part or the subagent an event
-//! is about, and never while painting. Only a resync draws the chats from it.
+//! What the host says of the session. [`App::view`] folds all of it, and an event only says
+//! what of that to put on screen anew: a call, a subagent, the folder, the plan. A tab that
+//! opens, or that missed some, puts all of it there by the same functions, see [`App::resync`].
+//!
+//! Only of the moment, drawn from the event and gone with the next [`App::resync`], as no fold
+//! has it:
+//! - a reply as it streams in. Its text is in the fold, the typing is not, and a run that fails
+//!   leaves half a reply on the screen that heard it,
+//! - how far the prompt is read, and the countdown to a retry,
+//! - the rows of what a plugin did to the run, of notices and compactions, and of what the
+//!   user stopped,
+//! - what a turn spent, on the row of its last call,
+//! - each flash and notification, and who was behind a change.
+//!
+//! Rows own what they show, since the fold lets go of settled calls that are still on screen.
+//! It is never read while painting.
 
 use std::collections::HashSet;
 use std::mem;
@@ -600,7 +612,7 @@ impl App {
         } else if call.moved_at.is_some() {
             self.badge_early_ending(idx, child, call);
         } else if child.is_none() {
-            self.finish_turn_subagent(call);
+            self.finish_turn_subagent(&call.id);
         }
         self.sync_parts(child, &call.id.0, None);
     }
@@ -651,18 +663,19 @@ impl App {
 
     /// The result of a call that stayed on the turn is the verdict on the
     /// subagent it ran.
-    fn finish_turn_subagent(&mut self, call: &ToolCall) {
-        let Some(&idx) = self.chat_index.get(&call.id.0) else {
+    fn finish_turn_subagent(&mut self, call: &ToolCallId) {
+        let state = self.view.root.calls.get(call);
+        let Some((state, &idx)) = state.zip(self.chat_index.get(&call.0)) else {
             return;
         };
-        let (outcome, text) = match call.status {
+        let (outcome, text) = match state.call.status {
             ToolStatus::Done => (TaskOutcome::Done, DONE_TEXT),
             ToolStatus::Error | ToolStatus::Cancelled | ToolStatus::Lost => {
                 (TaskOutcome::Error, ERROR_TEXT)
             }
             _ => return,
         };
-        let subagents = self.view.tasks_of(&call.id);
+        let subagents = self.view.tasks_of(call);
         let why = subagents.filter_map(|subagent| subagent.ended.as_ref()?.error.as_deref());
         match why.last() {
             Some(error) => self.chats[idx].mark_finished(TaskOutcome::Error, error),
@@ -823,30 +836,52 @@ impl App {
         }
     }
 
-    /// The host told its fold in place of events the tab never got, so the
-    /// chats are drawn from that.
+    /// The host told its fold in place of events the tab never got, so all of it goes on
+    /// screen from that.
     pub(crate) fn resync(&mut self, view: Box<SessionView>) {
         let missed_end = self.missed_end(&view).is_some();
         let before = mem::replace(&mut self.view, *view);
-        self.show_folder();
         for (call, part) in self.view.forgotten.clone() {
             self.drop_forgotten(&call, part.as_deref());
         }
         #[cfg(test)]
         self.refresh();
-        self.mcp_picker.show(&self.view);
-        self.offer_commands();
+        self.resync_run(&before, missed_end);
+        self.redraw();
+        self.resync_subagents(&before);
+        self.resync_moved_calls(None, &before);
+        let on_the_turn: Vec<String> = self.chat_index.keys().cloned().collect();
+        for call in on_the_turn {
+            self.finish_turn_subagent(&ToolCallId(call));
+        }
+        self.show_all();
+        // What the host knows no more is over, though its bubble stays.
+        self.queue.tab.end_unnamed(&self.view);
+        self.settle_status();
+        self.follow_config();
+    }
+
+    /// All of the session that is no row of a thread.
+    fn show_all(&mut self) {
+        self.show_folder();
         self.show_models();
         self.show_spend();
-        if let Some(asked) = &self.pending_rewind {
-            // The word of its cut may be in the gap, and what it took is in the fold
-            // from before.
-            let transcript = &before.root.transcript;
-            let mut ids = transcript.iter().map(|told| &told.id);
-            if let Some(keep) = ids.position(|id| *id == asked.cursor.message) {
-                note_cut(&mut self.pending_rewind, transcript, keep);
-            }
+        self.show_context();
+        self.mcp_picker.show(&self.view);
+        self.offer_commands();
+        if self.permissions_picker.list.is_open() {
+            // A host that restarted tells no rules until somebody asks.
+            self.open_permissions();
         }
+        self.show_logins(|_, _| true);
+        self.follow_plan_file();
+        self.follow_plan_offer();
+        self.remake_host_windows();
+        self.follow_asks(|_| true);
+    }
+
+    /// The run of the session, and what became of the prompts and the rewind of the tab.
+    fn resync_run(&mut self, before: &SessionView, missed_end: bool) {
         let running = self.open_run().map(|record| record.cause.items().to_vec());
         let is_open = running.is_some();
         let running = running.unwrap_or_default();
@@ -857,18 +892,14 @@ impl App {
                 break;
             }
             // One the user stopped as it waited in the panel gets no bubble any more. The rest
-            // is drawn below, with all there is.
+            // is drawn with all there is.
             if !is_cut || !self.queue.has_any(slice::from_ref(item)) {
                 let _ = self.queue.draw(item, &self.view);
             }
         }
-        if let Some(asked) = &mut self.pending_rewind {
-            asked.is_resynced = true;
-        }
         // The fold knows of none, and the next word of the run may take long.
         self.retry_info = None;
-        self.settle_rewind();
-        self.show_context();
+        self.resync_rewind(before);
         let last = self.view.root.runs.last();
         let last = last.map(|record| (record.run.clone(), record.cause.items().to_vec()));
         let known = before.root.runs.last().map(|record| &record.run);
@@ -883,37 +914,23 @@ impl App {
         self.queue.tab.resync(&self.view);
         if is_open && !self.root_cut {
             self.run_began();
-            // Their rows go anyway, below.
+            // Their rows are drawn anew anyway.
             let _ = self.queue.tab.hold_back(&running);
         }
+    }
 
-        self.redraw();
-        self.resync_subagents(&before);
-        self.resync_moved_calls(None, &before);
-        let calls: Vec<ToolCall> = self
-            .view
-            .root
-            .calls
-            .values()
-            .filter(|state| state.call.moved_at.is_none())
-            .map(|state| state.call.clone())
-            .collect();
-        for call in &calls {
-            self.finish_turn_subagent(call);
+    /// The word of its cut may be in the gap, and what it took is in the fold from `before`.
+    fn resync_rewind(&mut self, before: &SessionView) {
+        let Some(asked) = &mut self.pending_rewind else {
+            return;
+        };
+        asked.is_resynced = true;
+        let transcript = &before.root.transcript;
+        let mut ids = transcript.iter().map(|told| &told.id);
+        if let Some(keep) = ids.position(|id| *id == asked.cursor.message) {
+            note_cut(&mut self.pending_rewind, transcript, keep);
         }
-        self.show_logins(|_, _| true);
-        if self.permissions_picker.list.is_open() {
-            // A host that restarted tells no rules until somebody asks.
-            self.open_permissions();
-        }
-        self.follow_plan_file();
-        self.follow_plan_offer();
-        self.remake_host_windows();
-        self.follow_asks(|_| true);
-        // What the host knows no more is over, though its bubble stays.
-        self.queue.tab.end_unnamed(&self.view);
-        self.settle_status();
-        self.follow_config();
+        self.settle_rewind();
     }
 
     /// If the host took the rewind the tab waits on and a rebuilt catch-up swallowed the
