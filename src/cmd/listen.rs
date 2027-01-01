@@ -42,7 +42,7 @@ use super::knock::{
 };
 use super::serve;
 use crate::interrupt::Interrupt;
-use crate::remote::{Address, Target};
+use crate::remote::{Address, Machine, Target};
 use crate::setup;
 
 pub const NO_ADDRESS: &str = "\
@@ -255,8 +255,8 @@ fn invitation(address: SocketAddr, folder: &Path, file: &Path, secret: Option<&s
         ip => ("", ip.to_string()),
     };
     let port = address.port();
-    let target = Target::Port {
-        address: Address { host, port },
+    let target = Target {
+        machine: Machine::Port(Address { host, port }),
         folder: Some(folder.to_owned()),
     };
     let target = quoted(&target.to_string());

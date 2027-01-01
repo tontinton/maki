@@ -27,7 +27,7 @@ use tracing::{info, warn};
 
 use crate::cli::Cli;
 use crate::cmd::folder_of_host;
-use crate::remote::Target;
+use crate::remote::{Machine, Target};
 
 const NO_PREVIOUS_SESSION: &str = "no previous session found for this directory, starting new";
 const LATEST_UNREADABLE: &str = "failed to load latest session, starting new";
@@ -256,7 +256,10 @@ async fn why_here(refused: Report, storage: &StateDir) -> Report {
         Some(owner) => folder_of_host(owner, storage).await,
         None => None,
     };
-    let here = Target::Local { folder: None };
+    let here = Target {
+        machine: Machine::Local,
+        folder: None,
+    };
     let there = folder.map(|folder| here.resume_command(&id.to_string(), &folder));
     eyre!(ways_out(&why, there.as_deref()))
 }

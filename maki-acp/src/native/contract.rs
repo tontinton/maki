@@ -54,9 +54,7 @@ use crate::connection::{
     ERROR, ID, JSONRPC, JSONRPC_VERSION, METHOD, METHOD_NOT_FOUND, PARAMS, RESULT, RpcError, lock,
 };
 use crate::front::{self, INITIALIZE};
-use crate::remote_host::{
-    Dialed, Dialer, RemoteHost, TIMED_OUT, Unreached, UNREADABLE_LINE,
-};
+use crate::remote_host::{Dialed, Dialer, RemoteHost, TIMED_OUT, UNREADABLE_LINE, Unreached};
 use crate::testing::{
     NO_LATENCY, Pipes, RawPeer, StuckMoves, cancel_request, notification, pipe, request, serve,
 };

@@ -77,31 +77,27 @@ impl fmt::Display for Address {
     }
 }
 
-/// A machine that keeps sessions running, and a folder of it.
+/// A machine that keeps sessions running, and a folder of it. Without one it is the folder
+/// that [`Target::folder`] picks.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Target {
-    /// `host[:folder]`. `host` is anything `ssh` takes as a destination, like
-    /// `me@box` or a `Host` alias of `~/.ssh/config`. `folder` is where the
-    /// session works on the host, from the home there unless it is absolute.
-    Ssh {
-        host: String,
-        folder: Option<PathBuf>,
-    },
-    /// `docker://name[/folder]`, or `podman://`. `folder` is absolute, and without one it
-    /// is the `WORKDIR` of the container.
-    Container {
-        engine: Engine,
-        name: String,
-        folder: Option<PathBuf>,
-    },
-    /// `maki://host[:port][/folder]`. `folder` is absolute, or from the home there behind
-    /// [`HOME_IN_URL`].
-    Port {
-        address: Address,
-        folder: Option<PathBuf>,
-    },
-    /// `local[:folder]`: this machine, from the folder maki runs in.
-    Local { folder: Option<PathBuf> },
+pub struct Target {
+    pub machine: Machine,
+    /// From the home there unless it is absolute, which it always is in a container. On this
+    /// machine it is from the folder maki runs in.
+    pub folder: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Machine {
+    /// `host[:folder]`. The host is anything `ssh` takes as a destination, like `me@box` or a
+    /// `Host` alias of `~/.ssh/config`.
+    Ssh(String),
+    /// `docker://name[/folder]`, or `podman://`.
+    Container(Engine, String),
+    /// `maki://host[:port][/folder]`, where [`HOME_IN_URL`] stands for the home there.
+    Port(Address),
+    /// `local[:folder]`
+    Local,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -136,14 +132,10 @@ impl Target {
     /// has a folder of its own to start in.
     #[cfg(any(unix, test))]
     pub fn folder(&self, here: &Path, home: Option<&Path>) -> PathBuf {
-        let (Self::Ssh { folder, .. }
-        | Self::Container { folder, .. }
-        | Self::Port { folder, .. }
-        | Self::Local { folder }) = self;
-        match (folder, self, home) {
+        match (&self.folder, &self.machine, home) {
             (Some(folder), _, _) => folder.clone(),
-            (None, Self::Ssh { .. } | Self::Port { .. }, Some(home)) => relative_to(home, here),
-            (None, Self::Container { .. }, _) => SAME_FOLDER.into(),
+            (None, Machine::Ssh(_) | Machine::Port(_), Some(home)) => relative_to(home, here),
+            (None, Machine::Container(..), _) => SAME_FOLDER.into(),
             _ => here.to_path_buf(),
         }
     }
@@ -157,13 +149,10 @@ impl Target {
     }
 
     fn in_folder(&self, folder: PathBuf) -> Self {
-        let mut target = self.clone();
-        let (Self::Ssh { folder: named, .. }
-        | Self::Container { folder: named, .. }
-        | Self::Port { folder: named, .. }
-        | Self::Local { folder: named }) = &mut target;
-        *named = Some(folder);
-        target
+        Self {
+            machine: self.machine.clone(),
+            folder: Some(folder),
+        }
     }
 
     /// The same machine, in the folder that `cd` gets to from `here` there, which is a full
@@ -174,10 +163,10 @@ impl Target {
         if !to.starts_with(HOME_MARK) {
             return Some(self.in_folder(here.join(to)));
         }
-        let folder = match self {
-            Self::Container { .. } => return None,
-            Self::Local { .. } => expand_tilde(to),
-            Self::Ssh { .. } | Self::Port { .. } => relative_to(Path::new(HOME_MARK), to),
+        let folder = match self.machine {
+            Machine::Container(..) => return None,
+            Machine::Local => expand_tilde(to),
+            Machine::Ssh(_) | Machine::Port(_) => relative_to(Path::new(HOME_MARK), to),
         };
         Some(self.in_folder(folder))
     }
@@ -194,39 +183,29 @@ impl Target {
     /// The host in the status bar, in front of the folder.
     #[cfg(unix)]
     pub fn host(&self) -> &str {
-        match self {
-            Self::Ssh { host, .. } => host,
-            Self::Container { name, .. } => name,
-            Self::Port { address, .. } => &address.host,
-            Self::Local { .. } => LOCAL,
+        match &self.machine {
+            Machine::Ssh(host) | Machine::Container(_, host) => host,
+            Machine::Port(address) => &address.host,
+            Machine::Local => LOCAL,
         }
     }
 
     /// What a script runs instead of `--remote`. A port carries no script, so for one it is
     /// what runs in a shell there.
     pub fn script_command(&self) -> String {
-        let (host, folder, maki) = match self {
-            Self::Ssh { host, folder } => (Some(host), folder, MAKI_THERE),
-            Self::Port { folder, .. } | Self::Local { folder } => (None, folder, MAKI),
-            Self::Container {
-                engine,
-                name,
-                folder,
-            } => {
-                let place = match folder {
-                    Some(folder) => format!("-w {} {name}", quoted(&folder.to_string_lossy())),
-                    None => name.clone(),
-                };
-                return format!("{} exec -i {place} {MAKI} -p", engine.name());
+        let folder = self.folder.as_ref();
+        let folder = folder.map(|folder| quoted(&folder.to_string_lossy()));
+        if let Machine::Container(engine, name) = &self.machine {
+            let workdir = folder.map_or_else(String::new, |folder| format!("-w {folder} "));
+            return format!("{} exec -i {workdir}{name} {MAKI} -p", engine.name());
+        }
+        let cd = folder.map_or_else(String::new, |folder| format!("cd {folder} && "));
+        match &self.machine {
+            Machine::Ssh(host) => {
+                let script = format!("{cd}{MAKI_THERE} -p");
+                format!("ssh {} {}", quoted(host), quoted(&script))
             }
-        };
-        let script = match folder {
-            Some(folder) => format!("cd {} && {maki} -p", quoted(&folder.to_string_lossy())),
-            None => format!("{maki} -p"),
-        };
-        match host {
-            Some(host) => format!("ssh {} {}", quoted(host), quoted(&script)),
-            None => script,
+            _ => format!("{cd}{MAKI} -p"),
         }
     }
 }
@@ -262,11 +241,12 @@ impl FromStr for Target {
         }
         let folder = (!folder.is_empty()).then(|| Path::new(folder));
         Ok(match host {
-            LOCAL => Self::Local {
+            LOCAL => Self {
+                machine: Machine::Local,
                 folder: folder.map(expand_tilde),
             },
-            host => Self::Ssh {
-                host: host.to_owned(),
+            host => Self {
+                machine: Machine::Ssh(host.to_owned()),
                 folder: folder.map(|folder| relative_to(Path::new(HOME_MARK), folder)),
             },
         })
@@ -280,9 +260,8 @@ fn container(engine: Engine, rest: &str) -> Result<Target, TargetError> {
     if !is_name(name) {
         return Err(TargetError::NotAContainer);
     }
-    Ok(Target::Container {
-        engine,
-        name: name.to_owned(),
+    Ok(Target {
+        machine: Machine::Container(engine, name.to_owned()),
         folder: (!folder.is_empty()).then(|| folder.into()),
     })
 }
@@ -304,7 +283,10 @@ fn port(rest: &str) -> Result<Target, TargetError> {
             });
         relative_to(Path::new(HOME_IN_URL), Path::new(&folder))
     });
-    Ok(Target::Port { address, folder })
+    Ok(Target {
+        machine: Machine::Port(address),
+        folder,
+    })
 }
 
 /// One spelling for each machine, as its secret is kept under it.
@@ -347,40 +329,30 @@ fn relative_to(home: &Path, path: &Path) -> PathBuf {
 
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (host, folder) = match self {
-            Self::Ssh { host, folder } => (host.as_str(), folder),
-            Self::Local { folder } => (LOCAL, folder),
-            Self::Container {
-                engine,
-                name,
-                folder,
-            } => {
-                let scheme = engine.name();
-                write!(f, "{scheme}{FOLDER_SEPARATOR}{SCHEME_MARK}{name}")?;
-                return match folder {
-                    Some(folder) => write!(f, "{}", folder.display()),
-                    None => Ok(()),
-                };
-            }
-            Self::Port { address, folder } => {
-                write!(f, "{MAKI}{FOLDER_SEPARATOR}{SCHEME_MARK}{address}")?;
-                let Some(folder) = folder else {
-                    return Ok(());
-                };
-                let folder = folder.to_string_lossy().into_owned();
+        match &self.machine {
+            Machine::Ssh(host) => f.write_str(host)?,
+            Machine::Local => f.write_str(LOCAL)?,
+            Machine::Container(engine, name) => write!(f, "{}:{SCHEME_MARK}{name}", engine.name())?,
+            Machine::Port(address) => write!(f, "{MAKI}:{SCHEME_MARK}{address}")?,
+        }
+        let Some(folder) = &self.folder else {
+            return Ok(());
+        };
+        let folder = folder.to_string_lossy();
+        match self.machine {
+            Machine::Ssh(_) | Machine::Local => write!(f, "{FOLDER_SEPARATOR}{folder}"),
+            Machine::Container(..) => f.write_str(&folder),
+            Machine::Port(_) => {
                 if !folder.starts_with('/') {
                     write!(f, "{HOME_IN_URL}/")?;
                 }
-                let folder = ESCAPES.iter().fold(folder, |text, (symbol, escape)| {
-                    text.replace(symbol, escape)
-                });
-                return f.write_str(&folder);
+                let escaped = ESCAPES
+                    .iter()
+                    .fold(folder.into_owned(), |text, (symbol, escape)| {
+                        text.replace(symbol, escape)
+                    });
+                f.write_str(&escaped)
             }
-        };
-        f.write_str(host)?;
-        match folder {
-            Some(folder) => write!(f, "{FOLDER_SEPARATOR}{}", folder.display()),
-            None => Ok(()),
         }
     }
 }
@@ -396,35 +368,29 @@ mod tests {
     const SESSION: &str = "01965087-4c71-7f00-8000-000000000000";
     const THERE_PLACEHOLDER: &str = "{maki}";
 
+    fn on(machine: Machine, folder: Option<&str>) -> Target {
+        let folder = folder.map(PathBuf::from);
+        Target { machine, folder }
+    }
+
     fn local(folder: Option<&str>) -> Target {
-        Target::Local {
-            folder: folder.map(PathBuf::from),
-        }
+        on(Machine::Local, folder)
     }
 
     fn ssh(host: &str, folder: Option<&str>) -> Target {
-        Target::Ssh {
-            host: host.into(),
-            folder: folder.map(PathBuf::from),
-        }
+        on(Machine::Ssh(host.into()), folder)
     }
 
     fn docker(folder: Option<&str>) -> Target {
-        Target::Container {
-            engine: Engine::Docker,
-            name: "my_box.1-a".into(),
-            folder: folder.map(PathBuf::from),
-        }
+        on(
+            Machine::Container(Engine::Docker, "my_box.1-a".into()),
+            folder,
+        )
     }
 
     fn port(host: &str, port: u16, folder: Option<&str>) -> Target {
-        Target::Port {
-            address: Address {
-                host: host.into(),
-                port,
-            },
-            folder: folder.map(PathBuf::from),
-        }
+        let host = host.into();
+        on(Machine::Port(Address { host, port }), folder)
     }
 
     fn port_or_folder() -> TargetError {
@@ -435,11 +401,7 @@ mod tests {
     }
 
     fn podman(name: &str) -> Target {
-        Target::Container {
-            engine: Engine::Podman,
-            name: name.into(),
-            folder: None,
-        }
+        on(Machine::Container(Engine::Podman, name.into()), None)
     }
 
     #[test_case("docker://my_box.1-a", docker(None) ; "a_container")]
@@ -508,9 +470,8 @@ mod tests {
     #[test]
     fn a_tilde_on_this_machine_is_its_home() {
         let home = expand_tilde(Path::new(HOME_MARK));
-        let folder = Some(home.join("app"));
         let target = "local:~/app".parse::<Target>();
-        assert_eq!(target, Ok(Target::Local { folder }));
+        assert_eq!(target, Ok(local(home.join("app").to_str())));
     }
 
     #[test_case(ssh("box", Some("/srv/app")), HERE, "/srv/app" ; "the_named_folder")]

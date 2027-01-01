@@ -40,9 +40,7 @@ use super::agent::{AGENT_VAR, RETAKE_POLL, use_lent_agent};
 use super::host::{IDLE_LIMIT, Listening};
 use super::socket::{Place, connect};
 use super::start::{HOST_BEGINS, INTERACTIVE_LIMIT, Launcher, StartError, canonical, greeted};
-use super::{
-    HostDialer, Status, Wants, bridge, live_sessions, status, stop, stop_if_idle,
-};
+use super::{HostDialer, Status, Wants, bridge, live_sessions, status, stop, stop_if_idle};
 use crate::connection::{Connection, Handler, lock};
 use crate::front::INITIALIZE;
 use crate::remote_host::{Dialed, Dialer, RemoteHost, Unreached};

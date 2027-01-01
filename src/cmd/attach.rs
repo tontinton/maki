@@ -52,7 +52,7 @@ use super::tui::{QUIT_WAIT, read_initial_prompt};
 use super::{knock, port};
 use crate::cli::Cli;
 use crate::interrupt::Interrupt;
-use crate::remote::{Engine, MAKI, MAKI_THERE, Target};
+use crate::remote::{Engine, MAKI, MAKI_THERE, Machine, Target};
 use crate::{project_trust, resume, setup};
 
 const SSH: &str = "ssh";
@@ -278,8 +278,8 @@ impl Client {
         folder: &Path,
         can_answer: bool,
     ) -> Result<RemoteHost> {
-        let way = match target {
-            Target::Local { .. } => {
+        let way = match &target.machine {
+            Machine::Local => {
                 let folder = canonical(folder)?;
                 let storage = StateDir::resolve().context(NO_STATE_DIR)?;
                 if can_answer {
@@ -288,11 +288,11 @@ impl Client {
                 let dialer = self.local_dialer(&storage, folder)?;
                 return reached(target, RemoteHost::connect_to_stay(dialer).await);
             }
-            Target::Ssh { host, .. } => Way::Ssh(host.clone()),
-            Target::Container { engine, name, .. } => Way::Exec(*engine, name.clone()),
+            Machine::Ssh(host) => Way::Ssh(host.clone()),
+            Machine::Container(engine, name) => Way::Exec(*engine, name.clone()),
             // It asks no trust question, as it has no terminal there. The chat names the
             // files that stay out.
-            Target::Port { address, .. } => {
+            Machine::Port(address) => {
                 let state = StateDir::resolve().context(NO_STATE_DIR)?;
                 let dialer = port::open(&state, address, folder).await;
                 let dialer = dialer.with_context(|| format!("{UNREACHABLE} {target}"))?;
@@ -782,9 +782,9 @@ fn can_answer() -> bool {
 /// password there, by the banner of ssh, the stderr of a container or what a port warns of, and
 /// in the input it would get the answer. A kept login or secret does not change that.
 fn typed_ahead(target: &Target) -> TypedAhead {
-    match target {
-        Target::Local { .. } => TypedAhead::Keep,
-        Target::Ssh { .. } | Target::Container { .. } | Target::Port { .. } => TypedAhead::Forget,
+    match target.machine {
+        Machine::Local => TypedAhead::Keep,
+        Machine::Ssh(_) | Machine::Container(..) | Machine::Port(_) => TypedAhead::Forget,
     }
 }
 

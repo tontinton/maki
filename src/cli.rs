@@ -14,7 +14,7 @@ use maki_config::AgentConfig;
 use maki_storage::eprintln;
 
 use crate::print::OutputFormat;
-use crate::remote::Target;
+use crate::remote::{Machine, Target};
 
 const DEFAULT_BACKGROUND_TIMEOUT_SECS: u64 = 600;
 /// A week. The deadline is an `Instant`, which panics on overflow.
@@ -426,8 +426,8 @@ impl Cli {
     /// cannot tell a script what to run instead.
     pub fn check_remote_flags(&self) -> Result<()> {
         if let Some(target) = self.remote.as_ref().filter(|_| self.print) {
-            let any = || Target::Ssh {
-                host: ANY_HOST.into(),
+            let any = || Target {
+                machine: Machine::Ssh(ANY_HOST.into()),
                 folder: None,
             };
             let instead = target.clone().unwrap_or_else(any).script_command();
