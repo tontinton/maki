@@ -431,6 +431,7 @@ fn ensure_alike(
 #[test_case(false, &[Type, Rest, Call(Moved), Rest, Finish, Rest] ; "a_background_call_at_work")]
 #[test_case(false, &[Type, Rest, Call(Moved), Rest, Finish, Rest, EndWork(0), Rest, Finish, Rest] ; "a_background_call")]
 #[test_case(false, &[Type, Rest, Call(MovedTask), Rest, Finish, Rest, EndWork(0), Rest, Finish, Rest] ; "a_background_subagent")]
+#[test_case(true, &[Type, Rest, Call(Moved), Rest, Finish, Rest, EndWork(0), Rest, Finish, Rest, ForgetTask(0), Rest] ; "a_background_call_whose_task_was_deleted")]
 #[test_case(false, &[Type, Rest, Call(Batch), Rest, Finish, Rest] ; "a_batch")]
 #[test_case(false, &[Type, Rest, Call(Session), Rest, Finish, Rest] ; "a_session_of_a_plugin")]
 #[test_case(true, &[Type, Rest, Finish, Rest, TypeCompact, Rest, Finish, Rest, Type, Rest, Finish, Rest] ; "a_compaction")]

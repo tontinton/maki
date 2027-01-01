@@ -109,12 +109,24 @@ impl Said {
         self.holds_wakes
     }
 
+    /// The tab goes into plan mode with the file `path`, and the host takes it from there. Said
+    /// again behind that, it could take back that the host has offered the plan since.
+    pub(super) fn plans_in(&mut self, path: &Path) {
+        if self.plan.as_ref().is_none_or(|plan| plan.path != path) {
+            self.plan = Some(PlanFile {
+                path: path.to_path_buf(),
+                shown: false,
+            });
+            self.is_plan_unheard = true;
+        }
+    }
+
     /// The host said that its plan file is `path`. A change of the mode says one too, which
     /// can be ahead of what the tab said behind it.
     pub(super) fn heard_plan(&mut self, path: Option<&Path>, shown: bool) {
         let plan = self.plan.as_ref();
         let is_same = plan.map(|plan| plan.path.as_path()) == path
-            && plan.is_some_and(|plan| plan.shown) == shown;
+            && plan.is_none_or(|plan| shown || !plan.shown);
         self.is_plan_unheard &= !is_same;
     }
 

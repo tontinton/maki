@@ -332,7 +332,14 @@ impl Overheard {
         let kept = kept_in(session).chain(&session.meta.pending_background);
         let kept: HashSet<&String> = kept.collect();
         self.gone.cut.retain(|id| !kept.contains(id));
-        self.gone.deleted.retain(|id| !kept.contains(id));
+        let marked = &session.meta.forgotten_tasks;
+        self.gone
+            .deleted
+            .retain(|id| marked.contains(id) || !kept.contains(id));
+    }
+
+    pub(super) fn is_deleted(&self, task: &str) -> bool {
+        self.gone.deleted.contains(task)
     }
 
     /// How many transcripts and bills `session` had since the tab took it, the first ones as
@@ -358,13 +365,14 @@ impl Overheard {
         }
     }
 
-    /// The user deleted `task`.
+    /// The user deleted `task`. What ran nested in it is a task of its own, also if that was
+    /// in an earlier process, and stays.
     pub(super) fn deleted(&mut self, session: MakiId, task: &str) {
         self.gone.deleted.insert(task.to_owned());
         if let Some(story) = self.stories.get_mut(&session) {
             story.tasks.remove(task);
             let made = story.owners.iter().filter(|(_, owner)| *owner == task);
-            let made = made.filter(|(id, _)| !story.tasks.contains_key(*id));
+            let made = made.filter(|(id, _)| !story.held.subagents.contains(*id));
             self.gone.cut.extend(made.map(|(id, _)| id.clone()));
         }
     }

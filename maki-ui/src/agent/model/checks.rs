@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use maki_protocol::{
     DoneReason, MessageId, PlanFile, QueueItemId, QueuedWork, RunCause, RunOutcome, RunRecord,
-    SessionView,
+    SessionView, ToolCallId,
 };
 use maki_server::persist::{Draft, GAP};
 use maki_server::testing::sessions::{Checked, Held, end_work, hosts_go_on, is_working, trace};
@@ -68,6 +68,7 @@ const NOT_RECORDED: &str = "the host stores nothing of the session";
 const OTHER_QUEUE: &str = "the session keeps another queue than its clients saw";
 const WROTE_LATE: &str = "a session of the last process was written since";
 const RESULT_LOST: &str = "no run will read the result of";
+const DELETED_IS_LISTED: &str = "a task the user deleted is listed again";
 const NOTHING_TO_SHOW: &str = "the tab lists a task that has nothing to show";
 
 macro_rules! check {
@@ -108,13 +109,19 @@ pub(super) fn same_draft(before: &Draft, after: &Draft) -> Checked {
     Ok(())
 }
 
-fn check_plan(meta: &SessionMeta, plan: Option<&PlanFile>) -> Checked {
-    let path = plan.map(|plan| plan.path.to_string_lossy().into_owned());
-    let is_shown = plan.is_some_and(|plan| plan.shown);
+/// `may_be_ahead` if the host may know more of the plan by now than the tab had heard as it
+/// left: that there is one, and that it is offered.
+fn check_plan(meta: &SessionMeta, plan: Option<&PlanFile>, may_be_ahead: bool) -> Checked {
+    let kept = meta.plan_path.as_ref().map(|path| PlanFile {
+        path: path.into(),
+        shown: meta.plan_written,
+    });
+    let is_ahead = |kept: &PlanFile| {
+        plan.is_none_or(|plan| plan.path == kept.path && (kept.shown || !plan.shown))
+    };
     check!(
-        meta.plan_path == path && meta.plan_written == is_shown,
-        "the session keeps the plan {:?}, not {plan:?}",
-        meta.plan_path
+        kept.as_ref() == plan || may_be_ahead && kept.as_ref().is_some_and(is_ahead),
+        "the session keeps the plan {kept:?}, not {plan:?}"
     );
     Ok(())
 }
@@ -249,6 +256,7 @@ impl World {
         check!(open_run(&view).is_none(), "{HOST_STILL_RUNS}");
         let ids = message_ids(&view);
         check!(ids == message_ids(app.told()), "{OTHER_FOLD}");
+        self.check_deleted(&view)?;
 
         check!(
             matches!(app.status, Status::Idle | Status::Error { .. }),
@@ -359,13 +367,27 @@ impl World {
         check!(queued == queue, "{OTHER_QUEUE}: {queued:?}, not {queue:?}");
 
         self.overheard.check(&stored)?;
+        self.check_deleted(app.told())?;
+        // One that a cut took before its host heard of the delete keeps its tab.
+        let is_forgotten = |id: &str| app.told().is_forgotten(&ToolCallId(id.to_owned()), None);
+        let mut tasks = app.task_states();
+        let back = tasks.find(|task| is_forgotten(task.id));
+        check!(back.is_none(), "{DELETED_IS_LISTED}");
         check_alone(&stored)?;
         check_kept(&stored, &self.unsaid_so_far(), &refused, &self.said)?;
         self.wanted.check(&stored)?;
         let kept = app.kept();
         self.check_draft(meta, &kept.draft.text)?;
-        check_plan(meta, kept.plan.as_ref())?;
+        check_plan(meta, kept.plan.as_ref(), false)?;
         self.rested = self.overheard.moments(stored.id);
+        Ok(())
+    }
+
+    fn check_deleted(&self, view: &SessionView) -> Checked {
+        let tasks = view.tasks();
+        let mut tasks = tasks.iter();
+        let back = tasks.find(|task| self.overheard.is_deleted(&task.call.0));
+        check!(back.is_none(), "{DELETED_IS_LISTED}: {back:?}");
         Ok(())
     }
 
@@ -470,7 +492,7 @@ impl World {
     pub(super) fn check_end(&mut self, left: &Left, stored: &AppSession, end: End) -> Checked {
         check_alone(stored)?;
         self.check_wanted(left, stored, end)?;
-        check_plan(&stored.meta, left.plan.as_ref())?;
+        check_plan(&stored.meta, left.plan.as_ref(), left.has_planned)?;
         if end == End::Hung {
             let agent = &left.history.load().messages;
             return self.overheard.check_hung(stored, left.rested, agent);

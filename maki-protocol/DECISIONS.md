@@ -1595,6 +1595,12 @@ waiting for the next prompt.
   while its subagent, or a late report of its parts (decision 29), would still list the task. An
   ask of the child still stands, as somebody may wait on it. The host's projection lets go of the
   call too (`Projection::forget`), so its last part report says nothing.
+- **After a reopen.** The transcript says for good that a call moved, and a host tells the calls of
+  earlier turns with that. So the session file keeps the mark of a whole call
+  (`SessionMeta::forgotten_tasks`), and the next host tells `TaskForgotten` for each as the session
+  opens, with the draft and the plan file. A part needs none, since only a call at work has parts.
+  The ids stay used for good (decision 32). An older build ignores the marks and writes the file
+  without them, and then those tasks are listed again.
 - **In the prefix**, `Cwd`, `PlanFile`, `Draft` and a `TaskForgotten` for each mark go with the
   other state, ahead of the calls and the subagents.
 - **Draft writers.** It is what the TUI stores: not which part of the text a plugin wrote, but
@@ -1679,8 +1685,8 @@ After each flush the writer lets the disk rest for 10 times as long as its write
 most 30 s, so a slow disk is not kept busy. All sessions of the host share that rest, but a tab
 does not wait for it.
 
-The recorder adds no record, field or format version to the file. Files of older builds load,
-and those builds open ours.
+The recorder adds no record and no format version to the file, and one field, the marks of deleted
+tasks (decision 35). Files of older builds load, and those builds open ours.
 
 **Why.** A hosted session was saved when a run ended, so a crash lost the whole run. Nothing
 saved the tool outputs, the subagents or the cost by model, so a `-p` session looked empty in

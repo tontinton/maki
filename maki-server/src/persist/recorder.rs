@@ -609,9 +609,9 @@ impl Recorder {
         (recorder, unpriced)
     }
 
-    /// What the fold has to start from: the title, and the draft and the plan file, which
-    /// the recorder stores as the fold has them. A session that opens in `mode` on another
-    /// plan file has left the stored one.
+    /// What the fold has to start from: the title, the draft and the plan file, which the
+    /// recorder stores as the fold has them, and the tasks somebody deleted. A session that
+    /// opens in `mode` on another plan file has left the stored one.
     pub fn told_at_open(&self, mode: &Mode) -> Vec<SessionEvent> {
         self.with(|record| {
             let meta = &record.session.meta;
@@ -625,8 +625,13 @@ impl Recorder {
             let plan = plan_of(meta).filter(|_| !is_left);
             let title = record.title().cloned();
             let title = title.map(|title| SessionEvent::Title { title });
+            let forgotten = meta.forgotten_tasks.iter();
+            let forgotten = forgotten.map(|call| SessionEvent::TaskForgotten {
+                call: ToolCallId(call.clone()),
+                part: None,
+            });
             let told = [title, draft.map(Draft::told), plan];
-            told.into_iter().flatten().collect()
+            told.into_iter().flatten().chain(forgotten).collect()
         })
         .unwrap_or_default()
     }
@@ -753,6 +758,17 @@ impl Recorder {
     /// fold remembers it from here on, see [`Self::record`].
     pub fn forget(&self, call: &str) -> bool {
         self.with(|record| record.forget(call)).unwrap_or_default()
+    }
+
+    /// Keeps the task of `call` away from whoever opens the session next, see
+    /// [`SessionMeta::forgotten_tasks`]. A part needs no such mark, as only a call at work
+    /// tells its parts.
+    pub fn mark_forgotten(&self, call: &str) {
+        self.with(|record| {
+            let mut meta = record.session.meta.clone();
+            meta.forgotten_tasks.push(call.to_owned());
+            record.edit().set_meta(meta);
+        });
     }
 
     /// What `call` of the session, or of the subagent the call `under` opened, ended with

@@ -598,7 +598,7 @@ mod tests {
     use maki_protocol::{
         AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, Cursor, CursorSide,
         ExcludedTools, LiveState, OpenSession, Policy, PromptInput, QuestionMode, Sequenced,
-        SessionApi, SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription,
+        SessionApi, SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription, Task,
         ThreadView, ToolStatus,
     };
     use maki_providers::{ImageMediaType, Role, TaskAnswer, TaskSettled};
@@ -877,9 +877,14 @@ maki.api.register_tool({
                 session: SessionId(stored.id.to_string()),
                 state,
             };
-            rig.host
+            rig.resume().await;
+            rig
+        }
+
+        async fn resume(&self) {
+            self.host
                 .open(OpenSession::Resume {
-                    id: rig.session.clone(),
+                    id: self.session.clone(),
                     cwd: None,
                     policy: Policy {
                         background: BackgroundMode::Detached,
@@ -891,7 +896,6 @@ maki.api.register_tool({
                 })
                 .await
                 .unwrap();
-            rig
         }
 
         fn file(&self) -> Vec<u8> {
@@ -1125,6 +1129,41 @@ maki.api.register_tool({
         rig.host.close(rig.session.clone()).await.unwrap();
 
         assert_eq!(rig.file(), before);
+    }
+
+    /// The transcript still says that a call moved, and no client may take it for a task.
+    #[test_case(MOVED ; "a_moved_call")]
+    #[test_case(STOPPED ; "one_the_model_stopped")]
+    #[test_case(LOST ; "a_lost_one")]
+    #[test_case(NESTED ; "a_subagent_of_a_batch")]
+    #[tokio::test]
+    async fn a_deleted_task_stays_away_from_the_next_host(id: &str) {
+        let rig = Rig::open(full_session(), None).await;
+        let (client, view) = rig.attach().await;
+        let is_left = |task: &Task| task.call.0 != id;
+        let mut expected = view.tasks();
+        expected.retain(is_left);
+        assert_eq!(expected.len() + 1, view.tasks().len());
+
+        let call = ToolCallId(id.into());
+        let forget = Command::TaskForget { call, part: None };
+        rig.send(&client, forget).await;
+        drop(client);
+
+        for _ in 0..2 {
+            rig.host.close(rig.session.clone()).await.unwrap();
+            rig.resume().await;
+            for _ in 0..2 {
+                let (_, view) = rig.attach().await;
+                assert_eq!(calls_of(&view.tasks()), calls_of(&expected));
+                let has_row = |id: &str| view.root.calls.contains_key(&ToolCallId(id.into()));
+                assert_eq!(has_row(id), id != NESTED);
+            }
+        }
+    }
+
+    fn calls_of(tasks: &[Task]) -> Vec<&str> {
+        tasks.iter().map(|task| task.call.0.as_str()).collect()
     }
 
     #[tokio::test]

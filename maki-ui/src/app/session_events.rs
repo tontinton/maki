@@ -215,7 +215,10 @@ impl App {
                         item: Some(item), ..
                     } => self.queue.stop_awaiting(slice::from_ref(item)),
                     SessionEvent::ItemDropped { .. } => self.settle_status(),
-                    SessionEvent::PlanFile { .. } => self.follow_plan_file(),
+                    // Plan mode names the file too.
+                    SessionEvent::PlanFile { .. } | SessionEvent::Config { .. } => {
+                        self.follow_plan_file();
+                    }
                     SessionEvent::PlanOffer { .. } => self.follow_plan_offer(),
                     SessionEvent::RunEnded { run, .. } => {
                         let mut newest_first = self.view.root.runs.iter().rev();
@@ -797,6 +800,9 @@ impl App {
         }: Resync,
     ) {
         let before = mem::replace(&mut self.view, *view);
+        for (call, part) in self.view.forgotten.clone() {
+            self.drop_forgotten(&call, part.as_deref());
+        }
         self.mcp_picker.show(&self.view);
         if attached {
             self.follow_plan_file();
@@ -2565,8 +2571,7 @@ mod tests {
         let chat = &app.chats[1];
         assert_eq!(chat.task_status(), TaskStatus::Error);
         assert_eq!(chat.last_message_text(), REPLY);
-        let ended = chat.clock.as_ref().and_then(TaskClock::ended_at);
-        assert_eq!(ended, Some(CALLED_AT_MS / 1_000));
+        assert_eq!(app.view.tasks().remove(0).ended_at, Some(CALLED_AT_MS));
     }
 
     /// The host cut as asked, but the tab only learned it from the fold.

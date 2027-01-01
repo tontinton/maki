@@ -877,6 +877,7 @@ fn splice(old: &[SnapshotLine], new: &[SnapshotLine]) -> Option<ToolBodyPatch> {
 mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
+    use std::pin::pin;
     use std::{fs, iter};
 
     use futures::future::join;

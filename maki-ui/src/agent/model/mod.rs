@@ -73,13 +73,16 @@
 //! - Each model is billed what it spent, once, subagents too.
 //! - Every call and task its messages name has what it left. Nothing is there of what a
 //!   rewind cut, of a deleted task, or of another session.
+//! - No client is told of a task the user deleted, in this process or in an earlier one, and
+//!   the tab has none.
 //! - Title, folder, mode, level and rules are what the user said last, and so are the draft
 //!   and the plan file. The draft can also be that of another client.
 //! - The tab shows that document and its total.
 //!
 //! The same holds for a session the tab left, for one a reload hands over and for one a quit
 //! leaves on disk. Those have what the end cut too: the turn that no event told of is
-//! billed, and what the user took back does not wait. Also:
+//! billed, and what the user took back does not wait. Of his plan the
+//! host can know more than the tab had heard, like that it is offered. Also:
 //! - The file has all of the document. File and archive have all the session ever was, but
 //!   for what was taken back and for what a rewind to nothing took.
 //! - A session that was only opened keeps its file byte by byte.
@@ -106,6 +109,7 @@ mod stored;
 mod wire;
 mod world;
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use maki_protocol::RunCause;
@@ -153,6 +157,8 @@ const FEW_RETAINED: usize = 3;
 /// More turns than a result takes from the end of its work into the chat.
 const RACES: u8 = 40;
 const AHEAD_OF_THE_QUEUE: &str = "the restored prompt has to run first, and take the result along";
+const NOT_DELETED: &str = "the user deletes one task";
+const NOT_AS_LEFT: &str = "the next tab lists other tasks than the last one did";
 const NOT_TOLD_ONCE: &str = "the model has to read a result once";
 const WOKEN_AFTER_ESC: &str = "the run of a result goes on, though the user stopped it";
 const NEVER_AHEAD: &str = "the tab knows of a result at some moment before its run";
@@ -624,8 +630,58 @@ fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
 #[test_case(Feed::Kept, &[Type, Rest, Call(Held), Crash(None), ForgetTask(0), New] ; "a_repaired_session_nothing_came_of")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Held), Crash(None), PhoneCompact] ; "a_compaction_right_after_a_crash")]
 #[test_case(Feed::Kept, &[BlockDisk, PhonePrompt, Rest, New, UnblockDisk, Reload] ; "a_session_left_as_the_disk_failed")]
+#[test_case(Feed::Kept, &[ShowPlan, HearAll, RunAll, Reload] ; "a_plan_offered_as_the_tab_reloads")]
+#[test_case(Feed::Kept, &[Type, Rest, ShowPlan, HearAll, RunAll, New] ; "a_plan_offered_as_the_tab_leaves")]
+#[test_case(Feed::Kept, &[ShowPlan, RunAll, Type, HearAll, Reload] ; "a_plan_offered_ahead_of_the_next_word_of_the_tab")]
+#[test_case(Feed::Blind, &[TypeInPlanMode, HearAll, Reload] ; "a_plan_file_a_reload_did_not_hear_of")]
+#[test_case(Feed::Blind, &[ShowPlan, Hear, RunAll, Hear, PhonePrompt, PhoneCancelRun, New] ; "a_plan_offered_in_a_gap_as_the_tab_leaves")]
+#[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, Call(Batch), Rest, ForgetTask(0), Reload, ForgetTask(2)] ; "a_batch_of_the_last_process_deleted")]
 fn a_session_is_stored_as_it_was(feed: Feed, steps: &[Step]) {
     replay(feed, steps);
+}
+
+/// The transcript says of a moved call for good that it moved, so each open would list it.
+#[test_case(Moved, 0, &[Reload] ; "after_a_reload")]
+#[test_case(MovedTask, 0, &[Reload] ; "a_subagent_after_a_reload")]
+#[test_case(Batch, 0, &[Reload] ; "a_batch_after_a_reload")]
+#[test_case(Batch, 1, &[Reload] ; "the_first_of_a_batch_after_a_reload")]
+#[test_case(Batch, 2, &[Reload] ; "the_second_of_a_batch_after_a_reload")]
+#[test_case(Moved, 0, &[Reload, Rest, Reload] ; "after_two_reloads")]
+#[test_case(Moved, 0, &[Crash(None)] ; "in_the_next_process")]
+#[test_case(Moved, 0, &[New, Load(0)] ; "after_a_load")]
+fn a_deleted_task_stays_away(kind: Kind, nth: u8, opens: &[Step]) {
+    let ran = [Type, Rest, Call(kind), Rest, Finish, Rest];
+    let ended = [EndWork(0), Rest, EndWork(0), Rest, Finish, Rest];
+    let listed = |world: &World| {
+        let tasks = world.tab.app.task_states();
+        tasks
+            .map(|task| task.id.to_string())
+            .collect::<BTreeSet<_>>()
+    };
+    for feed in [Feed::Kept, Feed::Drops, Feed::Forgets, Feed::Blind] {
+        let steps = [ran, ended].concat();
+        let checked = play_until(feed, SOME_TAILS[0], &steps, async |mut world| {
+            let before = listed(&world);
+            for step in [ForgetTask(nth), Rest] {
+                world.take(step).await?;
+            }
+            let left = listed(&world);
+            ensure(left.len() + 1 == before.len(), || {
+                format!("{NOT_DELETED}: {left:?} of {before:?}")
+            })?;
+            for step in opens.iter().chain(&[Rest]) {
+                world.take(*step).await?;
+                world.note_sent();
+            }
+            let now = listed(&world);
+            ensure(now == left, || {
+                format!("{NOT_AS_LEFT}: {now:?}, not {left:?}")
+            })?;
+            world.settle().await?;
+            world.quit_for_good().await
+        });
+        assert_eq!(checked, Ok(()), "{feed:?}: {}", traced());
+    }
 }
 
 /// The hosts of a process do nothing any more, or a tool ignores its stop. The next process

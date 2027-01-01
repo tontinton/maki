@@ -17,7 +17,7 @@ use maki_agent::{ImageSource, SessionControl};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
-    DropReason, Image, PermissionAnswer, PermissionRule, PlanAct, PlanFile, PromptInput,
+    DropReason, Image, Mode, PermissionAnswer, PermissionRule, PlanAct, PlanFile, PromptInput,
     QueueItem as HostItem, QueueItemId, QueuedWork, RunCause, RunId, RunRecord, SessionConfig,
     SessionId, SessionView, ShellId, SubscriptionId, ToolCallId, UiInput,
 };
@@ -882,6 +882,13 @@ impl TabQueue {
         if let Some(mut settings) = self.shared.settings() {
             settings.sent(&change, &key);
         }
+        if let ConfigChange::Mode {
+            mode: Mode::Plan { path: Some(path) },
+        } = &change
+            && let Some(mut said) = self.shared.said()
+        {
+            said.plans_in(path);
+        }
         self.ask_change(key, change);
     }
 
@@ -1346,7 +1353,7 @@ mod tests {
     use std::future::pending;
     use std::sync::{OnceLock, Weak};
 
-    use maki_protocol::{CursorSide, MessageId, Mode, ResumePoint, Subscription};
+    use maki_protocol::{CursorSide, MessageId, ResumePoint, Subscription};
     use maki_providers::ImageMediaType;
     use maki_storage::sessions::SessionMeta;
     use test_case::test_case;

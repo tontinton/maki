@@ -365,6 +365,8 @@ pub(super) struct Left {
     /// The other client, which hears it to its end. `None` if its stream may drop.
     pub(super) heard: Option<Phone>,
     pub(super) plan: Option<PlanFile>,
+    /// See [`World::has_planned`].
+    pub(super) has_planned: bool,
     pub(super) wanted: Wanted,
     pub(super) draft: String,
     /// See [`World::rested`].
@@ -454,6 +456,9 @@ pub(super) struct World {
     pub(super) left_wake: bool,
     /// Its host heard that the user is at a form.
     pub(super) is_held: bool,
+    /// The user was in plan mode since the tab took the session. Its host hears of the file, and
+    /// offers the plan, ahead of the tab.
+    pub(super) has_planned: bool,
     /// The work of its calls ignores every stop.
     pub(super) is_deaf: bool,
     /// An agent of a process before had a host that hung, and went on.
@@ -528,6 +533,7 @@ impl World {
             has_rested: false,
             left_wake: false,
             is_held: false,
+            has_planned: false,
             is_deaf: false,
             was_hung: false,
         };
@@ -648,6 +654,7 @@ impl World {
                 self.type_prompt();
             }
             TypeInPlanMode => {
+                self.has_planned = true;
                 self.tab.app.set_mode(Mode::Plan);
                 self.type_prompt();
                 self.tab.app.set_mode(Mode::Build);
@@ -874,6 +881,7 @@ impl World {
 
     /// The user has a plan in the file offered, and goes back to build mode.
     fn show_plan(&mut self) {
+        self.has_planned = true;
         let app = &mut self.tab.app;
         app.set_mode(Mode::Plan);
         if let Some(path) = app.state.plan.path() {

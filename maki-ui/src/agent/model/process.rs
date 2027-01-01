@@ -107,6 +107,7 @@ impl World {
             history: Arc::clone(&self.tab.session().history),
             heard: None,
             plan: self.tab.app.kept().plan,
+            has_planned: self.has_planned,
             wanted: self.wanted.clone(),
             draft,
             rested: self.rested,
@@ -179,6 +180,7 @@ impl World {
         self.has_rested = false;
         self.left_wake = false;
         self.is_held = false;
+        self.has_planned = false;
         self.compacted = false;
         self.rewound = false;
         self.phone_drafts = false;

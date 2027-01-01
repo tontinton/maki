@@ -171,7 +171,7 @@ impl BackgroundMoves {
     }
 }
 
-fn first_line(text: &str) -> Option<&str> {
+pub(crate) fn first_line(text: &str) -> Option<&str> {
     text.lines().next().filter(|line| !line.is_empty())
 }
 
@@ -678,7 +678,7 @@ impl App {
 
     /// The host lists the task no more. It holds the tab to that too, as events of its
     /// work can still come.
-    pub(super) fn drop_forgotten(&mut self, call: &ToolCallId, part: Option<&str>) {
+    pub(crate) fn drop_forgotten(&mut self, call: &ToolCallId, part: Option<&str>) {
         let id = part.map_or_else(|| call.0.clone(), |part| part_task_id(&call.0, part));
         if let Ok(pos) = self.chat_of_task(&id)
             && pos != MAIN_CHAT

@@ -2116,6 +2116,9 @@ impl Driver {
         if is_told || !is_known {
             return Ok(CommandAck::Accepted);
         }
+        if part.is_none() {
+            self.recorder.mark_forgotten(&call.0);
+        }
         self.set(SessionEvent::TaskForgotten { call, part }, by)
     }
 

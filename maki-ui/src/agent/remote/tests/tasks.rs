@@ -4,11 +4,9 @@ use std::mem;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::SnapshotLine;
-use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
     ApiError, Command, CommittedMessage, Origin, PromptInput, RejectCode, Seq, Sequenced,
     SessionEvent, SessionId, SteerKind, SubagentEnd, SubagentStatus, ToolCall, ToolCallId,
-    ToolPart, ToolStatus,
 };
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
@@ -201,7 +199,7 @@ fn headed(there: &There, child: Option<&SessionId>) -> ToolCall {
 /// The plugin says so long after the call ended. The row still shows the receipt.
 #[test_case(|_| {}, 2 ; "nobody_looks_at_its_tab")]
 #[test_case(|app| app.focus_task(CALL).unwrap(), 2 ; "its_tab_is_in_front")]
-#[test_case(|app| app.remove_task(CALL).unwrap(), 1 ; "its_tab_was_deleted")]
+#[test_case(|app| app.drop_forgotten(&ToolCallId(CALL.into()), None), 1 ; "its_tab_was_deleted")]
 fn a_moved_call_goes_by_the_header_of_its_plugin(before: fn(&mut App), chats: usize) {
     let mut there = moved_before();
     before(&mut there.app);

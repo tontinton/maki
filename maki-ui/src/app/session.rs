@@ -401,6 +401,7 @@ impl App {
             queued_messages: Vec::new(),
             yolo: self.permissions.persisted_yolo(),
             pending_background: Vec::new(),
+            forgotten_tasks: Vec::new(),
         };
         open
     }

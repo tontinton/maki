@@ -39,6 +39,7 @@ impl CallIds {
                 .chain(session.subagent_messages().keys())
                 .chain(session.subagents().iter().map(|task| &task.tool_use_id))
                 .chain(&session.meta.pending_background)
+                .chain(&session.meta.forgotten_tasks)
                 .cloned(),
         );
         ids

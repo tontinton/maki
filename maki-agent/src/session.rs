@@ -448,6 +448,7 @@ mod tests {
     #[test_case(|session: &mut StoredSession| session.set_subagent_messages(STATE_CALL.into(), vec![Message::user(PROMPT.into())], tool_use_ids) ; "a_subagent_transcript")]
     #[test_case(|session: &mut StoredSession| session.set_subagent_messages(BACKGROUND_TASK_ID.into(), vec![calling(STATE_CALL)], tool_use_ids) ; "a_call_in_a_transcript")]
     #[test_case(|session: &mut StoredSession| session.meta.pending_background.push(STATE_CALL.into()) ; "a_receipt")]
+    #[test_case(|session: &mut StoredSession| session.meta.forgotten_tasks.push(STATE_CALL.into()) ; "a_deleted_task")]
     fn a_resume_counts_the_ids_of_stored_state_as_used(store: fn(&mut StoredSession)) {
         let mut session = StoredSession::new(MODEL_SPEC, CWD);
         store(&mut session);

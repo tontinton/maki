@@ -614,6 +614,10 @@ pub struct SessionMeta {
     /// ran it, and the model is told so instead of waiting forever.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_background: Vec<String>,
+    /// The calls whose tasks the user deleted. Their transcript still says that they
+    /// moved to the background, and would bring the tasks back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forgotten_tasks: Vec<String>,
 }
 
 /// Messages plus the token of the run they belong to. Comparing tokens tells

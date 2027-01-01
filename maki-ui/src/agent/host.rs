@@ -890,6 +890,9 @@ impl TabHost {
             SessionEvent::Config { config } => {
                 let note = self.changed_elsewhere(by, config);
                 self.queue.announced(config.clone());
+                if let Mode::Plan { path } = &config.mode {
+                    self.queue.heard_plan(path.as_deref(), false);
+                }
                 self.config = Some(config.clone());
                 Some(HostUpdate::Config { note })
             }
