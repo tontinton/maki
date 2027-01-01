@@ -66,7 +66,7 @@ use super::{
 use crate::asks::{AskRouter, RaisedQuestion, Waiter};
 use crate::clock::{epoch_ms, now_ms, until};
 use crate::lua::LuaHost;
-use crate::persist::{Draft, Recorder, StorageWriter};
+use crate::persist::{Recorder, StorageWriter};
 use crate::projection::{self, Child, Input, Projected, Projection, changed_inboxes};
 use crate::runtime::{JoinKey, RuntimeEvents, SessionRuntime, Steering};
 use crate::services::btw::BtwRequest;
@@ -1874,12 +1874,6 @@ impl Driver {
         if self.input_ended || self.runtime().is_none() {
             return Err(ended(&self.session));
         }
-        if let QueuedWork::Prompt { input, .. } = &item.work
-            && self.log.has_returned(by)
-            && let Some(draft) = self.recorder.sent_again(&input.text)
-        {
-            self.log.publish(None, None, draft.told());
-        }
         let mut items = self.log.view.queue.clone();
         let at = if steer {
             let is_ahead = |queued: &&QueueItem| queued.steer || self.holds(&queued.id);
@@ -2063,8 +2057,8 @@ impl Driver {
         Ok(CommandAck::Accepted)
     }
 
-    /// A client that came back after a restart was not told what others had waiting, so that
-    /// stays behind its draft. Any other says what is left of all it saw in the box.
+    /// Whoever says one saw all of the box, also what waited in there as the host opened the
+    /// session.
     fn set_draft(
         &mut self,
         text: String,
@@ -2072,16 +2066,8 @@ impl Driver {
         by: &SubscriptionId,
     ) -> Result<CommandAck, ApiError> {
         self.takes_changes()?;
-        let is_all = !self.log.has_returned(by) || text == self.log.view.draft;
-        let whole = if is_all {
-            self.recorder.let_go_of_held();
-            None
-        } else {
-            let draft = Draft::said(text.clone(), writers.as_ref());
-            self.recorder.hold_behind(draft)
-        };
-        let draft = whole.map_or(SessionEvent::Draft { text, writers }, Draft::told);
-        self.set(draft, by)
+        self.recorder.let_go_of_held();
+        self.set(SessionEvent::Draft { text, writers }, by)
     }
 
     fn set_title(&mut self, title: &str, by: &SubscriptionId) -> Result<CommandAck, ApiError> {

@@ -50,8 +50,8 @@ const SECOND_ANSWER: &str = "It echoed.";
 const THIRD: &str = "take your time";
 const THIRD_ANSWER: &str = "That took a while.";
 const CUT_ANSWER: &str = "Half of an ans";
-/// What the tab says of a run that went with its host.
-const CUT_OFF: &str = "the host restarted in the middle of the run";
+/// What the tab says once the next host has its session.
+const CUT_OFF: &str = "The host ended, and with it all that ran";
 const CALL: &str = "toolu_echo";
 const ASKS: &str = "Permission Required";
 const RESUMES: &str = "maki --remote box:";
@@ -91,6 +91,7 @@ const NEVER_SHOWN: &str = "the screen never came to show";
 const NEVER_ENDED: &str = "maki never exited";
 const NOT_SAVED: &str = "what was said never got to the session file";
 const IN_THE_INPUT: &str = "a prompt that ran came back in the input";
+const RAN_UNASKED: &str = "the next host ran by itself what waited";
 const NO_WAY: &str = "the refusal names no command";
 const SSH_STAYED: &str = "an ssh outlived the TUI";
 const NO_HOST: &str = "cannot stand in for a host";
@@ -826,8 +827,8 @@ fn a_login_cut_short_leaves_the_echo_on() {
     assert!(echoes(), "{left}");
 }
 
-/// The next host has the session file, and gets the prompt typed since once. One that is told
-/// to stop saves first, and one that is killed leaves its socket and its lock file.
+/// The next host has the session file, and the input what was typed since. One that is told to
+/// stop saves first, and one that is killed leaves its socket and its lock file.
 #[test_case(Signal::TERM ; "that_was_stopped")]
 #[test_case(Signal::KILL ; "that_was_killed")]
 fn a_host_comes_back(signal: Signal) {
@@ -848,10 +849,12 @@ fn a_host_comes_back(signal: Signal) {
     let is_saved = poll(HANG_GUARD, || sandbox.has_saved(FIRST_ANSWER));
     assert!(is_saved, "{NOT_SAVED}");
     kill_process(hosts[0], signal).expect(NEVER_ENDED);
-    // One on its way out may still take the prompt, and then the user hears that it is lost.
+    // One on its way out may still take the prompt.
     remote.outlives(&hosts);
     far.types(&format!("{SECOND}{ENTER}"));
 
+    far.shows(CUT_OFF);
+    far.types(ENTER);
     far.shows(SECOND_ANSWER);
     far.types(EXIT_LINE);
     let (left, status) = far.exits();
@@ -862,10 +865,10 @@ fn a_host_comes_back(signal: Signal) {
 }
 
 /// The host dies in a run, with a prompt behind it. The next one has the prompt of that run in
-/// the file, which the user goes on from, and gets the one that waited, once. The file had that
-/// one too, so it must not come back in the input.
+/// the file, which the user goes on from. The one that waited stands in the input, and runs
+/// once he presses Enter.
 #[test]
-fn a_prompt_that_waits_runs_on_the_next_host() {
+fn a_prompt_that_waits_is_in_the_input_on_the_next_host() {
     let sandbox = Sandbox::new();
     let provider = ScriptedProvider::start(vec![
         Turn::Text(FIRST_ANSWER),
@@ -889,6 +892,10 @@ fn a_prompt_that_waits_runs_on_the_next_host() {
 
     kill_process(remote.hosts()[0], Signal::KILL).expect(NEVER_ENDED);
 
+    let text = far.shows(CUT_OFF);
+    assert_eq!(text.matches(THIRD).count(), 1, "{text}");
+    assert_eq!(provider.requests().len(), 2, "{RAN_UNASKED}");
+    far.types(ENTER);
     far.shows(THIRD_ANSWER);
     far.types(EXIT_LINE);
     let (left, status) = far.exits();

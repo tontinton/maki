@@ -59,7 +59,7 @@ fn stored_writers(writers: &Writers) -> Option<StoredWriters> {
     })
 }
 
-fn unknown_writer(writers: StoredWriters) -> PluginReach {
+pub(super) fn unknown_writer(writers: StoredWriters) -> PluginReach {
     let mut permissions = PluginPermissions::denied();
     for &perm in PROMPT_NEEDS {
         permissions.set(perm, writers == StoredWriters::Agent);
@@ -99,9 +99,9 @@ pub fn policy() -> Policy {
     }
 }
 
-/// To open a session on the settings another one has, or had before its host restarted. A
-/// level nobody picked follows the config of the host there too.
-pub(crate) fn start_config(told: SessionConfig) -> StartConfig {
+/// To open a session on the settings another one has. A level nobody picked follows the config
+/// of the host there too.
+fn start_config(told: SessionConfig) -> StartConfig {
     StartConfig {
         model: Some(told.model),
         mode: Some(told.mode),
@@ -164,14 +164,15 @@ impl App {
         }
     }
 
-    /// What opens the tab again in the next UI of the process. Its host knows what waited, see
-    /// [`TabLeft::keep_draft`].
+    /// What opens the tab again in the next UI of the process, or on the next host of a session
+    /// whose host ended.
     pub(crate) fn tab_left(&self) -> TabLeft {
         TabLeft {
             id: self.state.id,
             cwd: self.state.cwd.clone(),
             config: self.own_config(),
             draft: self.kept().draft,
+            has_messages: self.has_content(),
             is_worth_a_return: self.has_content() || self.is_working(),
         }
     }

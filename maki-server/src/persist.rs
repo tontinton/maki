@@ -54,6 +54,7 @@ use tracing::{error, warn};
 
 use crate::clock::until;
 
+pub use held::TEXT_GAP;
 #[cfg(any(test, feature = "testing"))]
 pub use held::{hold_queued_prompts, runs_on_enter};
 #[cfg(any(test, feature = "testing"))]

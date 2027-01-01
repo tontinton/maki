@@ -425,25 +425,21 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   another connection, is known by its message, answered `Queued { item }` and not run
   again. Any other command resent after a restart acts again, so a client checks the
   prefix before it resends one.
-- **A tab on another host sends its prompts again after a restart.** Once it read the catch-up
-  of the new epoch, each prompt the transcript lacks goes out under its key, in the order typed
-  and ahead of what was typed since. That is also one whose run had no answer yet, as the host
-  may have died before it stored it (decision 36). One the user took back stays away. So does
-  one ahead of a prompt the transcript has: the host takes them in order, so it was dropped
-  unheard. A compaction the last host had is not sent again, as it leaves no message to know it
-  by. Nor is any prompt that went out, if the transcript has a summary the tab did not hear of,
-  since that may have taken its message. A rewind on its way and a message to a subagent are not
-  sent again either. The user is told of all four. What only sets or names something goes out
-  again, ahead of the prompts. A session whose first
-  prompt never got to the disk has no file, so the tab opens it anew under its id. It has a session opened again up to 5
-  times a minute. "Not seen to run" is left for a session that is over.
-- **The next host has such a prompt in the draft** (decision 36), so it takes it out as the tab
-  sends it again, or it would run and stand in the input too. The file has no ids of what waited,
-  so this goes by the text, once for each prompt, and only for a client that subscribed with a
-  resume point. Such a client was not told of what others had waiting. So the draft it says again
-  takes the place of the stored draft, and their prompts stay behind it. The first draft of any
-  other client ends this, since that one saw all of it. If that one sent such a prompt from the
-  input already, the resend runs it a second time, as its key is another one.
+- **A tab whose host ended starts over.** It does so if the epoch is another one, or if the host
+  knows the session no more and told of no other end. Nothing it sent goes to the next host by
+  itself. The tab has the session opened as the TUI does after a `/reload` in its own process
+  (`TabLeft`): by `Resume`, which names no setting and no yolo, or anew under its id with the
+  settings of the tab if it never had a message. A yolo goes along then only if the tab heard the
+  rules and none of them is a deny of the session. It tries ten times, as the last process may
+  still hold the session for a moment, and then says so and keeps its chat and its input.
+- **What waited stands in the input then.** First what the host tells as the draft (decision 36),
+  then each prompt of the tab that never ran, in the order typed, then what the user was typing.
+  A prompt never ran if the tab heard of no run with it, the transcript of the next host lacks its
+  key, and the user did not take it back. One that stands in the draft already is not added. The
+  file has no ids of what waited, so this alone goes by the text. The pictures of a prompt stay,
+  though the file has none. Of a `/compact`, a `!` line and a stop on their way the user hears that
+  nobody knows what became of them. Two tabs on one session each have all of it in their input. A
+  prompt that ran unheard and that a summary took stands there too, and nothing runs before Enter.
 - **After a lost link** a client subscribes again first, and then sends all that has no ack, in
   order and under its keys, a rewind too. So the events of a resend have a stream to come on.
   A `Shell` that was on its way goes out no second time, since a late `git push` is worse than a
@@ -456,10 +452,8 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   Once the client read all the host tells, a prompt the host took is over if neither the queue nor
   the open run has it.
 - A resend is known only while its prompt is in the transcript. Once a compaction or a rewind
-  drops the prompt, a resend after a restart runs again. So a client that was away for long
-  looks for a summary first, as a tab does. A rewind of another client that it did not hear of
-  leaves no trace, and then the prompt that cut took runs once more. Nor does a removal, until
-  a later prompt of the tab is in the transcript.
+  drops the prompt, a resend after a restart runs again. So a client that does resend looks for a
+  summary first. A tab never does over a restart.
 - So a key must be unique in its session forever, never a per-process counter: a resumed
   session would take a counter's `1` for the prompt it stored under `1`. Clients mint
   `MakiId`s.
@@ -691,8 +685,8 @@ or a stale `CancelTarget::Run` would silently hit the wrong log or run.
   always reads it.
 - The log goes with its session. A link can fail just as the session ends, with neither end
   noticing. That client subscribes again and hears `Ended`, or `NotFound` once the session is
-  deleted, or gets the prefix of one opened under the id since. A tab has the session opened
-  again, at most 5 times a minute (decision 15), or else ends with a reason. An editor does not
+  deleted, or gets the prefix of one opened under the id since. A tab starts over then (decision
+  15), or else ends with a reason. An editor does not
   subscribe again. Its prompt fails as its stream ends, and it loads the session again.
 - The log keeps only its newest events, within a host budget of events and bytes. A
   resume from before them gets the prefix.
@@ -1021,16 +1015,16 @@ runs, to move queues and settings from one to the next. The client that sent the
   project root before it returns, whatever they do. `maki trust add` and a yes at the card end only
   those without work, and say of the others that the trust counts from their next start. Files that
   a `git pull` brings and `/trust` in a TUI count from the next start as well.
-- **What a new host does not know:** `--yolo` and what a client set. The TUI says the settings
-  again (decision 38). The draft and the prompts that waited are in the file (decision 36). A
+- **What a new host does not know:** `--yolo`, and the yolo and the rules of a session. What else a
+  client set is in its file. The draft and the prompts that waited are in the file (decision 36). A
   session list shows only what runs or is stored.
 - **`maki serve status` and `stop`** find the hosts by the lock files. `maki/host/status` is the one
   method beside the `SessionApi`: whether a host has work is not on the wire, and the same call can
   end one that has none. Makis of any two builds ask each other this, so its shape never changes
   and it needs no `initialize`. The host first waits for the commands on their way into sessions
   and lets no other in, then looks for work, and only then says that it goes. So no run starts
-  between the question and the end. A command that comes meanwhile gets no answer, and its client
-  sends it to the next host. `stop` sends SIGTERM,
+  between the question and the end. A command that comes meanwhile gets no answer, and a prompt
+  then stands in the input of its tab (decision 15). `stop` sends SIGTERM,
   which has each child's guard kill that child's group, and SIGKILL to the group of the host after
   40 seconds. It uses the pid of the lock file only once the socket answered.
 
@@ -1543,7 +1537,7 @@ waiting for the next prompt.
 - **Drafts have acks of their own.** One comes with every keystroke, and they would push out the
   acks of prompts. A draft that is resent sets nothing again, or it would replace what another
   client typed since.
-- **A resend** after the ack was lost for good, as over a host restart, sets the same value
+- **A resend** after the ack was lost for good, as one that left the cache, sets the same value
   again, also over what another client set since. A second `TaskForget` finds nothing and is
   accepted without an event. So is one for a call the session never had, since what the sender
   wants holds already.
@@ -1688,8 +1682,8 @@ waiting for the next prompt.
   keeps the hold beside the fold, as nothing a client draws changes with it. A hold is not
   counted, and wakes wait while any subscription has one. It ends with its subscription, after
   the rebind grace if only the stream dropped, so a client that is gone never holds a session for
-  good. A client that gets a new subscription says it again, after a host restart or once it was
-  away longer than the grace. So a hold keeps no ack (decision 15). The host knows its own asks,
+  good. A client that gets a new subscription says it again, as once it was away longer than the
+  grace. So a hold keeps no ack (decision 15). The host knows its own asks,
   the queue and the open run, so nobody holds for those. A prompt runs all the same and takes the
   results along. A `KeepAlive` wait runs on under a hold.
 - **On ACP** `still_running` is invalid params, as `not_running` is.
@@ -1716,13 +1710,10 @@ a tab.
 - **A crash loses** what came after the last write that reached the disk: about the last
   quarter of a second, or the rest of a slow disk if that is longer. An agent that panics loses nothing,
   since its session is stored before the panic goes on.
-- **A prompt runs again** if the host crashes before it is on disk, since the client sends it once
-  more (decision 15). So it goes out as it lands, one write more for each prompt, and the write
-  and the request to the model start together. Nobody waits for the disk, so a gap is left. The
-  prompt can run a second time if the host crashes after the model was asked, or even called a
-  tool, and before the write is done. That is some milliseconds, on a slow disk as long as it
-  takes, and then only the request was paid for twice unless the model was faster than the
-  disk. In a `-p` or SDK session without an answer the first write starts with the first
+- **A prompt is lost** if the host crashes after its run began and before it is on disk. So it goes
+  out as it lands, one write more for each prompt, and the write and the request to the model start
+  together. Nobody waits for the disk, so a gap is left. That is some milliseconds, on a slow disk
+  as long as it takes, and the session then has nothing of what the model did in it. In a `-p` or SDK session without an answer the first write starts with the first
   answer, so there the first calls run beside it. To close the gap the agent would have to wait for the disk
   before a tool runs, and give up on one that hangs.
 - **Each write is an fsync**, and every 512 of them rewrite the whole file. That is why a host
@@ -2018,8 +2009,8 @@ session is the wrong machine.
   its model once it answered or a client picked it. The next host reads the config anew, and if that
   has the model no more, the session goes on with the model of the config, and `Config` says so. Its
   runs and the output of its `!` are gone (decision 35), and its draft and what waited are there
-  (decision 36). A TUI that stayed says `yolo`, `fast` and the thinking level again as it opens the
-  session. A host that crashed told nobody the path of a plan file it made itself, so the session
+  (decision 36). A TUI that stayed goes on with what the file has of the settings (decision 15), so
+  without the yolo of the session and its rules. A host that crashed told nobody the path of a plan file it made itself, so the session
   plans in a new one.
 - **The host offers the plan.** `SessionEvent::PlanOffer { offer }` is `closed`, `reading` or
   `open { text }`, and `Command::Plan { act }` answers it: `offer`, `dismiss`, `take` or `edit`. No

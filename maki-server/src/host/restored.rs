@@ -38,7 +38,6 @@ const LAST_EPOCH: &str = "an epoch of the last host";
 const LAST_SUBSCRIPTION: &str = "a subscription there";
 const HANG_GUARD: Duration = Duration::from_secs(10);
 const NEVER_CAME: &str = "the event the test waits for never came";
-const STILL_THERE: &str = "a prompt that runs must not stand in the box too";
 const LOST: &str = "a prompt that waited must not be lost";
 const UNTOUCHED: &str = "a look at a session must not change its file";
 
@@ -280,67 +279,53 @@ async fn a_prompt_whose_run_another_client_cuts_with_the_session_stays_queued() 
     assert_eq!(queued, [FIRST], "{LOST}");
 }
 
-/// Two tabs had one waiting each, and only one of them comes back. Its box takes the
-/// place of the stored one and of nothing else, until somebody who sees all of it says
-/// what is left.
+/// Also one that was on the session before this host had it, as it reads the box anew like
+/// anybody else. The file has nothing that waits from there on.
+#[test_case(false ; "that_just_came")]
+#[test_case(true ; "of_the_last_host")]
 #[tokio::test]
-async fn a_prompt_sent_again_leaves_the_draft() {
-    let rig = Rig::new(vec![Turn::Text(ANSWER)]);
+async fn whoever_says_a_draft_says_all_of_the_box(returns: bool) {
+    let rig = Rig::new(Vec::new());
     let session = rig.left(Some(DRAFT), &[FIRST, SECOND]);
     rig.resume(&session).await;
-    let mut tab = rig.attach(&session, true).await;
+    let mut tab = rig.attach(&session, returns).await;
     assert_eq!(tab.view.draft, boxed(&[DRAFT, FIRST, SECOND]));
 
-    rig.prompts(&mut tab, FIRST).await;
-    tab.hear(|event| matches!(event, SessionEvent::RunEnded { .. }))
-        .await;
-    assert_eq!(tab.view.draft, boxed(&[DRAFT, SECOND]), "{STILL_THERE}");
-    let drafted = rig.drafts(&mut tab, SAID).await;
-    assert_eq!(drafted, boxed(&[SAID, SECOND]), "{LOST}");
+    assert_eq!(rig.drafts(&mut tab, SAID).await, SAID);
 
-    let mut other = rig.attach(&session, false).await;
-    assert_eq!(rig.drafts(&mut other, "").await, "");
     rig.host.close(session.clone()).await.unwrap();
     let meta = rig.stored(&session).meta;
-    assert_eq!((meta.input_draft, meta.queued_messages), (None, vec![]));
+    assert_eq!(meta.input_draft.as_deref(), Some(SAID));
+    assert!(meta.queued_messages.is_empty());
 }
 
-/// The tab that comes back never heard of what another client had waiting. The file keeps that
-/// apart, so it outlives the next restart too.
+/// Nobody said what becomes of it, so the file keeps it apart from the draft.
 #[tokio::test]
-async fn what_nobody_sent_again_outlives_another_restart() {
+async fn what_waits_in_a_box_nobody_touched_outlives_another_restart() {
     let mut rig = Rig::new(Vec::new());
     let session = rig.left(Some(DRAFT), &[FIRST]);
-    for draft in [SAID, SECOND] {
+    for _ in 0..2 {
         rig.resume(&session).await;
-        let mut tab = rig.attach(&session, true).await;
-        assert_eq!(rig.drafts(&mut tab, draft).await, boxed(&[draft, FIRST]));
+        let tab = rig.attach(&session, true).await;
+        assert_eq!(tab.view.draft, boxed(&[DRAFT, FIRST]));
         rig.host.close(session.clone()).await.unwrap();
         let meta = rig.stored(&session).meta;
-        assert_eq!(meta.input_draft.as_deref(), Some(draft));
+        assert_eq!(meta.input_draft.as_deref(), Some(DRAFT));
         assert_eq!(meta.queued_messages, [FIRST], "{LOST}");
         rig.host = host_of(&rig.folder, &rig.state, &rig.provider);
     }
 }
 
-/// A tab that opened on one host and typed nothing before the next one says all it was told.
+/// He typed the same words again. What waited has no id any more, so nobody can tell whether
+/// that is the same prompt, and the box is his.
+#[test_case(false ; "of_a_client_that_just_came")]
+#[test_case(true ; "of_a_client_of_the_last_host")]
 #[tokio::test]
-async fn a_box_said_as_it_was_told_doubles_nothing() {
-    let rig = Rig::new(Vec::new());
-    let session = rig.left(Some(DRAFT), &[FIRST]);
-    rig.resume(&session).await;
-    let mut tab = rig.attach(&session, true).await;
-    let whole = boxed(&[DRAFT, FIRST]);
-    assert_eq!(rig.drafts(&mut tab, &whole).await, whole);
-}
-
-/// He typed the same words again. That is no prompt from before.
-#[tokio::test]
-async fn a_prompt_of_a_client_that_just_came_changes_no_draft() {
+async fn a_prompt_changes_no_draft(returns: bool) {
     let rig = Rig::new(vec![Turn::Text(ANSWER)]);
     let session = rig.left(None, &[FIRST]);
     rig.resume(&session).await;
-    let mut tab = rig.attach(&session, false).await;
+    let mut tab = rig.attach(&session, returns).await;
     rig.prompts(&mut tab, FIRST).await;
     tab.hear(|event| matches!(event, SessionEvent::RunEnded { .. }))
         .await;

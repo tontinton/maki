@@ -250,8 +250,8 @@ enum Step {
     PlugIn,
     /// The host is out of reach until it let go of the subscription.
     Away,
-    /// The host dies with its queue, its acks and the run in flight, and before the first
-    /// answer with the session. The tab has the next one open it again.
+    /// The host goes with its queue, its acks and the run in flight. The tab has the next one
+    /// open the session again.
     Restart,
     /// The same, and another client has the session open before the tab is back.
     PhoneReopens,

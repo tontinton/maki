@@ -560,6 +560,7 @@ mod tests {
                 cwd: self.dir.path().to_path_buf(),
                 config: StartConfig::default(),
                 draft: Draft::default(),
+                has_messages: false,
                 is_worth_a_return: false,
             }
         }

@@ -44,6 +44,7 @@ mod backend;
 mod event_loop;
 mod input;
 mod present;
+mod reopen;
 mod terminal;
 mod terminal_image;
 
@@ -87,14 +88,17 @@ impl From<SessionInfo> for OpenedTab {
     }
 }
 
-/// What opens a tab again once the host of its session went, as at a `/reload`. A session
-/// with messages comes back from its file. One without has none, so this is all there is.
+/// What opens a tab again once the host of its session went, as at a `/reload` or if another
+/// host ends, see [`TabLeft::reopened`]. A session with messages comes back from its file. One
+/// without has none, so this is all there is.
 pub struct TabLeft {
     pub id: MakiId,
     pub cwd: PathBuf,
     pub config: StartConfig,
     /// The input box.
     pub draft: Draft,
+    /// It had one, so its session has a file, unless somebody deleted that.
+    pub has_messages: bool,
     /// The user has a reason to open it again. A run may have started with no message told
     /// yet.
     pub is_worth_a_return: bool,

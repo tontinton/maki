@@ -485,27 +485,11 @@ impl Recorder {
         self.with(|record| record.takes_settings = true);
     }
 
-    /// A client from before a restart sends `prompt` again, which runs. Returns the box
-    /// without it if it was in there.
-    pub(crate) fn sent_again(&self, prompt: &str) -> Option<Draft> {
-        self.with(|record| record.held.take_out(prompt)).flatten()
-    }
-
     /// What waited in the file the session came from, apart from the draft it stands behind in
     /// the box. `None` if nothing did.
     pub(crate) fn waited(&self) -> Option<(Draft, Vec<String>)> {
         let held = self.with(|record| (record.held.draft.clone(), record.held.prompts.clone()));
         held.filter(|(_, prompts)| !prompts.is_empty())
-    }
-
-    /// `draft` is of somebody who was not told of what is held. Returns the box with that
-    /// behind it, if there is any.
-    pub(crate) fn hold_behind(&self, draft: Draft) -> Option<Draft> {
-        self.with(|record| {
-            record.held.draft = draft;
-            record.held.whole()
-        })
-        .flatten()
     }
 
     /// Somebody who saw all of the box says what is left of it.

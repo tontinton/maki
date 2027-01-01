@@ -160,8 +160,7 @@ impl Process {
         let opens = async move {
             let info = host.open(request).await?;
             let (api, way) = (Arc::clone(&host) as Arc<dyn SessionApi>, SameProcess);
-            let (id, cwd) = (info.id.clone(), info.cwd.clone());
-            let (tab, view) = RemoteTab::open(api, Arc::new(way), id, cwd).await?;
+            let (tab, view) = RemoteTab::open(api, Arc::new(way), info.id.clone()).await?;
             let phone = Phone::attach(&host, info.id).await;
             Ok::<_, ApiError>((info.cwd, tab, view, phone))
         };

@@ -1,9 +1,5 @@
 //! What waited as the last process let go of a session. Nothing sends it by itself, so the
 //! next one puts it into the input box, behind the draft, for somebody to press Enter.
-//!
-//! A client that stayed while its host restarted sends its own prompts again. Such a prompt
-//! leaves the box, or it would run and stand there too. The file has no ids of what waited,
-//! so that goes by the text.
 
 use std::iter;
 
@@ -12,7 +8,7 @@ use maki_storage::sessions::{SessionMeta, StoredWriters};
 use super::Draft;
 
 /// Behind each text of the box. The last one keeps apart what is typed while maki starts.
-const TEXT_GAP: &str = "\n\n";
+pub const TEXT_GAP: &str = "\n\n";
 const EXIT_WORD: &str = "exit";
 const RUN_PREFIXES: [char; 2] = ['/', '!'];
 
@@ -74,14 +70,6 @@ impl Held {
                 .or_else(|| runs.then_some(StoredWriters::Agent)),
         })
     }
-
-    /// Returns the box without `prompt` if it waited in there. The same words can wait
-    /// twice, and then one of them stays.
-    pub(super) fn take_out(&mut self, prompt: &str) -> Option<Draft> {
-        let at = self.prompts.iter().position(|text| text == prompt)?;
-        self.prompts.remove(at);
-        Some(self.whole().unwrap_or_else(|| self.draft.clone()))
-    }
 }
 
 #[cfg(test)]
@@ -126,19 +114,5 @@ mod tests {
         let mut meta = stored(None, &[SECOND, queued]);
         hold_queued_prompts(&mut meta);
         meta.input_draft_writers
-    }
-
-    /// The same words can wait twice, and only one of them was sent again.
-    #[test_case(&[FIRST, SECOND, FIRST], &[FIRST], &boxed(&[DRAFT, SECOND, FIRST]) ; "one_of_two")]
-    #[test_case(&[FIRST, SECOND], &[SECOND, FIRST], DRAFT ; "all_of_them")]
-    #[test_case(&[SECOND], &["the docs"], &boxed(&[DRAFT, SECOND]) ; "a_part_of_one")]
-    #[test_case(&[FIRST], &[DRAFT, ""], &boxed(&[DRAFT, FIRST]) ; "none_of_them")]
-    fn a_prompt_that_runs_leaves_the_box(queued: &[&str], sent: &[&str], expected: &str) {
-        let mut held = Held::of(&stored(Some(DRAFT), queued));
-        let mut whole = held.whole().unwrap();
-        for prompt in sent {
-            whole = held.take_out(prompt).unwrap_or(whole);
-        }
-        assert_eq!(whole.text, expected);
     }
 }

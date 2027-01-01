@@ -517,6 +517,19 @@ impl Desk {
         self.tab.take().expect(LEFT_ALREADY)
     }
 
+    /// The user goes on in another tab on the session, whose host ended under the last one.
+    pub(super) fn go_on_in(&mut self, app: App, tab: RemoteTab) {
+        *self.app = app;
+        self.queue = tab.queue.clone();
+        self.tab = Some(tab);
+        self.notifications = RunNotificationState::default();
+        self.waiting.clear();
+        self.undrained = false;
+        self.resynced = true;
+        self.has_rested = false;
+        self.left_wake = false;
+    }
+
     pub(super) fn is_finished(&self) -> bool {
         self.tab.as_ref().is_none_or(RemoteTab::is_finished)
     }
@@ -936,15 +949,12 @@ impl Desk {
         }
     }
 
-    /// A prompt waits for a link that is gone. Nobody can tell whether one ran that a
-    /// summary may have taken.
+    /// A prompt waits for a link that is gone.
     fn read_refusal(&mut self, item: &QueueItemId, note: Option<&str>) {
         let mut prompts = self.prompts.iter();
         let is_wanted = prompts.any(|prompt| prompt.items.contains(item) && prompt.fate.is_none());
         let refused = note.filter(|note| note.starts_with(DROPPED));
-        let is_unknown = |it: &str| self.compacted && it.contains(MAY_HAVE_RUN);
-        let is_meant = |it: &str| it.contains(DROPPED_ON) || is_unknown(it);
-        if is_wanted && refused.is_some_and(|it| !is_meant(it)) {
+        if is_wanted && refused.is_some_and(|it| !it.contains(DROPPED_ON)) {
             self.fail(REFUSED_FOR_THE_LINK.into());
         }
     }

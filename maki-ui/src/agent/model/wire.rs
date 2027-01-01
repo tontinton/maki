@@ -9,15 +9,13 @@
 //! - The tab is on its session, however long the host was away.
 //! - Each prompt is in the transcript once at most and in the order typed. It ran, waits
 //!   in the input again or was dropped by who sent it or by a plugin, or the user was
-//!   told. That is only for one another client dropped, as a link that is gone and a host
-//!   that restarts are waited for.
-//! - What the tab sent and nobody stopped or dropped is in the transcript, however often the host
-//!   restarted, also before it stored anything.
-//! - No host runs a prompt that a model answered on one before, also if a summary took it.
+//!   told. That is only for one another client dropped, as a link that is gone is waited for.
+//! - What the tab sent and nobody stopped or dropped is in the transcript, or in the input if its
+//!   host ended first, and never in both or twice.
+//! - No host runs a prompt that was sent to one before.
 //! - What the user stopped is over, before the model or the work of a call ends it.
 //! - The host has the settings of the tab, among them what the user picked, and its draft
-//!   unless the phone set one. Behind that can be what waited as a host went and nobody
-//!   sent again.
+//!   unless the phone set one.
 //! - No prompt that ran stands in the draft too.
 //! - The tab left nothing on its own machine.
 
@@ -35,18 +33,17 @@ use maki_acp::{Dialer, RemoteHost};
 use maki_agent::SessionMailbox;
 use maki_config::{DEFAULT_INPUT_HISTORY_SIZE, UiConfig};
 use maki_protocol::{
-    CancelTarget, Command, ConfigChange, DoneReason, LinkState, ListFilter, Mode, OpenSession,
-    Policy, QuestionMode, QueueItemId, RunCause, RunOutcome, RunRecord, SessionApi, SessionId,
-    SessionView, StartConfig,
+    CancelTarget, Command, ConfigChange, LinkState, Mode, OpenSession, Policy, QuestionMode,
+    QueueItemId, RunCause, RunRecord, SessionApi, SessionId, SessionView, StartConfig,
 };
-use maki_providers::{Role, TaskEnd};
+use maki_providers::TaskEnd;
 use maki_server::testing::Watch;
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick};
 use maki_server::testing::sessions::{
     Censor, Checked, Hunt, Kind, end_work, ensure, pick, restart, state_dir, stop_work, trace,
     traced, work_as_plugins_do, work_ignores_stops,
 };
-use maki_server::{HostParams, LocalHost};
+use maki_server::{HostParams, HostSettings, LocalHost};
 use maki_storage::StateDir;
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, any, prop_oneof};
@@ -54,7 +51,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::sleep;
 
 use super::Step::{
     self, Away, Call, Cancel, Censors, Cut, Draft, EndWork, Fail, Finish, Form, Hear, HearAll,
@@ -65,8 +62,8 @@ use super::Step::{
 };
 use super::desk::{
     A_TICK, A_WHILE, Desk, Fate, HOST_STILL_RUNS, MAX_ROUNDS, MAY_HAVE_RUN, NEVER_WOKEN,
-    OWN_PROMPT, PANEL_NOT_EMPTY, Phone, WOKEN_UNDER_A_HOLD, Words, open_run, transcript_words,
-    words_of,
+    OWN_PROMPT, PANEL_NOT_EMPTY, Phone, Prompt, WOKEN_UNDER_A_HOLD, Words, open_run,
+    transcript_words, words_of,
 };
 use super::process::KNOWN_MODEL;
 use super::script::{Script, stack};
@@ -74,13 +71,14 @@ use super::{
     CASES_VAR, Feed, MAX_SHRINKS, MAX_STEPS, PICKS, SEED_VAR, TRACE_VAR, TURNS, any_feed,
     on_one_thread,
 };
-use crate::AppSession;
-use crate::agent::remote::{Left, REOPEN_PAUSE, REOPENS_MAX, RemoteTab};
+use crate::agent::remote::{Left, RemoteTab};
 use crate::agent::shared_queue::{QueuedInput, Work as Queued};
 use crate::agent::tui_subscriber;
 use crate::app::tests::enter_runtime;
 use crate::app::{App, Client, QueuedMessage, session};
+use crate::event_loop::open_again;
 use crate::storage_writer::StorageWriter;
+use crate::{AppSession, TabLeft};
 
 const CASES: u32 = 100;
 const SEED: u64 = 17;
@@ -104,8 +102,9 @@ const HOST: &str = "box";
 const NO_COMMAND: &str = "the test writes a custom command";
 const NOT_CONNECTED: &str = "the tab reaches its host";
 const NOT_OPENED: &str = "the host opens a session";
-const NEVER_REOPENED: &str = "the tab left a session closed that its host has stored";
-const HOST_TASK_ENDED: &str = "the tab let go of its session";
+const NEVER_NOTICED: &str = "the tab takes the next host for the last one";
+const NOT_IN_ONE_PLACE: &str = "times in the chat and the input";
+const RUNS_BY_ITSELF: &str = "the next host runs by itself what waited";
 const NEVER_RESTS: &str = "it never comes to rest";
 const OUT_OF_TURN: &str = "the prompts ran in another order than they were typed";
 const OTHER_CONFIG: &str = "the host has other settings than the tab";
@@ -166,20 +165,14 @@ struct Wire {
     host: Arc<LocalHost>,
     session: SessionId,
     tab: Desk,
-    /// The thinking level the user picked last, unless the phone set one since.
+    /// The way of the tab to its host.
+    remote: Arc<RemoteHost>,
+    /// The thinking level the user picked last, unless the phone set one since or it went with
+    /// its host.
     picked: Option<&'static str>,
-    /// The host lost all but the transcript of what had run.
-    restarted: bool,
-    /// The host that has the session now found a file of it.
-    was_stored: bool,
-    /// Another client opened the session after that, which knows no settings of the tab.
-    forgot_settings: bool,
-    /// When the tab had the host open the session again, which it does only so often.
-    reopened_at: Vec<Instant>,
     ran_before: HashSet<QueueItemId>,
-    /// Those of them whose run ended, and those a model answered.
+    /// Those of them whose run ended.
     ended_before: HashSet<QueueItemId>,
-    answered_before: HashSet<QueueItemId>,
     script: Script,
     dir: TempDir,
     laptop: Laptop,
@@ -196,8 +189,12 @@ impl Wire {
         written.expect(NO_COMMAND);
         let storage = StateDir::from_path(dir.path().to_path_buf());
         let (script, censor) = (Script::default(), Censor::default());
+        let folder = dir.path().canonicalize().expect(NO_COMMAND);
         let host = Arc::new(LocalHost::new(HostParams {
-            settings: feed.settings(),
+            settings: HostSettings {
+                folder: Some(folder),
+                ..feed.settings()
+            },
             ..HostParams::new(Arc::new(stack(&script, &censor)), storage)
         }));
         let open = new_session(None, dir.path());
@@ -205,20 +202,16 @@ impl Wire {
         let phone = Phone::attach(&host, session.clone()).await;
         let pipes = Pipes::new(host.clone(), latency);
         let laptop = Laptop::new();
-        let (app, tab, _) = open_tab(pipes.clone(), &session, dir.path(), &laptop).await;
+        let (app, tab, remote) = open_tab(pipes.clone(), &session, dir.path(), &laptop).await;
         Self {
             pipes,
             host,
             session,
             tab: Desk::new((Box::new(app), tab), phone, (&script, &censor), true),
+            remote,
             picked: None,
-            restarted: false,
-            was_stored: false,
-            forgot_settings: false,
-            reopened_at: Vec::new(),
             ran_before: HashSet::new(),
             ended_before: HashSet::new(),
-            answered_before: HashSet::new(),
             script,
             dir,
             laptop,
@@ -232,8 +225,9 @@ impl Wire {
     async fn take(&mut self, step: Step) -> Checked {
         let tab = &mut self.tab;
         match step {
-            // A form has the keys, and takes the Enter for a yes.
-            TypeCompact if tab.app.any_overlay_open() => {}
+            // A form has the keys, and takes the Enter for a yes. What waits in the input
+            // would make way for the command.
+            TypeCompact if tab.app.any_overlay_open() || boxed(&tab.app).next().is_some() => {}
             PickThinking(nth) => {
                 let level = LEVELS[usize::from(nth) % LEVELS.len()];
                 tab.app.pick_thinking(level)?;
@@ -262,33 +256,22 @@ impl Wire {
                 self.pipes.plug_in();
             }
             Restart => {
-                let mut newest_first = self.reopened_at.iter().rev();
-                if let Some(at) = newest_first.nth(REOPENS_MAX - 1) {
-                    // The tab counts from the answer, which was still on its way then.
-                    sleep_until(*at + REOPEN_PAUSE + A_REST).await;
-                }
                 self.unplug();
                 self.end_host().await?;
-                self.lose_unanswered().await?;
-                if self.is_stored() || !self.tab.rewound {
-                    self.was_stored = self.is_stored();
-                    self.pipes.plug_in();
-                    self.reopens().await?;
-                    self.reopened_at.push(Instant::now());
-                } else {
+                if !self.is_stored() && self.tab.rewound {
                     // A rewind took the file, and a tab that did not hear of it takes the
                     // session for deleted.
                     self.phone_reopens().await?;
-                    self.pipes.plug_in();
                 }
-                self.follow_reopened().await;
+                self.pipes.plug_in();
+                self.start_over().await?;
             }
             PhoneReopens => {
                 self.unplug();
                 self.end_host().await?;
                 self.phone_reopens().await?;
-                self.follow_reopened().await;
                 self.pipes.plug_in();
+                self.start_over().await?;
             }
             Tick => sleep(A_MOMENT).await,
             Wait => sleep(A_WHILE).await,
@@ -310,20 +293,21 @@ impl Wire {
 
     /// While the link is cut, so the tab hears of no end. A host that dies tells none.
     async fn end_host(&mut self) -> Checked {
-        let runs = self.tab.phone.look().await.root.runs.iter();
-        let runs = runs.cloned().collect::<Vec<_>>();
+        let view = self.tab.phone.look().await;
+        let config = view.config.as_ref();
+        let thinking = config.and_then(|config| config.thinking.clone());
+        self.picked = self
+            .picked
+            .filter(|picked| thinking.as_deref() == Some(*picked));
+        let runs = view.root.runs.clone();
         self.check_rerun(&runs)?;
         let mut transcript = self.tab.phone.view.root.transcript.iter();
         self.tab.compacted |= transcript.any(|told| told.message.compaction.is_some());
         for record in &runs {
             let items = record.cause.items();
             self.ran_before.extend(items.iter().cloned());
-            if let Some(end) = &record.ended {
+            if record.ended.is_some() {
                 self.ended_before.extend(items.iter().cloned());
-                let is_answer = matches!(&end.outcome, RunOutcome::Done { reason, .. } if *reason == DoneReason::EndTurn);
-                if is_answer {
-                    self.answered_before.extend(items.iter().cloned());
-                }
             }
         }
         let closed = self.host.close(self.session.clone()).await;
@@ -345,34 +329,12 @@ impl Wire {
         Err(HOST_OUTLIVED.into())
     }
 
-    /// A cut takes a prompt whose message then says no more that it ran, and one that a plugin
-    /// dropped has none.
     fn check_rerun(&self, runs: &[RunRecord]) -> Checked {
-        let denied = self.tab.censor.denied();
-        let is_denied = |item: &QueueItemId| {
-            let mut prompts = self.tab.prompts.iter();
-            prompts.any(|prompt| prompt.items.contains(item) && denied.contains(&prompt.text))
-        };
         let mut items = runs.iter().flat_map(|record| record.cause.items());
-        let again = items.find(|item| self.answered_before.contains(item) && !is_denied(item));
-        ensure(self.tab.rewound || again.is_none(), || {
-            format!("{again:?} ran again, though it was answered")
+        let again = items.find(|item| self.ran_before.contains(item));
+        ensure(again.is_none(), || {
+            format!("{again:?} ran on the host before already")
         })
-    }
-
-    /// This host has no folder, so it stores no session before a model answered. One that is
-    /// killed stores nothing as it goes.
-    async fn lose_unanswered(&mut self) -> Checked {
-        let transcript = &self.tab.phone.view.root.transcript;
-        let mut roles = transcript.iter().map(|told| &told.message.role);
-        let is_answered = roles.any(|role| *role == Role::Assistant);
-        // Each of these can leave a file without an answer.
-        let has_file = self.was_stored || self.tab.rewound || self.tab.compacted;
-        if is_answered || has_file || !self.is_stored() {
-            return Ok(());
-        }
-        let deleted = self.host.delete(self.session.clone()).await;
-        deleted.map_err(|error| error.to_string())
     }
 
     fn is_stored(&self) -> bool {
@@ -380,26 +342,11 @@ impl Wire {
         AppSession::exists(id, &StateDir::from_path(self.dir.path().to_path_buf()))
     }
 
-    /// Resolves once the tab had the host open the session.
-    async fn reopens(&self) -> Checked {
-        for _ in 0..MAX_ROUNDS {
-            let live = ListFilter {
-                live_only: true,
-                ..ListFilter::default()
-            };
-            let live = self.host.list(live).await;
-            if !live.map_err(|error| error.to_string())?.is_empty() {
-                return Ok(());
-            }
-            sleep(A_MOMENT).await;
-        }
-        Err(NEVER_REOPENED.into())
-    }
-
     async fn phone_reopens(&mut self) -> Checked {
-        self.forgot_settings = true;
-        self.was_stored = self.is_stored();
-        let resume = if self.was_stored {
+        let is_stored = self.is_stored();
+        // The phone knows no settings of the tab.
+        self.picked = self.picked.filter(|_| is_stored);
+        let resume = if is_stored {
             OpenSession::Resume {
                 id: self.session.clone(),
                 cwd: None,
@@ -414,6 +361,55 @@ impl Wire {
         opened.map(drop).map_err(|error| error.to_string())
     }
 
+    /// What the event loop does as the tab notices that its host ended.
+    async fn start_over(&mut self) -> Checked {
+        let mut rounds = 0..MAX_ROUNDS;
+        while !self.tab.is_finished() && rounds.next().is_some() {
+            sleep(A_MOMENT).await;
+            while self.tab.hear() {}
+        }
+        while self.tab.hear() {}
+        let before = self.tab.take_tab();
+        ensure(before.is_finished() && before.starts_over(), || {
+            NEVER_NOTICED.into()
+        })?;
+        let app = &mut self.tab.app;
+        app.awaits_reopen();
+        let had: Words = boxed(app).collect();
+        let left = TabLeft {
+            draft: Default::default(),
+            ..app.tab_left()
+        };
+        let remote = &self.remote;
+        let opened = open_again(Arc::clone(remote) as _, Arc::clone(remote) as _, left).await;
+        let (first, _) = opened.map_err(|error| error.to_string())?;
+        let client = self.laptop.client(self.remote.link());
+        let (app, tab) = first.take_over(client, app, &before);
+        self.tab.go_on_in(app, tab);
+        self.check_box(&had)?;
+        self.follow_reopened().await;
+        Ok(())
+    }
+
+    /// Nobody pressed Enter yet. The input `had` some of it before.
+    fn check_box(&self, had: &Words) -> Checked {
+        let app = &self.tab.app;
+        let view = app.told();
+        let mut causes = view.root.runs.iter().map(|record| &record.cause);
+        let is_quiet = causes.all(|cause| *cause == RunCause::Wake) && view.queue.is_empty();
+        ensure(is_quiet, || RUNS_BY_ITSELF.into())?;
+        let told = transcript_words(view);
+        for Prompt { text, .. } in &self.tab.prompts {
+            let there = told.iter().cloned().chain(boxed(app));
+            let times = there.filter(|word| word == text).count();
+            // A rewind puts a prompt into the input that the host may have all the same. And the
+            // user can go on with one that stands there, while the host still has it as it was.
+            let is_fine = times < 2 || self.tab.rewound || had.contains(text);
+            ensure(is_fine, || format!("{text} is {times} {NOT_IN_ONE_PLACE}"))?;
+        }
+        Ok(())
+    }
+
     async fn follow_reopened(&mut self) {
         let tab = &mut self.tab;
         tab.phone = Phone::attach(&self.host, self.session.clone()).await;
@@ -422,7 +418,6 @@ impl Wire {
             self.ran_before.insert(QueueItemId(told.id.0.clone()));
             tab.compacted |= told.message.compaction.is_some();
         }
-        self.restarted = true;
         for prompt in tab.prompts.iter_mut().filter(|prompt| !prompt.by_tab) {
             prompt.doom(Fate::Dropped);
         }
@@ -501,21 +496,12 @@ impl Wire {
             format!("{OTHER_CONFIG}: {:?}, not {shown:?}", view.config)
         })?;
         let thinking = view.config.as_ref().and_then(|it| it.thinking.as_deref());
-        // A host stores a level only once a run had it.
-        let is_kept = self.picked.is_none() || self.picked == thinking || self.forgot_settings;
+        let is_kept = self.picked.is_none() || self.picked == thinking;
         ensure(is_kept, || {
             format!("the user picked {:?}, not {thinking:?}", self.picked)
         })?;
         let draft = app.kept().draft.text;
-        // A host that restarted may have an older one, which an empty box leaves alone.
-        let is_older = self.restarted && draft.is_empty();
-        let is_followed = self.restarted
-            && view.draft.strip_prefix(&draft).is_some_and(|held| {
-                let mut held = held.split_whitespace();
-                held.all(|word| self.tab.prompts.iter().any(|prompt| prompt.text == word))
-            });
-        let is_known = self.tab.is_known_draft(&view.draft) || is_older || is_followed;
-        ensure(is_known, || {
+        ensure(self.tab.is_known_draft(&view.draft), || {
             format!("{OTHER_DRAFT}: {:?}, not {draft:?}", view.draft)
         })?;
         let config = Some(app.session_config());
@@ -559,6 +545,11 @@ impl Wire {
     }
 }
 
+/// The prompts that stand in the input of `app`.
+fn boxed(app: &App) -> impl Iterator<Item = String> {
+    words_of(app.input_box.buffer.value())
+}
+
 /// The tab's own, but for the questions, which no step answers.
 fn policy() -> Policy {
     Policy {
@@ -577,7 +568,6 @@ fn new_session(id: Option<SessionId>, cwd: &Path) -> OpenSession {
     }
 }
 
-/// The tab names it as it has the session opened again.
 fn known_model() -> StartConfig {
     StartConfig {
         model: Some(KNOWN_MODEL.into()),
@@ -638,7 +628,6 @@ pub(super) async fn open_tab(
         Arc::clone(&remote) as _,
         Arc::clone(&remote) as _,
         session.clone(),
-        cwd.to_path_buf(),
     );
     let (tab, view) = opened.await.expect(NOT_CONNECTED);
     let app = tab.app(cwd, view, laptop.client(remote.link()));
@@ -1114,36 +1103,39 @@ fn a_shell_line_on_a_lost_link_is_told() {
 }
 
 /// One prompt runs and one waits as the host restarts. The next host has the session with
-/// the first, or nothing at all before the first answer, and gets what it lacks.
+/// the first, and the input has the second. Nothing of it runs by itself.
 #[test_case(&[Type, Rest, Finish, Rest, Type, Rest, Say, Type, Rest], &[Restart] ; "once")]
-#[test_case(&[Type, Rest, Finish, Rest, Type, Rest, Say, Type, Rest], &[Restart, Restart, Restart] ; "within_a_minute")]
+#[test_case(&[Type, Rest, Finish, Rest, Type, Rest, Say, Type, Rest], &[Restart, Restart, Restart] ; "three_times")]
 #[test_case(&[Type, Rest, Say, Type, Rest], &[Restart] ; "before_the_first_answer")]
-#[test_case(&[Type, Rest, Say, Type, Rest], &[Restart, Tick, Restart, Rest, Restart] ; "before_the_first_answer_within_a_minute")]
+#[test_case(&[Type, Rest, Say, Type, Rest], &[PhoneReopens, Rest] ; "that_another_client_has_opened_already")]
 #[test_case(&[Type, Tick, Tick, Tick, Unplug, Type], &[Restart] ; "typed_as_the_host_was_away")]
 #[test_case(&[Type, Rest, Finish, Rest, TypeCompact, Type, Rest], &[Restart] ; "behind_a_compaction")]
-fn a_prompt_that_waits_runs_once_after_a_restart(sent: &[Step], restarts: &[Step]) {
+fn a_prompt_that_waits_is_in_the_input_after_a_restart(sent: &[Step], restarts: &[Step]) {
     for latency in [NO_LATENCY, REMOTE_LATENCY] {
         wired(latency, sent, async |mut wire| {
-            let start = Instant::now();
             for step in restarts {
                 wire.take(*step).await?;
                 wire.tab.note_sent();
                 wire.tab.check()?;
             }
-            ensure(start.elapsed() < REOPEN_PAUSE, || "that took long".into())?;
-            wire.settle().await?;
             let view = wire.tab.phone.fold().await;
-            let ran = transcript_words(&view).into_iter();
-            let ran: Words = ran.filter(|word| word.starts_with('p')).collect();
+            let there = transcript_words(&view).into_iter();
+            let there: Words = there
+                .chain(boxed(&wire.tab.app))
+                .filter(|word| word.starts_with(OWN_PROMPT))
+                .collect();
             let typed: Words = wire.tab.prompts.iter().map(|it| it.text.clone()).collect();
-            ensure(ran == typed, || format!("{ran:?} ran, typed {typed:?}"))
+            ensure(there == typed, || {
+                format!("{there:?} are there, typed {typed:?}")
+            })?;
+            wire.settle().await
         });
     }
 }
 
 /// What a session on another host had queued as another client closed it is in its file, and
 /// the user hears that it did not run. A tab that was away has the session opened again
-/// instead, see [`a_prompt_that_waits_runs_once_after_a_restart`].
+/// instead, see [`a_prompt_that_waits_is_in_the_input_after_a_restart`].
 #[test]
 fn a_prompt_of_a_session_that_is_closed_is_told() {
     let steps = [Type, Rest, Say, Type, Rest];
@@ -1162,7 +1154,7 @@ fn a_prompt_of_a_session_that_is_closed_is_told() {
     });
 }
 
-/// He quits while the tab still tries to have the session opened again.
+/// He quits before the next host gave the session back.
 #[test]
 fn a_tab_that_leaves_a_host_that_restarted_says_what_went_with_it() {
     let steps = [Type, Rest, Finish, Rest, Type, Rest, Say, Type, Rest];
@@ -1172,7 +1164,7 @@ fn a_tab_that_leaves_a_host_that_restarted_says_what_went_with_it() {
         gone.map_err(|error| error.to_string())?;
         wire.pipes.plug_in();
         wire.hear_for(A_REST).await;
-        ensure(!wire.tab.is_finished(), || HOST_TASK_ENDED.into())?;
+        ensure(wire.tab.is_finished(), || NEVER_NOTICED.into())?;
         let queued = wire.tab.prompts[2].text.clone();
         let Left { notes, is_told } = wire.tab.take_tab().leave().await;
         ensure(!is_told, || "the host has none of it any more".into())?;
@@ -1198,26 +1190,22 @@ fn a_tab_that_leaves_offline_says_what_was_not_set() {
 #[derive(Clone, Copy, PartialEq)]
 enum Over {
     Closed,
-    /// One that was only closed meanwhile has its file, so the host opens it again.
-    DeletedOffline,
     HostRefuses,
 }
 
 /// Only then does the tab's stream end, and the user hears of what he typed since.
 #[test_case(Over::Closed ; "closed_by_another_client")]
-#[test_case(Over::DeletedOffline ; "deleted_while_the_tab_was_away")]
 #[test_case(Over::HostRefuses ; "a_host_that_lets_nobody_in")]
 fn a_session_that_is_over_ends_the_tab(over: Over) {
     let steps = [Type, Rest, Finish, Rest];
     wired(REMOTE_LATENCY, &steps, async |mut wire| {
-        if over != Over::Closed {
+        if over == Over::HostRefuses {
             wire.unplug();
             wire.hear_for(A_TICK).await;
         }
         let session = wire.session.clone();
         let ended = match over {
             Over::Closed => wire.host.close(session).await.map(drop),
-            Over::DeletedOffline => wire.host.delete(session).await,
             Over::HostRefuses => Ok(()),
         };
         ended.map_err(|error| error.to_string())?;
@@ -1225,7 +1213,7 @@ fn a_session_that_is_over_ends_the_tab(over: Over) {
         wire.tab.note_sent();
         match over {
             Over::HostRefuses => wire.pipes.unplug(io::ErrorKind::PermissionDenied),
-            Over::Closed | Over::DeletedOffline => wire.pipes.plug_in(),
+            Over::Closed => wire.pipes.plug_in(),
         }
         wire.hear_for(A_WHILE).await;
         ensure(wire.tab.is_finished(), || "the tab goes on".into())?;

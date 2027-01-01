@@ -1260,7 +1260,7 @@ impl SessionApi for LocalHost {
         cmd: Command,
     ) -> Result<CommandAck, ApiError> {
         // Never closed. A host that leaves lets no command in, so one waits here
-        // until the process ends, and its client sends it to the next host.
+        // until the process ends, and its client still has it.
         let on_its_way = self.commands.acquire().await;
         let session = self.subscription(sub)?;
         let hosted = self.hosted(&session).await?;

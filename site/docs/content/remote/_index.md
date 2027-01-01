@@ -140,11 +140,13 @@ When the agent finished a plan, every terminal on the session shows it and asks 
 
 A `!` or `!!` command runs on the host, as the user of the host, in the folder of the session. It gets the env of the host and not that of your terminal here, without the API keys of the providers. Maki asks for no permission, since you typed the command. Every terminal on the session shows it with its output. `Esc Esc` during a run stops it too. If you quit, it goes on, and it ends by itself after 5 minutes. When the session ends, as with `maki serve stop`, the command ends with it.
 
-When the host was stopped or crashed, the TUI starts it again and opens the session by itself. A run that was going is cut off. Prompts that waited are sent again and run once, but a queued `/compact` is not. A prompt that waited for another client which does not come back stays in the saved draft.
+When the host was stopped or crashed, the TUI starts it again and opens the session by itself. The chat says so. A run that was going is cut off. Prompts that waited are in the input, above what you were typing, and so are those you sent while the host was away. They keep their images. None of them runs until you press `Enter`. If several terminals are on the session, each of them has the prompts that waited, so send them from one.
+
+A queued `/compact` is dropped, and the chat names it, like a `!` command that may have run. `/yolo` and the permission rules of the session are gone with the host. If the next host cannot open the session after ten tries, the chat says why and the input keeps its text.
 
 ### When the link drops
 
-The run goes on in the host. The status bar, which names the host before the folder and its git branch, shows how long the host has been away and the last error from ssh, docker or podman. You can keep typing: prompts and answers wait, and go out once the host is back. A rewind, `/new`, `/fork` and `!` commands are refused until then, since the session may have moved on. A `!` command that was on its way as the link dropped is not sent again, because a late `git push` is worse than a missing one. If the host does not show it, the chat says that it may have run.
+The run goes on in the host. The status bar, which names the host before the folder and its git branch, shows how long the host has been away and the last error from ssh, docker or podman. You can keep typing: prompts and answers wait, and go out once the host is back. If the host itself ended meanwhile, the prompts are in the input instead. A rewind, `/new`, `/fork` and `!` commands are refused until then, since the session may have moved on. A `!` command that was on its way as the link dropped is not sent again, because a late `git push` is worse than a missing one. If the host does not show it, the chat says that it may have run.
 
 A link can also go silent while it stays open, like when ssh stalls. So Maki asks the host for a sign of life every 10 seconds. If no answer comes and nothing arrives from the host for 10 seconds, Maki treats the link as dropped. While a large prompt uploads, for example one with images, Maki waits longer: 1 second more for each 10 kB. An upload needs a link of at least 10 kB per second.
 
@@ -182,7 +184,7 @@ maki --remote docker://box
 - **The user** is the one the container runs as, which is often root. Its home has the sessions, logins and trust decisions of the container. Put `~/.local/state/maki` on a volume to keep the sessions when the container is made anew.
 - **The folder** is an absolute path in the container. A name is that of a container that runs, or its id.
 
-The host stays in the container when you quit, and ends with it. `docker stop` kills it, which can lose the last second of a session. `docker exec box maki serve stop` ends it in order. When the container restarts while the TUI is open, the TUI waits, starts a new host and opens the session again. A run that was going is cut off.
+The host stays in the container when you quit, and ends with it. `docker stop` kills it, which can lose the last second of a session. `docker exec box maki serve stop` ends it in order. When the container restarts while the TUI is open, the TUI waits, starts a new host and opens the session again. A run that was going is cut off, and prompts that waited are in the input.
 
 `--init` clears away hosts that ended. Without it they stay in the process list, unless the first process of the container does that itself.
 

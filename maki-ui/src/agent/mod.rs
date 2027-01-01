@@ -11,7 +11,7 @@ use maki_protocol::{AskKinds, ClientInfo, ClientKind, Subscriber};
 use crate::app::App;
 
 pub(crate) use self::host::{HostUpdate, NotTaken, Resync, Told};
-pub(crate) use self::remote::{Left, RemoteTab, Unanswered};
+pub(crate) use self::remote::{Left, RemoteTab, Unanswered, is_refused};
 pub(crate) use self::settings::{DRAFT_GAP, Kept, apply_change};
 pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
 

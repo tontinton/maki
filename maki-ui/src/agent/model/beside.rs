@@ -7,6 +7,7 @@ use std::fs;
 use std::io;
 use std::mem;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,9 +18,10 @@ use maki_agent::channel::try_recv;
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
     ApiError, Command, CommandAck, CommandKey, ConfigChange, HostInfo, HostLink, LinkState,
-    ListFilter, OpenSession, SameProcess, SessionApi, SessionId, SessionInfo, SessionSummary,
-    SessionTotals, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
+    ListFilter, OpenSession, SameProcess, SessionApi, SessionConfig, SessionId, SessionInfo,
+    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
 };
+use maki_server::persist::TEXT_GAP;
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick, Session, Task};
 use maki_server::testing::sessions::{Checked, Hunt, ensure, traced};
 use maki_server::testing::{
@@ -47,15 +49,16 @@ use super::process::KNOWN_MODEL;
 use super::wire::{Laptop, open_tab};
 use super::world::{CWD, World};
 use super::{CASES_VAR, MAX_SHRINKS, MAX_STEPS, SEED_VAR, play_until, quiet_step};
+use crate::TabLeft;
 use crate::agent::host::DROPPED_ON;
-use crate::agent::remote::{DELETED, NOT_REOPENED, RemoteTab};
+use crate::agent::remote::{DELETED, RemoteTab};
 use crate::agent::{CLIENT_NAME, tui_subscriber};
 use crate::app::session::policy;
 use crate::app::tests::drawn_chats;
 use crate::app::{App, Attention, Mode, Msg};
 use crate::components::keybindings::key::{FORK, POP_QUEUE};
 use crate::components::{Action, Status, key};
-use crate::event_loop::{RunNotificationState, follow_host};
+use crate::event_loop::{RunNotificationState, follow_host, open_again};
 
 const CASES: u32 = 30;
 const SEED: u64 = 19;
@@ -101,7 +104,9 @@ const PICKED: &str = "Blue";
 const TYPED: &str = "a sunset";
 const NEWER: &str = "speaks a newer wire than this maki";
 const STILL_ON: &str = "the tab goes on with a session its host does not tell";
-const NEVER_BACK: &str = "the tab let go of a session its host has stored";
+const NEVER_BACK: &str = "the tab does not notice that its host ended";
+/// So often the next host is asked for a session that it does not have.
+const TRIES: usize = 10;
 const OTHER_SCREEN: &str = "draws another screen than the local tab";
 const PLAN: &str = "# Plan\n\nFix the parser\n";
 const PLAN_STEP: &str = "Fix the parser";
@@ -114,6 +119,8 @@ struct Served {
     runs: Mutex<Arc<LocalHost>>,
     /// The answer to whoever subscribes.
     refuses: Mutex<Option<ApiError>>,
+    /// How often a session was asked for.
+    asked: AtomicUsize,
 }
 
 impl Served {
@@ -121,6 +128,7 @@ impl Served {
         Self {
             runs: Mutex::new(runs),
             refuses: Mutex::default(),
+            asked: AtomicUsize::new(0),
         }
     }
 
@@ -140,6 +148,7 @@ impl Served {
 #[async_trait]
 impl SessionApi for Served {
     async fn open(&self, req: OpenSession) -> Result<SessionInfo, ApiError> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
         self.now().open(req).await
     }
 
@@ -227,7 +236,7 @@ impl Seat {
         cwd: &Path,
     ) -> Self {
         let (host, way) = (Arc::clone(&api), Arc::clone(&link));
-        let opened = RemoteTab::open(host, way, session, cwd.to_path_buf()).await;
+        let opened = RemoteTab::open(host, way, session).await;
         let (tab, view) = opened.expect(NOT_OPENED);
         let laptop = Laptop::new();
         let app = tab.app(cwd, view, laptop.client(link.state()));
@@ -316,6 +325,26 @@ impl Seat {
         let mut there = Self::on(api, link, info.id, &info.cwd).await;
         there.catch_up().await;
         (there, draft)
+    }
+
+    /// What the event loop does as the tab notices that its host ended.
+    async fn start_over(&mut self) -> Result<(), ApiError> {
+        for _ in 0..TRIES {
+            self.catch_up().await;
+        }
+        let is_noticed = self.tab.is_finished() && self.tab.starts_over();
+        assert!(is_noticed, "{NEVER_BACK}: {:?}", self.tab.why_over());
+        self.app.awaits_reopen();
+        let left = TabLeft {
+            draft: Default::default(),
+            ..self.app.tab_left()
+        };
+        let (host, way) = (Arc::clone(&self.api), Arc::clone(&self.link));
+        let (first, _) = open_again(host, way, left).await?;
+        let client = self.laptop.client(self.link.state());
+        (self.app, self.tab) = first.take_over(client, &mut self.app, &self.tab);
+        self.catch_up().await;
+        Ok(())
     }
 
     /// The tab has all a client that comes now is told, and left nothing on its machine.
@@ -940,8 +969,8 @@ async fn restartable(state: &TempDir) -> (Arc<Served>, Arc<Pipes>, Seat) {
     (served, pipes, there)
 }
 
-/// It has the session file and nothing of what it knew before. The tab opens the session
-/// again and says its draft again.
+/// It has the session file and nothing of what it knew before. The yolo went with it, as the
+/// rules did that were there beside it.
 #[test_case(false ; "as_the_tab_listens")]
 #[test_case(true ; "while_the_tab_is_away")]
 #[tokio::test(start_paused = true)]
@@ -963,94 +992,94 @@ async fn a_tab_goes_on_after_its_host_restarted(is_away: bool) {
     served.restart(state.path(), vec![Turn::Text(NEXT_REPLY)]);
     there.catch_up().await;
     pipes.plug_in();
-    for _ in 0..10 {
-        there.catch_up().await;
-    }
+    there.start_over().await.expect(NOT_OPENED);
 
-    assert!(
-        !there.tab.is_finished(),
-        "{NEVER_BACK}: {:?}",
-        there.tab.why_over()
-    );
+    assert!(there.chat().contains(REPLY), "{}", there.chat());
     assert_eq!(there.app.input_box.buffer.value(), SECOND);
-    assert_eq!(there.app.session_config(), before);
-    let session = SessionId(there.app.state.session.id.to_string());
-    let mut watch = Watch::attach(&*served.now(), &session, tui_subscriber()).await;
-    watch.ready();
-    assert_eq!(watch.view.draft, SECOND);
-    drop(watch);
+    let without_yolo = SessionConfig {
+        yolo: false,
+        ..before
+    };
+    assert_eq!(there.app.session_config(), without_yolo);
     there.press(KeyCode::Enter);
     there.catch_up().await;
     assert!(there.chat().contains(NEXT_REPLY), "{}", there.chat());
 }
 
-/// The host dies in the first run, so it stored nothing. The next one opens the session
-/// anew in its folder and on its settings, and gets the prompts again.
+/// No file has any of it. The next host opens the session anew in its folder and on its
+/// settings, and the input has the prompt that never went out and what the user typed behind.
 #[tokio::test(start_paused = true)]
-async fn a_session_without_an_answer_outlives_its_host() {
+async fn a_blank_session_outlives_its_host() {
     let state = TempDir::new().unwrap();
     let storage = StateDir::from_path(state.path().to_path_buf());
-    let provider = ScriptedProvider::new(vec![Turn::Stall(NEXT_REPLY)]);
+    let provider = ScriptedProvider::new(Vec::new());
     let host = local_host(provider, storage, HostSettings::default());
     let served = Arc::new(Served::new(Arc::new(host)));
     let opened = served.open(new_session(state.path(), None)).await;
     let session = opened.expect(NOT_OPENED).id;
     let pipes = Pipes::new(served.clone(), REMOTE_LATENCY);
     let mut there = Seat::at(Arc::clone(&pipes), &session, state.path()).await;
-    let watch = Watch::attach(&*served.now(), &session, tui_subscriber()).await;
-    let workflow = Command::Config {
-        change: ConfigChange::Workflow { on: true },
-    };
-    let sent = served.send(&watch.id, CommandKey(CALL.into()), workflow);
-    sent.await.unwrap();
-    drop(watch);
-    for line in [FIRST, SECOND] {
-        there.type_line(line).await;
-    }
+    there.app.change(ConfigChange::Workflow { on: true });
+    there.catch_up().await;
 
+    pipes.unplug(io::ErrorKind::ConnectionRefused);
+    there.type_line(FIRST).await;
+    for typed in SECOND.chars() {
+        there.press(KeyCode::Char(typed));
+    }
     let next = TempDir::new().unwrap();
-    for replies in [
-        vec![Turn::Stall(NEXT_REPLY)],
-        vec![Turn::Text(REPLY), Turn::Text(REPLY)],
-    ] {
-        pipes.unplug(io::ErrorKind::ConnectionRefused);
-        served.restart(next.path(), replies);
-        pipes.plug_in();
-        for _ in 0..10 {
-            there.catch_up().await;
-        }
-    }
+    served.restart(next.path(), vec![Turn::Text(REPLY)]);
+    pipes.plug_in();
+    there.start_over().await.expect(NOT_OPENED);
 
-    assert!(!there.tab.is_finished(), "{:?}", there.tab.why_over());
+    assert_eq!(there.app.state.id.to_string(), session.0);
+    assert!(there.app.session_config().workflow);
+    assert!(there.app.told().root.runs.is_empty());
+    let boxed = there.app.input_box.buffer.value();
+    assert_eq!(boxed, [FIRST, SECOND].join(TEXT_GAP));
+    there.press(KeyCode::Enter);
+    there.catch_up().await;
     assert!(there.chat().contains(REPLY), "{}", there.chat());
-    let mut watch = Watch::attach(&*served.now(), &session, tui_subscriber()).await;
-    watch.ready();
-    let transcript = watch.view.root.transcript.iter();
-    let said = transcript.filter_map(|told| told.message.user_text());
-    let said: Vec<&str> = said.filter(|text| [FIRST, SECOND].contains(text)).collect();
-    assert_eq!(said, [FIRST, SECOND]);
-    assert!(watch.view.config.is_some_and(|config| config.workflow));
 }
 
 /// No later try changes any of it.
-#[test_case(Some(ApiError::Incompatible { message: NEWER.into() }), NEWER ; "another_maki_runs_there")]
-#[test_case(None, NOT_REOPENED ; "without_its_file")]
 #[tokio::test(start_paused = true)]
-async fn a_session_the_host_does_not_give_back_is_over(refuses: Option<ApiError>, why: &str) {
+async fn a_host_of_another_wire_ends_the_tab() {
     let state = TempDir::new().unwrap();
     let (served, pipes, mut there) = restartable(&state).await;
     pipes.unplug(io::ErrorKind::ConnectionRefused);
     let next = TempDir::new().unwrap();
     served.restart(next.path(), Vec::new());
-    *served.refuses.lock().unwrap() = refuses;
+    *served.refuses.lock().unwrap() = Some(ApiError::Incompatible {
+        message: NEWER.into(),
+    });
     pipes.plug_in();
     for _ in 0..10 {
         there.catch_up().await;
     }
 
     assert!(there.tab.is_finished(), "{STILL_ON}");
+    assert!(!there.tab.starts_over());
     let told = there.tab.why_over().unwrap_or_default();
-    assert!(told.contains(why), "{told}");
+    assert!(told.contains(NEWER), "{told}");
+}
+
+/// The process before may have yet to store it, so the next one is asked for a while. An
+/// empty session in its place would hide that the chat is gone.
+#[tokio::test(start_paused = true)]
+async fn a_session_without_its_file_is_given_up_on_after_ten_tries() {
+    let state = TempDir::new().unwrap();
+    let (served, pipes, mut there) = restartable(&state).await;
+    pipes.unplug(io::ErrorKind::ConnectionRefused);
+    let next = TempDir::new().unwrap();
+    served.restart(next.path(), Vec::new());
+    pipes.plug_in();
+    served.asked.store(0, Ordering::Relaxed);
+
+    let refused = there.start_over().await;
+
+    assert!(matches!(refused, Err(ApiError::NotFound { .. })));
+    assert_eq!(served.asked.load(Ordering::Relaxed), TRIES);
 }
 
 #[tokio::test(start_paused = true)]

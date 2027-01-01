@@ -371,7 +371,7 @@ impl Hosted {
         let opens = async {
             let info = host.open(request).await?;
             let api = Arc::clone(&host) as Arc<dyn SessionApi>;
-            RemoteTab::open(api, Arc::new(SameProcess), info.id, info.cwd).await
+            RemoteTab::open(api, Arc::new(SameProcess), info.id).await
         };
         let (tab, view) = runtime().block_on(opens).expect(NOT_OPENED);
         Self {

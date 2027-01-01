@@ -15,7 +15,7 @@ use super::{
     BASH, CALL, LINE, PROMPT, Phony, REASON, There, draws, finished_call, running_call, said,
     type_text,
 };
-use crate::agent::host::{HostUpdate, TabHost};
+use crate::agent::host::{End, HostUpdate, TabHost};
 use crate::agent::{Resync, Told};
 use crate::app::{App, Msg};
 use crate::components::{Action, key};
@@ -199,7 +199,7 @@ async fn a_message_the_host_refused_waits_no_more() {
     let mut app = there.app;
     let (updates, mut heard) = unbounded_channel();
     let mut tab = TabHost::new((there.feed, there.posted), updates);
-    tab.settle(false).await;
+    tab.settle(End::OfTab).await;
     let Ok(HostUpdate::SubagentAnswered {
         child,
         message,

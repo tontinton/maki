@@ -3,7 +3,8 @@
 //! caller posts and goes on, in or out of reach of the host. A command goes out at once if
 //! there is a stream, and with all the others again on each new one, in order and under its
 //! key, which the host acts on once (decision 15). Only a command line of the user goes out
-//! once.
+//! once. The next host knows no key of the last one, so nothing here goes on with it: its
+//! caller starts over with a list of its own.
 //!
 //! A host answers each command, if only with a refusal. [`ApiError::Transport`] says that
 //! nobody did, which a host of this process never says, so there the list is empty but for
@@ -30,7 +31,6 @@ use crate::{
 pub const OFFLINE: &str = "offline, and this command is not kept until the host is back";
 pub const UNANSWERED: &str =
     "the link dropped before the host answered, so the command may have run";
-pub const RESTARTED: &str = "the host restarted before it answered, so the command may have run";
 pub const TAKEN_BACK: &str = "taken back before it went out";
 pub const CLOSED: &str = "the session was left before the host answered";
 
@@ -179,21 +179,6 @@ fn must_not_wait(command: &Command) -> bool {
         )
 }
 
-/// Whether `command` could act twice if it went out again to a host that restarted, which
-/// knows no key any more. The caller finds a prompt in the transcript. All else only sets or
-/// names something.
-fn could_repeat(command: &Command) -> bool {
-    must_not_wait(command)
-        || matches!(
-            command,
-            Command::Prompt { .. }
-                | Command::Steer { .. }
-                | Command::Compact { .. }
-                | Command::SubagentSend { .. }
-                | Command::DrawCall { click: Some(_), .. }
-        )
-}
-
 /// The item `command` takes back, if it does.
 fn taken_back_by(command: &Command) -> Option<&QueueItemId> {
     match command {
@@ -298,45 +283,6 @@ impl Outbox {
     pub fn subscribed(&self, subscription: &Subscription) {
         let mut queue = self.inner.queue();
         self.inner.goes_on(&mut queue, subscription.id.clone());
-    }
-
-    /// [`Self::subscribed`] on a host that restarted, which knows no key of before. All that
-    /// went out and could act twice is refused, and `again` is what the caller wants done all
-    /// the same, oldest first. Its prompts go ahead of what never went out. Its settings are
-    /// those the last host had, so they go ahead of all that was asked for since. Returns the
-    /// acks of `again`, in its order.
-    pub fn restarted(
-        &self,
-        id: SubscriptionId,
-        again: Vec<(CommandKey, Command)>,
-    ) -> Vec<BoxFuture<'static, Acked>> {
-        let mut queue = self.inner.queue();
-        queue.settle(&Err(transport(RESTARTED)), |entry| {
-            entry.sent != Sent::Never && could_repeat(&entry.command)
-        });
-        let again = again.into_iter();
-        let (again, acks): (Vec<_>, Vec<_>) = again
-            .map(|(key, command)| queue.entry(key, command))
-            .unzip();
-        let (prompts, settings): (Vec<_>, Vec<_>) = again
-            .into_iter()
-            .partition(|entry| could_repeat(&entry.command));
-        let last_sent = queue.entries.iter().rposition(|it| it.sent != Sent::Never);
-        let went_out = last_sent.map_or(0, |at| at + 1);
-        queue.entries.splice(went_out..went_out, prompts);
-        queue.entries.splice(0..0, settings);
-        self.inner.goes_on(&mut queue, id);
-        acks
-    }
-
-    /// What was posted and never went out, so no host acted on it.
-    pub fn unsent(&self) -> HashSet<CommandKey> {
-        let queue = self.inner.queue();
-        let unsent = queue
-            .entries
-            .iter()
-            .filter(|entry| entry.sent == Sent::Never);
-        unsent.map(|entry| entry.key.clone()).collect()
     }
 
     /// Takes the command before it returns, so commands go out in the order
@@ -483,8 +429,7 @@ impl Inner {
 
     fn answered(&self, key: &CommandKey, trip: Trip, acked: &Acked) {
         let mut queue = self.queue();
-        // One that went out again since waits for the answer to that. This one may be of the
-        // host before a restart, as a restart of the session alone keeps the link up.
+        // One that went out again since waits for the answer to that.
         let is_it = |entry: &Entry| entry.key == *key && entry.sent == Sent::On(trip);
         if !is_untaken(acked) {
             queue.settle(acked, is_it);

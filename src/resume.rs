@@ -13,7 +13,7 @@ use maki_acp::router::plain_line;
 use maki_agent::session::StoredSession;
 use maki_otel::emit::{START_CONTINUE, START_FRESH, START_RESUME};
 use maki_protocol::{
-    ApiError, HostInfo, ListFilter, Mode, OpenSession as HostOpen, Policy, RejectCode, SessionApi,
+    ApiError, HostInfo, ListFilter, OpenSession as HostOpen, Policy, RejectCode, SessionApi,
     SessionId, SessionInfo, StartConfig,
 };
 use maki_server::LocalHost;
@@ -36,7 +36,6 @@ const STARTS_OVER: &str = "cannot be opened, so this is a new one:";
 /// The same for a tab of a `/reload`.
 const LOST_SESSION: &str = "A tab could not go on with its session";
 const INPUT_STAYS: &str = "so it has a new one, with what was in its input:";
-const LOST_SETTING: &str = "A tab could not keep a setting over the reload:";
 const PICKER_NEEDS_ID: &str = "-r/--resume needs a session id with --print or --fork-session";
 const ID_IN_USE: &str = "--session-id names a session that already exists";
 const ID_IN_USE_HINT: &str = "pass -r/--resume to continue it, or --fork-session to copy it";
@@ -264,20 +263,9 @@ async fn why_here(refused: Report, storage: &StateDir) -> Report {
 /// Nobody held the session meanwhile, so another maki can have it by now. Then the tab gets a
 /// new one. Returns what the user has to hear of that, and of a setting that is gone.
 pub async fn reopen(host: &LocalHost, left: &TabLeft) -> Result<(OpenedTab, Option<String>)> {
-    let id = SessionId(left.id.to_string());
-    let resume = HostOpen::Resume {
-        id: id.clone(),
-        cwd: None,
-        policy: tab_policy(),
-        config: StartConfig::default(),
-        mcp_servers: Vec::new(),
-    };
-    let error = match host.open_again(resume).await {
-        Ok(session) => return Ok((session.into(), None)),
-        Err(ApiError::NotFound { .. }) => match anew(host, Some(id), left).await {
-            Ok(opened) => return Ok(opened),
-            Err(error) => error,
-        },
+    let resumed = host.open_again(left.resume()).await;
+    let error = match left.reopened(host, resumed).await {
+        Ok(opened) => return Ok(opened),
         Err(error) => error,
     };
     warn!(%error, session_id = %left.id, "a tab lost its session over a reload");
@@ -285,66 +273,8 @@ pub async fn reopen(host: &LocalHost, left: &TabLeft) -> Result<(OpenedTab, Opti
         "{LOST_SESSION}, {}, {INPUT_STAYS} {error}",
         left.id
     ));
-    let (tab, _) = anew(host, None, left).await?;
+    let (tab, _) = left.anew(host, None).await?;
     Ok((tab, Some(notice)))
-}
-
-/// A session with nothing in it but what the tab had, less what the host does not take any
-/// more, like the model of a package that is gone.
-async fn anew(
-    host: &LocalHost,
-    id: Option<SessionId>,
-    left: &TabLeft,
-) -> Result<(OpenedTab, Option<String>), ApiError> {
-    let mut config = left.config.clone();
-    if let Some(Mode::Plan { path }) = &mut config.mode {
-        // Most blank tabs have only the name of a file yet, and the next name does as well.
-        path.take_if(|path| !path.exists());
-    }
-    let mut notice = None;
-    loop {
-        let request = HostOpen::New {
-            id: id.clone(),
-            cwd: left.cwd.clone(),
-            policy: tab_policy(),
-            config: config.clone(),
-            mcp_servers: Vec::new(),
-        };
-        let error = match host.open(request).await {
-            Ok(session) => {
-                let draft = Some(left.draft.clone());
-                let tab = OpenedTab {
-                    draft,
-                    ..session.into()
-                };
-                return Ok((tab, notice));
-            }
-            Err(error) => error,
-        };
-        let mut fewer = config.clone();
-        let why = match &error {
-            ApiError::Rejected {
-                code: RejectCode::UnknownModel,
-                message,
-            } => {
-                fewer.model = None;
-                message
-            }
-            ApiError::Rejected {
-                code: RejectCode::InvalidValue,
-                message,
-            } => {
-                fewer = StartConfig::default();
-                message
-            }
-            _ => return Err(error),
-        };
-        if fewer == config {
-            return Err(error);
-        }
-        config = fewer;
-        notice = Some(plain_line(&format!("{LOST_SETTING} {why}")));
-    }
 }
 
 /// The command that opens a session another process has in the folder it is stored in, on
@@ -448,6 +378,7 @@ mod tests {
     };
     use maki_providers::{Message, TokenUsage};
     use maki_server::HostParams;
+    use maki_server::persist::Draft;
     use maki_server::testing::sessions::log_in;
     use maki_server::testing::{ScriptedProvider, ScriptedStack};
     use maki_storage::sessions::SessionClaim;
@@ -766,6 +697,27 @@ mod tests {
 
         assert_eq!(error, format!("{why}\n{BUSY_HINT}"));
         assert_eq!(stored_messages(&storage, stored), 1, "{SURVIVED}");
+    }
+
+    /// The chat is gone, and an empty one under the same id would hide that.
+    #[test_case(true ; "one_with_messages")]
+    #[test_case(false ; "one_that_never_had_any")]
+    #[tokio::test]
+    async fn a_session_whose_file_went_over_a_reload_is_told(has_messages: bool) {
+        let (_dir, storage, cwd) = empty_storage();
+        let left = TabLeft {
+            id: MakiId::generate(),
+            cwd: cwd.into(),
+            config: StartConfig::default(),
+            draft: Draft::default(),
+            has_messages,
+            is_worth_a_return: has_messages,
+        };
+
+        let (tab, notice) = reopen(&host(&storage), &left).await.expect(OPENS);
+
+        assert_eq!(tab.session.id.0 != left.id.to_string(), has_messages);
+        assert_eq!(notice.is_some(), has_messages);
     }
 
     /// A host that answers every open with the id it was proposed, or the

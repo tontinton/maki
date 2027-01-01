@@ -1425,6 +1425,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
                 cwd: PathBuf::from("/srv/\x1b'; reboot #"),
                 config: StartConfig::default(),
                 draft: Draft::default(),
+                has_messages: is_worth_a_return,
                 is_worth_a_return,
             }],
             focused: 0,

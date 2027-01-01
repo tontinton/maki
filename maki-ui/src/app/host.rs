@@ -33,6 +33,7 @@ use crate::storage_writer::StorageWriter;
 
 pub(crate) const NOT_HERE_MSG: &str = "not on a remote session yet";
 const OVER_MSG: &str = "this session is over, /new starts another";
+const REOPENING_MSG: &str = "the host ended, opening the session again";
 const GONE_MSG: &str = "the host is gone for good, quit and start maki again";
 const OFFLINE_MSG: &str = "offline, try again once the host is back";
 /// A link that went quiet reads as up until a probe of it failed, like after the machine
@@ -103,14 +104,21 @@ fn no_rules() -> PermissionManager {
     )
 }
 
+/// The tab hears no more of its session.
+#[derive(Clone, Copy, PartialEq)]
+enum Over {
+    ForGood,
+    /// Its host ended, and the next one is asked for it.
+    UntilReopened,
+}
+
 /// The way from a tab to its host.
 pub(super) struct Link {
     /// As the user knows the host. `None` for one in this process, which he need not know of.
     host: Option<Arc<str>>,
     state: watch::Receiver<LinkState>,
     unanswered: Arc<Unanswered>,
-    /// The tab hears no more of the session.
-    is_over: bool,
+    over: Option<Over>,
 }
 
 impl Link {
@@ -123,7 +131,7 @@ impl Link {
             host,
             state,
             unanswered,
-            is_over: false,
+            over: None,
         }
     }
 
@@ -254,14 +262,16 @@ impl App {
             host,
             state,
             unanswered,
-            is_over,
+            over,
         } = &self.link;
+        // It looks at the link too, and nobody may do that twice at a time.
+        let over = over.map(|_| self.why_over().to_owned());
         let Some(host) = host else {
-            return is_over.then(|| OVER_MSG.to_owned());
+            return over;
         };
         match &*state.borrow() {
             LinkState::Gone(_) => Some(format!("{host} is gone for good")),
-            _ if *is_over => Some(OVER_MSG.to_owned()),
+            _ if over.is_some() => over,
             LinkState::Down { since, why } => {
                 let away = for_how_long(since.elapsed());
                 let why = why.as_ref().map(|why| format!(": {}", reason(why)));
@@ -280,9 +290,24 @@ impl App {
         }
     }
 
+    /// The host ended, and the next one is asked for the session. Until that has it the tab
+    /// takes nothing, and the user can type on in the box.
+    pub(crate) fn awaits_reopen(&mut self) {
+        self.link.over = Some(Over::UntilReopened);
+        self.status = Status::Idle;
+        // What was typed for the windows of its plugins goes into the box.
+        self.view.ui.clear();
+        self.view.picks.clear();
+        self.remake_host_windows();
+    }
+
+    pub(super) fn is_awaiting_reopen(&self) -> bool {
+        self.link.over == Some(Over::UntilReopened)
+    }
+
     /// The tab hears no more of the session, for `why`.
     pub(crate) fn lose_session(&mut self, why: String) {
-        self.link.is_over = true;
+        self.link.over = Some(Over::ForGood);
         self.end_main_turn(ChatEventResult::Error(why), false);
         // The bar says it for good, and needs the room to answer the user.
         self.status = Status::Idle;
@@ -299,6 +324,7 @@ impl App {
     pub(super) fn why_over(&self) -> &'static str {
         match &*self.link.state.borrow() {
             LinkState::Gone(_) => GONE_MSG,
+            _ if self.is_awaiting_reopen() => REOPENING_MSG,
             LinkState::Up | LinkState::Down { .. } => OVER_MSG,
         }
     }
@@ -320,7 +346,7 @@ impl App {
     }
 
     pub(crate) fn is_over(&self) -> bool {
-        self.link.is_over
+        self.link.over.is_some()
     }
 
     pub(super) fn out_of_reach(&self) -> Option<&'static str> {
@@ -335,7 +361,7 @@ impl App {
     /// Unsaid, he would believe that nothing asks him.
     pub(crate) fn check_yolo_taken(&mut self) {
         if !self.permissions.is_yolo() {
-            self.say_not_taken(YOLO_NOT_TAKEN_MSG.into());
+            self.show_notice(YOLO_NOT_TAKEN_MSG.into());
         }
     }
 
@@ -346,11 +372,11 @@ impl App {
             && config.model != asked
         {
             let told = model_not_taken(asked, &config.model);
-            self.say_not_taken(told);
+            self.show_notice(told);
         }
     }
 
-    fn say_not_taken(&mut self, told: String) {
+    pub(super) fn show_notice(&mut self, told: String) {
         let row = DisplayMessage::new(DisplayRole::Notice, told);
         self.main_chat().push(row);
     }

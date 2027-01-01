@@ -1,7 +1,7 @@
 //! The [`Outbox`] of a client that stays, against a real host behind links
 //! that break at any byte, and against hosts the test speaks for.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,12 +13,11 @@ use async_trait::async_trait;
 use futures::future::{BoxFuture, join};
 use futures::{FutureExt, StreamExt};
 use maki_agent::pick::PickDid;
-use maki_protocol::outbox::{CLOSED, OFFLINE, RESTARTED, TAKEN_BACK, UNANSWERED};
+use maki_protocol::outbox::{CLOSED, OFFLINE, TAKEN_BACK, UNANSWERED};
 use maki_protocol::{
     ApiError, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
-    LogEpoch, MessageId, OpenSession, Outbox, PromptInput, QueueItemId, RunId, Seq, Sequenced,
-    SessionApi, SessionEvent, SessionId, SessionView, StartConfig, Subscription, SubscriptionId,
-    UiInput, UiKey, WinId,
+    LogEpoch, MessageId, Outbox, QueueItemId, RunId, Seq, Sequenced, SessionApi, SessionEvent,
+    SessionId, SessionView, Subscription, SubscriptionId, UiInput, UiKey, WinId,
 };
 use maki_providers::Role;
 use maki_server::testing::{Turn, Watch, body_runner, scripted_host};
@@ -32,12 +31,12 @@ use test_case::test_case;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::runtime::Builder;
 use tokio::sync::watch;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{
     CONNECT_FAILED, FIRST, OPEN_FAILED, PROMPT, REPLY, RESUME_DIVERGED, SECOND, SEND_FAILED,
-    SESSION, SUBSCRIBE_FAILED, SUBSCRIPTION, acp, expect, front, greet, guarded, key, new_session,
+    SESSION, SUBSCRIBE_FAILED, SUBSCRIPTION, acp, expect, greet, guarded, key, new_session,
     outbox_on, prompt, refuse, scripted, serve_subscribe, subscribe_request, subscribed_remote,
     subscriber, to_value,
 };
@@ -52,7 +51,6 @@ const THIRD: &str = "k-3";
 const OTHER_SUBSCRIPTION: &str = "scripted-subscription-2";
 const OPENING: &str = "opening";
 const RUN: &str = "run-1";
-const TYPED_COMPACT: &str = " /Compact keep the plan";
 const KEY_PREFIX: &str = "k-";
 const TITLE_PREFIX: &str = "title-";
 const DRAFT_PREFIX: &str = "draft-";
@@ -78,10 +76,8 @@ const ACTED_TWICE: &str = "a command acted twice or out of order";
 const NOT_ONCE: &str = "the prompts did not each run once, in the order posted";
 const NOT_LAST: &str = "the newest draft did not reach the host";
 const NOT_LOST: &str = "the link did not take just the ack";
-const RAN_AGAIN: &str = "a prompt that landed before the restart ran again";
 const NOT_RESENT: &str = "the client did not send the command again under its key";
 const NOT_TAKEN_BACK: &str = "a prompt taken back was not dropped at once";
-const STALE: &str = "an answer of the host before was taken for the next one's";
 const EARLY: &str = "a kept command was settled while the host was away";
 const OVER_TOO_EARLY: &str = "a prompt passed for over while it may wait on the host";
 const FOLLOWED: &str = "the client follows the session until the test ends";
@@ -238,29 +234,8 @@ type Posts = Arc<Mutex<Vec<Post>>>;
 
 struct Post {
     kind: Posted,
+    /// `None` once it was read, or if the client refused the command.
     ack: Option<BoxFuture<'static, Acked>>,
-}
-
-/// What a tab does once it read all a host that restarted has: each prompt that is not in the
-/// transcript goes out again, but for those a rewind behind them may have cut.
-fn post_again(outbox: &Outbox, posts: &Posts, id: &SubscriptionId, followed: &Followed) {
-    let mut posts = lock(posts);
-    let transcript = &followed.view.root.transcript;
-    let unsent = outbox.unsent();
-    let cut = posts.iter().rposition(|post| post.kind == Posted::Rewind);
-    let is_lost = |nth: &usize| {
-        let key = nth_key(*nth);
-        posts[*nth].kind == Posted::Prompt
-            && !unsent.contains(&key)
-            && !transcript.iter().any(|told| told.id.0 == key.0)
-    };
-    let first = cut.map_or(0, |at| at + 1);
-    let lost: Vec<usize> = (first..posts.len()).filter(is_lost).collect();
-    let again = lost.iter().map(|nth| (nth_key(*nth), prompt())).collect();
-    let acks = outbox.restarted(id.clone(), again);
-    for (nth, ack) in lost.into_iter().zip(acks) {
-        posts[nth].ack = Some(ack);
-    }
 }
 
 /// Reads its stream, and subscribes again each time that ends, as a TUI
@@ -268,12 +243,10 @@ fn post_again(outbox: &Outbox, posts: &Posts, id: &SubscriptionId, followed: &Fo
 async fn follow(
     remote: Arc<RemoteHost>,
     outbox: Arc<Outbox>,
-    posts: Posts,
     session: SessionId,
     subscription: Subscription,
     followed: watch::Sender<Followed>,
 ) {
-    let mut epoch = subscription.epoch.clone();
     let mut current = subscription;
     loop {
         while let Some(event) = current.events.next().await {
@@ -282,10 +255,6 @@ async fn follow(
                 followed.seq = event.seq;
                 followed.is_live |= matches!(event.event, SessionEvent::ReplayComplete);
             });
-            if followed.borrow().is_live && epoch != current.epoch {
-                post_again(&outbox, &posts, &current.id, &followed.borrow());
-                epoch = current.epoch.clone();
-            }
         }
         current = loop {
             match remote.subscribe(subscribe_request(&session)).await {
@@ -293,9 +262,7 @@ async fn follow(
                 Err(_) => sleep(TICK).await,
             }
         };
-        if current.epoch == epoch {
-            outbox.subscribed(&current);
-        }
+        outbox.subscribed(&current);
         followed.send_replace(Followed::new(current.epoch.clone()));
     }
 }
@@ -343,7 +310,6 @@ impl Rig {
         let following = follow(
             remote,
             Arc::clone(&outbox),
-            Arc::clone(&posts),
             session.clone(),
             subscription,
             sender,
@@ -388,16 +354,10 @@ impl Rig {
         });
     }
 
-    /// The last answer to command `nth`, since one a restart took may go out again.
+    /// The answer to command `nth`.
     async fn acked(&self, nth: usize) -> Acked {
-        let mut acked = Err(transport(CLOSED));
-        loop {
-            let ack = lock(&self.posts)[nth].ack.take();
-            let Some(ack) = ack else {
-                return acked;
-            };
-            acked = guarded(ack).await;
-        }
+        let ack = lock(&self.posts)[nth].ack.take();
+        guarded(ack.expect(NOT_ACKED)).await
     }
 
     fn unplug(&self) {
@@ -406,38 +366,14 @@ impl Rig {
 
     /// Everything that reached the host is done.
     async fn idle(&mut self) {
-        self.idle_for(SETTLE).await;
-    }
-
-    /// Looks each `pause`. The host does nothing now, but with a short one more may be on its
-    /// way.
-    async fn idle_for(&mut self, pause: Duration) {
         loop {
-            sleep(pause).await;
+            sleep(SETTLE).await;
             self.beside.ready();
             let view = &self.beside.view;
             if view.queue.is_empty() && view.root.runs.iter().all(|run| run.ended.is_some()) {
                 return;
             }
         }
-    }
-
-    /// The session goes on in a new epoch, which keeps no ack. Returns what
-    /// acted in the last one.
-    async fn restart(&mut self) -> Vec<usize> {
-        self.host.close(self.session.clone()).await.unwrap();
-        let acted = self.acted();
-        let resume = OpenSession::Resume {
-            id: self.session.clone(),
-            cwd: None,
-            policy: front::policy(false, false),
-            config: StartConfig::default(),
-            mcp_servers: Vec::new(),
-        };
-        self.host.open(resume).await.expect(OPEN_FAILED);
-        self.beside = Watch::attach(&*self.host, &self.session, subscriber()).await;
-        self.before = self.beside.view.clone();
-        acted
     }
 
     /// The number of each command that acted since `beside` attached, in
@@ -572,19 +508,6 @@ fn cancel(target: CancelTarget) -> Command {
     Command::Cancel { target }
 }
 
-fn compact() -> Command {
-    Command::Compact { instructions: None }
-}
-
-fn text(text: impl Into<String>) -> Command {
-    Command::Prompt {
-        input: PromptInput {
-            text: text.into(),
-            images: Vec::new(),
-        },
-    }
-}
-
 fn remove(item: QueueItemId) -> Command {
     Command::QueueRemove { item }
 }
@@ -621,15 +544,9 @@ enum Act {
     Post(Posted),
     Wait(Duration),
     Cut,
-    CutAfter {
-        bytes: usize,
-        is_up: bool,
-    },
+    CutAfter { bytes: usize, is_up: bool },
     Unplug,
     PlugIn,
-    Restart,
-    /// The link stays up, and commands may be on their way as the session closes.
-    RestartOnLink,
 }
 
 fn act() -> impl Strategy<Value = Act> {
@@ -654,13 +571,11 @@ fn act() -> impl Strategy<Value = Act> {
         4 => cut_after.prop_map(|(bytes, is_up)| Act::CutAfter { bytes, is_up }),
         1 => Just(Act::Unplug),
         2 => Just(Act::PlugIn),
-        1 => Just(Act::Restart),
-        1 => Just(Act::RestartOnLink),
     ]
 }
 
-/// Any commands, over a link that breaks at any byte in either direction,
-/// stays away past the grace, and leads to a host that restarted.
+/// Any commands, over a link that breaks at any byte in either direction and stays away past
+/// the grace.
 #[test]
 fn each_command_acts_once_in_order_or_is_refused() {
     let run = (vec(act(), 1..MAX_ACTS), bool::ANY);
@@ -680,8 +595,6 @@ fn each_command_acts_once_in_order_or_is_refused() {
 
 async fn play(acts: &[Act], latency: Duration) {
     let mut rig = Rig::new(acts.len(), latency).await;
-    let mut epochs = Vec::new();
-    let mut cuts = 0;
     for act in acts {
         match *act {
             Act::Post(kind) => rig.post(kind),
@@ -690,18 +603,6 @@ async fn play(acts: &[Act], latency: Duration) {
             Act::CutAfter { bytes, is_up } => rig.leaky.cut_after(bytes, is_up),
             Act::Unplug => rig.unplug(),
             Act::PlugIn => rig.pipes.plug_in(),
-            Act::Restart => {
-                rig.unplug();
-                rig.idle().await;
-                cuts += rig.cuts();
-                epochs.push(rig.restart().await);
-                rig.pipes.plug_in();
-            }
-            Act::RestartOnLink => {
-                rig.idle_for(TICK).await;
-                cuts += rig.cuts();
-                epochs.push(rig.restart().await);
-            }
         }
     }
     rig.pipes.plug_in();
@@ -716,52 +617,28 @@ async fn play(acts: &[Act], latency: Duration) {
         .count();
     let is_behind_all_cuts = |nth: usize| !posted[nth..].contains(&Posted::Rewind);
     let mut kept = Vec::new();
-    let mut lost_rewinds = 0;
     for (nth, kind) in posted.iter().enumerate() {
         if *kind == Posted::Refused {
             continue;
         }
         let acked = rig.acked(nth).await;
-        let is_lost = acked == Err(transport(RESTARTED));
-        let is_prompt = *kind == Posted::Prompt;
-        let is_rewind = *kind == Posted::Rewind;
-        assert!(
-            acked.is_ok() || is_lost && (is_prompt || is_rewind),
-            "{NOT_ACKED}: {acked:?}"
-        );
-        lost_rewinds += usize::from(is_lost && is_rewind);
-        // The restarted host has the prompt already, unless a rewind took it.
-        if acked.is_ok() || is_prompt && is_behind_all_cuts(nth) {
-            kept.push((nth, *kind));
-        }
+        assert!(acked.is_ok(), "{NOT_ACKED}: {acked:?}");
+        kept.push((nth, *kind));
     }
     rig.idle().await;
-    cuts += rig.cuts();
-    epochs.push(rig.acted());
+    let cuts = rig.cuts();
+    let acted = rig.acted();
 
-    // A host that restarted gets the settings of before ahead of the prompts.
-    for (at, acted) in epochs.iter().enumerate() {
-        let is_prompt = |nth: &usize| at > 0 && posted[*nth] == Posted::Prompt;
-        let (prompts, others): (Vec<usize>, Vec<usize>) =
-            acted.iter().partition(|it| is_prompt(it));
-        for acted in [prompts, others] {
-            let in_order = acted.windows(2).all(|pair| pair[0] < pair[1]);
-            assert!(in_order, "{ACTED_TWICE}: {acted:?}");
-        }
-    }
+    let in_order = acted.windows(2).all(|pair| pair[0] < pair[1]);
+    assert!(in_order, "{ACTED_TWICE}: {acted:?}");
     let of = |kind: Posted| {
         let numbers = kept.iter().filter(move |(_, posted)| *posted == kind);
         numbers.map(|(nth, _)| *nth).collect::<Vec<usize>>()
     };
-    let acted: BTreeSet<usize> = epochs.into_iter().flatten().collect();
     for kind in [Posted::Prompt, Posted::Title, Posted::Window] {
         assert!(of(kind).iter().all(|nth| acted.contains(nth)), "{NOT_ONCE}");
     }
-    let sure = rewinds - lost_rewinds;
-    assert!(
-        (sure..=rewinds).contains(&cuts),
-        "{ACTED_TWICE}: {cuts} cuts"
-    );
+    assert_eq!(cuts, rewinds, "{ACTED_TWICE}");
     // What waited as a cut came runs behind it.
     let ran = rig.prompts();
     assert!(
@@ -803,34 +680,6 @@ async fn a_cut_between_two_prompts_never_doubles_or_reorders_them(is_up: bool) {
         rig.idle().await;
         assert_eq!(rig.prompts(), [0, 1], "{NOT_ONCE}: {bytes}");
     }
-}
-
-/// The host acted, the link took the ack, and the host restarted, so it
-/// keeps no ack either. A title only sets what it set, and a second compaction
-/// would cut the history again. A prompt is known by its message, so the
-/// caller looks for that and says what goes out again.
-#[test_case(prompt(), Err(transport(RESTARTED)) ; "prompt")]
-#[test_case(title(1), Ok(CommandAck::Accepted) ; "title")]
-#[test_case(compact(), Err(transport(RESTARTED)) ; "compact")]
-#[test_case(text(TYPED_COMPACT), Err(transport(RESTARTED)) ; "typed_compact")]
-#[tokio::test(start_paused = true)]
-async fn an_ack_lost_to_a_restart(command: Command, expected: Acked) {
-    let mut rig = Rig::new(2, REMOTE_LATENCY).await;
-    let ack = rig.outbox.post(key(FIRST), command);
-    sleep(REMOTE_LATENCY + TICK).await;
-    rig.unplug();
-    rig.idle().await;
-    assert_eq!(rig.restart().await, [1], "{NOT_LOST}");
-    rig.pipes.plug_in();
-
-    assert_eq!(guarded(ack).await, expected);
-    rig.idle().await;
-    let has_run = rig
-        .beside
-        .seen
-        .iter()
-        .any(|event| matches!(event.event, SessionEvent::RunStarted { .. }));
-    assert!(!has_run, "{RAN_AGAIN}");
 }
 
 /// The table of what waits and what does not. The answer comes at once, and
@@ -1199,74 +1048,6 @@ async fn a_command_a_leaving_host_did_not_take_goes_to_the_next(error: ApiError)
     for ack in acks {
         assert_eq!(guarded(ack).await, Ok(CommandAck::Accepted));
     }
-}
-
-/// The session restarted on a link that stays up, so the answer of before comes after the
-/// prompt went out again. It says nothing of the next one: taken for its answer it would let
-/// go of a prompt that the link may still lose.
-#[tokio::test(start_paused = true)]
-async fn a_late_answer_from_before_a_restart_does_not_count() {
-    let (dialer, [mut host]) = scripted::<1>();
-    let (remote, subscription) = subscribed_remote(&mut host, dialer).await;
-    let outbox = outbox_on(&remote, &subscription);
-    let _lost = outbox.post(key(FIRST), prompt());
-    let (before, _) = take_send(&mut host).await;
-    end_first_stream(&mut host, subscription).await;
-
-    let next = subscribe_as(&remote, &mut host, OTHER_SUBSCRIPTION).await;
-    let again = vec![(key(FIRST), prompt())];
-    let ack = outbox.restarted(next.id.clone(), again).remove(0);
-    let (asked, _) = guarded(take_send(&mut host)).await;
-    accept(&mut host, &before).await;
-    let queued = CommandAck::Queued {
-        item: QueueItemId(FIRST.into()),
-    };
-    host.answer(&asked, to_value(&queued)).await;
-    assert_eq!(guarded(ack).await, Ok(queued), "{STALE}");
-}
-
-/// The host acked the first prompt, and neither the title nor the second one. The third was
-/// typed while it was away. The next host gets what the caller still wants ahead of that, each
-/// once, and no compaction that may have run. A setting of the last host goes first, or it
-/// would undo what the user changed since.
-#[tokio::test(start_paused = true)]
-async fn what_a_restarted_host_lost_goes_out_ahead_of_what_never_did() {
-    let (dialer, [mut first, mut second]) = scripted::<2>();
-    let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
-    let outbox = outbox_on(&remote, &subscription);
-    let sent = [prompt(), prompt(), title(2), compact()];
-    let posts = sent.into_iter().enumerate();
-    let mut posted: Vec<_> = posts
-        .map(|(nth, command)| outbox.post(nth_key(nth), command))
-        .collect();
-    let (asked, _) = take_send(&mut first).await;
-    accept(&mut first, &asked).await;
-    for _ in 1..posted.len() {
-        take_send(&mut first).await;
-    }
-    drop((first, subscription));
-    sleep(TICK).await;
-    posted.push(outbox.post(nth_key(4), prompt()));
-    assert_eq!(outbox.unsent(), HashSet::from([nth_key(4)]));
-
-    guarded(greet(&mut second)).await;
-    let next = subscribe_as(&remote, &mut second, OTHER_SUBSCRIPTION).await;
-    let again = [(5, capped(5)), (0, prompt()), (1, prompt())];
-    let again = again.map(|(nth, command)| (nth_key(nth), command));
-    let acks = outbox.restarted(next.id.clone(), again.to_vec());
-    for nth in [5, 2, 0, 1, 4] {
-        let (asked, sent) = guarded(take_send(&mut second)).await;
-        assert_eq!(sent.key, nth_key(nth), "{NOT_ONCE}");
-        accept(&mut second, &asked).await;
-    }
-    let (compacted, title) = (posted.remove(3), posted.remove(2));
-    for lost in [compacted, posted.remove(1)] {
-        assert_eq!(guarded(lost).await, Err(transport(RESTARTED)));
-    }
-    for ack in acks.into_iter().chain(posted).chain([title]) {
-        assert_eq!(guarded(ack).await, Ok(CommandAck::Accepted));
-    }
-    assert!(timeout(SETTLE, second.recv()).await.is_err(), "{NOT_ONCE}");
 }
 
 /// How the host lets go of a subscription while the link stays up.

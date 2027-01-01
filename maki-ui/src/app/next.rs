@@ -1,17 +1,23 @@
 //! What the user types while the host opens the session the tab goes to, as for `/new` and
-//! `/fork`.
+//! `/fork`, and what the tab of a session gets that takes the place of one whose host ended.
+
+use std::mem;
 
 use crossterm::event::{KeyCode, KeyEvent};
+use maki_protocol::QueueItemId;
+use maki_server::persist::TEXT_GAP;
 
 use super::plan_form::Implement;
-use super::session::turn_writers;
-use super::{App, MAIN_CHAT, Msg};
+use super::session::{turn_writers, unknown_writer};
+use super::{App, MAIN_CHAT, Msg, QueuedMessage};
 use crate::components::Action;
 use crate::components::input::Draft;
 use crate::components::keybindings::key;
 
 const STILL_OPENING_MSG: &str = "the new session is still on its way";
 pub(crate) const STAYED_MSG: &str = "stayed in this session";
+pub(crate) const HOST_ENDED_MSG: &str =
+    "The host ended, and with it all that ran. What waited stands in the input";
 
 /// The host opens the session this tab goes to, which takes a round trip at least. What
 /// the user types until then is for that one.
@@ -32,13 +38,98 @@ pub(crate) struct Typed {
     first: Option<Implement>,
 }
 
+/// Whether `text` is one of those that stand in `whole`, each apart from the next. The file of
+/// a session has no ids of what waited, so nothing else says it.
+fn stands_in(whole: &str, text: &str) -> bool {
+    let apart = |text: &str| format!("{TEXT_GAP}{text}{TEXT_GAP}");
+    apart(whole).contains(&apart(text))
+}
+
 impl App {
     /// Why the host cannot open another session now.
     pub(crate) fn cannot_open(&self) -> Option<&'static str> {
         match self.is_awaiting_next() {
             true => Some(STILL_OPENING_MSG),
+            false if self.is_awaiting_reopen() => Some(self.why_over()),
             false => self.out_of_reach(),
         }
+    }
+
+    /// This tab has the session of `before` as the next host found it in its file. Nothing runs
+    /// by itself: the box has what the host kept of it, each of the `unrun` prompts that tab
+    /// sent, and what was typed there.
+    pub(crate) fn take_over(
+        &mut self,
+        before: &mut Self,
+        unrun: Vec<(QueueItemId, QueuedMessage)>,
+    ) {
+        self.show_notice(HOST_ENDED_MSG.into());
+        self.host_windows.copies = mem::take(&mut before.host_windows.copies);
+        self.lose_copies();
+        before.set_active_chat(MAIN_CHAT);
+        let typed = before.input_box.swap_draft(Draft::default());
+        // He went on with the draft after the host had stored it.
+        if typed.text.contains(self.input_box.buffer.value()) {
+            drop(self.input_box.swap_draft(Draft::default()));
+        }
+        self.keep_unrun(unrun, typed);
+    }
+
+    /// The session does not come back, and the box has what the tab sent and no run took.
+    pub(crate) fn take_back(&mut self, unrun: Vec<(QueueItemId, QueuedMessage)>) {
+        let items: Vec<QueueItemId> = unrun.iter().map(|(item, _)| item.clone()).collect();
+        self.queue.settled(&items);
+        self.set_active_chat(MAIN_CHAT);
+        let typed = self.input_box.swap_draft(Draft::default());
+        self.keep_unrun(unrun, typed);
+    }
+
+    /// Puts `unrun` behind what the box holds, less what stands in there or ran after all, and
+    /// `typed` behind that.
+    fn keep_unrun(&mut self, unrun: Vec<(QueueItemId, QueuedMessage)>, typed: Draft) {
+        let held = self.input_box.buffer.value().to_owned();
+        for (item, QueuedMessage { text, images }) in unrun {
+            let mut transcript = self.view.root.transcript.iter();
+            if transcript.any(|told| told.id.0 == item.0) {
+                continue;
+            }
+            // The file has none.
+            for image in images {
+                self.input_box.attach_image(image);
+            }
+            if !text.is_empty() && !stands_in(&held, &text) {
+                self.hold(&text);
+                self.input_box.buffer.insert_text(TEXT_GAP);
+                // A plugin may have sent it, and Enter would run it by now.
+                if let Some(writers) = turn_writers(&text) {
+                    self.input_box.buffer.add_writer(&unknown_writer(writers));
+                }
+            }
+        }
+        if self.input_box.is_empty() {
+            drop(self.input_box.swap_draft(typed));
+        } else {
+            if !typed.text.is_empty() && !stands_in(&held, &typed.text) {
+                self.hold(&typed.text);
+                for writer in typed.writers().iter() {
+                    self.input_box.buffer.add_writer(writer);
+                }
+            }
+            for image in typed.images {
+                self.input_box.attach_image(image);
+            }
+        }
+        self.input_box.buffer.move_to_end();
+    }
+
+    /// Puts `text` behind what the box holds, apart from it.
+    fn hold(&mut self, text: &str) {
+        let buffer = &mut self.input_box.buffer;
+        buffer.move_to_end();
+        if !buffer.is_empty() && !buffer.value().ends_with(TEXT_GAP) {
+            buffer.insert_text(TEXT_GAP);
+        }
+        buffer.insert_text(text);
     }
 
     /// From here on what the user types is for the session the host opens.

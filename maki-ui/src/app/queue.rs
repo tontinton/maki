@@ -209,8 +209,7 @@ impl MessageQueue {
     }
 
     /// After a rebuilt catch-up, in which the open run has `running`. What another client
-    /// sent goes with its run. What the tab sent waits, also if it ran on a host that
-    /// restarted, until its own host says that it is gone.
+    /// sent goes with its run. What the tab sent waits until its own host says that it is gone.
     pub(super) fn resync(
         &mut self,
         running: &[QueueItemId],

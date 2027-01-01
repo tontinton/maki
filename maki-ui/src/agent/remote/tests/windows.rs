@@ -23,7 +23,7 @@ use super::{
     ASK, BASH, CALL, HOST, LINE, LinkState, NEXT_PROMPT, PROMPT, REASON, Status, There, ask,
     config, question, running_call, type_text, view_with,
 };
-use crate::agent::host::{HostUpdate, TabHost};
+use crate::agent::host::{End, HostUpdate, TabHost};
 use crate::agent::shared_queue::Asked;
 use crate::agent::{NotTaken, Resync};
 use crate::app::plugin_calls::{EditedCopy, UNSURE};
@@ -852,7 +852,7 @@ async fn the_answer_of_the_host_comes_back_to_the_tab() {
     type_text(&mut there.app, "ab");
     let (updates, mut heard) = unbounded_channel();
     let mut tab = TabHost::new((there.feed, there.posted), updates);
-    tab.settle(false).await;
+    tab.settle(End::OfTab).await;
     let Ok(HostUpdate::UiAnswered { command, took }) = heard.try_recv() else {
         panic!("{NOTHING_TYPED}");
     };
