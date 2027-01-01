@@ -904,7 +904,6 @@ mod tests {
     use super::*;
     use crate::host::asked::{CHANGED_SINCE, DELETES_FOCUSED};
     use crate::host::{HostParams, HostSettings, LocalHost, unsupported};
-    use crate::persist::Keep;
     use crate::testing::{ScriptedProvider, ScriptedStack, Turn, Watch};
 
     const PLUGIN: &str = "asks";
@@ -1117,12 +1116,17 @@ maki.api.register_command({
     impl Rig {
         /// Without a wire and a folder of its own, as for the tabs of this process.
         async fn new(turns: Vec<Turn>, has_plugin_ui: bool) -> Self {
-            Self::with(turns, has_plugin_ui, false, Keep::Headless).await
+            Self::with(turns, has_plugin_ui, false, false).await
         }
 
-        /// `has_folder` as a host of clients elsewhere, and `Keep::Tab` as one that opens no
+        /// `has_folder` as a host of clients elsewhere, and `is_tui` as one that opens no
         /// session by itself.
-        async fn with(turns: Vec<Turn>, has_plugin_ui: bool, has_folder: bool, keep: Keep) -> Self {
+        async fn with(
+            turns: Vec<Turn>,
+            has_plugin_ui: bool,
+            has_folder: bool,
+            is_tui: bool,
+        ) -> Self {
             let (cwd, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
             let registry = Arc::new(ToolRegistry::new());
             let mut plugins =
@@ -1156,7 +1160,7 @@ maki.api.register_command({
                     rebind_grace: Duration::ZERO,
                     ..HostSettings::default()
                 },
-                keep,
+                is_tui,
                 ..HostParams::new(Arc::new(stack), storage)
             });
             let open = OpenSession::New {
@@ -1737,11 +1741,11 @@ maki.api.register_command({
         (asked, reply)
     }
 
-    #[test_case(Keep::Tab ; "in_this_process")]
-    #[test_case(Keep::Headless ; "elsewhere")]
+    #[test_case(true ; "in_this_process")]
+    #[test_case(false ; "elsewhere")]
     #[tokio::test]
-    async fn a_call_without_a_client_is_for_the_one_that_looks(keep: Keep) {
-        let rig = Rig::with(Vec::new(), true, false, keep).await;
+    async fn a_call_without_a_client_is_for_the_one_that_looks(is_tui: bool) {
+        let rig = Rig::with(Vec::new(), true, false, is_tui).await;
         let _other = rig.drawing().await;
         let mut watch = rig.drawing().await;
         rig.ui(&watch.id, looks_at(Some(MAIN_TASK_ID)))
@@ -1754,11 +1758,11 @@ maki.api.register_command({
     }
 
     /// The tab of the session stands behind another one.
-    #[test_case(Keep::Tab, true ; "in_this_process")]
-    #[test_case(Keep::Headless, false ; "elsewhere")]
+    #[test_case(true, true ; "in_this_process")]
+    #[test_case(false, false ; "elsewhere")]
     #[tokio::test]
-    async fn a_call_with_nobody_looking_is_for_the_tab_of_this_process(keep: Keep, asks: bool) {
-        let rig = Rig::with(Vec::new(), true, false, keep).await;
+    async fn a_call_with_nobody_looking_is_for_the_tab_of_this_process(is_tui: bool, asks: bool) {
+        let rig = Rig::with(Vec::new(), true, false, is_tui).await;
         let mut watch = rig.drawing().await;
         for task in [Some(MAIN_TASK_ID), None] {
             rig.ui(&watch.id, looks_at(task)).await.unwrap();
@@ -1776,7 +1780,7 @@ maki.api.register_command({
     /// `init.lua` runs before the first tab is there.
     #[tokio::test]
     async fn what_a_plugin_asks_ahead_of_the_first_tab_waits_for_it() {
-        let rig = Rig::with(Vec::new(), true, false, Keep::Tab).await;
+        let rig = Rig::with(Vec::new(), true, false, true).await;
         let flash = UiAction::FlashFor {
             session: None,
             client: None,
@@ -1897,11 +1901,11 @@ maki.api.register_command({
     }
 
     /// Plugins do it on their own, while the user types.
-    #[test_case(Keep::Tab, 1 ; "that_only_a_client_can_open")]
-    #[test_case(Keep::Headless, 0 ; "that_the_host_opens")]
+    #[test_case(true, 1 ; "that_only_a_client_can_open")]
+    #[test_case(false, 0 ; "that_the_host_opens")]
     #[tokio::test]
-    async fn a_new_session_with_a_prompt_moves_nobody(keep: Keep, calls: usize) {
-        let rig = Rig::with(vec![Turn::Text(REPLY)], true, false, keep).await;
+    async fn a_new_session_with_a_prompt_moves_nobody(is_tui: bool, calls: usize) {
+        let rig = Rig::with(vec![Turn::Text(REPLY)], true, false, is_tui).await;
         let mut watch = rig.drawing().await;
         let ran = rig.ui(&watch.id, run(STARTS)).await;
         assert_eq!(ran, Ok(CommandAck::Accepted));
@@ -1939,7 +1943,7 @@ maki.api.register_command({
     #[test_case(true ; "that_changed_meanwhile")]
     #[tokio::test]
     async fn an_edit_is_written_only_to_a_file(has_changed: bool) {
-        let rig = Rig::with(Vec::new(), true, true, Keep::Headless).await;
+        let rig = Rig::with(Vec::new(), true, true, false).await;
         let mut watch = rig.drawing().await;
         let me = watch.id.clone();
         let path = rig.cwd.path().canonicalize().unwrap().join(NOTE);
@@ -2080,7 +2084,7 @@ maki.api.register_command({
     #[test_case(false, None ; "in_this_process_as_it_is")]
     #[tokio::test]
     async fn a_client_edits_the_plan(has_folder: bool, text: Option<&str>) {
-        let rig = Rig::with(Vec::new(), true, has_folder, Keep::Headless).await;
+        let rig = Rig::with(Vec::new(), true, has_folder, false).await;
         let mut watch = rig.drawing().await;
         let path = rig.plan(&mut watch).await;
         fs::write(&path, SENT).unwrap();

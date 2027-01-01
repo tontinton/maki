@@ -4,7 +4,7 @@
 //! checkpoint after each step. The transcript is the one the agent publishes,
 //! and the rest is what the events and the host's fold say. A checkpoint hands
 //! the writer a snapshot only when something changed, and no more often than
-//! [`Keep::gap`], so a burst of events costs one write.
+//! [`GAP`], so a burst of events costs one write.
 //!
 //! The recorder copies no message. The agent does: its history copies the
 //! transcript on each push, since whoever reads the published one still holds
@@ -46,12 +46,14 @@ use super::{
     spared_tasks, unnamed_tasks, writer_gone,
 };
 
-/// The shortest gap between two writes. A crash loses no more than this, or for
-/// a headless session the rest a slow disk gets if that is longer, see
-/// [`StorageWriter::offer`].
-pub const GAP: Duration = Duration::from_secs(1);
-/// The same for what the agent does in a tab, about a frame.
-const TAB_CONTENT_GAP: Duration = Duration::from_millis(16);
+/// The shortest gap between two writes. A crash loses no more than this, or the rest a
+/// slow disk gets if that is longer, see [`StorageWriter::offer`].
+///
+/// A write appends what is new, so it does not grow with the text of the session. What does
+/// is a look at the id of each call, once here for the copy and once as it is written. Every
+/// 512th append starts the file over. A piece of an answer that streams stores nothing, so
+/// the gap only matters while calls and messages come in faster than this.
+pub const GAP: Duration = Duration::from_millis(250);
 const MS_PER_SECOND: u64 = 1000;
 /// What is stored of why a subagent failed. That can be the whole HTML page of
 /// a broken proxy, and each change of the session's meta writes it again. It is
@@ -59,35 +61,15 @@ const MS_PER_SECOND: u64 = 1000;
 const MAX_FAILURE_CHARS: usize = 2_000;
 const CUT_MARK: &str = "...";
 
-/// What a session keeps, by whose it is. A title and a folder a client set are
-/// stored for both, and so are the draft and the prompts that wait.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Keep {
-    /// A tab. It is written from its first message on, with its plan file, its
-    /// rules and its yolo, and as fast as the disk can.
-    Tab,
-    /// Any other session. It is written once a model answered, or like a tab's if
-    /// its host [is lasting](Recording::is_lasting). What it does not load (the
-    /// plan file, the rules, yolo) stays as it was, or the host would wipe it. Its
-    /// settings are those its runs ran under.
-    Headless,
-}
-
-impl Keep {
-    fn gap(self, is_meta: bool) -> Duration {
-        match self {
-            Self::Tab if !is_meta => TAB_CONTENT_GAP,
-            Self::Tab | Self::Headless => GAP,
-        }
-    }
-}
-
 /// What a [`Recorder`] starts from.
 pub struct Recording {
-    pub keep: Keep,
-    /// The host outlives its clients, who come back for a session no model answered
-    /// yet. A script that failed leaves none in the list.
+    /// Somebody comes back for a session no model answered yet, so it is written from its
+    /// first message on. A script that failed leaves none in the list.
     pub is_lasting: bool,
+    /// Whoever opened the session gave it the rules and the yolo of its file, so what it
+    /// has of them by now is stored. In any other session they stay as they were, or the
+    /// host would wipe what it never loaded.
+    pub restores_rights: bool,
     pub claim: SessionClaim,
     /// `None` for a session nothing was ever stored for.
     pub stored: Option<Arc<StoredSession>>,
@@ -269,6 +251,7 @@ struct Ended {
     claim: SessionClaim,
     writer: Weak<StorageWriter>,
     permissions: Arc<PermissionManager>,
+    restores_rights: bool,
     /// The prompts that may not have run. The frontend knows neither all of those a run
     /// took nor those of other clients.
     prompts: Vec<Waiting>,
@@ -300,7 +283,9 @@ impl Ended {
 
     fn amend_meta(&mut self, edit: impl FnOnce(&mut SessionMeta)) {
         let mut meta = self.session.meta.clone();
-        store_permissions(&mut meta, &self.permissions);
+        if self.restores_rights {
+            store_permissions(&mut meta, &self.permissions);
+        }
         edit(&mut meta);
         self.amend(|session| session.set_meta(meta));
     }
@@ -337,6 +322,7 @@ impl From<Record> for Ended {
             claim: record.claim,
             writer: record.writer,
             permissions: record.permissions,
+            restores_rights: record.restores_rights,
         }
     }
 }
@@ -389,7 +375,8 @@ impl Ahead {
 }
 
 struct Record {
-    keep: Keep,
+    /// See [`Recording::restores_rights`].
+    restores_rights: bool,
     claim: SessionClaim,
     session: Arc<StoredSession>,
     transcript: SharedMessages,
@@ -404,17 +391,10 @@ struct Record {
     writer: Weak<StorageWriter>,
     /// What the transcript last measured.
     context_size: u32,
-    /// Somebody picked the session's thinking level, so it does not follow the
-    /// config any more.
-    is_thinking_picked: bool,
-    /// The run that started last, until the transcript hears of it: one that
-    /// never got going leaves the session on what the last one ran under.
-    starting: Option<Started>,
-    /// What a run that got going since the last checkpoint runs on.
-    ran: Option<Started>,
-    /// The file follows the plan file of the fold. In a headless session that was only
-    /// opened, the one plan mode names waits for a run, as the mode does.
-    takes_plan: bool,
+    /// The file follows the settings and the plan file of the fold. What only the opener of
+    /// a stored session named waits until a prompt runs under it or a client sets something.
+    /// A compaction is no prompt.
+    takes_settings: bool,
     /// The session gets no file before a model answered.
     needs_answer: bool,
     /// It needs one, and none answered yet.
@@ -491,20 +471,11 @@ fn calls_of(told: &SessionView, child: &SessionId) -> impl Iterator<Item = Strin
 /// What was spent on each model that has no price yet.
 pub type Unpriced = Vec<(String, TokenUsage)>;
 
-struct Started {
-    config: SessionConfig,
-    /// It is no compaction, which keeps the settings of the prompt before it.
-    is_turn: bool,
-    /// Somebody picked the thinking level in `config`.
-    is_thinking_picked: bool,
-}
-
 /// How far along the session was when the writer last got it. The default is a
 /// file that has nothing of it.
 #[derive(Default)]
 struct Sent {
     revision: Option<u64>,
-    content_revision: Option<u64>,
     /// `None` before the first write.
     at: Option<Instant>,
 }
@@ -534,8 +505,8 @@ impl Recorder {
     /// [`Self::price`].
     pub fn open(recording: Recording) -> (Self, Unpriced) {
         let Recording {
-            keep,
             is_lasting,
+            restores_rights,
             claim,
             stored,
             is_on_disk,
@@ -548,17 +519,14 @@ impl Recorder {
             writer,
         } = recording;
         let restored = transcript.load_full();
-        let needs_answer = keep == Keep::Headless && !is_lasting;
+        let needs_answer = !is_lasting;
         let unborn = needs_answer && !is_on_disk && !is_answered(&restored.messages);
         let mut session = stored.unwrap_or_else(|| {
             let mut session = StoredSession::new(&model.spec(), &cwd.to_string_lossy());
             session.id = claim.id();
             Arc::new(session)
         });
-        let held = match keep {
-            Keep::Tab => Held::default(),
-            Keep::Headless => Held::of(&session.meta),
-        };
+        let held = Held::of(&session.meta);
         let mut unpriced = Unpriced::new();
         if session.token_usage != TokenUsage::default() {
             unpriced = settle_spend(Arc::make_mut(&mut session), &model);
@@ -566,7 +534,7 @@ impl Recorder {
         StoredSession::adopt_opened(&mut session, &restored);
         mailbox.restore_lost(&session.meta.pending_background, &restored.messages);
         let recorder = Self(Arc::new(Mutex::new(State::Open(Box::new(Record {
-            keep,
+            restores_rights,
             claim,
             transcript,
             mailbox,
@@ -576,10 +544,7 @@ impl Recorder {
             heard: RunTotals::default(),
             writer,
             context_size: session.meta.context_size,
-            is_thinking_picked: session.meta.thinking_explicit,
-            starting: None,
-            ran: None,
-            takes_plan: !is_on_disk,
+            takes_settings: !is_on_disk,
             needs_answer,
             unborn,
             cut: HashSet::new(),
@@ -589,7 +554,7 @@ impl Recorder {
             refused: Vec::new(),
             dropped: HashSet::new(),
             held,
-            has_queued: keep == Keep::Headless,
+            has_queued: true,
             is_ending: false,
             leaving: Leaving::default(),
             ahead: Ahead::default(),
@@ -606,17 +571,27 @@ impl Recorder {
         (recorder, unpriced)
     }
 
-    /// What the fold has to start from: the title, the draft and the plan file, which the
-    /// recorder stores as the fold has them, and the tasks somebody deleted. A session that
-    /// opens in `mode` on another plan file has left the stored one.
+    /// The frontend of an attached session puts the restored queue into its box or sends it
+    /// again, so none of it is held here, and the file keeps it until then. It also gave the
+    /// settings the session starts with.
+    pub fn frontend_leads(&self) {
+        self.with(|record| {
+            record.held = Held::default();
+            record.has_queued = false;
+            record.takes_settings = true;
+        });
+    }
+
+    /// What the fold has to start from: the title, and the draft and the plan file, which
+    /// the recorder stores as the fold has them. A session that opens in `mode` on another
+    /// plan file has left the stored one.
     pub fn told_at_open(&self, mode: &Mode) -> Vec<SessionEvent> {
         self.with(|record| {
             let meta = &record.session.meta;
             let is_left = |plan: &String| {
                 matches!(mode, Mode::Plan { path: Some(named) } if named.as_path() != Path::new(plan))
             };
-            let is_left =
-                record.keep == Keep::Headless && meta.plan_path.as_ref().is_some_and(is_left);
+            let is_left = meta.plan_path.as_ref().is_some_and(is_left);
             let draft = record.held.whole().unwrap_or_else(|| Draft::load(meta));
             let draft = Some(draft).filter(|draft| !draft.text.is_empty());
             let plan = plan_of(meta).filter(|_| !is_left);
@@ -788,20 +763,9 @@ impl Recorder {
         self.with(|record| record.keep_subagent(subagent, told));
     }
 
-    /// Whether somebody picked the thinking level, which the next run stores
-    /// with it.
-    pub fn pick_thinking(&self, is_picked: bool) {
-        self.with(|record| record.is_thinking_picked = is_picked);
-    }
-
-    pub fn is_thinking_picked(&self) -> bool {
-        self.with(|record| record.is_thinking_picked)
-            .unwrap_or_default()
-    }
-
-    /// A client set the plan file. That is no mode, so it waits for no run.
-    pub fn plan_set(&self) {
-        self.with(|record| record.takes_plan = true);
+    /// A client set the plan file or a setting. That waits for no run.
+    pub fn client_set(&self) {
+        self.with(|record| record.takes_settings = true);
     }
 
     /// The frontend put all of the restored queue in the input box, and `draft` is what that
@@ -994,7 +958,6 @@ impl Sent {
     fn of(session: &StoredSession, at: Option<Instant>) -> Self {
         Self {
             revision: Some(session.revision()),
-            content_revision: Some(session.content_revision()),
             at,
         }
     }
@@ -1060,25 +1023,17 @@ impl Record {
             self.context_size = size;
         }
         match event {
-            AgentEvent::RunStarted { origin } => {
-                self.starting = told.config.clone().map(|config| Started {
-                    config,
-                    is_turn: origin.is_turn(),
-                    is_thinking_picked: self.is_thinking_picked,
-                });
-            }
             AgentEvent::HistoryAppended { message } => {
                 // A client sends a prompt again that a host which crashed did not store, so
                 // it goes to the disk ahead of what its run does. With the first answer the
                 // session gets its file.
                 self.is_urgent |= self.unborn || is_prompt(message);
-                self.got_going();
+                self.takes_settings = true;
                 if let Some(settled) = message.settles() {
                     self.mailbox.landed(&settled.task);
                 }
             }
             AgentEvent::HistoryReplaced { .. } => {
-                self.got_going();
                 self.outlived.extend(running(told, &self.cut));
             }
             // The turns a summary will drop are on disk before it lands.
@@ -1115,13 +1070,6 @@ impl Record {
             let billed = unheard.usage.billed(unheard.cost);
             self.edit().add_model_usage(&model, "", billed);
             self.heard += unheard;
-        }
-    }
-
-    fn got_going(&mut self) {
-        self.takes_plan = true;
-        if let Some(started) = self.starting.take() {
-            self.ran = Some(started);
         }
     }
 
@@ -1269,31 +1217,13 @@ impl Record {
         self.waits.extend(queue);
         let mut meta = self.meta_with(snapshot);
         self.settle_draft(&mut meta, told);
-        let ran = match self.keep {
-            Keep::Tab => {
-                store_plan(&mut meta, told.plan_file.as_ref());
-                told.config.clone().map(|config| Started {
-                    config,
-                    is_turn: true,
-                    is_thinking_picked: self.is_thinking_picked,
-                })
-            }
-            Keep::Headless => {
-                if self.takes_plan {
-                    store_plan(&mut meta, told.plan_file.as_ref());
-                }
-                self.ran.take()
-            }
-        };
-        if let Some(ran) = ran {
-            let config = &ran.config;
-            meta.context_window = config.context_window;
-            if ran.is_turn {
+        if self.takes_settings {
+            store_plan(&mut meta, told.plan_file.as_ref());
+            if let Some(config) = &told.config {
                 settle_config(&mut meta, config);
-                meta.thinking_explicit = ran.is_thinking_picked;
-            }
-            if self.session.model != config.model && self.leaving.model().is_none() {
-                self.edit().set_model(config.model.clone());
+                if self.session.model != config.model && self.leaving.model().is_none() {
+                    self.edit().set_model(config.model.clone());
+                }
             }
         }
         self.settle_wishes(&mut meta);
@@ -1370,7 +1300,7 @@ impl Record {
             ..self.session.meta.clone()
         };
         self.settle_queue(&mut meta, &messages);
-        if self.keep == Keep::Tab {
+        if self.restores_rights {
             store_permissions(&mut meta, &self.permissions);
         }
         meta
@@ -1465,9 +1395,8 @@ impl Record {
         if self.unborn || !session_has_content(&self.session) || self.sent.has(&self.session) {
             return;
         }
-        let is_meta = self.sent.content_revision == Some(self.session.content_revision());
         let now = Instant::now();
-        let due = self.sent.at.map(|at| at + self.keep.gap(is_meta));
+        let due = self.sent.at.map(|at| at + GAP);
         if paced && due.is_some_and(|due| due > now) {
             self.due = due;
             return;
@@ -1475,11 +1404,7 @@ impl Record {
         let Some(writer) = self.writer.upgrade() else {
             return;
         };
-        let (session, claim) = (Arc::clone(&self.session), self.claim.clone());
-        match self.keep {
-            Keep::Tab => writer.send(session, claim),
-            Keep::Headless => writer.offer(session, claim),
-        }
+        writer.offer(Arc::clone(&self.session), self.claim.clone());
         self.sent = Sent::of(&self.session, Some(now));
     }
 
@@ -1614,10 +1539,12 @@ fn plan_of(meta: &SessionMeta) -> Option<SessionEvent> {
     })
 }
 
-/// What a resume takes from the config a prompt ran under.
+/// What a resume takes from the settings of the session.
 fn settle_config(meta: &mut SessionMeta, config: &SessionConfig) {
     meta.mode = Some(stored_mode(&config.mode));
+    meta.context_window = config.context_window;
     meta.thinking = Some(stored_level(config.thinking.as_deref()));
+    meta.thinking_explicit = config.thinking_picked;
     meta.fast = config.fast;
     meta.workflow = config.workflow;
 }
@@ -1736,7 +1663,6 @@ mod tests {
     const GONE_FOR_GOOD: &str = "nothing may bring a deleted session back";
     const ANSWERED: &str = "whoever deletes a session must hear how it went";
     const STORED_LATE: &str = "a call can run before the disk has its prompt";
-    const NO_REST: &str = "a tab writes as fast as its disk can";
     const NOT_FORGOTTEN: &str = "what a forgotten task still says must not be stored";
     const TOLD_ONCE: &str = "a disk that keeps failing is told once";
     const OWED: &str = "a receipt whose answer is on its way is still owed";
@@ -1748,7 +1674,6 @@ mod tests {
     const TAKEN_LATE: &str = "a session taken back must be on disk as it was handed over";
     const EARLIER_COST: &str = "what a session cost before it was resumed must stay in its file";
     const ONE_BILL: &str = "the bill of a session must be what its models spent";
-    const NO_START: &str = "a run that never got going must not name its model";
 
     /// A session as the release build writes it: a full rewrite followed by
     /// appended records, the last meta record winning. Inline rather than a
@@ -1806,6 +1731,14 @@ mod tests {
     const FIXTURE_LOADS: &str = "a session the release build wrote must load";
     const HOST_WRITE_LOADS: &str = "what the host wrote back must load as it was";
 
+    /// A session of an attached tab, or of a host that restores no rights and nobody comes
+    /// back to.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Whose {
+        Tab,
+        Script,
+    }
+
     struct Rig {
         dir: StateDir,
         id: MakiId,
@@ -1846,6 +1779,7 @@ mod tests {
             model: model.into(),
             mode,
             thinking: Some(StoredThinking::Adaptive.to_string()),
+            thinking_picked: false,
             fast: true,
             yolo: false,
             workflow: true,
@@ -1866,29 +1800,29 @@ mod tests {
     }
 
     /// A new session.
-    fn rig(keep: Keep) -> Rig {
+    fn rig(whose: Whose) -> Rig {
         let (tmp, dir) = root_dir();
         let claim = SessionClaim::fresh(&dir);
-        rig_on(keep, tmp, dir, claim, None, false)
+        rig_on(whose, tmp, dir, claim, None, false)
     }
 
     /// `stored` as another process left it on disk, opened here.
-    fn reopened(keep: Keep, stored: StoredSession) -> Rig {
+    fn reopened(whose: Whose, stored: StoredSession) -> Rig {
         let (tmp, dir) = root_dir();
         let claim = SessionClaim::acquire(stored.id, &dir).unwrap();
         claim.persist(&stored).unwrap();
         drop(claim);
-        reopen(keep, tmp, dir, stored.id)
+        reopen(whose, tmp, dir, stored.id)
     }
 
-    fn reopen(keep: Keep, tmp: Arc<TempDir>, dir: StateDir, id: MakiId) -> Rig {
+    fn reopen(whose: Whose, tmp: Arc<TempDir>, dir: StateDir, id: MakiId) -> Rig {
         let (stored, claim) = StoredSession::claim_and_load(id, &dir).unwrap();
-        rig_on(keep, tmp, dir, claim, Some(stored), true)
+        rig_on(whose, tmp, dir, claim, Some(stored), true)
     }
 
     /// Spawns its writer, so it needs a runtime.
     fn rig_on(
-        keep: Keep,
+        whose: Whose,
         tmp: Arc<TempDir>,
         dir: StateDir,
         claim: SessionClaim,
@@ -1915,8 +1849,8 @@ mod tests {
         ));
         let spend = SessionSpend::default();
         let (recorder, unpriced) = Recorder::open(Recording {
-            keep,
-            is_lasting: false,
+            is_lasting: whose == Whose::Tab,
+            restores_rights: whose == Whose::Tab,
             claim,
             stored: stored.map(Arc::new),
             is_on_disk,
@@ -1928,6 +1862,9 @@ mod tests {
             spend: spend.clone(),
             writer: Arc::downgrade(&writer),
         });
+        if whose == Whose::Tab {
+            recorder.frontend_leads();
+        }
         let mut rig = Rig {
             dir,
             id,
@@ -2147,13 +2084,13 @@ mod tests {
         }
 
         /// Closes the session as the driver does, and opens it again.
-        async fn restart(mut self, keep: Keep) -> Self {
+        async fn restart(mut self, whose: Whose) -> Self {
             self.recorder.finish(&self.view, false);
             drop(self.recorder);
             self.writer.flush().await;
             self.spoken.close();
             let Self { _tmp, dir, id, .. } = self;
-            reopen(keep, _tmp, dir, id)
+            reopen(whose, _tmp, dir, id)
         }
     }
 
@@ -2352,17 +2289,17 @@ mod tests {
         CutOff,
     }
 
-    #[test_case(Keep::Headless, Said::Nothing, false ; "opened_and_left")]
-    #[test_case(Keep::Headless, Said::Prompted, false ; "prompted")]
-    #[test_case(Keep::Headless, Said::Answered, true ; "answered_with_the_run_still_open")]
-    #[test_case(Keep::Headless, Said::Failed, false ; "failed_before_an_answer")]
-    #[test_case(Keep::Headless, Said::Cancelled, true ; "cancelled_before_an_answer")]
-    #[test_case(Keep::Headless, Said::CutOff, true ; "ended_without_a_word")]
-    #[test_case(Keep::Tab, Said::Nothing, false ; "tab_opened_and_left")]
-    #[test_case(Keep::Tab, Said::Prompted, true ; "tab_prompted")]
+    #[test_case(Whose::Script, Said::Nothing, false ; "opened_and_left")]
+    #[test_case(Whose::Script, Said::Prompted, false ; "prompted")]
+    #[test_case(Whose::Script, Said::Answered, true ; "answered_with_the_run_still_open")]
+    #[test_case(Whose::Script, Said::Failed, false ; "failed_before_an_answer")]
+    #[test_case(Whose::Script, Said::Cancelled, true ; "cancelled_before_an_answer")]
+    #[test_case(Whose::Script, Said::CutOff, true ; "ended_without_a_word")]
+    #[test_case(Whose::Tab, Said::Nothing, false ; "tab_opened_and_left")]
+    #[test_case(Whose::Tab, Said::Prompted, true ; "tab_prompted")]
     #[tokio::test(start_paused = true)]
-    async fn a_new_session_gets_a_file(keep: Keep, said: Said, stored: bool) {
-        let mut rig = rig(keep);
+    async fn a_new_session_gets_a_file(whose: Whose, said: Said, stored: bool) {
+        let mut rig = rig(whose);
         if said != Said::Nothing {
             rig.prompt(PROMPT);
         }
@@ -2382,7 +2319,7 @@ mod tests {
     /// stores it too.
     #[tokio::test(start_paused = true)]
     async fn the_first_answer_stores_the_prompt_of_a_failed_run() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.say(failed());
         rig.prompt(SECOND_PROMPT);
@@ -2391,19 +2328,18 @@ mod tests {
         assert_eq!(texts(&rig.stored().await)[..2], [PROMPT, SECOND_PROMPT]);
     }
 
-    /// Opening a session, a run that changes nothing and a setting switched
-    /// before any prompt all leave the file alone: a write would reorder
-    /// `--continue`, name a model no turn ran on and put the repair over the
-    /// only copy of the transcript.
-    #[test_case(false ; "a_run_that_never_got_going")]
-    #[test_case(true ; "settings_switched")]
+    /// Opening a session, also on other settings than it had, and a run that changes nothing
+    /// leave the file alone: a write would reorder `--continue`, name a model no turn ran on
+    /// and put the repair over the only copy of the transcript.
+    #[test_case(true ; "a_run_that_never_got_going")]
+    #[test_case(false ; "opened_on_other_settings")]
     #[tokio::test(start_paused = true)]
-    async fn a_session_nothing_happened_in_keeps_its_file(switched: bool) {
-        let mut rig = reopened(Keep::Headless, stored_with_an_orphan());
+    async fn a_session_nothing_happened_in_keeps_its_file(starts: bool) {
+        let mut rig = reopened(Whose::Script, stored_with_an_orphan());
         let before = std::fs::read(rig.log()).unwrap();
 
         rig.configure(config(OTHER_MODEL, plan()));
-        if !switched {
+        if starts {
             rig.start();
             rig.say(failed());
         }
@@ -2411,6 +2347,26 @@ mod tests {
         rig.settle().await;
 
         assert_eq!(std::fs::read(rig.log()).unwrap(), before, "{UNTOUCHED}");
+    }
+
+    /// Whoever opened it named the model and the mode, and the next prompt may never come.
+    #[tokio::test(start_paused = true)]
+    async fn a_setting_a_client_set_is_stored_without_a_run() {
+        let mut rig = reopened(Whose::Script, stored_as_a_tab());
+        rig.configure(SessionConfig {
+            thinking_picked: true,
+            context_window: Some(WINDOW),
+            ..config(OTHER_MODEL, plan())
+        });
+        rig.recorder.client_set();
+        rig.recorder.checkpoint(&rig.view, false);
+
+        let stored = rig.stored().await;
+        let meta = &stored.meta;
+        assert_eq!(stored.model, OTHER_MODEL);
+        assert_eq!(meta.mode, Some(StoredMode::Plan));
+        assert_eq!(meta.context_window, Some(WINDOW));
+        assert!(meta.thinking_explicit && meta.fast && meta.workflow);
     }
 
     /// Its settings follow what this process can run, its row gets a price, its
@@ -2422,12 +2378,12 @@ mod tests {
         stored.meta.pending_background = vec![TASK_CALL.into()];
         stored.meta.input_draft_writers = Some(StoredWriters::Agent);
         stored.token_usage = usage();
-        let mut rig = reopened(Keep::Tab, stored);
+        let mut rig = reopened(Whose::Tab, stored);
         let before = std::fs::read(rig.log()).unwrap();
 
         rig.recorder.checkpoint(&rig.view, false);
         rig.pass(GAP).await;
-        let mut rig = rig.restart(Keep::Tab).await;
+        let mut rig = rig.restart(Whose::Tab).await;
         assert_eq!(std::fs::read(rig.log()).unwrap(), before, "{UNTOUCHED}");
 
         rig.draft("", None);
@@ -2440,13 +2396,13 @@ mod tests {
 
     /// The mailbox says what is owed, and at first it knows of nothing the last
     /// process left.
-    #[test_case(Keep::Headless ; "headless")]
-    #[test_case(Keep::Tab ; "tab")]
+    #[test_case(Whose::Script ; "headless")]
+    #[test_case(Whose::Tab ; "tab")]
     #[tokio::test(start_paused = true)]
-    async fn a_receipt_of_the_last_process_survives_the_open(keep: Keep) {
+    async fn a_receipt_of_the_last_process_survives_the_open(whose: Whose) {
         let mut stored = stored_as_a_tab();
         stored.meta.pending_background = vec![TASK_CALL.into()];
-        let mut rig = reopened(keep, stored);
+        let mut rig = reopened(whose, stored);
         rig.prompt(SECOND_PROMPT);
 
         assert_eq!(rig.mailbox.unsettled(), [TASK_CALL]);
@@ -2456,7 +2412,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_first_change_writes_the_repair_with_it() {
-        let mut rig = reopened(Keep::Headless, stored_with_an_orphan());
+        let mut rig = reopened(Whose::Script, stored_with_an_orphan());
         rig.prompt(SECOND_PROMPT);
 
         let stored = rig.stored().await;
@@ -2472,7 +2428,7 @@ mod tests {
     /// All a run produces, while it is still open, as a resume reads it back.
     #[tokio::test(start_paused = true)]
     async fn an_open_run_is_on_disk_with_all_it_produced() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         let mut plan_config = config(MODEL, plan());
         plan_config.context_window = Some(WINDOW);
         rig.configure(plan_config);
@@ -2521,7 +2477,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_wrapped_prompt_saves_the_typed_title() {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         let wrapped = named(PROMPT, Message::user(WRAPPED_PROMPT.into()));
         let typed = HistorySnapshot {
             title_source: Some(Arc::from(PROMPT)),
@@ -2535,29 +2491,21 @@ mod tests {
         assert_eq!(texts(&stored), [WRAPPED_PROMPT]);
     }
 
-    /// A compaction keeps the settings of the prompt before it, and a run that
-    /// never got going those of the last one.
+    /// What the opener named is for the prompts to come, and a compaction is none.
     #[tokio::test(start_paused = true)]
-    async fn the_file_names_what_the_last_prompt_ran_under() {
-        let mut rig = rig(Keep::Headless);
-        rig.configure(config(MODEL, plan()));
-        rig.prompt(PROMPT);
-        rig.answered();
-        rig.end();
-        rig.configure(config(OTHER_MODEL, Mode::Build));
-        rig.start();
-        rig.say(failed());
-        assert_eq!(rig.stored().await.model, MODEL, "{NO_START}");
-
+    async fn a_compaction_keeps_the_settings_of_the_prompt_before_it() {
+        let mut stored = StoredSession::new(OTHER_MODEL, CWD);
+        stored.push_message(named(PROMPT, Message::user(PROMPT.into())));
+        stored.meta.mode = Some(StoredMode::Plan);
+        let mut rig = reopened(Whose::Script, stored);
         rig.say(AgentEvent::RunStarted {
             origin: RunOrigin::Compact { input: RUN },
         });
-        rig.history
-            .replace(vec![Message::user(TITLE.into()), reply()]);
-        rig.hear();
+        rig.summarize(TITLE);
         rig.end();
 
         let stored = rig.stored().await;
+        assert_eq!(texts(&stored), [TITLE]);
         assert_eq!(stored.model, OTHER_MODEL);
         assert_eq!(stored.meta.mode, Some(StoredMode::Plan));
     }
@@ -2568,7 +2516,7 @@ mod tests {
     /// calls are not in any transcript yet.
     #[tokio::test(start_paused = true)]
     async fn a_compaction_drops_the_state_of_the_turns_it_dropped() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         for id in [CALL, TASK_CALL, OTHER_TASK] {
             rig.push(calling(id));
@@ -2598,7 +2546,7 @@ mod tests {
     /// receipt among them is owed until its one answer. The archive has all else.
     #[tokio::test(start_paused = true)]
     async fn a_kept_tail_keeps_what_hangs_off_it() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.push(calling(TASK_CALL));
         rig.push(result_of(TASK_CALL));
@@ -2661,7 +2609,7 @@ mod tests {
         // The process dies here, and the next one tells the model once.
         drop(rig.recorder);
         let Rig { _tmp, dir, id, .. } = rig;
-        let rig = reopen(Keep::Headless, _tmp, dir, id);
+        let rig = reopen(Whose::Script, _tmp, dir, id);
         let lost = rig.mailbox.drain();
         let lost: Vec<_> = lost.iter().filter_map(Message::settles).collect();
         assert_eq!(lost.len(), 1);
@@ -2689,7 +2637,7 @@ mod tests {
     #[test_case(AtWork::Call ; "a_moved_call")]
     #[tokio::test(start_paused = true)]
     async fn a_compaction_spares_what_still_works(work: AtWork) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.push(calling(TASK_CALL));
         rig.say(moved_call(TASK_CALL));
@@ -2732,14 +2680,13 @@ mod tests {
         assert!(stored.subagent_messages().is_empty());
     }
 
-    /// The file has the receipt of a moved call. What it ended with is for its plugin, which
-    /// draws the row of any client from the state in there.
-    #[test_case(Keep::Tab, None ; "of_the_session")]
-    #[test_case(Keep::Tab, Some(OTHER_TASK) ; "of_a_subagent")]
-    #[test_case(Keep::Headless, None ; "without_a_tab")]
+    /// The file has the receipt of a moved call. What it ended with is for the rows of this
+    /// process, which draw from the state in there.
+    #[test_case(None ; "of_the_session")]
+    #[test_case(Some(OTHER_TASK) ; "of_a_subagent")]
     #[tokio::test(start_paused = true)]
-    async fn a_host_has_what_a_moved_call_ended_with(keep: Keep, under: Option<&str>) {
-        let mut rig = rig(keep);
+    async fn a_session_has_what_a_moved_call_ended_with(under: Option<&str>) {
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         let task = under.map(|under| subagent(under, None, Some(HELPER)));
         rig.tell(moved_call(CALL), task.as_ref());
@@ -2747,8 +2694,8 @@ mod tests {
 
         rig.tell(moved_call_ended(CALL), task.as_ref());
 
-        let late = rig.recorder.late_result(under, CALL);
-        assert!(late.is_some_and(|late| late.state() == output().state()));
+        let late = rig.recorder.late_result(under, CALL).unwrap();
+        assert_eq!(late.state(), output().state());
         let elsewhere = under.xor(Some(OTHER_TASK));
         assert!(rig.recorder.late_result(elsewhere, CALL).is_none());
         let stored = rig.recorder.session().unwrap();
@@ -2763,7 +2710,7 @@ mod tests {
     #[test_case(|rig, end| { rig.say(end); rig.recorder.close() } ; "the_session_ended")]
     #[tokio::test(start_paused = true)]
     async fn a_late_result_goes_with_its_call(lose: fn(&mut Rig, AgentEvent)) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.push(calling(CALL));
         rig.say(moved_call(CALL));
@@ -2786,7 +2733,7 @@ mod tests {
     /// adopted. It worked when the summary took its call, so it stays.
     #[tokio::test(start_paused = true)]
     async fn a_compaction_held_back_spares_what_worked_then() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.push(calling(TASK_CALL));
         rig.push(result_of(TASK_CALL));
@@ -2827,7 +2774,7 @@ mod tests {
     #[test_case(true, &[Cut::RewindAndGoOn, Cut::Summary, Cut::Rewind] ; "one_after_the_other_on_a_slow_disk")]
     #[tokio::test(start_paused = true)]
     async fn the_archive_has_all_a_cut_dropped(is_slow: bool, cuts: &[Cut]) {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.answered();
         rig.settle().await;
@@ -2883,7 +2830,7 @@ mod tests {
     #[test_case(false ; "over_the_batch")]
     #[tokio::test(start_paused = true)]
     async fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(kept: bool) {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.answered();
         let before = rig.last_id();
@@ -2949,7 +2896,7 @@ mod tests {
             error: None,
         });
         stored.set_subagents(subagents.to_vec());
-        let mut rig = reopened(Keep::Headless, stored);
+        let mut rig = reopened(Whose::Script, stored);
         let before = rig.last_id();
         rig.prompt(SECOND_PROMPT);
         rig.answered();
@@ -2972,7 +2919,7 @@ mod tests {
     #[test_case(Cut::RewindAndGoOn, &[INNER_CALL, TASK_CALL], &[OTHER_TASK] ; "a_rewind_and_a_new_turn")]
     #[tokio::test(start_paused = true)]
     async fn a_session_ends_on_a_cut_nobody_heard_of(cut: Cut, outputs: &[&str], tasks: &[&str]) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         let before = rig.last_id();
         let beside = subagent(OTHER_TASK, None, Some(HELPER));
@@ -3004,7 +2951,7 @@ mod tests {
     /// leave behind.
     #[tokio::test(start_paused = true)]
     async fn what_only_grew_is_appended() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.answered();
         rig.settle().await;
@@ -3026,13 +2973,12 @@ mod tests {
         assert_eq!(grown, std::fs::read(rig.log()).unwrap(), "{APPENDED}");
     }
 
-    /// Hundreds of events in one instant, then one write now and one a gap
-    /// later. In a tab a receipt or a setting alone waits longer.
-    #[test_case(Keep::Headless ; "headless")]
-    #[test_case(Keep::Tab ; "tab")]
+    /// Hundreds of events in one instant, then one write now and one a gap later.
+    #[test_case(Whose::Script ; "headless")]
+    #[test_case(Whose::Tab ; "tab")]
     #[tokio::test(start_paused = true)]
-    async fn a_burst_costs_one_write_and_the_rest_waits_its_turn(keep: Keep) {
-        let mut rig = rig(keep);
+    async fn a_burst_costs_one_write_and_the_rest_waits_its_turn(whose: Whose) {
+        let mut rig = rig(whose);
         rig.prompt(PROMPT);
         rig.answered();
         rig.settle().await;
@@ -3048,7 +2994,7 @@ mod tests {
 
         rig.mailbox.track(TASK_CALL);
         rig.recorder.checkpoint(&rig.view, false);
-        sleep(TAB_CONTENT_GAP).await;
+        sleep(GAP / 2).await;
         rig.recorder.checkpoint(&rig.view, false);
         rig.writer.flush().await;
         assert_eq!(writes(&rig.log()), before + 1, "{ONE_WRITE}");
@@ -3058,12 +3004,12 @@ mod tests {
 
     /// Decision 36 promises this for a disk that keeps up. The file is read at
     /// any moment, as a crash leaves it, and nothing is flushed for it.
-    #[test_case(Keep::Headless, GAP ; "headless")]
-    #[test_case(Keep::Tab, TAB_CONTENT_GAP ; "tab")]
+    #[test_case(Whose::Script ; "headless")]
+    #[test_case(Whose::Tab ; "tab")]
     #[tokio::test(start_paused = true)]
-    async fn a_crash_loses_no_more_than_the_gap(keep: Keep, gap: Duration) {
+    async fn a_crash_loses_no_more_than_the_gap(whose: Whose) {
         const PIECES: u32 = 7;
-        let mut rig = rig(keep);
+        let mut rig = rig(whose);
         rig.prompt(PROMPT);
         rig.answered();
         rig.written().await;
@@ -3073,10 +3019,10 @@ mod tests {
             rig.push(calling(&id));
             rig.say(tool_done(&id));
             said.push((Instant::now(), id));
-            rig.pass(gap / PIECES).await;
+            rig.pass(GAP / PIECES).await;
 
             let stored = rig.load();
-            let owed = said.iter().filter(|(at, _)| at.elapsed() >= gap);
+            let owed = said.iter().filter(|(at, _)| at.elapsed() >= GAP);
             for (_, id) in owed {
                 assert!(stored.tool_outputs().contains_key(id), "{LOST_TOO_MUCH}");
                 let mut calls = stored.messages().iter().flat_map(tool_use_ids);
@@ -3085,11 +3031,11 @@ mod tests {
         }
     }
 
-    #[test_case(Keep::Headless ; "headless")]
-    #[test_case(Keep::Tab ; "tab")]
+    #[test_case(Whose::Script ; "headless")]
+    #[test_case(Whose::Tab ; "tab")]
     #[tokio::test(start_paused = true)]
-    async fn a_crash_loses_a_second_of_meta(keep: Keep) {
-        let mut rig = rig(keep);
+    async fn a_crash_loses_no_receipt_older_than_the_gap(whose: Whose) {
+        let mut rig = rig(whose);
         rig.prompt(PROMPT);
         rig.answered();
         rig.written().await;
@@ -3110,7 +3056,7 @@ mod tests {
     #[test_case(AgentEvent::CompactionStarted ; "a_summary_starts")]
     #[tokio::test(start_paused = true)]
     async fn the_end_of_a_run_is_written_at_once(end: AgentEvent) {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.answered();
         rig.push(calling(CALL));
@@ -3126,7 +3072,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_rewind_is_written_at_once() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.answered();
         rig.written().await;
@@ -3144,7 +3090,7 @@ mod tests {
     /// compaction left while the rewind was on its way is still the end of a run.
     #[tokio::test(start_paused = true)]
     async fn a_run_that_ends_beside_a_rewind_is_written_after_it() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.answered();
         rig.cutting = true;
@@ -3163,7 +3109,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_session_taken_back_leaves_nothing_behind() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.answered();
         rig.push(calling(CALL));
@@ -3179,7 +3125,7 @@ mod tests {
     /// answer a run took is owed until the transcript on disk has it.
     #[tokio::test(start_paused = true)]
     async fn a_receipt_is_owed_until_the_transcript_answers_it() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.mailbox.track(TASK_CALL);
         rig.answered();
@@ -3211,7 +3157,7 @@ mod tests {
     /// and a resume adds to that.
     #[tokio::test(start_paused = true)]
     async fn late_and_apart_spend_is_stored_once_and_resumed() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         for opened in 1..=2 {
             rig.prompt(PROMPT);
             rig.answered();
@@ -3219,7 +3165,7 @@ mod tests {
             let moved = RunLedger::child(&rig.spend.runs);
             RunLedger::child(&rig.spend.apart).add(usage(), None, None);
             moved.add(usage(), None, None);
-            rig = rig.restart(Keep::Headless).await;
+            rig = rig.restart(Whose::Script).await;
             assert_eq!(rig.load().token_usage.input, opened * 2 * INPUT_TOKENS);
         }
     }
@@ -3237,7 +3183,7 @@ mod tests {
         if broken_down {
             stored.add_model_usage(MODEL_ID, PROVIDER, usage().billed(None));
         }
-        let mut rig = reopened(Keep::Headless, stored);
+        let mut rig = reopened(Whose::Script, stored);
         rig.prompt(SECOND_PROMPT);
         rig.say(turn_complete(MODEL_ID));
         rig.answered();
@@ -3271,7 +3217,7 @@ mod tests {
         stored.add_model_usage(model, provider, usage().billed(Some(COST)));
         stored.token_usage = usage();
         stored.token_usage += usage();
-        let mut rig = reopened(Keep::Headless, stored);
+        let mut rig = reopened(Whose::Script, stored);
         let row = rig.recorder.session().unwrap().usage_by_spec()[stored_on];
         assert_eq!(row.input, 2 * INPUT_TOKENS, "{ONE_BILL}");
         assert!(row.cost.is_some_and(|cost| cost > COST), "{ONE_BILL}");
@@ -3284,7 +3230,7 @@ mod tests {
             assert_eq!(stored.usage_by_spec()[stored_on], row, "{ONE_BILL}");
             assert_eq!(stored.token_usage.input, (2 + turns) * INPUT_TOKENS);
             assert_eq!(rows_of(&stored), stored.token_usage, "{ONE_BILL}");
-            rig = rig.restart(Keep::Headless).await;
+            rig = rig.restart(Whose::Script).await;
         }
     }
 
@@ -3292,7 +3238,7 @@ mod tests {
     /// paid for a turn nobody hears of.
     #[tokio::test(start_paused = true)]
     async fn a_turn_nobody_heard_of_is_billed_at_the_close() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.answered();
         RunLedger::child(&rig.spend.runs).add(usage(), Some(COST), None);
@@ -3300,7 +3246,7 @@ mod tests {
         RunLedger::child(&rig.spend.runs).add(usage(), Some(COST), None);
 
         for _ in 0..2 {
-            rig = rig.restart(Keep::Headless).await;
+            rig = rig.restart(Whose::Script).await;
             let stored = rig.load();
             let row = stored.usage_by_spec()[MODEL];
             assert_eq!((row.input, row.cost), (INPUT_TOKENS, Some(COST)));
@@ -3316,7 +3262,7 @@ mod tests {
         let mut stored = StoredSession::new(OTHER_MODEL, CWD);
         stored.push_message(named(PROMPT, Message::user(PROMPT.into())));
         stored.token_usage = usage();
-        let mut rig = reopened(Keep::Headless, stored);
+        let mut rig = reopened(Whose::Script, stored);
         assert_eq!(rig.unpriced, [(OTHER_MODEL.to_owned(), usage())]);
         let before = std::fs::read(rig.log()).unwrap();
 
@@ -3342,7 +3288,7 @@ mod tests {
     /// leave a bill no model of the file accounts for, and no resume mends that.
     #[tokio::test(start_paused = true)]
     async fn the_bill_never_runs_ahead_of_its_breakdown() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.answered();
         RunLedger::child(&rig.spend.runs).add(usage(), Some(COST), None);
@@ -3382,7 +3328,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_headless_host_keeps_what_it_never_loads() {
         let before = stored_as_a_tab();
-        let mut rig = reopened(Keep::Headless, before.clone());
+        let mut rig = reopened(Whose::Script, before.clone());
         rig.queue(&[OTHER_TASK]);
         rig.prompt(OTHER_TASK);
         rig.answered();
@@ -3408,11 +3354,11 @@ mod tests {
     }
 
     /// Nobody may be there who still has them once the host is gone.
-    #[test_case(Keep::Headless ; "headless")]
-    #[test_case(Keep::Tab ; "tab")]
+    #[test_case(Whose::Script ; "headless")]
+    #[test_case(Whose::Tab ; "tab")]
     #[tokio::test(start_paused = true)]
-    async fn a_session_stores_its_draft_and_what_waits(keep: Keep) {
-        let mut rig = rig(keep);
+    async fn a_session_stores_its_draft_and_what_waits(whose: Whose) {
+        let mut rig = rig(whose);
         rig.prompt(PROMPT);
         rig.answered();
         rig.queue(&[SECOND_PROMPT]);
@@ -3431,11 +3377,11 @@ mod tests {
     }
 
     /// No time passes, so no gap between two writes does either.
-    #[test_case(Keep::Headless ; "headless")]
-    #[test_case(Keep::Tab ; "tab")]
+    #[test_case(Whose::Script ; "headless")]
+    #[test_case(Whose::Tab ; "tab")]
     #[tokio::test(start_paused = true)]
-    async fn a_prompt_is_on_disk_as_it_is_queued(keep: Keep) {
-        let mut rig = rig(keep);
+    async fn a_prompt_is_on_disk_as_it_is_queued(whose: Whose) {
+        let mut rig = rig(whose);
         rig.prompt(PROMPT);
         rig.answered();
         rig.settle().await;
@@ -3449,7 +3395,7 @@ mod tests {
     /// tab sends those prompts again only once it is up.
     #[tokio::test(start_paused = true)]
     async fn a_tab_stores_its_rules_its_yolo_and_its_queue() {
-        let mut rig = reopened(Keep::Tab, stored_as_a_tab());
+        let mut rig = reopened(Whose::Tab, stored_as_a_tab());
         rig.permissions.set_session_yolo(Some(false));
         rig.permissions.load_session_rules(vec![PermissionRule {
             tool: ToolKey::native(CALL),
@@ -3482,7 +3428,7 @@ mod tests {
     /// the one of the first prompt, and the folder is not the one it opened in.
     #[tokio::test(start_paused = true)]
     async fn a_tab_stores_what_its_client_set() {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.recorder.set_title(TITLE.into());
         rig.recorder.set_cwd(OTHER_CWD.into());
         rig.draft(DRAFT, Some(DraftWriters::Agent));
@@ -3492,7 +3438,7 @@ mod tests {
         });
         rig.prompt(PROMPT);
 
-        rig = rig.restart(Keep::Tab).await;
+        rig = rig.restart(Whose::Tab).await;
         let stored = rig.load();
         assert_eq!((&*stored.title, &*stored.cwd), (TITLE, OTHER_CWD));
         assert_eq!(rig.view.draft, DRAFT);
@@ -3514,7 +3460,7 @@ mod tests {
     /// It tells the plan file as it opens, so one that is taken back stays away.
     #[tokio::test(start_paused = true)]
     async fn a_headless_host_forgets_a_plan_file_taken_back() {
-        let mut rig = reopened(Keep::Headless, stored_as_a_tab());
+        let mut rig = reopened(Whose::Script, stored_as_a_tab());
         assert_eq!(rig.view.plan_file.as_ref().unwrap().path, Path::new(PLAN));
         rig.prompt(OTHER_TASK);
         rig.answered();
@@ -3527,29 +3473,28 @@ mod tests {
         assert_eq!((meta.plan_path, meta.plan_written), (None, false));
     }
 
-    /// Nobody has to prompt for that. What plan mode names before any run is a setting,
-    /// see [`a_session_nothing_happened_in_keeps_its_file`].
+    /// Nobody has to prompt for that.
     #[test_case(None ; "taken_back")]
     #[test_case(Some(OTHER_PLAN) ; "another")]
     #[tokio::test(start_paused = true)]
     async fn a_headless_host_stores_a_plan_file_set_before_any_run(set: Option<&str>) {
-        let mut rig = reopened(Keep::Headless, stored_as_a_tab());
+        let mut rig = reopened(Whose::Script, stored_as_a_tab());
         rig.publish(SessionEvent::PlanFile {
             path: set.map(Into::into),
             shown: false,
         });
-        rig.recorder.plan_set();
+        rig.recorder.client_set();
         rig.recorder.checkpoint(&rig.view, false);
         let meta = rig.stored().await.meta;
         assert_eq!((meta.plan_path.as_deref(), meta.plan_written), (set, false));
     }
 
     /// The mode says it alone, and a build keeps the plan it was given.
-    #[test_case(Keep::Tab ; "of_a_tab")]
-    #[test_case(Keep::Headless ; "of_a_headless_host")]
+    #[test_case(Whose::Tab ; "of_a_tab")]
+    #[test_case(Whose::Script ; "of_a_headless_host")]
     #[tokio::test(start_paused = true)]
-    async fn a_session_stores_the_plan_file_its_mode_names(keep: Keep) {
-        let mut rig = rig(keep);
+    async fn a_session_stores_the_plan_file_its_mode_names(whose: Whose) {
+        let mut rig = rig(whose);
         rig.prompt(PROMPT);
         rig.answered();
         rig.configure(config(MODEL, plan()));
@@ -3563,27 +3508,13 @@ mod tests {
         assert_eq!(meta.mode, Some(StoredMode::Build));
     }
 
-    /// The writes of other sessions keep a slow disk busy, and the rest it gets
-    /// from them would hold a tab back for up to half a minute.
-    #[tokio::test(start_paused = true)]
-    async fn a_tab_writes_through_the_rest_of_a_slow_disk() {
-        let mut rig = rig(Keep::Tab);
-        rig.prompt(PROMPT);
-        rig.written().await;
-        stall(&rig.writer, &rig.dir, SLOW_FLUSH).await;
-
-        rig.answered();
-        rig.written().await;
-        assert_eq!(rig.load().messages(), rig.history.as_slice(), "{NO_REST}");
-    }
-
     /// A client sends a prompt again that a host which crashed did not store. Its run may
     /// call a tool a moment later, so it waits for neither the gap nor the rest of the disk.
     #[test_case(true ; "of_a_new_session")]
     #[test_case(false ; "behind_another_run")]
     #[tokio::test(start_paused = true)]
     async fn a_prompt_is_on_disk_before_a_call_of_its_run(is_new: bool) {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         if !is_new {
             rig.prompt(PROMPT);
             rig.answered();
@@ -3636,7 +3567,7 @@ mod tests {
     /// From the moment it is queued until its run ended.
     #[tokio::test(start_paused = true)]
     async fn a_prompt_is_in_the_queue_or_in_the_transcript() {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.answered();
         rig.end();
@@ -3665,7 +3596,7 @@ mod tests {
     #[test_case(vec![an_image()] ; "images_alone")]
     #[tokio::test(start_paused = true)]
     async fn a_prompt_without_a_text_is_not_stored(images: Vec<Image>) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         let mut untyped = queued("");
         let text = String::new();
@@ -3683,7 +3614,7 @@ mod tests {
     #[test_case(false ; "the_rewind_misses")]
     #[tokio::test(start_paused = true)]
     async fn a_prompt_of_a_run_that_ends_beside_a_rewind_is_kept_once(is_cut: bool) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.answered();
         rig.end();
@@ -3714,7 +3645,7 @@ mod tests {
     /// What had yet to run waits on.
     #[tokio::test(start_paused = true)]
     async fn the_first_of_two_rewinds_takes_the_prompts_it_cut() {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.answered();
         rig.end();
@@ -3741,7 +3672,7 @@ mod tests {
     /// Its end is not the prompt's, which a close right then would lose.
     #[tokio::test(start_paused = true)]
     async fn a_prompt_waits_out_the_end_of_the_run_ahead_of_it() {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.answered();
         rig.queue(&[SECOND_PROMPT]);
@@ -3760,7 +3691,7 @@ mod tests {
     /// what it spends does.
     #[tokio::test(start_paused = true)]
     async fn a_rewind_takes_what_hung_off_the_turns_it_cut() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.push(calling(CALL));
         rig.push(result_of(CALL));
@@ -3826,7 +3757,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_rewind_to_nothing_cuts_what_only_a_summary_knew(emptied: Emptied, rewinds: usize) {
         const DEEP_CALL: &str = "toolu_deep_inner";
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         for moved in [CALL, TASK_CALL] {
             rig.push(calling(moved));
@@ -3911,7 +3842,7 @@ mod tests {
         });
         stored.set_subagents(tasks.to_vec());
         stored.meta.pending_background = vec![TASK_CALL.into()];
-        let mut rig = reopened(Keep::Headless, stored);
+        let mut rig = reopened(Whose::Script, stored);
         rig.start();
         if is_told {
             for notice in rig.mailbox.drain() {
@@ -3939,12 +3870,12 @@ mod tests {
         const WISH: StoredThinking = StoredThinking::Effort {
             level: Effort::High,
         };
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.configure(config(MODEL, Mode::Build));
         rig.prompt(PROMPT);
-        rig.recorder.pick_thinking(explicit);
         rig.configure(SessionConfig {
             thinking: Some(WISH.to_string()),
+            thinking_picked: explicit,
             fast: true,
             ..config(MODEL, plan())
         });
@@ -3963,7 +3894,7 @@ mod tests {
     /// its way, and the file must say so by then.
     #[tokio::test(start_paused = true)]
     async fn a_rewind_is_owed_the_answers_it_cut() {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.push(calling(CALL));
         rig.push(named(
@@ -4010,13 +3941,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_rewind_to_nothing_deletes_only_after_the_reset(by_turn: bool, stored_again: bool) {
         let mut rig = if by_turn {
-            let mut rig = rig(Keep::Headless);
+            let mut rig = rig(Whose::Script);
             rig.prompt(PROMPT);
             rig.answered();
             rig.end();
             rig
         } else {
-            reopened(Keep::Headless, stored_as_a_tab())
+            reopened(Whose::Script, stored_as_a_tab())
         };
         rig.settle().await;
         rig.rewind(None);
@@ -4044,8 +3975,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_empty_history_does_not_wipe_a_stored_transcript(written_here: bool) {
         let mut rig = match written_here {
-            true => rig(Keep::Tab),
-            false => reopened(Keep::Tab, stored_as_a_tab()),
+            true => rig(Whose::Tab),
+            false => reopened(Whose::Tab, stored_as_a_tab()),
         };
         if written_here {
             rig.prompt(PROMPT);
@@ -4062,7 +3993,7 @@ mod tests {
     /// A reload can take the session back while its old driver still runs.
     #[tokio::test(start_paused = true)]
     async fn a_sealed_recorder_never_writes() {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.settle().await;
         let before = std::fs::read(rig.log()).unwrap();
@@ -4085,7 +4016,7 @@ mod tests {
     /// lets go of its own as the session ends.
     #[tokio::test(start_paused = true)]
     async fn a_session_that_ended_is_there_to_take_once() {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.answered();
         rig.end();
@@ -4121,12 +4052,12 @@ mod tests {
             claim.persist(&stored).unwrap();
         }
         stored.push_message(named(SECOND_PROMPT, Message::user(SECOND_PROMPT.into())));
-        let mut rig = rig_on(Keep::Tab, tmp, dir, claim, Some(stored.clone()), false);
+        let mut rig = rig_on(Whose::Tab, tmp, dir, claim, Some(stored.clone()), false);
 
         let looked_at = rig.stored().await;
         assert_eq!(looked_at.messages(), stored.messages(), "{NOT_WRITTEN}");
         let before = std::fs::read(rig.log()).unwrap();
-        let rig = rig.restart(Keep::Tab).await;
+        let rig = rig.restart(Whose::Tab).await;
         assert_eq!(std::fs::read(rig.log()).unwrap(), before, "{UNTOUCHED}");
     }
 
@@ -4144,7 +4075,7 @@ mod tests {
     #[test_case(LastWrite::Failed ; "failed")]
     #[tokio::test(start_paused = true)]
     async fn a_session_taken_back_says_whether_its_file_has_it(last_write: LastWrite) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.settle().await;
         let blocker = (last_write == LastWrite::Failed).then(|| sicken(&rig, Sick::Once));
@@ -4170,7 +4101,7 @@ mod tests {
             is_on_disk,
         } = taken;
         let stored = StoredSession::clone(&session);
-        let mut rig = rig_on(Keep::Tab, _tmp, dir, claim, Some(stored), is_on_disk);
+        let mut rig = rig_on(Whose::Tab, _tmp, dir, claim, Some(stored), is_on_disk);
         let looked_at = rig.stored().await;
         assert_eq!(looked_at.messages(), session.messages(), "{NOT_WRITTEN}");
     }
@@ -4187,7 +4118,7 @@ mod tests {
     #[test_case(Until::Taken ; "taken")]
     #[tokio::test(start_paused = true)]
     async fn a_deleted_session_stays_deleted(until: Until) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.settle().await;
         let taken = match until {
@@ -4228,7 +4159,7 @@ mod tests {
     #[test_case(Asked::Take, true ; "a_cut_nobody_told_of")]
     #[tokio::test(start_paused = true)]
     async fn what_a_driver_never_heard_is_saved_without_it(asked: Asked, is_cut: bool) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.answered();
         rig.end();
@@ -4268,7 +4199,7 @@ mod tests {
     #[test_case(false, &[OBSERVATION, SECOND_PROMPT, UNHEARD] ; "the_host_hangs")]
     #[tokio::test(start_paused = true)]
     async fn a_session_ends_with_what_its_frontend_still_wants(ended: bool, queue: &[&str]) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         let task = subagent(TASK_CALL, None, Some(HELPER));
         work_as(&mut rig, &task, INNER_CALL);
@@ -4361,7 +4292,7 @@ mod tests {
     /// rule back and deletes a task.
     #[tokio::test(start_paused = true)]
     async fn a_session_whose_agent_died_is_still_its_users() {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         let rule = PermissionRule {
             tool: ToolKey::native(HELPER),
             scope: None,
@@ -4404,7 +4335,7 @@ mod tests {
     /// again.
     #[tokio::test(start_paused = true)]
     async fn a_host_that_is_behind_undoes_no_newer_name() {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         for (title, cwd) in [(TITLE, CWD), (LAST_DRAFT, OTHER_CWD)] {
             rig.recorder.rename(title.into());
@@ -4434,7 +4365,7 @@ mod tests {
         is_dropped: bool,
         queue: &[&str],
     ) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.end();
         rig.queue(&[SECOND_PROMPT]);
@@ -4466,7 +4397,7 @@ mod tests {
     #[test_case(true ; "as_the_tab_leaves")]
     #[tokio::test(start_paused = true)]
     async fn a_prompt_a_plugin_dropped_is_not_sent_again(leaves: bool) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         let mut pictured = queued(PICTURED);
         pictured.work = prompt_of(PromptInput {
             text: String::new(),
@@ -4512,7 +4443,7 @@ mod tests {
     /// A rewind took the first of the two before the host heard of the drop.
     #[tokio::test(start_paused = true)]
     async fn a_plugin_drops_the_prompt_it_judged_and_no_other() {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.end();
         let through = rig.last_id();
@@ -4541,7 +4472,7 @@ mod tests {
     #[test_case(true, &[] ; "its_user_took_it_back")]
     #[tokio::test(start_paused = true)]
     async fn a_prompt_a_dead_agent_had_stays_queued(is_taken_back: bool, queue: &[&str]) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.end();
         rig.queue(&[SECOND_PROMPT]);
@@ -4561,7 +4492,7 @@ mod tests {
     async fn a_restored_prompt_back_in_the_input_is_the_draft() {
         let mut stored = stored_as_a_tab();
         stored.meta.queued_messages = vec![SECOND_PROMPT.into()];
-        let mut rig = reopened(Keep::Tab, stored);
+        let mut rig = reopened(Whose::Tab, stored);
         rig.recorder.queue_to_draft(Draft {
             text: SECOND_PROMPT.into(),
             writers: None,
@@ -4586,7 +4517,7 @@ mod tests {
     async fn a_restored_prompt_the_user_took_back_is_gone() {
         let mut stored = stored_as_a_tab();
         stored.meta.queued_messages = vec![SECOND_PROMPT.into()];
-        let mut rig = reopened(Keep::Tab, stored);
+        let mut rig = reopened(Whose::Tab, stored);
         rig.recorder.leave(Leaving {
             taken_back: HashSet::from([queued(SECOND_PROMPT).id]),
             ..Leaving::default()
@@ -4596,7 +4527,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_refused_folder_hides_no_later_one() {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.recorder.move_to(OTHER_CWD.into());
         rig.recorder.folder_refused();
@@ -4617,7 +4548,7 @@ mod tests {
         ends: bool,
         expected: &str,
     ) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         for &cwd in set {
             rig.recorder.move_to(cwd.into());
@@ -4636,7 +4567,7 @@ mod tests {
     /// The driver says nothing of it, and may be idle for hours.
     #[tokio::test(start_paused = true)]
     async fn a_rule_that_is_gone_is_gone_from_the_file() {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         let rule = PermissionRule {
             tool: ToolKey::native(HELPER),
             scope: None,
@@ -4656,7 +4587,7 @@ mod tests {
     #[test_case(true ; "of_the_last_process")]
     #[tokio::test(start_paused = true)]
     async fn a_forgotten_task_is_out_of_the_session(is_restored: bool) {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.answered();
         for (id, inner) in [(TASK_CALL, INNER_CALL), (OTHER_TASK, CALL)] {
@@ -4664,7 +4595,7 @@ mod tests {
         }
         rig.end();
         if is_restored {
-            rig = rig.restart(Keep::Headless).await;
+            rig = rig.restart(Whose::Script).await;
         }
         assert!(rig.recorder.forget(TASK_CALL));
         assert!(!rig.recorder.forget(TASK_CALL));
@@ -4695,7 +4626,7 @@ mod tests {
     #[test_case(Runs::BesideTheChat, Some(HELPER) ; "beside_the_chat")]
     #[tokio::test(start_paused = true)]
     async fn only_a_task_off_the_turn_names_its_plugin(runs: Runs, expected: Option<&str>) {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.answered();
         let under = matches!(runs, Runs::InAMovedCall).then_some(TASK_CALL);
@@ -4730,7 +4661,7 @@ mod tests {
     #[test_case(Some(EndReason::Cancelled), None ; "stopped")]
     #[tokio::test(start_paused = true)]
     async fn why_a_task_failed_is_stored(stop: Option<EndReason>, expected: Option<String>) {
-        let mut rig = rig(Keep::Tab);
+        let mut rig = rig(Whose::Tab);
         rig.push(Message::user(PROMPT.into()));
         let task = subagent(TASK_CALL, None, None);
         rig.tell(AgentEvent::SubagentOpened, Some(&task));
@@ -4787,7 +4718,7 @@ mod tests {
     #[test_case(Sick::Once ; "a_write_that_fails_once")]
     #[tokio::test(start_paused = true)]
     async fn a_failing_write_loses_nothing(sick: Sick) {
-        let mut rig = rig(Keep::Headless);
+        let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.answered();
         rig.settle().await;
@@ -4831,7 +4762,7 @@ mod tests {
         let mut stored = StoredSession::new(MODEL, CWD);
         stored.push_message(Message::user(PROMPT.into()));
         stored.set_frame(Some(Arc::clone(&frame)));
-        let mut rig = reopened(Keep::Headless, stored);
+        let mut rig = reopened(Whose::Script, stored);
         rig.prompt(SECOND_PROMPT);
 
         assert_eq!(rig.stored().await.frame(), Some(&frame));
@@ -4897,7 +4828,7 @@ mod tests {
         let path = log_path(&dir, id);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, fixture).unwrap();
-        let mut rig = reopen(Keep::Headless, tmp, dir, id);
+        let mut rig = reopen(Whose::Script, tmp, dir, id);
         let loaded = StoredSession::load(id, &rig.dir).expect(FIXTURE_LOADS);
         assert_fixture_session(&loaded);
         let owned = loaded.subagents().iter();

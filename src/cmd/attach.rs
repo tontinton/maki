@@ -637,6 +637,7 @@ async fn open_tui(
         session: session.info,
         asked_yolo: cli.yolo,
         asked_model: cli.model.clone(),
+        startup_alert: session.notice,
         storage: state,
         ui_config: ui.clone(),
         input_history_size: storage.input_history_size,

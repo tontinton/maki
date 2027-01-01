@@ -141,11 +141,13 @@ pub struct StartConfig {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<Mode>,
-    /// Spelled as `ConfigChange::Thinking` is.
+    /// Spelled as `ConfigChange::Thinking` is. A level in here counts as picked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<bool>,
     /// The session toggle, never a saved rule.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yolo: Option<bool>,
@@ -257,6 +259,9 @@ pub mod feature {
 pub struct ListFilter {
     pub cwd: Option<PathBuf>,
     pub live_only: bool,
+    /// Only the one that `maki -c` goes on with in `cwd`, which a person had open last. Its
+    /// file can be one the host cannot read, and then only its id is right.
+    pub last_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

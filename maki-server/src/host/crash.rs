@@ -13,10 +13,9 @@
 //! - Its spend by model is one the session really had, no older than that, and
 //!   adds up to its bill.
 //! - Every output, subagent transcript and title is what the host told.
-//! - The title, the folder and the plan file a client set are ones the session had
-//!   at one time, no older than the last flush, and so is the draft. In a
-//!   headless session that was only opened, a plan file that plan mode names is a
-//!   setting like the mode, and is stored with the next run.
+//! - The title, the folder, the plan file, the model and the mode a client set are
+//!   ones the session had at one time, no older than the last flush, and so is the
+//!   draft. None of them waits for a run.
 //! - None of that is missing that was flushed, unless a compaction or a rewind
 //!   since then left nothing that reaches it: no call of the transcript, no work
 //!   still going on, and for a rewind no task beside the chat. A nested task is
@@ -30,9 +29,9 @@
 //!   calls in them is reached like that of any other.
 //! - Every receipt is answered there, once, or still owed. Nobody answers a call
 //!   a rewind cut, and one to nothing cuts them all, also those of a summary.
-//! - A prompt is in the transcript or in the queue, once. What waits as a headless
-//!   session ends is in its draft at the next open, and does not run. One that a plugin
-//!   dropped is in neither, also while its run goes on and the clients still see it queued.
+//! - A prompt is in the transcript or in the queue, once. What waits as a session ends
+//!   is in its draft at the next open, and does not run. One that a plugin dropped is
+//!   in neither, also while its run goes on and the clients still see it queued.
 //! - No prompt leaves the queue but by its message, the end of its run or a drop, see
 //!   [`queue_fault`].
 //! - Who opens it is told each call of the transcript with the output the file has,
@@ -82,7 +81,9 @@ use maki_providers::{
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::plans::new_plan_path;
-use maki_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR, StoredTokenUsage, StoredWriters};
+use maki_storage::sessions::{
+    ARCHIVE_DIR, SESSIONS_DIR, StoredMode, StoredTokenUsage, StoredWriters,
+};
 use proptest::bool::weighted;
 use proptest::collection::vec;
 use proptest::option;
@@ -105,7 +106,7 @@ use super::{
     HostParams, Launch, LocalHost, Request, SessionFactory, SetupRequest, mint, request,
     session_ref,
 };
-use crate::persist::{GAP, Keep, Recorder, Taken, hold_queued_prompts};
+use crate::persist::{GAP, Recorder, Taken, hold_queued_prompts};
 use crate::testing::sessions::{
     self, Censor, Checked, Held, Hunt, Kind, SESSION, WORK, Work, bill, bill_untold, call,
     check_receipts, copy_dir, end_work, ensure, is_working, log_in, next_name, outline, pick,
@@ -129,9 +130,9 @@ const TASK_TURNS: Range<u8> = 1..40;
 /// The tokens a compaction keeps as they are. A message has one or a few.
 const TAILS: Range<u32> = 1..24;
 const SOME_TAILS: [u32; 3] = [0, 3, 12];
-/// Within a frame or two, and around the second a host leaves between writes.
+/// Within a frame or two, and around the gap a host leaves between writes.
 const SHORT_WAIT_MS: Range<u16> = 0..40;
-const LONG_WAIT_MS: Range<u16> = 0..1_500;
+const LONG_WAIT_MS: Range<u16> = 0..400;
 /// What a timer can be late.
 const A_TICK: Duration = Duration::from_millis(2);
 /// Longer than any gap between two writes.
@@ -140,9 +141,18 @@ const MAX_ROUNDS: usize = 200;
 
 const REFUSED: &str = "the model refused";
 const TITLE: &str = "title-";
+const PLANNED: &str = "1. split the parser";
 /// USD per million tokens: a token costs 1/1024, so no sum of bills is rounded.
 const PRICE: f64 = 976.5625;
 const UNWRITTEN: &str = "a session with an answer has no file";
+
+/// Whose host it is. The one of a TUI stores a session from its first message on, and the
+/// one of a script from its first answer on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Whose {
+    Tui,
+    Script,
+}
 
 /// What the model says next.
 #[derive(Clone, Debug, PartialEq)]
@@ -168,7 +178,7 @@ enum Step {
     /// A keystroke, or the draft cleared.
     Draft(bool),
     Title,
-    /// Only a tab moves to another folder.
+    /// Only a session of a TUI moves to another folder.
     Cd(u8),
     /// Plans in a new file, was shown the plan, or implemented it.
     PlanFile(u8),
@@ -337,6 +347,8 @@ struct Settings {
     writers: Option<StoredWriters>,
     plan: Option<String>,
     shown: bool,
+    model: String,
+    is_planning: bool,
 }
 
 impl Settings {
@@ -348,6 +360,8 @@ impl Settings {
             writers: None,
             plan: None,
             shown: false,
+            model: ScriptedProvider::model().spec(),
+            is_planning: false,
         }
     }
 
@@ -360,24 +374,27 @@ impl Settings {
             writers: meta.input_draft_writers,
             plan: meta.plan_path.clone(),
             shown: meta.plan_written,
+            model: stored.model.clone(),
+            is_planning: meta.mode == Some(StoredMode::Plan),
         }
     }
 
     /// These as `view` changed them. The file keeps apart what the host put into one box.
-    fn told(self, view: &SessionView, takes_plan: bool, boxed: Option<&(String, Self)>) -> Self {
+    fn told(self, view: &SessionView, boxed: Option<&(String, Self)>) -> Self {
         let title = view.title.clone().filter(|title| is_set_title(title));
         let cwd = view.cwd.as_ref();
         let cwd = cwd.map(|cwd| cwd.to_string_lossy().into_owned());
-        let mut settings = Self {
+        let plan = view.plan_file.as_ref();
+        let config = view.config.as_ref();
+        let settings = Self {
             title: title.or(self.title),
             cwd: cwd.unwrap_or(self.cwd),
+            plan: plan.map(|plan| plan.path.to_string_lossy().into_owned()),
+            shown: plan.is_some_and(|plan| plan.shown),
+            model: config.map_or(self.model, |config| config.model.clone()),
+            is_planning: config.is_some_and(|config| matches!(config.mode, Mode::Plan { .. })),
             ..self
         };
-        if takes_plan {
-            let plan = view.plan_file.as_ref();
-            settings.plan = plan.map(|plan| plan.path.to_string_lossy().into_owned());
-            settings.shown = plan.is_some_and(|plan| plan.shown);
-        }
         if let Some((_, opened)) = boxed.filter(|(text, _)| *text == view.draft) {
             return Self {
                 draft: opened.draft.clone(),
@@ -407,9 +424,6 @@ struct Past {
     settings: Vec<Settings>,
     /// The box as the host opened it with what waited, and what the file had then.
     boxed: Option<(String, Settings)>,
-    /// Something ran since the open or a client set the plan file, or it is a tab.
-    /// Until then a plan file that plan mode names is not the file's.
-    takes_plan: bool,
     /// What each call answered, as first told. A moved one keeps its receipt.
     outputs: HashMap<String, String>,
     /// Whose outputs were told since the open, oldest first. Not of a call a
@@ -439,9 +453,6 @@ struct Past {
     /// What a rewind left unreached, so the file must be without it.
     swept: HashSet<String>,
     dropped: HashSet<String>,
-    /// The model of the last run that got going.
-    model: Option<String>,
-    starting: Option<String>,
     /// The results that may still start a run.
     waking: HashSet<String>,
     /// Those that were in as a client stopped all, heard of or not, and then none has to.
@@ -479,7 +490,7 @@ struct Floor {
 }
 
 struct World {
-    keep: Keep,
+    whose: Whose,
     wakes: bool,
     holding: Option<Holding>,
     /// What the host told and must not have.
@@ -653,7 +664,13 @@ fn model(id: String) -> Model {
     }
 }
 
-fn host_on(state: &TempDir, script: &Script, censor: &Censor, keep: Keep, tail: u32) -> LocalHost {
+fn host_on(
+    state: &TempDir,
+    script: &Script,
+    censor: &Censor,
+    whose: Whose,
+    tail: u32,
+) -> LocalHost {
     let registry = ToolRegistry::new();
     registry.set_agent_hook(censor.clone());
     let source = ToolSource {
@@ -665,7 +682,7 @@ fn host_on(state: &TempDir, script: &Script, censor: &Censor, keep: Keep, tail: 
         tail,
     };
     LocalHost::new(HostParams {
-        keep,
+        is_tui: whose == Whose::Tui,
         ..HostParams::new(Arc::new(stack), storage(state))
     })
 }
@@ -694,11 +711,11 @@ fn total(spent: &Spent) -> u64 {
 }
 
 impl World {
-    async fn new(keep: Keep, wakes: bool, tail: u32) -> Self {
+    async fn new(whose: Whose, wakes: bool, tail: u32) -> Self {
         let state = state_dir();
         let script = Script::default();
         let censor = Censor::default();
-        let host = host_on(&state, &script, &censor, keep, tail);
+        let host = host_on(&state, &script, &censor, whose, tail);
         let open = OpenSession::New {
             id: None,
             cwd: state.path().to_path_buf(),
@@ -710,7 +727,7 @@ impl World {
         let subscription = subscribe(&host, &session).await;
         let settings = Settings::new(state.path());
         let mut world = Self {
-            keep,
+            whose,
             wakes,
             holding: None,
             wrong: None,
@@ -733,7 +750,6 @@ impl World {
         world.past.transcripts.push(Vec::new());
         world.past.spent.push(Spent::new());
         world.past.settings.push(settings);
-        world.past.takes_plan = true;
         world.look();
         world
     }
@@ -804,10 +820,6 @@ impl World {
                 text,
                 ..
             } if root => self.censor.is_heeded(text),
-            SessionEvent::RunStarted { .. } if root => {
-                let config = self.view.config.as_ref();
-                self.past.starting = config.map(|config| config.model.clone());
-            }
             SessionEvent::TaskForgotten { call, .. } => self.past.delete(&call.0),
             _ => {}
         }
@@ -816,14 +828,9 @@ impl World {
             told.event,
             SessionEvent::HistoryReset { .. } | SessionEvent::MessageCommitted(_)
         );
-        let rewound = matches!(&told.event, SessionEvent::HistoryReset { messages, .. } if messages.is_empty());
-        self.past.takes_plan |=
-            root && changes && !rewound || matches!(told.event, SessionEvent::PlanFile { .. });
         let settings = self.past.settings.last().unwrap();
         let boxed = self.past.boxed.as_ref();
-        let told_now = settings
-            .clone()
-            .told(&self.view, self.past.takes_plan, boxed);
+        let told_now = settings.clone().told(&self.view, boxed);
         if *settings != told_now {
             self.past.settings.push(told_now);
         }
@@ -833,13 +840,6 @@ impl World {
                 .map(|committed| Message::clone(&committed.message))
                 .collect();
             self.past.transcripts.push(transcript);
-        }
-        if root
-            && changes
-            && !rewound
-            && let Some(model) = self.past.starting.take()
-        {
-            self.past.model = Some(model);
         }
         let has_ended = root && matches!(told.event, SessionEvent::RunEnded { .. });
         self.past.mark(match has_ended {
@@ -1093,6 +1093,10 @@ impl World {
                     _ => None,
                 };
                 let shown = nth % 2 == 0;
+                // The next process misses one that was shown and has no file.
+                if let Some(path) = path.as_ref().filter(|_| shown) {
+                    fs::write(path, PLANNED).unwrap();
+                }
                 self.send(Command::SetPlanFile { path, shown }, None).await;
             }
             Forget(nth) => {
@@ -1267,9 +1271,9 @@ impl World {
 
     /// Whether a session that says this has a file.
     fn is_born(&self, told: &[Message]) -> bool {
-        match self.keep {
-            Keep::Tab => !told.is_empty(),
-            Keep::Headless => told.iter().any(|m| m.role == Role::Assistant),
+        match self.whose {
+            Whose::Tui => !told.is_empty(),
+            Whose::Script => told.iter().any(|m| m.role == Role::Assistant),
         }
     }
 
@@ -1565,13 +1569,6 @@ impl World {
         ensure(lost.is_none(), || {
             format!("nobody was told of {lost:?}, and it is not owed")
         })?;
-        if let Some(model) = &self.past.model
-            && self.keep == Keep::Headless
-        {
-            ensure(loaded.model == *model, || {
-                format!("stored on {}, ran on {model}", loaded.model)
-            })?;
-        }
         Ok(())
     }
 
@@ -1653,7 +1650,7 @@ impl World {
         let before = fs::read(self.log()).ok();
 
         let (script, censor) = (Script::default(), Censor::default());
-        let host = host_on(&self.state, &script, &censor, self.keep, self.tail);
+        let host = host_on(&self.state, &script, &censor, self.whose, self.tail);
         let planned = session.meta.plan_path.clone().map(PathBuf::from);
         let policy = policy(self.wakes);
         let start = host.admit(StartConfig::default(), &[], planned);
@@ -1715,18 +1712,12 @@ impl World {
         self.check_settled()
     }
 
-    /// A new process opens what the last one left. A tab sends what waited again.
+    /// A new process opens what the last one left.
     async fn reopen(&mut self) {
         let queued = self.open().await;
         // A crash can leave one in the file that was dropped just before.
         for text in &queued {
             self.censor.forgets(text);
-        }
-        if self.keep == Keep::Tab {
-            for text in queued {
-                self.prompt(false, text).await;
-            }
-            return;
         }
         let mut held = self.view.draft.split_whitespace();
         let is_held = queued.iter().all(|text| held.any(|word| word == text));
@@ -1743,26 +1734,26 @@ impl World {
             &self.state,
             &self.script,
             &self.censor,
-            self.keep,
+            self.whose,
             self.tail,
         );
-        let (cwd, policy) = (self.state.path().to_path_buf(), policy(self.wakes));
+        let policy = policy(self.wakes);
         let settings = match &loaded {
             Some(loaded) => Settings::of(loaded),
-            None => Settings::new(&cwd),
+            None => Settings::new(self.state.path()),
         };
         let (config, mcp_servers) = (StartConfig::default(), Vec::new());
         let open = match &loaded {
             Some(_) => OpenSession::Resume {
                 id: self.session.clone(),
-                cwd: Some(cwd),
+                cwd: None,
                 policy,
                 config,
                 mcp_servers,
             },
             None => OpenSession::New {
                 id: None,
-                cwd,
+                cwd: self.state.path().to_path_buf(),
                 policy,
                 config,
                 mcp_servers,
@@ -1774,7 +1765,6 @@ impl World {
         self.view = SessionView::default();
         let past = mem::take(&mut self.past);
         if let Some(loaded) = &loaded
-            && self.keep == Keep::Headless
             && !loaded.meta.queued_messages.is_empty()
         {
             let mut meta = loaded.meta.clone();
@@ -1787,7 +1777,6 @@ impl World {
             Some(loaded) => {
                 self.past.transcripts.push(loaded.messages().to_vec());
                 self.past.spent.push(loaded.usage_by_spec().clone());
-                self.past.model = Some(loaded.model.clone());
                 self.past.owed.clone_from(&loaded.meta.pending_background);
                 let told = loaded.messages().iter().filter_map(settles);
                 self.past.told.extend(told.cloned());
@@ -1802,8 +1791,6 @@ impl World {
                 Vec::new()
             }
         };
-        let takes_plan = self.keep == Keep::Tab || loaded.is_none();
-        self.past.takes_plan = takes_plan;
         self.past.outputs = past.outputs;
         let mut tasks: HashMap<String, Told> = HashMap::new();
         if let Some(loaded) = &loaded {
@@ -1830,7 +1817,6 @@ impl World {
         self.wrong = self.wrong.take().or(self.check_rows().err());
         // Nothing of the restore is written before something happens.
         self.past.opened = self.past.transcripts.len() - 1;
-        self.past.takes_plan = takes_plan;
         self.past.answered.clear();
         self.past.forgotten.clear();
         self.past.unreached.clear();
@@ -1975,7 +1961,7 @@ async fn subscribe(host: &LocalHost, session: &SessionId) -> Subscription {
 }
 
 /// Plays `steps`, then lets the session come to rest, close and open again.
-fn play(keep: Keep, wakes: bool, tail: u32, steps: &[Step]) -> Checked {
+fn play(whose: Whose, wakes: bool, tail: u32, steps: &[Step]) -> Checked {
     sessions::restart(TRACE_VAR);
     let runtime = Builder::new_current_thread()
         .enable_time()
@@ -1984,7 +1970,7 @@ fn play(keep: Keep, wakes: bool, tail: u32, steps: &[Step]) -> Checked {
         .build()
         .map_err(|error| error.to_string())?;
     runtime.block_on(async {
-        let mut world = World::new(keep, wakes, tail).await;
+        let mut world = World::new(whose, wakes, tail).await;
         for (at, step) in steps.iter().enumerate() {
             trace(format!("{step:?}"));
             let taken = world.take(step).await;
@@ -2045,8 +2031,8 @@ fn any_step() -> impl Strategy<Value = Step> {
     ]
 }
 
-fn any_keep() -> impl Strategy<Value = Keep> {
-    weighted(0.4).prop_map(|is_tab| if is_tab { Keep::Tab } else { Keep::Headless })
+fn anybodys() -> impl Strategy<Value = Whose> {
+    prop_oneof![2 => Just(Whose::Tui), 3 => Just(Whose::Script)]
 }
 
 /// None at all is the default.
@@ -2065,52 +2051,54 @@ fn a_crash_loses_nothing_that_was_flushed() {
     };
     let steps = vec(any_step(), 1..=MAX_STEPS);
     hunt.run(
-        &(any_keep(), any::<bool>(), any_tail(), steps),
-        |(keep, wakes, tail, steps)| play(*keep, *wakes, *tail, steps),
-        |(keep, wakes, tail, steps)| {
-            format!("wakes {wakes}, a tail of {tail}\nKeep::{keep:?}, &{steps:?}")
+        &(anybodys(), any::<bool>(), any_tail(), steps),
+        |(whose, wakes, tail, steps)| play(*whose, *wakes, *tail, steps),
+        |(whose, wakes, tail, steps)| {
+            format!("wakes {wakes}, a tail of {tail}\nWhose::{whose:?}, &{steps:?}")
         },
     );
 }
 
 /// What the test above found, shrunk.
-#[test_case(Keep::Headless, &[Prompt, Save, Crash(None)] ; "a_prompt_nobody_answered")]
-#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Turns(30), Wait(1), Crash(None)] ; "a_prompt_as_the_model_reads_it")]
-#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Calls(vec![Kind::Held])), Turns(30), Wait(1), Crash(None)] ; "a_prompt_whose_call_is_at_work")]
-#[test_case(Keep::Headless, &[Prompt, Cancel, Save, Rewind(0), Answer(Reply::Refuse), Prompt] ; "a_rewind_to_nothing")]
-#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), Save, Rewind(0), Answer(Reply::Refuse), Prompt, Restart] ; "a_rewind_to_nothing_and_a_restart")]
-#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::MovedTask])), Answer(Reply::Calls(vec![Kind::Quick])), Wait(17), Crash(Some(7380)), Prompt] ; "a_receipt_and_a_reply_cut_from_their_record")]
-#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Turns(30), Answer(Reply::Text), Turns(30), EndWork(0), Turns(30), Rewind(1), Turns(30), Prompt, Answer(Reply::Text), Save] ; "a_result_whose_call_was_cut_before_the_next_run")]
-#[test_case(Keep::Headless, &[Answer(Reply::Calls(vec![Kind::Quick])), Answer(Reply::Calls(vec![Kind::MovedTask])), Prompt, Wait(1), Rewind(1), Wait(1), Crash(None)] ; "a_receipt_on_disk_whose_cut_was_not")]
-#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Turns(30), Answer(Reply::Text), Turns(30), EndWork(0), Turns(30), Prompt, Answer(Reply::Text), Turns(39), Rewind(4), Turns(30), Save, Prompt, Answer(Reply::Text), Turns(39), Save, Crash(None)] ; "an_answer_cut_from_its_receipt")]
-#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::Task])), Turns(30), Restart, Prompt, Answer(Reply::Text), Turns(30), Restart] ; "a_subagent_cut_at_the_close")]
-#[test_case(Keep::Tab, &[Prompt, Switch(1), Answer(Reply::Piece), Restart, Prompt, Answer(Reply::Text)] ; "a_turn_cut_on_the_model_before")]
-#[test_case(Keep::Tab, &[Answer(Reply::Calls(vec![Kind::Held, Kind::Moved])), Prompt, Save, Prompt, Wait(1), Crash(None), Prompt, Rewind(1), Rewind(0)] ; "a_lost_answer_whose_call_never_got_its_receipt")]
-#[test_case(Keep::Headless, &[Answer(Reply::Calls(vec![Kind::MovedTask])), Prompt, Turns(5), Cancel, Turns(9), Compact, Rewind(3), Answer(Reply::Text), Restart] ; "a_task_that_ends_as_a_rewind_holds_a_compaction_back")]
-#[test_case(Keep::Tab, &[Prompt, Answer(Reply::Calls(vec![Kind::Batch, Kind::MovedTask, Kind::Session])), Turns(30), Save, Restart] ; "tasks_at_work_since_their_calls_moved")]
-#[test_case(Keep::Tab, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Turns(30), Draft(true), Title, PlanFile(0), Crash(None), Look] ; "a_look_at_a_session_with_a_lost_task")]
-#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::Task])), Turns(30), EndWork(0), Turns(30), Answer(Reply::Text), Restart, Forget(0), Save, Crash(None)] ; "a_task_of_an_earlier_process_deleted")]
-#[test_case(Keep::Tab, &[Prompt, Turns(30), BlockDisk, Reload] ; "a_reload_of_a_session_its_file_has")]
-#[test_case(Keep::Tab, &[BlockDisk, Prompt, Answer(Reply::Text), Turns(30), Reload] ; "a_reload_of_a_session_with_no_file")]
-#[test_case(Keep::Tab, &[Prompt, Answer(Reply::Text), Save, BlockDisk, Cd(0), Title, Reload] ; "a_reload_of_a_session_ahead_of_its_file")]
-#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Task])), Turns(8), Cancel, Answer(Reply::Text), Turns(14), Compact, Prompt, Rewind(4)] ; "a_rewind_to_nothing_past_a_summary_on_its_way")]
-#[test_case(Keep::Tab, &[Prompt, Wait(4), Restart, Prompt, Prompt, Turns(3), Rewind(1), Hold(false), Draft(true), AskCompact, Save, Look] ; "a_prompt_behind_a_compaction_as_it_closes")]
-#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, Compact, Answer(Reply::Text), Turns(30), Save, Crash(None)] ; "a_summary_of_a_summary_over_the_same_turns")]
-#[test_case(Keep::Tab, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Quick])), Turns(30), Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, EndWork(0), Turns(30), Answer(Reply::Text), Turns(30), Rewind(5), Turns(30), Crash(None)] ; "a_receipt_among_the_turns_a_compaction_kept")]
-#[test_case(Keep::Tab, &[Answer(Reply::Calls(vec![Kind::Batch, Kind::Batch, Kind::Batch])), Steer, Turns(30), Prompt, Answer(Reply::Text), Answer(Reply::Text), Draft(true), Turns(1), AskCompact, Compact, Prompt, Answer(Reply::Calls(vec![Kind::Session, Kind::Moved])), EndWork(0), Reload, Rewind(0), Prompt, Turns(29), Crash(None)] ; "a_rewind_to_nothing_takes_the_tasks_of_an_earlier_process")]
-#[test_case(Keep::Tab, &[Prompt, Remove(0), Answer(Reply::Text)] ; "a_remove_of_a_prompt_the_agent_has")]
-#[test_case(Keep::Tab, &[Prompt, Cancel] ; "a_cancel_of_a_prompt_the_agent_has")]
-#[test_case(Keep::Tab, &[Prompt, Steer, Answer(Reply::Text), Answer(Reply::Text)] ; "a_steer_behind_a_prompt_the_agent_has")]
-#[test_case(Keep::Tab, &[Prompt, Wait(1), Censors, Steer, Answer(Reply::Calls(vec![Kind::Quick])), Wait(1), Save, Crash(None)] ; "a_steer_a_plugin_dropped_whose_run_goes_on")]
-#[test_case(Keep::Headless, &[Prompt, Wait(1), Censors, Prompt, Prompt, Answer(Reply::Text), Wait(1), Save, Crash(None)] ; "one_of_two_prompts_a_plugin_dropped")]
-#[test_case(Keep::Headless, &[Prompt, Restart, Plan(true)] ; "plan_mode_after_a_restart")]
-#[test_case(Keep::Headless, &[Prompt, Restart, Plan(true), Reload] ; "plan_mode_after_a_restart_and_a_reload")]
-#[test_case(Keep::Headless, &[Prompt, Restart, Plan(true), Title, Save, Prompt, Answer(Reply::Text)] ; "plan_mode_after_a_restart_and_then_a_run")]
-#[test_case(Keep::Headless, &[Prompt, Answer(Reply::Text), PlanFile(0), Restart, PlanFile(2)] ; "a_plan_taken_back_after_a_restart")]
-fn a_crash_loses_nothing(keep: Keep, steps: &[Step]) {
+#[test_case(Whose::Script, &[Prompt, Save, Crash(None)] ; "a_prompt_nobody_answered")]
+#[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Turns(30), Wait(1), Crash(None)] ; "a_prompt_as_the_model_reads_it")]
+#[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Calls(vec![Kind::Held])), Turns(30), Wait(1), Crash(None)] ; "a_prompt_whose_call_is_at_work")]
+#[test_case(Whose::Script, &[Prompt, Cancel, Save, Rewind(0), Answer(Reply::Refuse), Prompt] ; "a_rewind_to_nothing")]
+#[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), Save, Rewind(0), Answer(Reply::Refuse), Prompt, Restart] ; "a_rewind_to_nothing_and_a_restart")]
+#[test_case(Whose::Script, &[Prompt, Answer(Reply::Calls(vec![Kind::MovedTask])), Answer(Reply::Calls(vec![Kind::Quick])), Wait(17), Crash(Some(7380)), Prompt] ; "a_receipt_and_a_reply_cut_from_their_record")]
+#[test_case(Whose::Script, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Turns(30), Answer(Reply::Text), Turns(30), EndWork(0), Turns(30), Rewind(1), Turns(30), Prompt, Answer(Reply::Text), Save] ; "a_result_whose_call_was_cut_before_the_next_run")]
+#[test_case(Whose::Script, &[Answer(Reply::Calls(vec![Kind::Quick])), Answer(Reply::Calls(vec![Kind::MovedTask])), Prompt, Wait(1), Rewind(1), Wait(1), Crash(None)] ; "a_receipt_on_disk_whose_cut_was_not")]
+#[test_case(Whose::Script, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Turns(30), Answer(Reply::Text), Turns(30), EndWork(0), Turns(30), Prompt, Answer(Reply::Text), Turns(39), Rewind(4), Turns(30), Save, Prompt, Answer(Reply::Text), Turns(39), Save, Crash(None)] ; "an_answer_cut_from_its_receipt")]
+#[test_case(Whose::Script, &[Prompt, Answer(Reply::Calls(vec![Kind::Task])), Turns(30), Restart, Prompt, Answer(Reply::Text), Turns(30), Restart] ; "a_subagent_cut_at_the_close")]
+#[test_case(Whose::Tui, &[Prompt, Switch(1), Answer(Reply::Piece), Restart, Prompt, Answer(Reply::Text)] ; "a_turn_cut_on_the_model_before")]
+#[test_case(Whose::Tui, &[Answer(Reply::Calls(vec![Kind::Held, Kind::Moved])), Prompt, Save, Prompt, Wait(1), Crash(None), Prompt, Rewind(1), Rewind(0)] ; "a_lost_answer_whose_call_never_got_its_receipt")]
+#[test_case(Whose::Script, &[Answer(Reply::Calls(vec![Kind::MovedTask])), Prompt, Turns(5), Cancel, Turns(9), Compact, Rewind(3), Answer(Reply::Text), Restart] ; "a_task_that_ends_as_a_rewind_holds_a_compaction_back")]
+#[test_case(Whose::Tui, &[Prompt, Answer(Reply::Calls(vec![Kind::Batch, Kind::MovedTask, Kind::Session])), Turns(30), Save, Restart] ; "tasks_at_work_since_their_calls_moved")]
+#[test_case(Whose::Tui, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Turns(30), Draft(true), Title, PlanFile(0), Crash(None), Look] ; "a_look_at_a_session_with_a_lost_task")]
+#[test_case(Whose::Script, &[Prompt, Answer(Reply::Calls(vec![Kind::Task])), Turns(30), EndWork(0), Turns(30), Answer(Reply::Text), Restart, Forget(0), Save, Crash(None)] ; "a_task_of_an_earlier_process_deleted")]
+#[test_case(Whose::Tui, &[Prompt, Turns(30), BlockDisk, Reload] ; "a_reload_of_a_session_its_file_has")]
+#[test_case(Whose::Tui, &[BlockDisk, Prompt, Answer(Reply::Text), Turns(30), Reload] ; "a_reload_of_a_session_with_no_file")]
+#[test_case(Whose::Tui, &[Prompt, Answer(Reply::Text), Save, BlockDisk, Cd(0), Title, Reload] ; "a_reload_of_a_session_ahead_of_its_file")]
+#[test_case(Whose::Script, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Task])), Turns(8), Cancel, Answer(Reply::Text), Turns(14), Compact, Prompt, Rewind(4)] ; "a_rewind_to_nothing_past_a_summary_on_its_way")]
+#[test_case(Whose::Tui, &[Prompt, Wait(4), Restart, Prompt, Prompt, Turns(3), Rewind(1), Hold(false), Draft(true), AskCompact, Save, Look] ; "a_prompt_behind_a_compaction_as_it_closes")]
+#[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, Compact, Answer(Reply::Text), Turns(30), Save, Crash(None)] ; "a_summary_of_a_summary_over_the_same_turns")]
+#[test_case(Whose::Tui, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Quick])), Turns(30), Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, EndWork(0), Turns(30), Answer(Reply::Text), Turns(30), Rewind(5), Turns(30), Crash(None)] ; "a_receipt_among_the_turns_a_compaction_kept")]
+#[test_case(Whose::Tui, &[Answer(Reply::Calls(vec![Kind::Batch, Kind::Batch, Kind::Batch])), Steer, Turns(30), Prompt, Answer(Reply::Text), Answer(Reply::Text), Draft(true), Turns(1), AskCompact, Compact, Prompt, Answer(Reply::Calls(vec![Kind::Session, Kind::Moved])), EndWork(0), Reload, Rewind(0), Prompt, Turns(29), Crash(None)] ; "a_rewind_to_nothing_takes_the_tasks_of_an_earlier_process")]
+#[test_case(Whose::Tui, &[Prompt, Remove(0), Answer(Reply::Text)] ; "a_remove_of_a_prompt_the_agent_has")]
+#[test_case(Whose::Tui, &[Prompt, Cancel] ; "a_cancel_of_a_prompt_the_agent_has")]
+#[test_case(Whose::Tui, &[Prompt, Steer, Answer(Reply::Text), Answer(Reply::Text)] ; "a_steer_behind_a_prompt_the_agent_has")]
+#[test_case(Whose::Tui, &[Prompt, Wait(1), Censors, Steer, Answer(Reply::Calls(vec![Kind::Quick])), Wait(1), Save, Crash(None)] ; "a_steer_a_plugin_dropped_whose_run_goes_on")]
+#[test_case(Whose::Script, &[Prompt, Wait(1), Censors, Prompt, Prompt, Answer(Reply::Text), Wait(1), Save, Crash(None)] ; "one_of_two_prompts_a_plugin_dropped")]
+#[test_case(Whose::Script, &[Prompt, Restart, Plan(true)] ; "plan_mode_after_a_restart")]
+#[test_case(Whose::Script, &[Prompt, Restart, Plan(true), Reload] ; "plan_mode_after_a_restart_and_a_reload")]
+#[test_case(Whose::Script, &[Prompt, Restart, Plan(true), Title, Save, Prompt, Answer(Reply::Text)] ; "plan_mode_after_a_restart_and_then_a_run")]
+#[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), PlanFile(0), Restart, PlanFile(2)] ; "a_plan_taken_back_after_a_restart")]
+#[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), Restart, Switch(1), Wait(300), Crash(None)] ; "a_model_picked_and_no_prompt_after_it")]
+#[test_case(Whose::Tui, &[Prompt, Answer(Reply::Text), Restart, Plan(true), Save, Crash(None)] ; "a_mode_picked_and_no_prompt_after_it")]
+fn a_crash_loses_nothing(whose: Whose, steps: &[Step]) {
     for tail in SOME_TAILS {
         for wakes in [false, true] {
-            if let Err(why) = play(keep, wakes, tail, steps) {
+            if let Err(why) = play(whose, wakes, tail, steps) {
                 panic!("wakes {wakes}, a tail of {tail}: {why}\n{}", traced());
             }
         }
@@ -2125,10 +2113,10 @@ fn a_crash_loses_nothing(keep: Keep, steps: &[Step]) {
 #[test_case(&[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Answer(Reply::Text), Turns(30), Hold(true), Wait(1), EndWork(0), Turns(30), Cancel, Hold(false), Turns(30)] ; "a_held_result_a_cancel_stopped")]
 #[test_case(&[Answer(Reply::Calls(vec![Kind::Moved])), Prompt, Answer(Reply::Text), Turns(26), EndWork(0), Cancel] ; "a_result_a_cancel_stopped_before_anybody_heard_of_it")]
 fn a_waking_session_tells_each_result_once(steps: &[Step]) {
-    for keep in [Keep::Headless, Keep::Tab] {
+    for whose in [Whose::Script, Whose::Tui] {
         for tail in SOME_TAILS {
-            if let Err(why) = play(keep, true, tail, steps) {
-                panic!("{keep:?}, a tail of {tail}: {why}\n{}", traced());
+            if let Err(why) = play(whose, true, tail, steps) {
+                panic!("{whose:?}, a tail of {tail}: {why}\n{}", traced());
             }
         }
     }
@@ -2149,7 +2137,7 @@ fn a_rewind_cuts_a_result_at_any_moment() {
             Rewind(0),
             Turns(TASK_TURNS.end),
         ];
-        if let Err(why) = play(Keep::Headless, true, SOME_TAILS[0], &steps) {
+        if let Err(why) = play(Whose::Script, true, SOME_TAILS[0], &steps) {
             panic!("{turns} turns: {why}\n{}", traced());
         }
     }

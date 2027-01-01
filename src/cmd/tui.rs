@@ -141,7 +141,7 @@ async fn finish_headless(boot: Bootstrap) {
 
 async fn run_ui(
     boot: Bootstrap,
-    resolved: Resolved,
+    mut resolved: Resolved,
     cwd_str: &str,
     mut legacy_notice: Option<String>,
 ) -> Result<()> {
@@ -154,6 +154,7 @@ async fn run_ui(
         mut notice,
         ..
     } = boot;
+    let mut not_opened = resolved.notice.take();
     let mut tabs = vec![open_tab(
         resolved,
         &stack.model.spec(),
@@ -227,8 +228,9 @@ async fn run_ui(
                 // and a script one of them now replaces is no longer worth a
                 // word. An alert, not a status-bar flash: all of them say where
                 // the user's files are, and a 1.5s flash is too short to read.
-                startup_alert: [legacy_notice.take(), provider_scripts::startup_warning()]
+                startup_alert: [not_opened.take(), legacy_notice.take()]
                     .into_iter()
+                    .chain([provider_scripts::startup_warning()])
                     .flatten()
                     .chain(stack.config.permissions.faults.iter().cloned())
                     .reduce(|shown, next| format!("{shown}\n\n{next}")),

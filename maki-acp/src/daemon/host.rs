@@ -182,8 +182,8 @@ impl Serving {
 
     async fn status(&self, is_busy: bool) -> Result<Status, ApiError> {
         let live = ListFilter {
-            cwd: None,
             live_only: true,
+            ..ListFilter::default()
         };
         Ok(Status {
             pid: process::id(),

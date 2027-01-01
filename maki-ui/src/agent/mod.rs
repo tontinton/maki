@@ -702,6 +702,7 @@ maki.api.register_tool({
                     model: model.spec(),
                     mode: SessionMode::Build,
                     thinking: None,
+                    thinking_picked: false,
                     fast: false,
                     yolo: permissions.is_yolo(),
                     workflow: false,

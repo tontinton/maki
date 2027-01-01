@@ -731,7 +731,7 @@ Replaced by decision 42.
 ## 24. A session starts from the open request alone
 
 **Decision.** `OpenSession` carries everything a frontend sets at start. Every variant
-carries a `StartConfig` (model, mode, thinking, fast, yolo) and the client's own
+carries a `StartConfig` (model, mode, thinking, fast, workflow, yolo) and the client's own
 `mcp_servers` (plain data mirroring ACP `session/new`). `New` may propose the id, and
 `Resume` and `Fork` may name a new `cwd`. The host checks every model against its model policy with
 the catalog warmed, at open and on `ConfigChange::Model`.
@@ -754,14 +754,20 @@ starts before its config lands runs with the wrong one.
   checked against.
 - `Resume { cwd }` runs the session there, like `maki -r X` from another folder.
   `SessionInfo::history_cwd` names the absolute folder the stored history ran in, which
-  earlier tool inputs resolve against.
+  earlier tool inputs resolve against. The file names the new folder from the first change on.
+- **`maki -c` goes on with the session a person had open last** in the folder, also if he only
+  looked at it, on every host. One opened with `QuestionMode::Ask` was opened by a person.
+  `ListFilter::last_only` asks for it, and names one the host cannot read too, so the client can say
+  why it starts a new one.
 - A `Resume` of a session live in the host returns it as it runs and ignores the rest
   (decision 6).
 - **A `Resume` or `Fork` goes on as the stored session was** with each value its
-  `StartConfig` leaves out: the model, fast, the mode and the plan file. The thinking
-  level has a rule of its own below. `yolo` never comes back, since whoever opens a
-  session has to say anew that nobody is asked. A stored model that is gone gives way to
-  the one the host gives a new session, and a `Notice` tells the first subscriber that
+  `StartConfig` leaves out: the model, fast, workflow, the mode and the plan file. The thinking
+  level has a rule of its own below. Its permission rules and `yolo` come back only on the own host
+  of a TUI (`HostParams::is_tui`), whose user opened the session. They never do on a host that
+  serves a wire, since whoever opens a session there has to say anew that nobody is asked. A stored
+  model that is gone gives way to the one the host gives a new session, and a plan file that was
+  shown and is gone to a new one. A `Notice` tells the first subscriber that
   answers asks, since no catch-up tells of one. A model the `StartConfig` names is
   refused all the same. `-p` and the SDK on a host of their own process name the model and
   fast of their startup, as they always resumed on those. `-p` names build mode too.
@@ -773,9 +779,10 @@ starts before its config lands runs with the wrong one.
   `always_thinking`, then the last `/thinking` on that machine. So the `Config` that
   announces a new model can carry a new `thinking` too, and one that takes back a model the
   session could not connect gives the old level back. A level in a `StartConfig` or a
-  `ConfigChange::Thinking` is a choice, which stays on every later switch and, once a run
-  used it, on a `Resume`. A `ConfigChange::Thinking` that names no level takes the choice
-  back, which a `Resume` knows once a run came after it. A switch between two models that
+  `ConfigChange::Thinking` is a choice, which stays on every later switch and on a `Resume`.
+  `SessionConfig::thinking_picked` says so, and a client that opens another session on the same
+  settings names no other level. A `ConfigChange::Thinking` that names no level takes the choice
+  back. A switch between two models that
   `provider.models` names no level for moves none, nor does one the config has none for. All
   of this holds for a session that a frontend attached as well, so no client works out a level.
 - **`Config` says what was asked for**, also if the model does less of it. The agent cuts it to
@@ -1686,12 +1693,11 @@ waiting for the next prompt.
 **Decision.** A host has one `Recorder` per session it owns. It takes in every agent event
 before the fold does, and after each step of the driver it hands the writer a snapshot when
 something changed. The first one goes out as soon as the disk had its rest and the next ones
-1 s apart. A prompt that lands, the first answer, the end of a run, the start of a compaction,
+250 ms apart, on every host. A prompt that lands, the first answer, the end of a run, the start of a compaction,
 a rewind and the close of a session wait for neither.
 
 After each flush the writer lets the disk rest for 10 times as long as its writes took, at
-most 30 s, so a slow disk is not kept busy. All sessions of the host share that rest, but a tab
-does not wait for it.
+most 30 s, so a slow disk is not kept busy. All sessions of the host share that rest.
 
 The recorder adds no record and no format version to the file, and one field, the marks of deleted
 tasks (decision 35). Files of older builds load, and those builds open ours.
@@ -1702,7 +1708,7 @@ a tab.
 
 **Consequences.**
 - **A crash loses** what came after the last write that reached the disk: about the last
-  second, or the rest of a slow disk if that is longer. An agent that panics loses nothing,
+  quarter of a second, or the rest of a slow disk if that is longer. An agent that panics loses nothing,
   since its session is stored before the panic goes on.
 - **A prompt runs again** if the host crashes before it is on disk, since the client sends it once
   more (decision 15). So it goes out as it lands, one write more for each prompt, and the write
@@ -1714,7 +1720,10 @@ a tab.
   answer, so there the first calls run beside it. To close the gap the agent would have to wait for the disk
   before a tool runs, and give up on one that hangs.
 - **Each write is an fsync**, and every 512 of them rewrite the whole file. That is why a host
-  nobody watches writes once a second and not every frame.
+  writes four times a second at most and not every frame. A write appends what is new and the meta,
+  and looks at the id of each call. So its cost grows with the number of calls and not with their
+  text, and an answer that only streams costs none. The rest of the disk caps the time of all writes
+  at one part in eleven.
 - **The transcript is copied**, by the agent and not by the recorder. `History::change` copies
   the list on a push while a reader holds the published one, and the recorder does. Messages
   behind an `Arc` each would end that.
@@ -1732,18 +1741,17 @@ a tab.
   says a draft (`Held`), so no restart mixes them, and `maki -p -c` changes neither. A
   prompt that reads like a command, a `!` line or `exit` makes the draft one of the `agent`
   (decision 35), as a plugin or another client may have sent it.
-- **`Keep::Headless`** is every session but those of a TUI's tabs. It gets its file with the first
-  answer of a model, or a failed script would leave a session in the list. On the host of a folder
-  it gets it with the first message, as in a tab, since its clients come and go. Its rules and yolo
-  stay as they were loaded, since a host that never loaded them would wipe them. Its mode, thinking and model are those the last
-  run that got going ran under. A title and a plan file a client sets are stored. A plan file
-  that plan mode names goes with the mode until something ran, so a switch alone leaves the
-  file and the plan it has.
-- **`Keep::Tab`** is written from the first message on, with its plan file, rules and yolo too. It
-  goes out 16 ms after the last write at the earliest, or 1 s when only the session's meta moved
-  and no new prompt waits. The TUI's tabs use it. They read the session from their
-  recorder and write nothing. So saving goes on while the TUI waits for an editor or a slow
-  terminal.
+- **When a session gets its file** (`Recording::is_lasting`): with its first message if somebody comes
+  back for it, on the host of a folder and in a TUI. In a script with the first answer of a model,
+  or one that failed would leave a session in the list.
+- **Its rules and yolo** (`Recording::restores_rights`) are stored only where they were loaded, on the
+  own host of a TUI. Anywhere else they stay as they were, since a host that never loaded them would
+  wipe them.
+- **What a client set** is stored without a run: a title, a folder, a plan file and each setting. What
+  only the opener of a stored session named waits for the first prompt, or for the first thing a
+  client sets, so a look and a `-p` that fails change nothing.
+- **The TUI's tabs** read the session from their recorder and write nothing. So saving goes on while
+  the TUI waits for an editor or a slow terminal.
 - **A tab that leaves its session** tells the recorder what only it knows (`Leaving`): the draft in
   the box, the prompts that wait behind a rewind or that the host may not have got to, those the
   user took back, the tasks he deleted, and the settings and the plan file he changed that the host

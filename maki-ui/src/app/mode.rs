@@ -221,6 +221,7 @@ impl App {
                 },
             },
             thinking,
+            thinking_picked: self.state.thinking_explicit,
             fast,
             yolo: self.permissions.is_yolo(),
             workflow: self.state.workflow,
@@ -244,8 +245,7 @@ impl App {
     pub(crate) fn show_config(&mut self, config: &SessionConfig) {
         let state = &mut self.state;
         let is_switch = config.model != state.asked.model;
-        // Another client can have picked one too.
-        state.thinking_explicit |= self.saved.is_thinking_picked();
+        state.thinking_explicit = config.thinking_picked;
         if is_switch || config.context_window != state.context_window {
             state.context_window = config.context_window;
             let model = match is_switch {

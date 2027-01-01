@@ -1591,8 +1591,8 @@ fn rejected_with<T>(result: &Result<T, ApiError>, code: &RejectCode) -> bool {
 
 async fn listed(api: &dyn SessionApi, session: &SessionId) -> SessionSummary {
     let live = ListFilter {
-        cwd: None,
         live_only: true,
+        ..ListFilter::default()
     };
     api.list(live)
         .await

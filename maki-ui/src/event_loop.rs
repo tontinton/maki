@@ -1232,6 +1232,7 @@ impl<'t> EventLoop<'t> {
             session,
             asked_yolo,
             asked_model,
+            startup_alert,
             storage,
             ui_config,
             input_history_size,
@@ -1271,6 +1272,9 @@ impl<'t> EventLoop<'t> {
         }
         if let Some(asked) = asked_model {
             rt.app.check_model_taken(&asked);
+        }
+        if let Some(alert) = startup_alert {
+            rt.app.open_alert(alert);
         }
         for warning in warnings {
             rt.app.queue_flash(warning);

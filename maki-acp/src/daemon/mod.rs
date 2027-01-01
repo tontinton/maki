@@ -183,8 +183,8 @@ pub async fn live_sessions(place: &Place) -> color_eyre::Result<Vec<SessionSumma
         bail!("it {ANOTHER_WIRE}");
     }
     let live = ListFilter {
-        cwd: None,
         live_only: true,
+        ..ListFilter::default()
     };
     let Listed { sessions } = ask(place, LIST, live).await?;
     Ok(sessions)

@@ -436,6 +436,7 @@ impl Driver {
             model,
             mode,
             thinking: defaults.thinking.map(|thinking| thinking.to_string()),
+            thinking_picked: is_thinking_picked,
             fast: defaults.fast,
             yolo: runtime.permissions().is_yolo(),
             workflow: defaults.workflow,
@@ -2113,7 +2114,7 @@ impl Driver {
             return Err(rejected(RejectCode::InvalidValue, PLAN_MODE_LEADS));
         }
         self.takes_changes()?;
-        self.recorder.plan_set();
+        self.recorder.client_set();
         let shown = shown && path.is_some();
         self.set(SessionEvent::PlanFile { path, shown }, by)
     }
@@ -2194,9 +2195,9 @@ impl Driver {
             ConfigChange::Thinking { thinking } => {
                 let picked = thinking.as_deref().map(parse_thinking).transpose()?;
                 is_picked = picked.is_some();
-                self.recorder.pick_thinking(is_picked);
                 defaults.thinking = picked.or_else(|| self.configured.thinking_for(&config.model));
                 config.thinking = defaults.thinking.map(|thinking| thinking.to_string());
+                config.thinking_picked = is_picked;
             }
             ConfigChange::Fast { on } => {
                 defaults.fast = on;
@@ -2214,6 +2215,7 @@ impl Driver {
         runtime.set_chat_opts(chat_options(&defaults));
         self.defaults = defaults;
         self.is_thinking_picked = is_picked;
+        self.recorder.client_set();
         self.log
             .publish(None, Some(by.clone()), SessionEvent::Config { config });
         Ok(CommandAck::Accepted)

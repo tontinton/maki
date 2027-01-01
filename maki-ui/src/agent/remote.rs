@@ -797,6 +797,7 @@ mod tests {
             model: HOSTS_MODEL.into(),
             mode: Mode::Build,
             thinking: Some(HIGH.into()),
+            thinking_picked: true,
             fast: false,
             yolo: false,
             workflow: false,
@@ -1574,6 +1575,26 @@ mod tests {
         ));
     }
 
+    /// The host's config gives it, and gives the next model another one.
+    #[test_case(true, Some(HIGH) ; "a_picked_one_goes_along")]
+    #[test_case(false, None ; "one_of_the_config_does_not")]
+    fn a_level_of_the_config_is_not_picked_after_new(thinking_picked: bool, asked: Option<&str>) {
+        let mut there = There::open(view_with(SessionConfig {
+            thinking_picked,
+            workflow: true,
+            ..config()
+        }));
+        let actions = there.run("/new", "");
+        let [Action::OpenElsewhere { request, .. }] = &actions[..] else {
+            panic!("/new asks for one session: {:?}", there.flash());
+        };
+        let OpenSession::New { config, .. } = request.as_ref() else {
+            panic!("a blank one");
+        };
+        assert_eq!(config.thinking.as_deref(), asked);
+        assert_eq!(config.workflow, Some(true));
+    }
+
     /// The tab asks for them and goes on as it is, since the session does too.
     #[test]
     fn a_new_session_and_a_fork_are_asked_of_the_host() {
@@ -1596,6 +1617,7 @@ mod tests {
             mode: Some(Mode::Plan { path: None }),
             thinking: Some(HIGH.into()),
             fast: Some(false),
+            workflow: Some(false),
             yolo: Some(false),
         };
         let actions = there.run("/new", "");

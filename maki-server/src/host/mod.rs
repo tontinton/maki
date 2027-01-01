@@ -89,7 +89,7 @@ use self::ui::{Readers, Windows};
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
 use crate::persist::{
-    Keep, Recorder, Recording, StorageWriter, Unpriced, remove_calls, unnamed_tasks,
+    Recorder, Recording, StorageWriter, Unpriced, remove_calls, rules_from_stored, unnamed_tasks,
 };
 use crate::runtime::{RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
@@ -170,8 +170,9 @@ pub struct HostParams {
     /// What those plugins show, for [`HostSettings::has_plugin_ui`].
     pub ui: Option<PluginUi>,
     pub settings: HostSettings,
-    /// Whose sessions these are, which says what they store.
-    pub keep: Keep,
+    /// The own host of a TUI. The person in front of it opened each session here, so one
+    /// brings back the permission rules and the yolo of its file, which no other host does.
+    pub is_tui: bool,
     /// What `SessionEvent::Models` tells, as it grows.
     pub models: Models,
 }
@@ -186,7 +187,7 @@ impl HostParams {
             lua: None,
             ui: None,
             settings: HostSettings::default(),
-            keep: Keep::Headless,
+            is_tui: false,
             models: Models::default(),
         }
     }
@@ -195,7 +196,7 @@ impl HostParams {
     /// [`AttachingHost::attach`]: it opens none itself.
     pub fn attached(storage: StateDir) -> Self {
         Self {
-            keep: Keep::Tab,
+            is_tui: true,
             ..Self::new(Arc::new(AttachOnly), storage)
         }
     }
@@ -685,6 +686,7 @@ struct Start {
     thinking: Option<StoredThinking>,
     mode: Option<Mode>,
     fast: Option<bool>,
+    workflow: Option<bool>,
     yolo: Option<bool>,
     plans: Arc<Plans>,
 }
@@ -752,8 +754,13 @@ impl LocalHost {
     fn windows(&self, lua: LuaHost, chat: MakiId) -> Option<Windows> {
         let readers = self.plugins.clone()?;
         let looked_at = self.registry.looked_at.clone();
-        let is_here = self.params.keep == Keep::Tab;
-        Some(Windows::new(lua, readers, chat, looked_at, is_here))
+        Some(Windows::new(
+            lua,
+            readers,
+            chat,
+            looked_at,
+            self.params.is_tui,
+        ))
     }
 
     fn writer_slot(&self) -> MutexGuard<'_, Weak<StorageWriter>> {
@@ -815,6 +822,25 @@ impl LocalHost {
             history_cwd: hosted.history_cwd.clone(),
             host: self.info(),
         }
+    }
+
+    /// See [`ListFilter::last_only`]. No other listing has one that cannot be read.
+    async fn last_opened(&self, cwd: Option<PathBuf>) -> Result<Option<SessionSummary>, ApiError> {
+        let Some(cwd) = cwd else {
+            return Ok(None);
+        };
+        let storage = self.params.storage.clone();
+        let folder = cwd.to_string_lossy().into_owned();
+        let last = blocking(move || StoredSession::latest_id(&folder, &storage)).await?;
+        let last = last.map_err(|e| internal(&e))?;
+        Ok(last.map(|id| SessionSummary {
+            id: self.registry.name_of(id),
+            cwd,
+            title: None,
+            updated_at: None,
+            state: None,
+            needs_input: false,
+        }))
     }
 
     /// A fork of `source` as this host knows it: the history its live
@@ -903,6 +929,7 @@ impl LocalHost {
             thinking,
             mode: mode.transpose()?,
             fast: config.fast,
+            workflow: config.workflow,
             yolo: config.yolo,
             plans,
         })
@@ -924,17 +951,22 @@ impl LocalHost {
             thinking,
             mode,
             fast,
+            workflow,
             yolo,
             plans,
         } = start;
-        let stored = resumed.session.clone();
         let session = SessionId(resumed.id.to_string());
         let chat = resumed.id.id();
         resumed.history = opened_history(mem::take(&mut resumed.history), chat);
-        let history_cwd = stored
-            .as_ref()
-            .map(|stored| PathBuf::from(&stored.cwd))
-            .filter(|recorded| recorded.is_absolute());
+        let mut history_cwd = None;
+        let mut lost_plan = None;
+        if let Some(stored) = resumed.session.as_mut().map(Arc::make_mut) {
+            let ran_in = PathBuf::from(&stored.cwd);
+            history_cwd = ran_in.is_absolute().then_some(ran_in);
+            stored.set_cwd(cwd.to_string_lossy().into_owned());
+            lost_plan = stored::drop_lost_plan(&mut stored.meta);
+        }
+        let stored = resumed.session.clone();
         let context_cap = stored
             .as_ref()
             .and_then(|stored| stored.meta.context_window);
@@ -960,6 +992,7 @@ impl LocalHost {
             let faults = setup.permissions_config.faults.iter();
             notices.extend(faults.map(|fault| sanitize_message(fault)));
         }
+        notices.extend(lost_plan);
         match (model, &stored) {
             (Some(model), _) => setup.model = model,
             (None, Some(stored)) => {
@@ -973,6 +1006,9 @@ impl LocalHost {
         let meta = stored.as_ref().map(|stored| &stored.meta);
         if let Some(fast) = fast.or_else(|| meta.map(|meta| meta.fast)) {
             setup.defaults.fast = fast;
+        }
+        if let Some(workflow) = workflow.or_else(|| meta.map(|meta| meta.workflow)) {
+            setup.defaults.workflow = workflow;
         }
         let mode = mode.unwrap_or_else(|| meta.map_or(Mode::Build, stored::mode));
         let mode = with_plan_file(mode, &self.params.storage)?;
@@ -1023,9 +1059,17 @@ impl LocalHost {
         .await;
         let writer = self.writer();
         let is_stored = stored.is_some();
+        let is_served = settings.folder.is_some();
+        // Nobody over a wire gets the rights that somebody else gave the session.
+        let restores_rights = self.params.is_tui && !is_served;
+        if let Some(stored) = stored.as_ref().filter(|_| restores_rights) {
+            let permissions = runtime.permissions();
+            permissions.load_session_rules(rules_from_stored(&stored.meta.session_rules));
+            permissions.set_session_yolo(stored.meta.yolo);
+        }
         let (recorder, unpriced) = Recorder::open(Recording {
-            keep: self.params.keep,
-            is_lasting: self.params.settings.folder.is_some(),
+            is_lasting: self.params.is_tui || is_served,
+            restores_rights,
             claim,
             stored,
             is_on_disk,
@@ -1040,7 +1084,6 @@ impl LocalHost {
         if self.registry.blanks().remove(&chat) {
             recorder.delete_emptied();
         }
-        recorder.pick_thinking(picked.is_some());
         let settled = recorder.session().filter(|_| is_stored);
         let earlier = match &settled {
             Some(settled) => {
@@ -1069,7 +1112,7 @@ impl LocalHost {
             shells,
             quotas,
             storage: self.params.storage.clone(),
-            usage_cwd: (self.params.keep == Keep::Tab).then_some(cell),
+            usage_cwd: self.params.is_tui.then_some(cell),
             history,
             earlier,
             rows,
@@ -1170,6 +1213,11 @@ impl SessionApi for LocalHost {
                 };
                 let planned = session.meta.plan_path.clone().map(PathBuf::from);
                 let start = self.admit(config, &mcp_servers, planned).await?;
+                // There is somebody to ask, so a person opened it.
+                if matches!(policy.questions, QuestionMode::Ask) {
+                    let (claim, cwd) = (claim.clone(), cwd.clone());
+                    blocking(move || stored::note_opened(&claim, &cwd)).await?;
+                }
                 Launch {
                     cwd,
                     resumed: Resumed::stored(reference, session),
@@ -1221,6 +1269,10 @@ impl SessionApi for LocalHost {
     async fn list(&self, mut filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError> {
         if let Some(cwd) = filter.cwd.take() {
             filter.cwd = Some(self.listed_folder(cwd).await?);
+        }
+        if filter.last_only {
+            let last = self.last_opened(filter.cwd).await?;
+            return Ok(last.into_iter().collect());
         }
         let live: Vec<(SessionId, Hosted)> = self
             .registry
@@ -2015,7 +2067,7 @@ maki.api.register_tool({
         let stack = Arc::new(ScriptedStack::new(ScriptedProvider::new(script)));
         let storage = StateDir::from_path(state.path().to_path_buf());
         LocalHost::new(HostParams {
-            keep: Keep::Tab,
+            is_tui: true,
             settings,
             ..HostParams::new(stack, storage)
         })
@@ -2386,16 +2438,16 @@ maki.api.register_tool({
 
     /// The host tells the title it takes from the prompt, ahead of any answer, so a
     /// listing says the same of the session while it is live and after it.
-    #[test_case(Keep::Headless ; "of_a_headless_session")]
-    #[test_case(Keep::Tab ; "of_a_tab")]
+    #[test_case(false ; "of_a_headless_session")]
+    #[test_case(true ; "of_a_tab")]
     #[tokio::test]
-    async fn the_first_prompt_names_a_session_for_all(keep: Keep) {
+    async fn the_first_prompt_names_a_session_for_all(is_tui: bool) {
         let state = TempDir::new().unwrap();
         let cwd = TempDir::new().unwrap();
         let script = vec![Turn::Text(ANSWER)];
-        let host = match keep {
-            Keep::Tab => tabs_host(script, HostSettings::default(), &state),
-            Keep::Headless => scripted_host(script, &state),
+        let host = match is_tui {
+            true => tabs_host(script, HostSettings::default(), &state),
+            false => scripted_host(script, &state),
         };
         let (session, mut subscription) = subscribed(&host, &cwd).await;
         assert_eq!(host.list(live()).await.unwrap()[0].title, None);
@@ -3508,8 +3560,8 @@ maki.api.register_tool({{
 
     fn live() -> ListFilter {
         ListFilter {
-            cwd: None,
             live_only: true,
+            ..ListFilter::default()
         }
     }
 

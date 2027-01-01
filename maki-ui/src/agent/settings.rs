@@ -237,7 +237,10 @@ pub(crate) fn apply_change(config: &mut SessionConfig, change: &ConfigChange) {
     match change {
         ConfigChange::Model { model } => config.model.clone_from(model),
         ConfigChange::Mode { mode } => config.mode = mode.clone(),
-        ConfigChange::Thinking { thinking } => config.thinking.clone_from(thinking),
+        ConfigChange::Thinking { thinking } => {
+            config.thinking.clone_from(thinking);
+            config.thinking_picked = thinking.is_some();
+        }
         ConfigChange::Fast { on } => config.fast = *on,
         ConfigChange::Yolo { on } => config.yolo = *on,
         ConfigChange::Workflow { on } => config.workflow = *on,
@@ -269,6 +272,7 @@ mod tests {
             model: MODEL_A.into(),
             mode: Mode::Build,
             thinking: None,
+            thinking_picked: false,
             fast: false,
             yolo: false,
             workflow: false,

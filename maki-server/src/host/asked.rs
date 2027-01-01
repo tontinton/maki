@@ -36,7 +36,7 @@ use tokio::task;
 
 use super::driver::Driver;
 use super::{Hosted, Hosting, LocalHost, Request, answered, blocking, mint, request, stored_title};
-use crate::persist::{Keep, retitle_unopened};
+use crate::persist::retitle_unopened;
 use crate::services::quota;
 
 const NOT_LIVE: &str = "session not live";
@@ -83,7 +83,7 @@ pub(super) async fn route(
             let Some(host) = host.upgrade() else {
                 return;
             };
-            let is_early = host.params.keep == Keep::Tab && host.registry.looked_at().is_none();
+            let is_early = host.params.is_tui && host.registry.looked_at().is_none();
             if is_early && is_for_the_screen(&action) {
                 early.push(action);
                 continue;
@@ -542,7 +542,7 @@ impl LocalHost {
             self.registry.blanks().insert(id);
         }
         // Nobody but a client can open a session among the tabs of this process.
-        let only_attaches = self.params.keep == Keep::Tab;
+        let only_attaches = self.params.is_tui;
         if !only_attaches {
             self.start(id, cwd, yolo).await?;
         }

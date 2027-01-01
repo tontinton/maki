@@ -144,13 +144,15 @@ pub fn policy() -> Policy {
     }
 }
 
-/// To open a session on the settings another one has, or had before its host restarted.
+/// To open a session on the settings another one has, or had before its host restarted. A
+/// level nobody picked follows the config of the host there too.
 pub(crate) fn start_config(told: SessionConfig) -> StartConfig {
     StartConfig {
         model: Some(told.model),
         mode: Some(told.mode),
-        thinking: told.thinking,
+        thinking: told.thinking.filter(|_| told.thinking_picked),
         fast: Some(told.fast),
+        workflow: Some(told.workflow),
         yolo: Some(told.yolo),
     }
 }

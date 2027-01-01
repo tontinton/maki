@@ -31,6 +31,7 @@ mod held;
 mod recorder;
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 use std::io;
 use std::mem;
 use std::process;
@@ -39,7 +40,7 @@ use std::time::Duration;
 
 use maki_agent::session::{StoreError, StoredSession, save_new, tool_use_ids};
 use maki_agent::{AgentEvent, HistorySnapshot};
-use maki_config::{Effect, PermissionRule};
+use maki_config::{Effect, PermissionRule, ToolKey};
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{
     SessionClaim, SessionError, StoredEffect, StoredRule, StoredSubagent, has_same_head,
@@ -48,7 +49,7 @@ use maki_storage::{StateDir, StorageError, blocking};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::time::{self, timeout};
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::clock::until;
 
@@ -56,10 +57,12 @@ pub use held::{hold_queued_prompts, runs_on_enter};
 #[cfg(any(test, feature = "testing"))]
 pub use recorder::GAP;
 pub(crate) use recorder::WeakRecorder;
-pub use recorder::{Draft, Keep, Leaving, Recorder, Recording, Taken, Unpriced, Waiting};
+pub use recorder::{Draft, Leaving, Recorder, Recording, Taken, Unpriced, Waiting};
 
 const SAVE_FAILED_PREFIX: &str = "Session save failed";
 const SAVE_RECOVERED: &str = "Session save recovered";
+const OLD_MCP_PREFIX: &str = "mcp:";
+const OLD_MCP_SEPARATOR: &str = "__";
 /// After a flush the disk rests this many times as long as the flush took, see
 /// [`StorageWriter::offer`]. So a slow disk is mostly free for others.
 const REST_FACTOR: u32 = 10;
@@ -670,6 +673,40 @@ pub fn rules_to_stored(rules: &[PermissionRule]) -> Vec<StoredRule> {
             },
         })
         .collect()
+}
+
+/// The other way round. A rule whose tool nobody can read is left out.
+pub fn rules_from_stored(stored: &[StoredRule]) -> Vec<PermissionRule> {
+    let rules = stored.iter().filter_map(|rule| {
+        let tool = stored_tool(&rule.tool)
+            .inspect_err(|error| match rule.effect {
+                StoredEffect::Allow => warn!(key = %rule.tool, %error, "a stored rule is left out"),
+                StoredEffect::Deny => error!(
+                    key = %rule.tool,
+                    %error,
+                    "a stored DENY rule is left out, add it to permissions.toml again"
+                ),
+            })
+            .ok()?;
+        Some(PermissionRule {
+            tool,
+            scope: rule.scope.clone(),
+            effect: match rule.effect {
+                StoredEffect::Allow => Effect::Allow,
+                StoredEffect::Deny => Effect::Deny,
+            },
+        })
+    });
+    rules.collect()
+}
+
+/// Older builds stored an MCP tool as `mcp:server__tool`.
+fn stored_tool(key: &str) -> Result<ToolKey, impl Display> {
+    let of_mcp = key.strip_prefix(OLD_MCP_PREFIX);
+    match of_mcp.and_then(|key| key.split_once(OLD_MCP_SEPARATOR)) {
+        Some((server, tool)) => ToolKey::parse(&format!("{server}.{tool}")),
+        None => ToolKey::parse(key),
+    }
 }
 
 /// What the transcript measures after `event` of the root session. Every

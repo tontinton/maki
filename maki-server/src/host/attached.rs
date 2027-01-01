@@ -52,7 +52,7 @@ use crate::asks::question_tool;
 #[cfg(any(test, feature = "testing"))]
 use crate::lua::Observer;
 use crate::lua::{LuaHost, LuaSession, PluginFeed};
-use crate::persist::{Keep, Recorder, Recording, StorageWriter, WeakRecorder};
+use crate::persist::{Recorder, Recording, StorageWriter, WeakRecorder};
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
 use crate::services::quota::{self, Quotas};
@@ -270,8 +270,8 @@ impl AttachingHost {
         let (runtime, events) = SessionRuntime::attach(params, plugins.clone());
         // Ahead of the first run, which reads the receipts this restores.
         let (saved, _) = Recorder::open(Recording {
-            keep: Keep::Tab,
-            is_lasting: false,
+            is_lasting: true,
+            restores_rights: true,
             claim,
             stored: Some(stored),
             is_on_disk,
@@ -283,6 +283,7 @@ impl AttachingHost {
             spend: runtime.spend().clone(),
             writer: host.writer_slot().clone(),
         });
+        saved.frontend_leads();
         self.note_recorder(id, &saved);
         if host.registry.blanks().remove(&id) {
             saved.delete_emptied();
@@ -662,6 +663,7 @@ enabled = false
                 model: model.spec(),
                 mode: Mode::Build,
                 thinking: None,
+                thinking_picked: false,
                 fast: false,
                 yolo: false,
                 workflow: false,

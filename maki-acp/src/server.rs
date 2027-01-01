@@ -166,7 +166,7 @@ impl Owner for Local {
             let host = host.ok_or_else(|| RpcError::internal(SHUTTING_DOWN))?;
             let filter = ListFilter {
                 cwd: request?.cwd,
-                live_only: false,
+                ..ListFilter::default()
             };
             let summaries = host
                 .list(filter)
@@ -1404,6 +1404,7 @@ mod tests {
             model: OFFERED.into(),
             mode: Mode::Build,
             thinking: None,
+            thinking_picked: false,
             fast: false,
             yolo: false,
             workflow: false,

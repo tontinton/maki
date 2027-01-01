@@ -17,7 +17,7 @@ use maki_protocol::{
     ToolCallId,
 };
 use maki_providers::{Message, ThinkingConfig};
-use maki_server::persist::{Keep, Recorder, Recording};
+use maki_server::persist::{Recorder, Recording};
 use maki_server::projection::{Projected, changed_inboxes, spent_by_model};
 use maki_server::stored_message_id;
 use maki_server::testing::stored_view;
@@ -123,8 +123,8 @@ impl App {
             ..HistorySnapshot::default()
         }));
         let (saved, _) = Recorder::open(Recording {
-            keep: Keep::Tab,
-            is_lasting: false,
+            is_lasting: true,
+            restores_rights: true,
             claim,
             stored: Some(Arc::clone(session)),
             is_on_disk,
@@ -139,6 +139,7 @@ impl App {
             spend: SessionSpend::default(),
             writer: Arc::downgrade(&self.storage_writer),
         });
+        saved.frontend_leads();
         self.saved = saved;
     }
 
@@ -165,7 +166,6 @@ impl App {
         self.keep_alone();
         let is_cutting = self.pending_rewind.is_some();
         self.store_subagents();
-        self.saved.pick_thinking(self.state.thinking_explicit);
         self.saved.checkpoint(&self.told_alone(), is_cutting);
         self.saved.save_now();
         self.refresh();
@@ -328,7 +328,6 @@ impl App {
     pub(crate) fn pick_thinking(&mut self, level: &str) -> Result<ThinkingConfig, String> {
         let level = ThinkingConfig::parse(level, self.state.thinking).map_err(str::to_owned)?;
         let level = StoredThinking::from(level.clamped(&self.state.model));
-        self.state.thinking_explicit = true;
         let thinking = Some(level.to_string());
         self.change(ConfigChange::Thinking { thinking });
         Ok(self.state.thinking)

@@ -180,7 +180,7 @@ mod tests {
         let stored = rig.stored_in(&rig.own);
         let filter = ListFilter {
             cwd: Some(rig.link.clone()),
-            live_only: false,
+            ..ListFilter::default()
         };
         let listed = rig.host.list(filter).await.unwrap();
         let ids: Vec<_> = listed.into_iter().map(|summary| summary.id).collect();

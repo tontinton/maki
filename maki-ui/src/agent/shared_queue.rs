@@ -1879,6 +1879,7 @@ mod tests {
                 model: SESSION.into(),
                 mode: Mode::Build,
                 thinking: None,
+                thinking_picked: false,
                 fast: false,
                 yolo: false,
                 workflow: false,

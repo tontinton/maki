@@ -1385,6 +1385,7 @@ mod tests {
                 model: MODEL.into(),
                 mode,
                 thinking: None,
+                thinking_picked: false,
                 fast: false,
                 yolo: false,
                 workflow: false,

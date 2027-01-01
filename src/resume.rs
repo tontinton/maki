@@ -29,6 +29,9 @@ use crate::remote::Target;
 
 const NO_PREVIOUS_SESSION: &str = "no previous session found for this directory, starting new";
 const LATEST_UNREADABLE: &str = "failed to load latest session, starting new";
+/// Between them the id, and why behind them.
+const LAST_SESSION: &str = "The last session here";
+const STARTS_OVER: &str = "cannot be opened, so this is a new one:";
 const PICKER_NEEDS_ID: &str = "-r/--resume needs a session id with --print or --fork-session";
 const ID_IN_USE: &str = "--session-id names a session that already exists";
 const ID_IN_USE_HINT: &str = "pass -r/--resume to continue it, or --fork-session to copy it";
@@ -56,6 +59,8 @@ pub struct Resolved {
     /// session itself when the run continues it in place, or the copy a fork or
     /// a redirecting `--session-id` already wrote under the new id.
     session: Option<StoredSession>,
+    /// Why `-c` starts a new session although there is one to go on with.
+    pub notice: Option<String>,
 }
 
 impl Resolved {
@@ -69,6 +74,7 @@ impl Resolved {
             start_type: START_FRESH,
             claim,
             session: None,
+            notice: None,
         }
     }
 
@@ -145,15 +151,18 @@ impl Source {
     /// Starting over suits a latest session that is missing or will not
     /// parse. A busy one is intact and just belongs to someone else, and
     /// quietly opening another session would hide that. A session named by id
-    /// has to open or fail loudly.
-    fn unreadable(&self, e: SessionError) -> Result<()> {
+    /// has to open or fail loudly. Returns what the user has to hear.
+    fn unreadable(&self, e: SessionError) -> Result<String> {
         match self {
-            Self::Latest(_) if !e.is_busy() => {
-                warn!(error = %e, "{LATEST_UNREADABLE}");
-                Ok(())
-            }
+            Self::Latest(_) if !e.is_busy() => Ok(self.given_up(&e)),
             _ => Err(with_busy_hint(e)),
         }
+    }
+
+    fn given_up(&self, error: &impl Display) -> String {
+        warn!(%error, "{LATEST_UNREADABLE}");
+        let id = self.reference();
+        plain_line(&format!("{LAST_SESSION}, {id}, {STARTS_OVER} {error}"))
     }
 }
 
@@ -182,7 +191,7 @@ pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
         return unwritten(id, cli.fork_session, storage);
     };
     if continues_in_place(in_place.as_ref(), &id) {
-        match StoredSession::claim_and_load(id.id(), storage) {
+        let notice = match StoredSession::claim_and_load(id.id(), storage) {
             Ok((mut session, claim)) => {
                 session.set_cwd(cwd.to_owned());
                 return Ok(Resolved {
@@ -190,28 +199,30 @@ pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
                     start_type: source.start_type(),
                     claim,
                     session: Some(session),
+                    notice: None,
                 });
             }
             Err(e) => source.unreadable(e)?,
-        }
-        return unwritten(target_id(cli, None)?, cli.fork_session, storage);
+        };
+        return Ok(Resolved {
+            notice: Some(notice),
+            ..unwritten(target_id(cli, None)?, cli.fork_session, storage)?
+        });
     }
 
     // The target is claimed before the source is read, so `--fork-session`
     // onto its own source id fails as an id already in use.
     let claim = claim_unused(&id, cli.fork_session, storage)?;
-    let session = match StoredSession::read_only(source.reference().id(), storage) {
-        Ok(session) => Some(copy(session, &claim, cwd, storage)?),
-        Err(e) => {
-            source.unreadable(e)?;
-            None
-        }
+    let (session, notice) = match StoredSession::read_only(source.reference().id(), storage) {
+        Ok(session) => (Some(copy(session, &claim, cwd, storage)?), None),
+        Err(e) => (None, Some(source.unreadable(e)?)),
     };
     Ok(Resolved {
         id,
         start_type: START_FRESH,
         claim,
         session,
+        notice,
     })
 }
 
@@ -254,6 +265,7 @@ fn unwritten(id: SessionRef, forking: bool, storage: &StateDir) -> Result<Resolv
         start_type: START_FRESH,
         claim,
         session: None,
+        notice: None,
     })
 }
 
@@ -325,10 +337,12 @@ fn ways_out(error: &impl Display, there: Option<&str>) -> String {
 pub struct Opened {
     pub info: SessionInfo,
     pub start_type: &'static str,
+    /// See [`Resolved::notice`].
+    pub notice: Option<String>,
 }
 
 /// Opens what the flags name on `host`, as [`resolve`] does in storage:
-/// `-c` resumes the newest session `host` lists for `cwd`, `-r` the one
+/// `-c` resumes the session a person had open last in `cwd`, `-r` the one
 /// named, `--fork-session` or a `--session-id` naming another session forks
 /// it, and anything else opens a new one. The host claims, reads and forks,
 /// so it works the same on a host in another process.
@@ -361,6 +375,7 @@ pub async fn open(
         Ok(Opened {
             info,
             start_type: START_FRESH,
+            notice: None,
         })
     };
     let Some(source) = source else {
@@ -396,8 +411,10 @@ pub async fn open(
     let info = match host.open(request).await {
         Ok(info) => info,
         Err(e) if source.starts_over(&e) => {
-            warn!(error = %e, "{LATEST_UNREADABLE}");
-            return open_new().await;
+            return Ok(Opened {
+                notice: Some(source.given_up(&e)),
+                ..open_new().await?
+            });
         }
         Err(e) => {
             let there = command_there(host, cli, cwd, &e).await;
@@ -405,7 +422,11 @@ pub async fn open(
             return Err(refused(e, &info, target.as_ref(), cli.fork_session, there));
         }
     };
-    Ok(Opened { info, start_type })
+    Ok(Opened {
+        info,
+        start_type,
+        notice: None,
+    })
 }
 
 /// The command that opens a session another process has in the folder it is stored in, on
@@ -427,11 +448,12 @@ async fn command_there(
     (found.cwd != cwd).then(|| target.resume_command(&id.to_string(), &found.cwd))
 }
 
-/// The newest session `host` keeps for `cwd`, live or stored.
+/// The session `host` goes on with in `cwd`, which it may not be able to read.
 async fn latest(host: &dyn SessionApi, cwd: &Path) -> Option<MakiId> {
     let filter = ListFilter {
         cwd: Some(cwd.to_path_buf()),
-        live_only: false,
+        last_only: true,
+        ..ListFilter::default()
     };
     let sessions = match host.list(filter).await {
         Ok(sessions) => sessions,
@@ -440,14 +462,12 @@ async fn latest(host: &dyn SessionApi, cwd: &Path) -> Option<MakiId> {
             return None;
         }
     };
-    let newest = sessions
-        .into_iter()
-        .max_by_key(|session| session.updated_at)
-        .and_then(|session| session.id.0.parse().ok());
-    if newest.is_none() {
+    let last = sessions.first();
+    let last = last.and_then(|session| session.id.0.parse().ok());
+    if last.is_none() {
         info!(NO_PREVIOUS_SESSION);
     }
-    newest
+    last
 }
 
 /// The id as the caller spelled it, which every report of the run repeats.
@@ -505,6 +525,8 @@ mod tests {
         SessionSummary, SessionTotals, SubscribeRequest, Subscription, SubscriptionId,
     };
     use maki_providers::{Message, TokenUsage};
+    use maki_server::HostSettings;
+    use maki_server::testing::scripted_host;
     use maki_storage::sessions::SESSIONS_DIR;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
@@ -550,6 +572,9 @@ mod tests {
     const COPY_CWD: &str = "a copy belongs to the directory that forked it";
     const COPY_USAGE: &str = "a copy pays for the turns it runs, not the ones it inherited";
     const EXPECTED_ERROR: &str = "expected an error, got session";
+    const HALF_A_HEADER: &str = r#"{"t":"head"#;
+    const LOG_FORMAT: &str = r#""v":"#;
+    const NEWER_FORMAT: &str = r#""v":9"#;
 
     fn empty_storage() -> (TempDir, StateDir, String) {
         let dir = tempdir().expect(TEMPDIR);
@@ -689,6 +714,38 @@ mod tests {
             "{SURVIVED}"
         );
     }
+    /// The user would take it for lost history, or go on without a word of it.
+    #[test_case(|_| HALF_A_HEADER.into() ; "a_file_cut_short")]
+    #[test_case(|log| log.replacen(LOG_FORMAT, NEWER_FORMAT, 1) ; "one_of_a_newer_maki")]
+    #[tokio::test]
+    async fn continue_says_why_it_starts_over(breaks: fn(&str) -> String) {
+        let (host, state) = scripted_host(Vec::new(), HostSettings::default());
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let cwd = state.path().to_string_lossy().into_owned();
+        let stored = save_session(&storage, &cwd, STORED_SPEC, STORED_MESSAGE);
+        let log = storage
+            .path()
+            .join(SESSIONS_DIR)
+            .join(format!("{stored}.jsonl"));
+        let whole = fs::read_to_string(&log).expect(SOURCE_ON_DISK);
+        let broken = breaks(&whole);
+        assert_ne!(broken, whole);
+        fs::write(&log, &broken).unwrap();
+        let cli = cli(&["-c"], stored);
+
+        let here = resolve(&cli, &cwd, &storage).expect(RESOLVES);
+        let there = open(&*host, &cli, state.path(), policy(), StartConfig::default());
+        let there = there.await.expect(OPENS);
+
+        assert_ne!(here.id.id(), stored);
+        assert_ne!(there.info.id.0, stored.to_string());
+        for notice in [here.notice, there.notice] {
+            let notice = notice.expect(STARTS_OVER);
+            assert!(notice.contains(&stored.to_string()), "{notice}");
+        }
+        assert_eq!(fs::read_to_string(&log).expect(SURVIVED), broken);
+    }
+
     /// `--continue` in a directory nobody has worked in yet is a fresh start,
     /// not a reason to refuse to launch.
     #[test]
@@ -929,8 +986,12 @@ mod tests {
             })
         }
 
-        async fn list(&self, _filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError> {
-            Ok(self.stored.clone())
+        /// The last of them is the one opened last.
+        async fn list(&self, filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError> {
+            Ok(match filter.last_only {
+                true => self.stored.last().cloned().into_iter().collect(),
+                false => self.stored.clone(),
+            })
         }
 
         async fn send(
@@ -1013,7 +1074,7 @@ mod tests {
     #[test_case(&["-r", HEX_SESSION_ID], Asked::Resume(HEX_SESSION_ID.into()) ; "resume_keeps_the_spelling")]
     #[test_case(&["-r", HEX_SESSION_ID, "--fork-session"], Asked::Fork { source: HEX_SESSION_ID.into(), id: None } ; "fork")]
     #[test_case(&["-r", HEX_SESSION_ID, "--session-id", UNUSED_SESSION_ID], Asked::Fork { source: HEX_SESSION_ID.into(), id: Some(UNUSED_SESSION_ID.into()) } ; "a_redirect_forks_under_the_chosen_id")]
-    #[test_case(&["-c"], Asked::Resume(NEWEST_ID.into()) ; "continue_resumes_the_newest_listed")]
+    #[test_case(&["-c"], Asked::Resume(NEWEST_ID.into()) ; "continue_resumes_the_one_the_host_names")]
     #[tokio::test]
     async fn a_headless_run_asks_its_host_for_what_the_flags_name(args: &[&str], expected: Asked) {
         let host = Recorder::listing(vec![listed(OLDER_ID, 1), listed(NEWEST_ID, 2)]);

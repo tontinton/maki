@@ -20,7 +20,9 @@ use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_protocol::{CommandKey, Cursor, CursorSide, MessageId, PlanFile, SessionView};
 use maki_providers::{Message, Model};
-use maki_server::persist::{Draft, Recorder, hold_queued_prompts, unnamed_tasks};
+use maki_server::persist::{
+    Draft, Recorder, hold_queued_prompts, rules_from_stored, unnamed_tasks,
+};
 use maki_server::{last_cut, stored_message_id};
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionClaim, SessionMeta, StoredTokenUsage, StoredWriters};
@@ -31,7 +33,7 @@ pub(crate) use maki_server::persist::session_has_content;
 
 #[cfg(test)]
 use super::agent_events;
-use super::session_state::{SessionState, stored_to_rules};
+use super::session_state::SessionState;
 use super::{App, MAIN_CHAT, Mode, PendingRewind, PlanState, Sending, Status};
 
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
@@ -297,7 +299,7 @@ impl App {
     /// `--yolo` and `always_yolo`.
     pub(super) fn apply_stored_permissions(&self, meta: &SessionMeta) {
         self.permissions
-            .load_session_rules(stored_to_rules(&meta.session_rules));
+            .load_session_rules(rules_from_stored(&meta.session_rules));
         self.permissions.set_session_yolo(meta.yolo);
     }
 

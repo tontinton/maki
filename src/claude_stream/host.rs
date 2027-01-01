@@ -77,9 +77,13 @@ impl HeadlessSession {
             questions: QuestionMode::Excluded,
             tools: ExcludedTools::default(),
         };
-        let Opened { info, start_type } = resume::open(&*host, cli, cwd, policy, frontend.config)
-            .await
-            .context(OPEN_FAILED)?;
+        let opened = resume::open(&*host, cli, cwd, policy, frontend.config);
+        let Opened {
+            info,
+            start_type,
+            notice,
+        } = opened.await.context(OPEN_FAILED)?;
+        report_warnings(notice);
         setup::report_session_start(start_type, Some(&info.id));
         let client = ClientInfo {
             name: frontend.name.into(),

@@ -253,6 +253,8 @@ pub struct RemoteParams {
     pub asked_yolo: bool,
     /// What the user passed as `--model`, which such a session ignores too.
     pub asked_model: Option<String>,
+    /// See [`EventLoopParams::startup_alert`].
+    pub startup_alert: Option<String>,
     /// Of this machine, for what is of no session, like the theme.
     pub storage: StateDir,
     pub ui_config: UiConfig,

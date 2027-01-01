@@ -664,6 +664,7 @@ mod tests {
             mode: Some(Mode::Plan { path: None }),
             thinking: Some(THINKING.into()),
             fast: Some(true),
+            workflow: Some(true),
             yolo: Some(false),
         }
     }
@@ -833,6 +834,7 @@ mod tests {
                 path: Some(PATH.into()),
             },
             thinking: Some(THINKING.into()),
+            thinking_picked: true,
             fast: false,
             yolo: true,
             workflow: true,
@@ -925,6 +927,7 @@ mod tests {
         ListFilter {
             cwd: Some(CWD.into()),
             live_only: true,
+            last_only: true,
         }
     }
 

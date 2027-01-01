@@ -313,7 +313,6 @@ mod tests {
 
     use super::*;
     use crate::host::{HostParams, LocalHost, ended, mint, session_ref};
-    use crate::persist::Keep;
     use crate::testing::{ScriptedProvider, ScriptedStack, Turn, Watch, guarded_call};
 
     const SHELL: &str = "sh-1";
@@ -351,11 +350,11 @@ mod tests {
         (0..4).map(|_| Turn::Text(REPLY)).collect()
     }
 
-    fn host(turns: Vec<Turn>, keep: Keep, state: &TempDir) -> LocalHost {
+    fn host(turns: Vec<Turn>, is_tui: bool, state: &TempDir) -> LocalHost {
         let stack = ScriptedStack::new(ScriptedProvider::new(turns));
         let storage = StateDir::from_path(state.path().to_path_buf());
         LocalHost::new(HostParams {
-            keep,
+            is_tui,
             ..HostParams::new(Arc::new(stack), storage)
         })
     }
@@ -371,7 +370,7 @@ mod tests {
     impl Rig {
         async fn new(turns: Vec<Turn>) -> (Self, Watch) {
             let state = TempDir::new().unwrap();
-            Self::open(host(turns, Keep::Headless, &state), state).await
+            Self::open(host(turns, false, &state), state).await
         }
 
         async fn open(host: LocalHost, state: TempDir) -> (Self, Watch) {
@@ -407,7 +406,7 @@ mod tests {
                 config: StartConfig::default(),
                 mcp_servers: Vec::new(),
             };
-            let host = host(turns, Keep::Headless, &self.state);
+            let host = host(turns, false, &self.state);
             host.open(resume).await.unwrap();
             let rig = Self {
                 host: Arc::new(host),
@@ -742,7 +741,7 @@ mod tests {
     #[tokio::test]
     async fn it_runs_in_the_folder_of_the_session() {
         let state = TempDir::new().unwrap();
-        let (rig, mut watch) = Rig::open(host(replies(), Keep::Tab, &state), state).await;
+        let (rig, mut watch) = Rig::open(host(replies(), true, &state), state).await;
         rig.run(&watch, shell("pwd -P")).await;
         shell_ended(&mut watch).await;
         let elsewhere = TempDir::new().unwrap();

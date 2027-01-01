@@ -228,7 +228,7 @@ impl Driver {
     fn offer_plan(&mut self, plan: PlanText, by: Option<&SubscriptionId>) {
         let told = self.log.view.plan_file.as_ref();
         if !told.is_some_and(|plan| plan.shown) {
-            self.recorder.plan_set();
+            self.recorder.client_set();
             let shown = SessionEvent::PlanFile {
                 path: Some(plan.0.clone()),
                 shown: true,

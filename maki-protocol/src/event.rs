@@ -664,6 +664,9 @@ pub struct SessionConfig {
     /// Spelled as the `thinking` setting is, `None` while the session leaves
     /// it to the model's default.
     pub thinking: Option<String>,
+    /// Somebody picked that level. Any other follows the config of the host as the model
+    /// changes, so a client that opens another session on these settings leaves it out.
+    pub thinking_picked: bool,
     pub fast: bool,
     pub yolo: bool,
     pub workflow: bool,

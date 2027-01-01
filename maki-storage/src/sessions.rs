@@ -708,11 +708,6 @@ pub struct Session<M, U, T> {
     /// to write.
     #[serde(skip)]
     revision: u64,
-    /// Bumped by every mutation except `meta`, so a checkpoint can tell a tool
-    /// result, which has to reach disk now, from a keystroke in the draft,
-    /// which can wait for the keystrokes behind it.
-    #[serde(skip)]
-    content_revision: u64,
     /// The append-only run `messages` belongs to, adopted from the producer's
     /// snapshot or minted fresh when this session rewrites them itself. Once
     /// it changes, every append cursor into the log is void.
@@ -2079,7 +2074,6 @@ where
         created_at,
         updated_at,
         revision: 0,
-        content_revision: 0,
         epoch: next_epoch(),
         rewrites: 0,
         sealed_by: SealedBy::Unknown,
@@ -2605,7 +2599,6 @@ where
             created_at: now,
             updated_at: now,
             revision: 0,
-            content_revision: 0,
             epoch: next_epoch(),
             rewrites: 0,
             sealed_by: SealedBy::Unknown,
@@ -2660,19 +2653,7 @@ where
         self.revision
     }
 
-    pub fn content_revision(&self) -> u64 {
-        self.content_revision
-    }
-
     fn touch(&mut self) {
-        self.content_revision += 1;
-        self.touch_soft();
-    }
-
-    /// Only UI state moved, so the write can wait for company. Everything a
-    /// crash would lose for good goes through `touch`, which is the default a
-    /// new mutator gets by not thinking about it.
-    fn touch_soft(&mut self) {
         self.updated_at = now_epoch();
         self.revision += 1;
     }
@@ -2930,7 +2911,7 @@ where
             return;
         }
         self.meta = meta;
-        self.touch_soft();
+        self.touch();
     }
 
     pub fn subagents(&self) -> &[StoredSubagent] {
@@ -6849,25 +6830,6 @@ mod tests {
         assert!(!Arc::ptr_eq(&held, &session));
         assert_eq!(session.meta.input_draft.as_deref(), Some("draft"));
         assert!(session.revision() > held.revision());
-    }
-
-    /// What the owner types sits in `meta`, so `content_revision` is what tells
-    /// a keystroke, which can wait for the ones behind it, from a tool result,
-    /// which has to be on disk before the next crash.
-    #[test]
-    fn a_meta_only_change_leaves_content_revision_alone() {
-        let mut session: TestSession = Session::new("m", "/project");
-        let (revision, content) = (session.revision(), session.content_revision());
-
-        session.set_meta(SessionMeta {
-            input_draft: Some(PENDING_DRAFT.into()),
-            ..session.meta.clone()
-        });
-        assert!(session.revision() > revision, "still needs writing");
-        assert_eq!(session.content_revision(), content, "but it can wait");
-
-        session.push_message(user_message("hello"));
-        assert!(session.content_revision() > content);
     }
 
     /// A writer kind only a newer maki knows must not lose this one the meta

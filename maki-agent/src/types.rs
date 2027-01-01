@@ -772,12 +772,6 @@ impl RunOrigin {
             Self::Woken { input, .. } | Self::Requested { input } => *input,
         }
     }
-
-    /// Prompt or Woken: the runs `TurnStart`, `TurnEnd` and `TurnError`
-    /// describe. A compaction is never a turn, cancelled or not.
-    pub fn is_turn(&self) -> bool {
-        matches!(self, Self::Prompt { .. } | Self::Woken { .. })
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
