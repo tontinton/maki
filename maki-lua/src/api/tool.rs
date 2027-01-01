@@ -81,7 +81,7 @@ fn local_describe(plugin: &str, tool: &str, dctx: &Value) -> Option<Option<Strin
     LOCAL_DESCRIBE.with(|c| c.borrow().as_ref().map(|f| f(plugin, tool, dctx)))
 }
 
-type ToolHandles = (Option<Function>, Option<Function>);
+type ToolHandles = (Option<Function>, Option<Function>, &'static ParamSchema);
 type ToolHandlesFn = Box<dyn Fn(&str) -> Option<ToolHandles>>;
 
 thread_local! {
@@ -1453,13 +1453,16 @@ fn get_tool(lua: &Lua, name: String) -> LuaResult<LuaValue> {
         return routed_tool_entry(lua, name);
     };
     let t = tool_entry_to_lua(lua, &entry)?;
-    if let Some((header, restore)) = local_tool_handles(&name) {
+    if let Some((header, restore, schema)) = local_tool_handles(&name) {
         let name: Arc<str> = name.into();
         if let Some(f) = header {
-            t.set("header", wrap_header(lua, Arc::clone(&name), f)?)?;
+            t.set(
+                "header",
+                wrap_header(lua, Arc::clone(&name), Some(schema), f)?,
+            )?;
         }
         if let Some(f) = restore {
-            t.set("restore", wrap_restore(lua, name, f)?)?;
+            t.set("restore", wrap_restore(lua, name, schema, f)?)?;
         }
     }
     Ok(LuaValue::Table(t))
@@ -1524,7 +1527,7 @@ fn routed_tool_entry(lua: &Lua, name: String) -> LuaResult<LuaValue> {
             Ok(routed_view(&name, &input).map(|view| view.summary))
         })?
     };
-    t.set("header", wrap_header(lua, name, summary)?)?;
+    t.set("header", wrap_header(lua, name, None, summary)?)?;
     Ok(LuaValue::Table(t))
 }
 
@@ -1569,19 +1572,20 @@ fn background_params(schema: &Value, offered: Option<Value>) -> Vec<String> {
 }
 
 /// Async so wrapped fns can yield (e.g. bash restore highlights inline).
-fn wrap_nothrow<Fut>(
+fn wrap_nothrow<Fut, Call>(
     lua: &Lua,
     tool: Arc<str>,
     handle: &'static str,
     f: Function,
-    call: fn(Lua, Function, MultiValue) -> Fut,
+    call: Call,
 ) -> LuaResult<Function>
 where
     Fut: Future<Output = LuaResult<LuaValue>> + Send + 'static,
+    Call: Fn(Lua, Arc<str>, Function, MultiValue) -> Fut + Send + 'static,
 {
     lua.create_async_function(move |lua, args| {
         let tool = Arc::clone(&tool);
-        let result = call(lua, f.clone(), args);
+        let result = call(lua, Arc::clone(&tool), f.clone(), args);
         async move {
             Ok(result.await.unwrap_or_else(|e| {
                 tracing::warn!(%tool, handle, error = %e, "get_tool handle failed");
@@ -1616,31 +1620,60 @@ pub(crate) fn normalize_header(value: LuaValue) -> Option<HeaderResult> {
     Some(HeaderResult { header, compact })
 }
 
+/// The input a composing tool hands over is the raw params, before schema
+/// alias resolution. Validating gives the header and restore the same shape a
+/// standalone call got, so plugin code stays alias-free. Input that never
+/// validated, like a call that errored, goes through as it is. A header then
+/// only sees fields the schema declares.
+fn validated_input(lua: &Lua, schema: &'static ParamSchema, input: LuaValue) -> LuaValue {
+    let Ok(raw) = lua_to_json(lua, &input) else {
+        return input;
+    };
+    let Ok(validated) = validate(schema, raw) else {
+        return input;
+    };
+    json_to_lua(lua, &validated).unwrap_or(input)
+}
+
 /// Normalizes a header fn to one spans line or nil: a plain string gets
 /// the standalone header style, a buf return contributes its first line.
-fn wrap_header(lua: &Lua, tool: Arc<str>, f: Function) -> LuaResult<Function> {
-    wrap_nothrow(lua, tool, "header", f, |lua, f, mut args| async move {
-        let input = args.pop_front().unwrap_or(LuaValue::Nil);
-        let opts = args.front().and_then(LuaValue::as_table);
-        let compact = opts.opt_bool("compact");
-        let Some(result) = normalize_header(f.call_async(input).await?) else {
-            return Ok(LuaValue::Nil);
-        };
-        let header = match (compact, result.compact) {
-            (Some(true), Some(text)) => Header::Plain(text),
-            _ => result.header,
-        };
-        match header {
-            Header::Plain(text) => {
-                let span = lua.create_sequence_from([text.as_str(), PLAIN_HEADER_STYLE])?;
-                Ok(LuaValue::Table(lua.create_sequence_from([span])?))
+fn wrap_header(
+    lua: &Lua,
+    tool: Arc<str>,
+    schema: Option<&'static ParamSchema>,
+    f: Function,
+) -> LuaResult<Function> {
+    wrap_nothrow(
+        lua,
+        tool,
+        "header",
+        f,
+        move |lua, _name, f, mut args| async move {
+            let mut input = args.pop_front().unwrap_or(LuaValue::Nil);
+            if let Some(schema) = schema {
+                input = validated_input(&lua, schema, input);
             }
-            Header::Styled(snap) => match snap.lines.first() {
-                Some(line) => Ok(LuaValue::Table(line_to_lua(&lua, line)?)),
-                None => Ok(LuaValue::Nil),
-            },
-        }
-    })
+            let opts = args.front().and_then(LuaValue::as_table);
+            let compact = opts.opt_bool("compact");
+            let Some(result) = normalize_header(f.call_async(input).await?) else {
+                return Ok(LuaValue::Nil);
+            };
+            let header = match (compact, result.compact) {
+                (Some(true), Some(text)) => Header::Plain(text),
+                _ => result.header,
+            };
+            match header {
+                Header::Plain(text) => {
+                    let span = lua.create_sequence_from([text.as_str(), PLAIN_HEADER_STYLE])?;
+                    Ok(LuaValue::Table(lua.create_sequence_from([span])?))
+                }
+                Header::Styled(snap) => match snap.lines.first() {
+                    Some(line) => Ok(LuaValue::Table(line_to_lua(&lua, line)?)),
+                    None => Ok(LuaValue::Nil),
+                },
+            }
+        },
+    )
 }
 
 /// Normalizes a restore fn to its body buf or nil (whether it returned
@@ -1649,25 +1682,39 @@ fn wrap_header(lua: &Lua, tool: Arc<str>, f: Function) -> LuaResult<Function> {
 /// a real `LuaCtx` or a plain `{ tool_output_lines =, state =, session_id =,
 /// task_id =, reason = }` table (how batch drives child restores); either way
 /// the fn sees a restore `LuaCtx`.
-fn wrap_restore(lua: &Lua, tool: Arc<str>, f: Function) -> LuaResult<Function> {
-    wrap_nothrow(lua, tool, "restore", f, |lua, f, mut args| async move {
-        let ctx = normalize_restore_ctx(&lua, args.get(3))?;
-        while args.len() < 4 {
-            args.push_back(LuaValue::Nil);
-        }
-        args[3] = ctx;
-        let v = f.call_async::<LuaValue>(args).await?;
-        Ok(match &v {
-            LuaValue::UserData(ud) if ud.is::<BufHandle>() => v,
-            LuaValue::Table(t) => t
-                .get::<mlua::AnyUserData>("body")
-                .ok()
-                .filter(|ud| ud.is::<BufHandle>())
-                .map(LuaValue::UserData)
-                .unwrap_or(LuaValue::Nil),
-            _ => LuaValue::Nil,
-        })
-    })
+fn wrap_restore(
+    lua: &Lua,
+    tool: Arc<str>,
+    schema: &'static ParamSchema,
+    f: Function,
+) -> LuaResult<Function> {
+    wrap_nothrow(
+        lua,
+        tool,
+        "restore",
+        f,
+        move |lua, _name, f, mut args| async move {
+            if let Some(input) = args.front_mut() {
+                *input = validated_input(&lua, schema, input.clone());
+            }
+            let ctx = normalize_restore_ctx(&lua, args.get(3))?;
+            while args.len() < 4 {
+                args.push_back(LuaValue::Nil);
+            }
+            args[3] = ctx;
+            let v = f.call_async::<LuaValue>(args).await?;
+            Ok(match &v {
+                LuaValue::UserData(ud) if ud.is::<BufHandle>() => v,
+                LuaValue::Table(t) => t
+                    .get::<mlua::AnyUserData>("body")
+                    .ok()
+                    .filter(|ud| ud.is::<BufHandle>())
+                    .map(LuaValue::UserData)
+                    .unwrap_or(LuaValue::Nil),
+                _ => LuaValue::Nil,
+            })
+        },
+    )
 }
 
 fn normalize_restore_ctx(lua: &Lua, v: Option<&LuaValue>) -> LuaResult<LuaValue> {

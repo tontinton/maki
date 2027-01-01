@@ -18,6 +18,7 @@ use crate::template::Vars;
 use crate::{BufferSnapshot, ToolDoneEvent, ToolOutput};
 
 use super::hook::ToolHook;
+use super::relative_path;
 use super::schema::sanitize_tool_input_schema;
 use super::{DescriptionContext, ToolContext, ToolFilter};
 use crate::agent::AgentHook;
@@ -189,6 +190,17 @@ pub enum HeaderFuture {
         fallback: Arc<str>,
         fut: Pin<Box<dyn Future<Output = HeaderResult> + Send>>,
     },
+}
+
+/// File tools title their header with a shortened path. Replay has the path
+/// on the input and does not wait for the Lua header.
+fn replay_header(input: &Value) -> Option<String> {
+    input
+        .get("path")
+        .or_else(|| input.get("file_path"))?
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .map(relative_path)
 }
 
 impl HeaderFuture {
@@ -470,12 +482,16 @@ impl ToolRegistry {
         });
     }
 
-    /// Human-friendly summary of an invocation; the raw tool name when
-    /// there is nothing better.
+    /// Replay title. A plugin header is a Lua call, so a transcript reload
+    /// takes the path already on the input instead of waiting for it.
     pub fn resolve_header(&self, name: &str, input: &Value) -> String {
-        self.start_header(name, input)
-            .map(|header| header.into_ready().text())
-            .unwrap_or_else(|| name.to_owned())
+        match self.start_header(name, input) {
+            Some(HeaderFuture::Ready(header)) => header.text(),
+            Some(HeaderFuture::Pending { .. }) => {
+                replay_header(input).unwrap_or_else(|| name.to_owned())
+            }
+            None => name.to_owned(),
+        }
     }
 
     /// The header of a call to `name`, which a plugin tool answers later.
@@ -896,5 +912,68 @@ mod tests {
         );
         assert_eq!(names_for(ToolAudience::RESEARCH_SUB), vec!["everywhere"]);
         assert_eq!(names_for(ToolAudience::GENERAL_SUB), vec!["everywhere"]);
+    }
+
+    const REPLAY_TOOL: &str = "late_header";
+    const REPLAY_PATH: &str = "/etc/hosts";
+
+    struct LateHeader;
+
+    impl ToolInvocation for LateHeader {
+        fn start_header(&self) -> HeaderFuture {
+            HeaderFuture::Pending {
+                fallback: REPLAY_TOOL.into(),
+                fut: Box::pin(std::future::ready(HeaderResult::plain(REPLAY_TOOL.into()))),
+            }
+        }
+        fn execute<'a>(self: Box<Self>, _: &'a ToolContext) -> ExecFuture<'a> {
+            Box::pin(std::future::ready(
+                Ok(ToolOutput::Plain(String::new().into())).into(),
+            ))
+        }
+    }
+
+    struct LateTool;
+
+    impl Tool for LateTool {
+        fn name(&self) -> &str {
+            REPLAY_TOOL
+        }
+        fn description(&self, _: &DescriptionContext) -> Cow<'_, str> {
+            "late".into()
+        }
+        fn schema(&self) -> Value {
+            json!({})
+        }
+        fn parse(&self, _: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+            Ok(Box::new(LateHeader))
+        }
+    }
+
+    #[test]
+    fn resolve_header_uses_path_when_lua_header_is_pending() {
+        let reg = ToolRegistry::new();
+        reg.register(Arc::new(LateTool), lua_source("p")).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let under_cwd = cwd.join("src/main.rs");
+        let under_cwd = under_cwd.to_str().unwrap();
+
+        assert_eq!(
+            reg.resolve_header(REPLAY_TOOL, &json!({"path": REPLAY_PATH})),
+            REPLAY_PATH
+        );
+        assert_eq!(
+            reg.resolve_header(REPLAY_TOOL, &json!({"file_path": REPLAY_PATH})),
+            REPLAY_PATH
+        );
+        assert_eq!(
+            reg.resolve_header(REPLAY_TOOL, &json!({"path": under_cwd})),
+            "src/main.rs"
+        );
+        assert_eq!(reg.resolve_header(REPLAY_TOOL, &json!({})), REPLAY_TOOL);
+        assert_eq!(
+            reg.resolve_header("missing", &json!({"path": REPLAY_PATH})),
+            "missing"
+        );
     }
 }

@@ -4121,7 +4121,11 @@ impl LuaRuntime {
                 let to_fn = |key: Option<&RegistryKey>| {
                     key.and_then(|k| lua.registry_value::<Function>(k).ok())
                 };
-                Some((to_fn(tk.header.as_ref()), to_fn(tk.restore.as_ref())))
+                Some((
+                    to_fn(tk.header.as_ref()),
+                    to_fn(tk.restore.as_ref()),
+                    tk.schema,
+                ))
             });
         }
 
