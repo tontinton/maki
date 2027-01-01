@@ -494,12 +494,6 @@ impl MessagesPanel {
         });
     }
 
-    #[cfg(test)]
-    pub fn has_background_badge(&self, tool_id: &str) -> bool {
-        self.find_tool_msg(tool_id)
-            .is_some_and(|m| m.background.is_some())
-    }
-
     pub fn background_badges(&self) -> Vec<BackgroundBadge> {
         self.messages
             .iter()
@@ -639,11 +633,6 @@ impl MessagesPanel {
         self.messages.len()
     }
 
-    #[cfg(test)]
-    pub fn message_at(&self, index: usize) -> Option<&DisplayMessage> {
-        self.messages.get(index)
-    }
-
     /// Whether the transcript opens with the row of `tool_id`.
     pub fn opens_with_tool(&self, tool_id: &str) -> bool {
         self.messages
@@ -674,44 +663,8 @@ impl MessagesPanel {
         self.messages.last().map(|m| m.text.as_str()).unwrap_or("")
     }
 
-    #[cfg(test)]
-    pub fn last_message_is_plan(&self) -> bool {
-        self.messages.last().is_some_and(|m| m.plan_path.is_some())
-    }
-
     pub fn last_message_role(&self) -> Option<&DisplayRole> {
         self.messages.last().map(|m| &m.role)
-    }
-
-    #[cfg(test)]
-    pub fn streaming_text_is_empty(&self) -> bool {
-        self.streaming_text.is_empty()
-    }
-
-    #[cfg(test)]
-    pub fn streaming_text(&self) -> &str {
-        self.streaming_text.text()
-    }
-
-    #[cfg(test)]
-    pub fn streaming_thinking_is_empty(&self) -> bool {
-        self.streaming_thinking.is_empty()
-    }
-
-    #[cfg(test)]
-    pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
-        self.messages.iter().rev().find_map(|msg| match &msg.role {
-            DisplayRole::Tool(tool) if tool.id == tool_id => msg.turn_usage.as_deref(),
-            _ => None,
-        })
-    }
-
-    #[cfg(test)]
-    pub fn tool_annotation(&self, tool_id: &str) -> Option<&str> {
-        self.messages.iter().rev().find_map(|msg| match &msg.role {
-            DisplayRole::Tool(tool) if tool.id == tool_id => msg.annotation.as_deref(),
-            _ => None,
-        })
     }
 
     pub fn set_prompt_progress(&mut self, progress: Option<PromptProgress>) {

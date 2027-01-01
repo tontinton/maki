@@ -308,7 +308,12 @@ impl Seat {
 
     /// What the panel says waits, and whether another client sent it.
     fn waiting(&self) -> Vec<(String, bool)> {
-        let rows = self.app.queue.panel_entries(self.app.told()).into_iter();
+        let rows = self
+            .app
+            .queue
+            .tab
+            .panel_entries(self.app.told())
+            .into_iter();
         rows.map(|row| (row.text.into_owned(), row.client.is_some()))
             .collect()
     }
@@ -912,7 +917,7 @@ async fn nothing_the_user_does_waits_for_the_host() {
     }
     assert_eq!(there.app.input_box.buffer.value(), SECOND);
     there.press(KeyCode::Enter);
-    assert_eq!(there.app.queue.panel_len(there.app.told()), 1);
+    assert_eq!(there.app.queue.tab.panel_len(there.app.told()), 1);
     there.press(KeyCode::Esc);
     there.press(KeyCode::Esc);
     assert_eq!(there.app.status, Status::Idle);

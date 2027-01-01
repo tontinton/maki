@@ -3384,3 +3384,44 @@ fn reveal_types_while_running_and_stops_once_done() {
     show(&mut panel, &finished(REVEAL_TOOL));
     assert_eq!(panel.cadence(), Cadence::IDLE);
 }
+
+impl MessagesPanel {
+    pub fn has_background_badge(&self, tool_id: &str) -> bool {
+        self.find_tool_msg(tool_id)
+            .is_some_and(|m| m.background.is_some())
+    }
+
+    pub fn message_at(&self, index: usize) -> Option<&DisplayMessage> {
+        self.messages.get(index)
+    }
+
+    pub fn last_message_is_plan(&self) -> bool {
+        self.messages.last().is_some_and(|m| m.plan_path.is_some())
+    }
+
+    pub fn streaming_text_is_empty(&self) -> bool {
+        self.streaming_text.is_empty()
+    }
+
+    pub fn streaming_text(&self) -> &str {
+        self.streaming_text.text()
+    }
+
+    pub fn streaming_thinking_is_empty(&self) -> bool {
+        self.streaming_thinking.is_empty()
+    }
+
+    pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
+        self.messages.iter().rev().find_map(|msg| match &msg.role {
+            DisplayRole::Tool(tool) if tool.id == tool_id => msg.turn_usage.as_deref(),
+            _ => None,
+        })
+    }
+
+    pub fn tool_annotation(&self, tool_id: &str) -> Option<&str> {
+        self.messages.iter().rev().find_map(|msg| match &msg.role {
+            DisplayRole::Tool(tool) if tool.id == tool_id => msg.annotation.as_deref(),
+            _ => None,
+        })
+    }
+}

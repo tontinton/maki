@@ -180,11 +180,11 @@ impl RemoteTab {
             over: OnceLock::new(),
             starts_over: AtomicBool::new(false),
         });
-        let (queue, feed, posted) = queue(Some(Start {
+        let (queue, feed, posted) = queue(Start {
             host: Arc::clone(&port) as _,
             config,
             draft: told_draft(&view),
-        }));
+        });
         let (updates, host_rx) = unbounded_channel();
         let tab = TabHost::new((feed, posted), updates);
         let task = tokio::spawn(serve(tab, Arc::clone(&port), subscription));
@@ -206,8 +206,7 @@ impl RemoteTab {
     /// returned it.
     pub(crate) fn app(&self, cwd: &Path, view: SessionView, client: Client) -> App {
         let unanswered = Arc::clone(&self.port.unanswered);
-        let mut app = App::on(self.session(), cwd, client, unanswered);
-        app.queue.set_shared(self.queue.clone());
+        let mut app = App::on(self.session(), cwd, client, self.queue.clone(), unanswered);
         app.show_told(view);
         app
     }
@@ -570,7 +569,7 @@ mod tests {
     use crate::app::host::{YOLO_NOT_TAKEN_MSG, model_not_taken};
     use crate::app::session::policy;
     use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes, test_app};
-    use crate::app::{Mode as AppMode, Msg, NOT_HERE_MSG, QueuedMessage};
+    use crate::app::{MessageQueue, Mode as AppMode, Msg, NOT_HERE_MSG, QueuedMessage};
     use crate::components::command::BUILTIN_COMMANDS;
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{
@@ -750,14 +749,14 @@ mod tests {
                 own_host: None,
             };
             let unanswered = Arc::<Unanswered>::default();
-            let (queue, feed, posted) = queue(Some(Start {
+            let (queue, feed, posted) = queue(Start {
                 host: Arc::clone(&host) as _,
                 config: view.config.clone().unwrap(),
                 draft: told_draft(&view),
-            }));
+            });
             let id = SESSION.parse().unwrap();
-            let mut app = App::on(id, Path::new(CWD), client, Arc::clone(&unanswered));
-            app.queue.set_shared(queue.clone());
+            let heard = Arc::clone(&unanswered);
+            let mut app = App::on(id, Path::new(CWD), client, queue.clone(), heard);
             app.show_told(view);
             Self {
                 app,
@@ -780,8 +779,8 @@ mod tests {
         fn in_this_process(self, view: SessionView) -> Self {
             let mut there = self;
             let mut app = test_app();
-            app.alone.is_hosted = true;
-            app.queue.set_shared(there.queue.clone());
+            app.alone = None;
+            app.queue = MessageQueue::new(there.queue.clone());
             app.resync(Resync {
                 view: Box::new(view),
                 attached: true,

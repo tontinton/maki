@@ -143,11 +143,6 @@ impl FilePickerModal {
         self.session.is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_visible(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| s.visible)
-    }
-
     pub fn contains(&self, pos: Position) -> bool {
         self.session
             .as_ref()
@@ -1467,5 +1462,11 @@ mod tests {
                 &NEVER,
             )
             .expect(QUERY_ANSWERED)
+    }
+
+    impl FilePickerModal {
+        pub(crate) fn is_visible(&self) -> bool {
+            self.session.as_ref().is_some_and(|s| s.visible)
+        }
     }
 }

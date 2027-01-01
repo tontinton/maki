@@ -23,10 +23,9 @@ use maki_protocol::{
 use maki_protocol::{Seq, Sequenced, SessionEvent};
 
 use super::plugin_calls::EditedCopy;
-use super::queue::MessageQueue;
 use super::typeahead::{Hold, Holder, Pressed, Sight};
 use super::{Action, App, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED};
-use crate::agent::NotTaken;
+use crate::agent::{NotTaken, TabQueue};
 use crate::components::Overlay;
 use crate::components::keybindings::key;
 use crate::components::lua_float::{Claim, FloatEvent, FloatManager};
@@ -82,7 +81,7 @@ impl Typing {
         focus: bool,
         normal: bool,
         bound: &[UiBinding],
-        queue: &MessageQueue,
+        queue: &TabQueue,
     ) {
         self.on_its_way
             .take_if(|batch| batch.is_bound && batch.since.elapsed() >= SLICE_WARN);
@@ -109,8 +108,8 @@ impl Typing {
             keys: keys.clone(),
             normal,
         };
-        self.on_its_way = queue.tell_ui(input).map(|command| Batch {
-            command,
+        self.on_its_way = Some(Batch {
+            command: queue.tell_ui(input),
             keys,
             is_bound: first_bound.is_some_and(|at| at < count),
             since: Instant::now(),
@@ -282,7 +281,7 @@ impl HostWindows {
     }
 
     /// Takes in what the user did in the windows. `true` if he typed in vain.
-    fn hear(&mut self, floats: &mut FloatManager, queue: &MessageQueue, can_type: bool) -> bool {
+    fn hear(&mut self, floats: &mut FloatManager, queue: &TabQueue, can_type: bool) -> bool {
         let mut is_refused = false;
         for (id, event) in floats.take_events() {
             let Some(at) = self.windows.iter().position(|window| window.id == id) else {
@@ -319,7 +318,7 @@ impl HostWindows {
         &mut self,
         view: &SessionView,
         floats: &mut FloatManager,
-        queue: &MessageQueue,
+        queue: &TabQueue,
         is_reachable: bool,
     ) {
         for window in &mut self.windows {
@@ -366,7 +365,7 @@ impl App {
     pub(super) fn follow_ui(&mut self, event: &UiEvent) {
         match event {
             UiEvent::Open { win, to, .. } => {
-                if self.queue.is_for_tab(to.as_ref())
+                if self.queue.tab.is_for_tab(to.as_ref())
                     && let Some(told) = told(&self.view, win)
                 {
                     let floats = &mut self.float_mgr;
@@ -411,19 +410,19 @@ impl App {
                 }
             }
             UiEvent::Flash { to, text } => {
-                if self.queue.is_for_tab(to.as_ref()) {
+                if self.queue.tab.is_for_tab(to.as_ref()) {
                     self.host_windows.flash = Some((clean(text), to.is_some()));
                     self.show_due_flash();
                 }
             }
             UiEvent::Pick { win, to, .. } => {
-                if self.queue.is_for_tab(to.as_ref()) {
+                if self.queue.tab.is_for_tab(to.as_ref()) {
                     self.show_pick(win);
                 }
             }
             UiEvent::PickChange { win, patch } => self.change_pick(win, patch),
             UiEvent::Call { call, to, ask } => {
-                if self.queue.is_for_tab(Some(to)) {
+                if self.queue.tab.is_for_tab(Some(to)) {
                     self.begin_call(call, ask);
                 }
             }
@@ -463,7 +462,7 @@ impl App {
         let _ = self.float_mgr.take_events();
         for told in &self.view.ui {
             let is_closed = self.host_windows.closed.contains(&told.win);
-            if is_closed || !self.queue.is_for_tab(told.to.as_ref()) {
+            if is_closed || !self.queue.tab.is_for_tab(told.to.as_ref()) {
                 continue;
             }
             let known = before.iter().position(|window| window.win == told.win);
@@ -487,7 +486,7 @@ impl App {
     fn hear_windows(&mut self) {
         let _ = self
             .host_windows
-            .hear(&mut self.float_mgr, &self.queue, true);
+            .hear(&mut self.float_mgr, &self.queue.tab, true);
     }
 
     /// What is typed from now on waits until the host said what the window took. Behind the
@@ -532,9 +531,7 @@ impl App {
             key: bound.notation(),
             normal: self.is_normal_mode(),
         };
-        let Some(command) = self.queue.tell_ui(input) else {
-            return false;
-        };
+        let command = self.queue.tab.tell_ui(input);
         self.hold_for_key(command, Pressed::Key(key, sight));
         true
     }
@@ -666,7 +663,12 @@ impl App {
         self.tell_pick(is_reachable);
         let is_refused = self.take_typed_in_windows();
         let windows = &mut self.host_windows;
-        windows.send(&self.view, &mut self.float_mgr, &self.queue, is_reachable);
+        windows.send(
+            &self.view,
+            &mut self.float_mgr,
+            &self.queue.tab,
+            is_reachable,
+        );
         is_refused
     }
 
@@ -675,7 +677,7 @@ impl App {
     pub(super) fn take_typed_in_windows(&mut self) -> bool {
         let offline = self.out_of_reach();
         let windows = &mut self.host_windows;
-        let is_refused = windows.hear(&mut self.float_mgr, &self.queue, offline.is_none());
+        let is_refused = windows.hear(&mut self.float_mgr, &self.queue.tab, offline.is_none());
         let refusal = offline.filter(|_| is_refused);
         if let Some(why) = refusal {
             self.flash(why.to_owned());
@@ -698,12 +700,9 @@ impl App {
     /// The terminal has this many cells, and the tab has it or stands behind another. The
     /// host opens no window before it knows the first, and plugins ask it for the second.
     pub(crate) fn tell_sight(&mut self, cols: u16, rows: u16, is_in_front: bool) {
-        if self.attached_queue().is_none() {
-            return;
-        }
         let screen = Some((cols, rows));
         if mem::replace(&mut self.host_windows.screen, screen) != screen {
-            self.queue.tell_ui(UiInput::Screen { cols, rows });
+            self.queue.tab.tell_ui(UiInput::Screen { cols, rows });
         }
         self.looks_at(is_in_front.then(|| self.active_task_id().to_string()));
     }
@@ -712,7 +711,7 @@ impl App {
     pub(crate) fn looks_at(&mut self, task: Option<String>) {
         if self.host_windows.focus != task {
             self.host_windows.focus.clone_from(&task);
-            self.queue.tell_ui(UiInput::Focus { task });
+            self.queue.tab.tell_ui(UiInput::Focus { task });
         }
     }
 
@@ -720,7 +719,8 @@ impl App {
     pub(super) fn run_on_host(&mut self, line: String) -> Vec<Action> {
         if let Some(why) = self.out_of_reach() {
             self.flash(why.into());
-        } else if let Some(command) = self.queue.tell_ui(UiInput::Run { line }) {
+        } else {
+            let command = self.queue.tab.tell_ui(UiInput::Run { line });
             self.host_windows.run = Some(command.clone());
             self.hold_for_host(command, Vec::new());
         }

@@ -130,7 +130,7 @@ impl App {
     pub(crate) fn is_blank(&self) -> bool {
         !self.has_content()
             && self.main_draft().0.is_empty()
-            && self.queue.text_messages().is_empty()
+            && self.queue.tab.text_messages().is_empty()
             && self.recoverable_queue.is_empty()
             && self.state.mode() == Mode::Build
             && self.has_idle_shells()
@@ -145,7 +145,8 @@ impl App {
     /// session. The host stores it at once and may still work on it for a while.
     pub(crate) fn leave(&mut self) {
         self.sync_host_now();
-        self.queue.leave_session();
+        // What is queued stays that of the session.
+        self.queue.tab.close();
     }
 
     /// The box, which the host cannot know unless the tab says it.
@@ -203,6 +204,8 @@ impl App {
 
     /// `/new` for the user's answer to a plan, which goes ahead of all he types meanwhile.
     pub(super) fn start_over_with(&mut self, first: Implement) -> Vec<Action> {
+        // The host left plan mode, but its answer can be here ahead of its settings.
+        self.state.config.mode = SessionMode::Build;
         let actions = self.new_session();
         if actions.is_empty() {
             self.keep_draft(&first.prompt);
@@ -261,7 +264,7 @@ impl App {
     /// The folder, which the tab shows at once.
     pub(super) fn set_cwd(&mut self, cwd: PathBuf) {
         self.state.cwd.clone_from(&cwd);
-        self.queue.set_cwd(cwd);
+        self.queue.tab.set_cwd(cwd);
     }
 
     /// A tab that opens after this can recall what was typed in this one.
@@ -434,7 +437,7 @@ impl App {
         self.deleted_tasks
             .extend(dropped.iter().map(|id| id.to_string()));
         self.resend_cut();
-        if self.queue.awaits_run() {
+        if self.queue.tab.awaits_run() {
             self.status = Status::Streaming;
         }
         self.set_context_size(MAIN_CHAT, context_size);
@@ -481,7 +484,7 @@ impl App {
     /// cut and the tab stays as it was.
     pub(crate) fn rewind_skipped(&mut self, message: String) {
         self.pending_rewind = None;
-        self.queue.take_resend();
+        self.queue.tab.take_resend();
         self.flash(message);
     }
 

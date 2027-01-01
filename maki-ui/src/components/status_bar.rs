@@ -114,11 +114,6 @@ impl StatusBar {
         self.flash = Some((msg, Instant::now()));
     }
 
-    #[cfg(test)]
-    pub fn flash_text(&self) -> Option<&str> {
-        self.flash.as_ref().map(|(s, _)| s.as_str())
-    }
-
     /// The session runs on another {host}, which goes ahead of its folder.
     pub fn name_host(&mut self, host: &Arc<str>) {
         self.host = Some(Arc::clone(host));
@@ -743,5 +738,11 @@ mod tests {
         let drawn = draw_bar(&bar, &ctx) != draw_bar(&bar, &still);
         let ticking = bar.cadence(&ctx.motion) == Cadence::SPINNER;
         assert_eq!((drawn, ticking), (working, working));
+    }
+
+    impl StatusBar {
+        pub fn flash_text(&self) -> Option<&str> {
+            self.flash.as_ref().map(|(s, _)| s.as_str())
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! A bench links this crate from outside, so the few private items it needs
 //! to build an `App` and drive its input get a public door here.
 
+use std::future::pending;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
@@ -9,20 +10,25 @@ use std::time::{Duration, Instant};
 use maki_agent::{SnapshotSpan, SpanStyle};
 use maki_config::{DEFAULT_INPUT_HISTORY_SIZE, UiConfig};
 use maki_lua::{
-    InputEdit, InputRule, PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule,
-    TextEdit,
+    InputEdit, InputRule, PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule, TextEdit,
 };
-use maki_protocol::{HostLink, SameProcess};
+use maki_protocol::{
+    ApiError, Command, CommandKey, HostLink, ResumePoint, SameProcess, Subscription,
+};
+use maki_providers::provider::BoxFuture;
 use maki_providers::{Model, ModelTier};
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::unbounded_channel;
 
+use crate::agent::port::{Acked, SessionPort};
+use crate::agent::shared_queue::{Start, queue};
+use crate::app::session_state::blank_config;
 use crate::app::{App, Client};
 use crate::components::streaming_content::StreamingContent;
 use crate::components::tool_display::{RoleStyle, assistant_style, thinking_style};
-use crate::storage_writer::StorageWriter;
+use crate::storage_writer::{Draft, StorageWriter};
 use crate::text_buffer::{Decoration, Mark, RuleSet, VirtTextPos};
 
 const CWD: &str = "/tmp";
@@ -66,9 +72,29 @@ pub fn app(storage: StateDir) -> App {
         link: SameProcess.state(),
         own_host: None,
     };
-    let mut app = App::on(MakiId::generate(), Path::new(CWD), client, Arc::default());
+    let (queue, ..) = queue(Start {
+        host: Arc::new(Nobody),
+        config: blank_config(model.spec()),
+        draft: Draft::default(),
+    });
+    let id = MakiId::generate();
+    let mut app = App::on(id, Path::new(CWD), client, queue, Arc::default());
     app.state.update_model(&model);
     app
+}
+
+struct Nobody;
+
+impl SessionPort for Nobody {
+    fn post(&self, _: CommandKey, _: Command) -> BoxFuture<'static, Acked> {
+        Box::pin(pending())
+    }
+
+    fn leave(&self) {}
+
+    fn resubscribe(&self, _: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
+        Box::pin(pending())
+    }
 }
 
 pub fn input_value(app: &App) -> &str {

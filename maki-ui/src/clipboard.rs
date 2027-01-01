@@ -46,16 +46,6 @@ impl ClipboardState {
         }
     }
 
-    /// Copies through the terminal alone, so a test never writes to the
-    /// desktop's clipboard.
-    #[cfg(test)]
-    pub(crate) fn terminal_only() -> Self {
-        Self {
-            native: None,
-            route: ClipboardRoute::NativeElseOsc52,
-        }
-    }
-
     pub(crate) fn copy_text(&mut self, text: &str) -> Result<CopyResult, String> {
         let route = self.route;
         Self::copy_text_impl(
@@ -209,5 +199,16 @@ mod tests {
             native_called.get(),
             "whitespace-only text must still be copied"
         );
+    }
+
+    impl ClipboardState {
+        /// Copies through the terminal alone, so a test never writes to the
+        /// desktop's clipboard.
+        pub(crate) fn terminal_only() -> Self {
+            Self {
+                native: None,
+                route: ClipboardRoute::NativeElseOsc52,
+            }
+        }
     }
 }

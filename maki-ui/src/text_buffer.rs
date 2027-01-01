@@ -802,11 +802,6 @@ impl TextBuffer {
         true
     }
 
-    #[cfg(test)]
-    pub fn marks(&self) -> &Marks {
-        &self.marks
-    }
-
     pub fn decor_epoch(&self) -> u64 {
         self.decor_epoch
     }
@@ -1574,23 +1569,6 @@ impl TextBuffer {
         self.text.is_char_boundary(caret + shrunk - grown)
     }
 
-    #[cfg(test)]
-    pub fn replace_byte_range(
-        &mut self,
-        start: usize,
-        stop: usize,
-        text: &str,
-        cursor: Option<usize>,
-    ) -> Result<(), String> {
-        let edit = TextEdit {
-            start,
-            stop,
-            text: text.into(),
-        };
-        self.apply_edits(self.version, vec![edit], cursor, None, None)
-            .map(drop)
-    }
-
     /// Puts the cursor on line {y}, column {x}, or at the nearer edge of a
     /// range it may not stop inside.
     pub fn set_cursor(&mut self, y: usize, x: usize) {
@@ -1742,7 +1720,7 @@ mod tests {
         OVERLAPPING_EDITS_ERR, PAST_END_ERR, Prompt, TAB_SPACES, TextBuffer, TextEdit,
         UNCLEAN_TEXT_ERR, VERSION_TOO_OLD_ERR,
     };
-    use super::{Decoration, Mark, Reveal, RuleSet};
+    use super::{Decoration, Mark, Marks, Reveal, RuleSet};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
     use maki_lua::{InputRule, PatternRule, PluginPermissions, PluginReach};
     use std::ops::Range;
@@ -2927,5 +2905,27 @@ mod tests {
         )
         .unwrap();
         buf.selection()
+    }
+
+    impl TextBuffer {
+        pub fn marks(&self) -> &Marks {
+            &self.marks
+        }
+
+        pub fn replace_byte_range(
+            &mut self,
+            start: usize,
+            stop: usize,
+            text: &str,
+            cursor: Option<usize>,
+        ) -> Result<(), String> {
+            let edit = TextEdit {
+                start,
+                stop,
+                text: text.into(),
+            };
+            self.apply_edits(self.version, vec![edit], cursor, None, None)
+                .map(drop)
+        }
     }
 }

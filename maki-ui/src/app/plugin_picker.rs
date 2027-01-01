@@ -8,7 +8,7 @@ use ratatui::layout::{Position, Rect};
 
 use super::App;
 use super::host_windows::{OFFLINE_NOTE, clean, clean_hints, title_of};
-use super::queue::MessageQueue;
+use crate::agent::TabQueue;
 use crate::components::Overlay;
 use crate::components::list_picker::own_keys::{Did, PickKey};
 use crate::components::list_picker::{
@@ -215,7 +215,7 @@ impl PluginPicker {
 
     /// Tells the host what needs no key: that the list is closed, or where the cursor rests.
     /// Returns the list if it closed.
-    fn sync(&mut self, queue: &MessageQueue, is_reachable: bool) -> Option<WinId> {
+    fn sync(&mut self, queue: &TabQueue, is_reachable: bool) -> Option<WinId> {
         let slot = self.0.as_mut()?;
         let win = slot.win.clone();
         if !slot.picker.is_open() {
@@ -231,7 +231,7 @@ impl PluginPicker {
         {
             slot.rests_on = Some(row.clone());
             let did = PickDid::Moved { row };
-            slot.moved = queue.tell_ui(UiInput::Pick { win, did });
+            slot.moved = Some(queue.tell_ui(UiInput::Pick { win, did }));
         }
         None
     }
@@ -290,8 +290,9 @@ impl App {
         let closed = &mut self.host_windows.closed;
         closed.retain(|win| told(view, win).is_some() || view.ui.iter().any(|it| it.win == *win));
         let mut newest_first = view.picks.iter().rev();
+        let tab = &self.queue.tab;
         let told = newest_first
-            .find(|pick| self.queue.is_for_tab(pick.to.as_ref()) && !closed.contains(&pick.win));
+            .find(|pick| tab.is_for_tab(pick.to.as_ref()) && !closed.contains(&pick.win));
         let host = self.host_windows.host.as_deref();
         match (&mut self.plugin_picker.0, told) {
             (Some(slot), Some(told)) if slot.win == told.win => {
@@ -316,7 +317,7 @@ impl App {
             slot.is_offline = !is_reachable;
             slot.dress(&told.list, self.host_windows.host.as_deref());
         }
-        let closed = self.plugin_picker.sync(&self.queue, is_reachable);
+        let closed = self.plugin_picker.sync(&self.queue.tab, is_reachable);
         self.host_windows.closed.extend(closed);
     }
 
@@ -336,13 +337,11 @@ impl App {
             Did::Pressed(did) => {
                 let win = slot.win.clone();
                 let closed = (!slot.picker.is_open()).then(|| win.clone());
-                let command = self.queue.tell_ui(UiInput::Pick { win, did });
+                let command = self.queue.tab.tell_ui(UiInput::Pick { win, did });
                 if let Some(win) = closed {
                     self.plugin_picker.end(&win);
                     self.host_windows.closed.push(win);
-                    if let Some(command) = command {
-                        self.hold_for_host(command, Vec::new());
-                    }
+                    self.hold_for_host(command, Vec::new());
                 }
             }
         }

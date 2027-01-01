@@ -453,15 +453,6 @@ impl CommandPalette {
         !self.filtered.is_empty()
     }
 
-    /// `sync` always leaves a row picked, so a test that wants an Enter the
-    /// palette swallows has to catch up with {input} and take the pick away
-    /// by hand.
-    #[cfg(test)]
-    pub(crate) fn unselect(&mut self, input: &TextBuffer) {
-        self.follow(input);
-        self.selected = self.filtered.len();
-    }
-
     /// The commands the host of the session runs. One a built-in has the name of is that
     /// one's.
     pub fn offer(&mut self, commands: &[CommandInfo], input: &TextBuffer) {
@@ -1304,5 +1295,15 @@ mod tests {
         assert_eq!(spans[0].style, base);
         assert_eq!(spans[1].style, highlight, "match keeps the selection bg");
         assert_eq!(spans[2].style, base);
+    }
+
+    impl CommandPalette {
+        /// `sync` always leaves a row picked, so a test that wants an Enter the
+        /// palette swallows has to catch up with {input} and take the pick away
+        /// by hand.
+        pub(crate) fn unselect(&mut self, input: &TextBuffer) {
+            self.follow(input);
+            self.selected = self.filtered.len();
+        }
     }
 }

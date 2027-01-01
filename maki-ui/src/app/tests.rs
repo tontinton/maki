@@ -5,6 +5,7 @@ use super::session::{FORK_EMPTY_MSG, turn_writers};
 use super::view::NO_INPUT_TAB_HINT;
 use super::*;
 use crate::AppSession;
+use crate::agent::port::tests::{Takes, queue_to};
 use crate::agent::{Resync, shared_queue};
 use crate::app::tasks::{TaskParent, TaskStatus};
 use crate::chat::{
@@ -96,7 +97,10 @@ use tokio::runtime::EnterGuard;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 
+pub(super) mod alone;
 mod hosted;
+
+use self::alone::Alone;
 
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const NATIVE_OUTPUT_CAP: u32 = 8192;
@@ -203,16 +207,13 @@ fn build_app_with_lua(
 }
 
 /// What a tab has if its host is in this process.
-fn own_host(events: EventHandle) -> Arc<OwnHost> {
+fn own_host(plugins: PluginEnds) -> Arc<OwnHost> {
     Arc::new(OwnHost {
         yolo: false,
         model_policy: Arc::default(),
         config: AgentConfig::default(),
         trust: TrustState::Inert,
-        plugins: PluginEnds {
-            events,
-            ..PluginEnds::none()
-        },
+        plugins,
     })
 }
 
@@ -230,7 +231,10 @@ pub(crate) fn own_client(
         picker_memory: Arc::default(),
         host: None,
         link: SameProcess.state(),
-        own_host: Some(own_host(events)),
+        own_host: Some(own_host(PluginEnds {
+            events,
+            ..PluginEnds::none()
+        })),
     }
 }
 
@@ -244,21 +248,21 @@ fn build_app_with_session(
     // startup model catches one that will not resolve.
     let model = Model::from_spec(&session.model).unwrap_or_else(|_| test_model());
     let events = EventHandle::disconnected_for_test();
-    let mut app = App::new(
-        SessionState::from_session(&session, &model),
-        dir,
-        Arc::default(),
-        PluginEnds {
-            commands: lua_commands,
-            events: events.clone(),
-            ..PluginEnds::none()
-        },
-        writer,
-        UiConfig::default(),
-        InputHistory::default(),
-    );
-    app.own_host = Some(own_host(events));
-    app.load_alone(session, &model);
+    let plugins = PluginEnds {
+        commands: lua_commands,
+        events: events.clone(),
+        ..PluginEnds::none()
+    };
+    let client = Client {
+        own_host: Some(own_host(plugins)),
+        ..own_client(dir, writer, events)
+    };
+    let state = SessionState::from_session(&session, &model);
+    let host = Arc::new(Takes::default());
+    let (queue, ..) = queue_to(Arc::clone(&host) as _);
+    let history = InputHistory::default();
+    let mut app = App::new(state, client, queue, history, Arc::default());
+    app.alone = Some(Alone::new(host, session));
     app.refresh();
     app
 }
@@ -283,10 +287,7 @@ fn spawned_app(session: AppSession) -> App {
     let dir = tmp_state();
     let writer = Arc::new(test_writer(dir.clone()));
     let commands = LuaCommandReader::empty();
-    let mut app = build_app_with_session(dir, writer, commands, session);
-    let (shared_queue, _feed, _posted) = shared_queue::queue(None);
-    app.queue.set_shared(shared_queue);
-    app
+    build_app_with_session(dir, writer, commands, session)
 }
 
 fn tmp_state() -> StateDir {
@@ -874,7 +875,7 @@ fn submit_during_streaming_queues_message() {
     app.update(Msg::Key(key(KeyCode::Char('b'))));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(actions.is_empty());
-    assert_eq!(app.queue.len(), 1);
+    assert_eq!(app.queue.tab.len(), 1);
 }
 
 #[test]
@@ -937,7 +938,7 @@ fn agent_error_lands_in_chat(message: String, expected: String) {
 fn clears_queue(terminate: fn(&mut App)) {
     let mut app = app_with_queued_message();
     terminate(&mut app);
-    assert!(app.queue.is_empty());
+    assert!(app.queue.tab.is_empty());
 }
 
 #[test_case("/compact" ; "slash_command")]
@@ -961,24 +962,15 @@ fn submit_prompt_queues_while_streaming() {
         app.submit_prompt(queued_msg("hi")),
         SubmitOutcome::Queued
     ));
-    assert_eq!(app.queue.len(), 1);
+    assert_eq!(app.queue.tab.len(), 1);
 }
 
-#[test_case(test_app as fn() -> App, "   ", queue::EMPTY_PROMPT_ERR ; "blank_text")]
-#[test_case(streaming_app_without_queue, "hi", queue::NO_QUEUE_ERR ; "streaming_without_shared_queue")]
-fn submit_prompt_rejects(mk: fn() -> App, text: &str, expected: &str) {
-    let mut app = mk();
-    match app.submit_prompt(queued_msg(text)) {
-        SubmitOutcome::Rejected(e) => assert_eq!(e, expected),
+#[test]
+fn submit_prompt_rejects_a_blank_text() {
+    match test_app().submit_prompt(queued_msg("   ")) {
+        SubmitOutcome::Rejected(e) => assert_eq!(e, queue::EMPTY_PROMPT_ERR),
         _ => panic!("expected rejection"),
     }
-}
-
-fn streaming_app_without_queue() -> App {
-    let dir = StateDir::from_path(env::temp_dir());
-    let mut app = build_app(dir.clone(), Arc::new(test_writer(dir)));
-    app.status = Status::Streaming;
-    app
 }
 
 fn queued_msg(text: &str) -> QueuedMessage {
@@ -1398,7 +1390,8 @@ fn a_stale_pick_answer_cannot_fire_a_second_implement() {
     // The user reopens the form and picks a built-in row while the handler is
     // still parked.
     app.plan_form.open_with(builtin_menu());
-    let immediate = app.handle_plan_form_action(PlanFormAction::Implement);
+    app.handle_plan_form_action(PlanFormAction::Implement);
+    let immediate = mem::take(&mut app.pending_actions);
     assert!(!immediate.is_empty(), "the built-in row runs straight away");
 
     // Re-armed the way a path that only cleared the form would leave it: the
@@ -1533,7 +1526,11 @@ fn a_new_draft_flashes_the_pick_it_retires() {
         app.pending_actions.is_empty(),
         "the answer of a retired pick implements nothing"
     );
-    assert_eq!(app.state.mode(), Mode::Plan, "and the session keeps planning");
+    assert_eq!(
+        app.state.mode(),
+        Mode::Plan,
+        "and the session keeps planning"
+    );
 }
 
 /// The mode a row handler sets is the one the next prompt runs in. Without
@@ -2192,12 +2189,7 @@ fn rewind_leaves_a_live_plugin_task_alone() {
     let chat = &app.chats[1];
     assert_eq!(chat.task_status(), TaskStatus::Idle);
     assert_eq!(chat.cost, MONITOR_TURN.cost);
-    assert!(
-        app
-            .session()
-            .subagent_messages()
-            .contains_key(MONITOR_ID)
-    );
+    assert!(app.session().subagent_messages().contains_key(MONITOR_ID));
     app.checkpoint();
     assert_eq!(app.session().subagents()[0].cost, MONITOR_TURN.cost);
     plugin_event(&mut app, next_prompt());
@@ -2295,7 +2287,7 @@ fn subagent_already_done_not_double_marked(terminate: fn(&mut App)) {
 /// Of the subagent chat `idx` shows.
 fn inbox_of(app: &App, idx: usize) -> Arc<SessionControl> {
     let call = app.chats[idx].task_id().expect("the tab of a subagent");
-    app.alone.inbox(call).expect("a subagent's control")
+    app.alone().inbox(call).expect("a subagent's control")
 }
 
 fn report_failure(app: &mut App, reason: &str) {
@@ -2518,8 +2510,8 @@ fn compact_during_streaming_queues_item(cmdline: &str) {
 
     let actions = app.execute_command(cmd(cmdline));
     assert!(actions.is_empty());
-    assert_eq!(app.queue.len(), 1);
-    assert_eq!(app.queue.panel_entries(&app.view)[0].text, cmdline);
+    assert_eq!(app.queue.tab.len(), 1);
+    assert_eq!(app.queue.tab.panel_entries(&app.view)[0].text, cmdline);
 }
 
 #[test]
@@ -2764,7 +2756,8 @@ fn double_esc_idle_opens_rewind_picker() {
     let mut app = test_app();
     type_and_submit(&mut app, "hello");
     app.status = Status::Idle;
-    app.session_mut().push_message(Message::user("hello".into()));
+    app.session_mut()
+        .push_message(Message::user("hello".into()));
     app.refresh();
 
     app.last_esc = Some(Instant::now());
@@ -4149,8 +4142,8 @@ fn queue_enter_removes_selected() {
     app.queue.set_focus_at(0, &app.view);
 
     app.update(Msg::Key(key(KeyCode::Enter)));
-    assert_eq!(app.queue.len(), 1);
-    assert_eq!(app.queue.panel_entries(&app.view)[0].text, "second");
+    assert_eq!(app.queue.tab.len(), 1);
+    assert_eq!(app.queue.tab.panel_entries(&app.view)[0].text, "second");
     assert_eq!(app.queue.focus(&app.view), Some(0));
 }
 
@@ -4160,7 +4153,7 @@ fn queue_enter_deletes_last_unfocuses() {
     app.queue.set_focus_at(0, &app.view);
 
     app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(app.queue.is_empty());
+    assert!(app.queue.tab.is_empty());
     assert!(app.queue.focus(&app.view).is_none());
 }
 
@@ -4171,7 +4164,7 @@ fn queue_esc_unfocuses_without_removing() {
 
     app.update(Msg::Key(key(KeyCode::Esc)));
     assert!(app.queue.focus(&app.view).is_none());
-    assert_eq!(app.queue.len(), 1);
+    assert_eq!(app.queue.tab.len(), 1);
 }
 
 #[test]
@@ -4179,8 +4172,8 @@ fn ctrl_q_pops_front() {
     let mut app = app_with_queued_message();
     app.queue_and_notify(queued_msg("second"));
     app.update(Msg::Key(kb::POP_QUEUE.to_key_event()));
-    assert_eq!(app.queue.len(), 1);
-    assert_eq!(app.queue.panel_entries(&app.view)[0].text, "second");
+    assert_eq!(app.queue.tab.len(), 1);
+    assert_eq!(app.queue.tab.panel_entries(&app.view)[0].text, "second");
     assert!(
         app.queue.focus(&app.view).is_none(),
         "unfocused stays unfocused"
@@ -4231,7 +4224,7 @@ fn stale_done_does_not_drain_queue() {
     app.queue_and_notify(queued_msg("next"));
 
     app.update(done_event());
-    assert_eq!(app.queue.len(), 1);
+    assert_eq!(app.queue.tab.len(), 1);
     assert_eq!(app.status, Status::Idle);
 }
 
@@ -4457,7 +4450,8 @@ fn drain_writer(app: App, writer: Arc<StorageWriter>) {
 #[test]
 fn reload_persists_session_with_content_to_disk() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
-    app.session_mut().push_message(Message::user("hello".into()));
+    app.session_mut()
+        .push_message(Message::user("hello".into()));
     let actions = app.execute_command(cmd("/reload"));
     assert_eq!(app.exit_request, ExitRequest::Reload);
     assert!(matches!(actions.as_slice(), [Action::ManualExit]));
@@ -4493,7 +4487,7 @@ fn a_process_start_holds_queued_prompts(draft: Option<&str>, queued: &[&str], ex
     let mut app = spawned_app(session);
     app.open_alone();
 
-    assert!(app.queue.is_empty());
+    assert!(app.queue.tab.is_empty());
     assert_eq!(app.input_box.buffer.value(), format!("{expected}\n\n"));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     let [Action::SendMessage(input)] = actions.as_slice() else {
@@ -4564,7 +4558,7 @@ fn run_nested_task(app: &mut App, finished: bool) {
 }
 
 fn adopt_history(app: &mut App, messages: Vec<Message>) {
-    app.alone.published = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
+    app.alone_mut().published = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
         messages,
     ))));
     app.checkpoint();
@@ -4643,8 +4637,7 @@ fn rewind_takes_a_nested_task_only_with_its_batch(turn_index: usize, kept: bool)
 fn rewind_forgets_a_moved_subagent_with_its_receipt() {
     let mut app = build_rewind_app();
     move_receipt_turn_call(&mut app, true);
-    app
-        .session_mut()
+    app.session_mut()
         .set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
 
     rewind_confirmed(&mut app, entry_at(0));
@@ -5616,11 +5609,7 @@ fn rewind_to_middle_truncates_and_populates_input() {
 
     let actions = app.rewind_to(rewind_to_second_turn());
     assert_eq!(*rewind_cursor(&actions), expected);
-    assert_eq!(
-        app.session().messages().len(),
-        5,
-        "{CUT_BEFORE_THE_HOST}"
-    );
+    assert_eq!(app.session().messages().len(), 5, "{CUT_BEFORE_THE_HOST}");
     assert!(!app.root_cut, "{CUT_BEFORE_THE_HOST}");
 
     app.host_cuts(SMALL_HISTORY);
@@ -6261,9 +6250,9 @@ fn open_editor(plan: Option<PlanFile>, expect_flash: bool) {
     assert!(!app.plan_form.is_visible());
     if expect_flash {
         assert_eq!(app.status_bar.flash_text().unwrap(), FLASH_NO_PLAN);
-        assert_eq!(app.alone.plan_acts, []);
+        assert!(app.alone().plan_acts().is_empty());
     } else {
-        assert_eq!(app.alone.plan_acts, [PlanAct::Edit]);
+        assert_eq!(app.alone().plan_acts(), [PlanAct::Edit]);
     }
 }
 
@@ -6345,7 +6334,7 @@ fn streaming_app_with_history() -> App {
             ..Default::default()
         },
     ];
-    app.alone.published = Some(Arc::new(ArcSwap::from_pointee(
+    app.alone_mut().published = Some(Arc::new(ArcSwap::from_pointee(
         maki_agent::HistorySnapshot::new(history),
     )));
     app
@@ -6611,7 +6600,7 @@ fn an_error_saves_the_session_and_what_waits() {
 
     assert_eq!(app.session().messages().len(), 2);
     assert_eq!(app.session().meta.queued_messages, ["next"]);
-    assert!(app.queue.is_empty());
+    assert!(app.queue.tab.is_empty());
 
     assert_eq!(app.session().meta.queued_messages, ["next"]);
 
@@ -6688,6 +6677,13 @@ fn plan_app() -> (TempDir, App) {
     (dir, app)
 }
 
+/// Enter on a row of the form, and what the tab does once its host answered.
+fn enter_on_plan(app: &mut App) -> Vec<Action> {
+    let mut actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    actions.append(&mut app.pending_actions);
+    actions
+}
+
 /// The plan bodies the main transcript shows, oldest first.
 fn plan_cards(app: &App) -> Vec<&str> {
     let chat = &app.chats[MAIN_CHAT];
@@ -6712,7 +6708,7 @@ fn plan_form_menu_options(
     for _ in 0..downs {
         app.update(Msg::Key(key(KeyCode::Down)));
     }
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = enter_on_plan(&mut app);
     assert!(!app.plan_form.is_visible());
     assert_eq!(app.state.mode(), expected_mode);
     assert_eq!(app.view.plan_file, None);
@@ -6737,7 +6733,7 @@ fn plan_form_implement_toggled_parallel() {
     app.update(Msg::Key(key(KeyCode::Char(' '))));
     app.update(Msg::Key(key(KeyCode::Down)));
     app.update(Msg::Key(key(KeyCode::Down)));
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = enter_on_plan(&mut app);
     assert!(
         actions
             .iter()
@@ -6751,7 +6747,7 @@ fn plan_form_open_editor() {
 
     app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
     assert!(app.plan_form.is_visible());
-    assert_eq!(app.alone.plan_acts, [PlanAct::Edit]);
+    assert_eq!(app.alone().plan_acts(), [PlanAct::Edit]);
 }
 
 #[test]
@@ -6860,7 +6856,7 @@ fn implementing_a_vanished_plan_changes_nothing(downs: usize) {
     for _ in 0..downs {
         app.update(Msg::Key(key(KeyCode::Down)));
     }
-    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    let actions = enter_on_plan(&mut app);
 
     assert!(actions.is_empty());
     assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_PLAN));
@@ -8276,7 +8272,7 @@ fn a_handler_edits_then_submits_like_a_typed_enter() {
     app.update(Msg::Key(key(KeyCode::Enter)));
     let (_, actions) = serve_handler(&mut app, &mut ui);
     assert!(!actions.iter().any(|a| matches!(a, Action::SendMessage(_))));
-    assert_eq!(app.queue.text_messages(), ["more!"]);
+    assert_eq!(app.queue.tab.text_messages(), ["more!"]);
 
     app.input_box.history_up();
     assert_eq!(app.input_box.buffer.value(), "more!");
@@ -8308,7 +8304,7 @@ fn a_submit_is_refused_where_enter_would_not_send(setup: fn(&mut App), text: &st
     let req = current_submit(&app, trusted());
     assert_eq!(app.submit_input(req, TEST_AREA).err().as_deref(), Some(err));
     assert_eq!(app.input_box.buffer.value(), text);
-    assert_eq!(app.queue.len(), 1);
+    assert_eq!(app.queue.tab.len(), 1);
     assert!(!app.state.config.yolo);
 }
 
@@ -8408,7 +8404,7 @@ fn a_submit_needs_the_grant_of_what_enter_would_do(
 ) {
     let mut app = app();
     type_keys(&mut app, text);
-    let queued = app.queue.len();
+    let queued = app.queue.tab.len();
 
     for &permission in needed {
         let refused = app.submit_input(current_submit(&app, without(permission)), TEST_AREA);
@@ -8417,7 +8413,7 @@ fn a_submit_needs_the_grant_of_what_enter_would_do(
             Some(Missing::Permission(permission).refusal(what))
         );
         assert_eq!(app.input_box.buffer.value(), text);
-        assert_eq!(app.queue.len(), queued);
+        assert_eq!(app.queue.tab.len(), queued);
     }
 
     app.submit_input(current_submit(&app, only_these(needed)), TEST_AREA)
@@ -8878,7 +8874,7 @@ fn a_command_goes_to_the_host_as_it_was_typed(offer: fn(&mut App), line: &str) {
     assert_eq!(app.main_chat().last_message_text(), line);
 
     assert!(app.execute_command(cmd(line)).is_empty());
-    assert_eq!(app.queue.text_messages(), [line]);
+    assert_eq!(app.queue.tab.text_messages(), [line]);
 }
 
 /// The bare line would go to the model otherwise.
@@ -9504,7 +9500,8 @@ fn override_shadows_tab_mode_toggle() {
     assert!(actions.is_empty());
     assert!(probe.try_recv_keybind().is_some(), "{OVERRIDE_DISPATCHED}");
     assert_eq!(
-        app.state.mode(), initial_mode,
+        app.state.mode(),
+        initial_mode,
         "override must consume Tab before the built-in mode toggle runs"
     );
 }
@@ -9761,7 +9758,8 @@ fn a_popup_that_closed_gives_its_keys_back() {
     app.update(Msg::Key(key(KeyCode::Tab)));
 
     assert_ne!(
-        app.state.mode(), mode,
+        app.state.mode(),
+        mode,
         "the built-in binding has the key back"
     );
 }
@@ -10899,7 +10897,7 @@ fn submit_in_subagent_chat_queues_for_that_subagent() {
     let actions = type_and_submit(&mut app, "q");
     assert!(actions.is_empty());
     assert_eq!(inbox.texts(), ["q"]);
-    assert!(app.queue.is_empty());
+    assert!(app.queue.tab.is_empty());
     assert_eq!(app.active_queue_entries()[0].text, "q");
     assert_eq!(
         app.active_chat, 1,
@@ -11018,7 +11016,7 @@ fn finished_subagent_chat_takes_no_prompt() {
     assert!(!app.input_live(Rect::new(0, 0, 80, 24)));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(actions.is_empty());
-    assert!(app.queue.is_empty());
+    assert!(app.queue.tab.is_empty());
 }
 
 #[test]
@@ -11044,7 +11042,7 @@ fn draft_stays_with_the_chat_it_was_typed_in() {
     app.focus_task(TASK_ID).unwrap();
     app.update(Msg::Key(key(KeyCode::Enter)));
     assert_eq!(inbox.texts(), ["for sub"]);
-    assert!(app.queue.is_empty());
+    assert!(app.queue.tab.is_empty());
 }
 
 /// The box holds whichever chat is in front, and the session saved the box,
@@ -11060,10 +11058,7 @@ fn the_session_keeps_the_main_draft_while_a_subagent_chat_is_in_front() {
     app.update(Msg::Paste(SUB_DRAFT.into()));
 
     app.checkpoint();
-    assert_eq!(
-        app.session().meta.input_draft.as_deref(),
-        Some(MAIN_DRAFT)
-    );
+    assert_eq!(app.session().meta.input_draft.as_deref(), Some(MAIN_DRAFT));
 
     app.reset_ui_chrome();
     assert_eq!(app.input_box.buffer.value(), MAIN_DRAFT);
@@ -11253,7 +11248,7 @@ fn attach_live_history(app: &mut App, messages: Vec<Message>) -> maki_agent::His
     let mirror: maki_agent::SharedMessages =
         Arc::new(ArcSwap::from_pointee(maki_agent::HistorySnapshot::default()));
     let history = maki_agent::History::new(messages).with_mirror(Arc::clone(&mirror));
-    app.alone.published = Some(mirror);
+    app.alone_mut().published = Some(mirror);
     history
 }
 
@@ -11310,11 +11305,7 @@ fn the_hosts_cut_reaches_disk_through_the_mirror() {
     app.rewind_to(entry);
     assert!(live.rewind(Some(FIRST_PROMPT_ID), &mut ContextGauge::default()));
     app.checkpoint();
-    assert_eq!(
-        app.session().messages().len(),
-        2,
-        "{CUT_BEFORE_THE_HOST}"
-    );
+    assert_eq!(app.session().messages().len(), 2, "{CUT_BEFORE_THE_HOST}");
     app.host_cuts(app.state.context_size);
     app.rewound(app.state.context_size);
     app.checkpoint();
@@ -11353,13 +11344,11 @@ fn a_restored_mcp_prompt_goes_to_the_host_again_or_is_given_back(
         with_mcp_prompt(&mut app);
     }
     let id = app.session().id;
-    let (shared, _feed, _posted) = shared_queue::queue(None);
-    app.queue.set_shared(shared);
     assert_eq!(app.restored_prompt(MCP_PROMPT_TURN).is_some(), is_up);
 
     with_a_stored_queue(&mut app, stored, draft);
 
-    assert_eq!(app.queue.text_messages(), queued);
+    assert_eq!(app.queue.tab.text_messages(), queued);
     assert_eq!(app.main_draft().0, input);
     app.checkpoint();
     drain_writer(app, writer);
@@ -11446,7 +11435,7 @@ fn a_rewind_asks_the_host_to_cut_the_session_it_serves() {
         prompt_text: LIVE_AGENT_TEXT.into(),
     });
 
-    assert!(app.alone.published.is_some(), "{MIRROR_DROPPED}");
+    assert!(app.alone().published.is_some(), "{MIRROR_DROPPED}");
     assert_eq!(*rewind_cursor(&actions), cursor_before(&app, 1));
     assert_eq!(
         app.session().messages().len(),
@@ -11460,7 +11449,8 @@ const STORED_COST: f64 = 1.5;
 #[test]
 fn idle_checkpoint_changes_nothing() {
     let mut app = test_app();
-    app.session_mut().push_message(Message::user("hello".into()));
+    app.session_mut()
+        .push_message(Message::user("hello".into()));
     app.checkpoint();
     let (revision, updated_at) = (app.session().revision(), app.session().updated_at);
 
@@ -11511,8 +11501,7 @@ fn rewinding_to_the_first_prompt_takes_the_session_off_disk() {
 #[test]
 fn two_tool_results_checkpointed_separately_both_reach_disk() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
-    app
-        .session_mut()
+    app.session_mut()
         .push_message(Message::user("prompt".into()));
     app.status = Status::Streaming;
 

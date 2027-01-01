@@ -165,13 +165,6 @@ impl PlanForm {
         self.parallel
     }
 
-    /// The menu on screen, for a test checking which draft's rows the form is
-    /// still holding.
-    #[cfg(test)]
-    pub fn menu(&self) -> &PlanMenu {
-        &self.menu
-    }
-
     /// Show the form with the menu the `ui.plan_form.actions` chain built
     /// for this draft. Empty answers fall back to the host's own rows: a
     /// plugin that wants no form keeps `ui.plan_form` closed instead.
@@ -736,5 +729,13 @@ mod tests {
             line.spans.last().map(|s| s.content.as_ref()) == Some(ELLIPSIS),
             cut
         );
+    }
+
+    impl PlanForm {
+        /// The menu on screen, for a test checking which draft's rows the form is
+        /// still holding.
+        pub fn menu(&self) -> &PlanMenu {
+            &self.menu
+        }
     }
 }

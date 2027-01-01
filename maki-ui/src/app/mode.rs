@@ -90,16 +90,10 @@ impl App {
     }
 
     /// The user answers for the plan, or asks for it. The host does the rest, see [`PlanAct`].
-    pub(super) fn act_on_plan(&mut self, act: PlanAct) -> Vec<Action> {
-        let queue = self.attached_queue();
+    pub(super) fn act_on_plan(&mut self, act: PlanAct) {
         #[cfg(test)]
-        if queue.is_none() {
-            return self.plan_alone(&act);
-        }
-        if let Some(queue) = queue {
-            queue.act_on_plan(act);
-        }
-        Vec::new()
+        self.plan_alone(&act);
+        self.queue.tab.act_on_plan(act);
     }
 
     /// Nobody has to be asked about the plan any more.
@@ -107,8 +101,9 @@ impl App {
         self.act_on_plan(PlanAct::Dismiss);
     }
 
-    pub(super) fn take_plan(&mut self) -> Vec<Action> {
-        self.act_on_plan(PlanAct::Take)
+    /// The host hands it to the first client that asks.
+    pub(super) fn take_plan(&mut self) {
+        self.act_on_plan(PlanAct::Take);
     }
 
     /// The host reads what the last run left of the plan, so the session is not done yet.
@@ -166,13 +161,10 @@ impl App {
 
     /// The user set what `change` says. The host hears of it right away, ahead of a prompt
     /// that is meant to run under it, and the tab shows it until the host says otherwise.
-    /// A tab that has no host yet starts its session on it.
     pub(crate) fn change(&mut self, change: ConfigChange) {
         let mut config = self.state.config.clone();
         apply_change(&mut config, &change);
-        if let Some(queue) = self.attached_queue() {
-            queue.change(change);
-        }
+        self.queue.tab.change(change);
         self.show_config(&config);
     }
 

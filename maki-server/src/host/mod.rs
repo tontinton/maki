@@ -1417,8 +1417,8 @@ mod tests {
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind,
         DraftWriters, ExcludedTools, MessageId, Origin, PermissionAnswer, PlanAct, PlanFile,
-        PromptInput, QueueItemId, QueuedWork, Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage,
-        ToolCall, ToolCallId, ToolStatus, Unread,
+        PromptInput, QueueItemId, QueuedWork, Sequenced, SessionConfig, SessionEvent, SessionView,
+        TokenUsage, ToolCall, ToolCallId, ToolStatus, Unread,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{

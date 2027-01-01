@@ -87,11 +87,6 @@ impl BtwModal {
         self.rx = None;
     }
 
-    #[cfg(test)]
-    pub fn is_streaming(&self) -> bool {
-        self.rx.is_some()
-    }
-
     /// Only the typewriter moves on its own, and only while it is on screen.
     /// A pending stream is drained by [`Self::poll`], which reports its own
     /// [`Dirty`].
@@ -232,16 +227,6 @@ impl BtwModal {
             .set_style(thinking.label, thinking.text_style, thinking.label_style());
         self.answer
             .set_style("", answer.text_style, answer.label_style());
-    }
-
-    #[cfg(test)]
-    pub fn answer_eq(&self, expected: &str) -> bool {
-        self.answer.buffer() == expected
-    }
-
-    #[cfg(test)]
-    pub fn thinking_eq(&self, expected: &str) -> bool {
-        self.thinking.buffer() == expected
     }
 }
 
@@ -505,5 +490,19 @@ mod tests {
             stream_styles(&mut m),
             "a theme switch must restyle the body, not keep the startup palette"
         );
+    }
+
+    impl BtwModal {
+        pub fn is_streaming(&self) -> bool {
+            self.rx.is_some()
+        }
+
+        pub fn answer_eq(&self, expected: &str) -> bool {
+            self.answer.buffer() == expected
+        }
+
+        pub fn thinking_eq(&self, expected: &str) -> bool {
+            self.thinking.buffer() == expected
+        }
     }
 }

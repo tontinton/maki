@@ -2,14 +2,13 @@ use std::path::Path;
 use std::time::Instant;
 
 use maki_lua::{BuiltinAction, PlanActionOutcome, PlanMenu, PlanRowAction};
-use maki_protocol::Mode as SessionMode;
 use tokio::sync::oneshot::Receiver;
 use tokio::sync::oneshot::error::TryRecvError;
 
 use super::{
     App, FLASH_NO_PLAN, FLASH_PLAN_ACTION_FAILED, FLASH_PLAN_ACTION_LOST, FLASH_PLAN_FORM_SLOW,
-    IMPLEMENT_MSG_PREFIX, IMPLEMENT_PARALLEL_HINT, PLAN_ACTION_ANSWER_WAIT,
-    PLAN_FORM_ANSWER_WAIT, QueuedMessage,
+    IMPLEMENT_MSG_PREFIX, IMPLEMENT_PARALLEL_HINT, PLAN_ACTION_ANSWER_WAIT, PLAN_FORM_ANSWER_WAIT,
+    QueuedMessage,
 };
 use crate::components::plan_form::{PlanFormAction, builtin_menu, builtin_rows};
 use crate::components::{Action, DisplayMessage};
@@ -209,8 +208,7 @@ impl App {
             Some(PlanRowAction::Refine) | None => None,
         };
         if let (PlanActionOutcome::Proceed, Some(clear_context)) = (&outcome, clear_context) {
-            let actions = self.implement_plan(clear_context);
-            self.pending_actions.extend(actions);
+            self.implement_plan(clear_context);
             return Dirty::YES;
         }
         self.dismiss_plan();
@@ -265,27 +263,28 @@ impl App {
         self.open_prompt(|app| app.plan_form.open_with(menu));
     }
 
-    pub(super) fn handle_plan_form_action(&mut self, action: PlanFormAction) -> Vec<Action> {
+    pub(super) fn handle_plan_form_action(&mut self, action: PlanFormAction) {
         // The user answered, and the form only waits for the host.
         if self.plan_answers.taking.is_some() {
-            return vec![];
+            return;
         }
         match action {
-            PlanFormAction::Consumed | PlanFormAction::Passthrough => vec![],
+            PlanFormAction::Consumed | PlanFormAction::Passthrough => {}
             PlanFormAction::Hide => {
                 self.plan_answers.abandon();
                 self.plan_form.hide();
                 self.dismiss_plan();
-                vec![]
             }
-            PlanFormAction::OpenEditor => self.run_builtin(BuiltinAction::PlanEditor),
+            PlanFormAction::OpenEditor => {
+                self.run_builtin(BuiltinAction::PlanEditor);
+            }
             PlanFormAction::Implement => {
                 self.plan_answers.abandon();
-                self.implement_plan(false)
+                self.implement_plan(false);
             }
             PlanFormAction::ClearAndImplement => {
                 self.plan_answers.abandon();
-                self.implement_plan(true)
+                self.implement_plan(true);
             }
             PlanFormAction::Plugin {
                 row,
@@ -316,7 +315,6 @@ impl App {
                     deadline: Instant::now() + PLAN_ACTION_ANSWER_WAIT,
                     answer,
                 });
-                vec![]
             }
         }
     }
@@ -324,11 +322,11 @@ impl App {
     /// The host hands the plan to the first client that asks, so that only one has it carried
     /// out, and only if the file is still there. Until then nothing changes: clearing the
     /// session for a plan that is gone would throw away the conversation that wrote it.
-    fn implement_plan(&mut self, clear_context: bool) -> Vec<Action> {
+    fn implement_plan(&mut self, clear_context: bool) {
         let plan = self.view.plan_file.as_ref();
         let Some(plan) = plan.filter(|plan| plan.shown) else {
             self.flash(FLASH_NO_PLAN.into());
-            return vec![];
+            return;
         };
         let text = self.shown_plan.as_ref();
         let text = text.filter(|(path, _)| *path == plan.path);
@@ -339,7 +337,7 @@ impl App {
             text: text.map(|(_, text)| text.clone()),
             is_shown: true,
         });
-        self.take_plan()
+        self.take_plan();
     }
 
     /// The host left plan mode and let go of the plan, for this tab to have it carried out. The
@@ -357,7 +355,6 @@ impl App {
             is_shown,
         } = taking;
         self.plan_form.reset();
-        self.state.config.mode = SessionMode::Build;
         let mut prompt = format!("{IMPLEMENT_MSG_PREFIX} at `{path}`.");
         if parallel {
             prompt = format!("{prompt} {IMPLEMENT_PARALLEL_HINT}");

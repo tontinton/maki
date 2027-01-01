@@ -192,7 +192,7 @@ impl App {
         };
         let LuaCommandInfo { plugin, name, .. } = command;
         let lua = &self.lua_event_handle;
-        let Some(client) = self.queue.subscription() else {
+        let Some(client) = self.queue.tab.subscription() else {
             return lua.run_command(plugin, name, cmd.args, depth);
         };
         // Its windows open in this tab.
@@ -259,7 +259,7 @@ impl App {
     pub(super) fn open_permissions(&mut self) -> Vec<Action> {
         let told = self.view.permission_rules.as_ref();
         self.permissions_picker.open(told);
-        self.queue.read_permission_rules();
+        self.queue.tab.read_permission_rules();
         vec![]
     }
 
@@ -270,7 +270,7 @@ impl App {
         action: PermissionsPickerAction,
     ) -> Vec<Action> {
         if let PermissionsPickerAction::Delete(rule) = action {
-            self.queue.remove_permission_rule(rule);
+            self.queue.tab.remove_permission_rule(rule);
         }
         vec![]
     }

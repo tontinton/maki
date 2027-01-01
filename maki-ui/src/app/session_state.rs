@@ -31,6 +31,19 @@ pub(crate) struct SessionState {
     pub fast: bool,
 }
 
+pub(crate) fn blank_config(model: String) -> SessionConfig {
+    SessionConfig {
+        model,
+        mode: SessionMode::Build,
+        thinking: None,
+        thinking_picked: false,
+        fast: false,
+        yolo: false,
+        workflow: false,
+        context_window: None,
+    }
+}
+
 impl SessionState {
     /// Blank until the host told its settings.
     pub(super) fn blank(id: MakiId, cwd: &Path, own_host: Option<&OwnHost>) -> Self {
@@ -39,14 +52,8 @@ impl SessionState {
             id,
             cwd: cwd.to_path_buf(),
             config: SessionConfig {
-                model: String::new(),
-                mode: SessionMode::Build,
-                thinking: None,
-                thinking_picked: false,
-                fast: false,
                 yolo: own_host.is_some_and(|own| own.yolo),
-                workflow: false,
-                context_window: None,
+                ..blank_config(String::new())
             },
             // Nobody here knows the flags of another host, and the next session would go by
             // those if this one did not say that its yolo is off.
@@ -137,13 +144,9 @@ mod tests {
     const THINKING_NOT_LIFTED: &str =
         "a model that requires thinking must not show, or send, thinking off";
 
-    fn blank() -> SessionState {
-        SessionState::blank(MakiId::generate(), Path::new(CWD), None)
-    }
-
     /// Its host told `config`, and the session runs on `model`.
     fn told(config: SessionConfig, model: &Model) -> SessionState {
-        let mut state = blank();
+        let mut state = SessionState::blank(MakiId::generate(), Path::new(CWD), None);
         state.config = config;
         state.update_model(model);
         state
@@ -153,7 +156,7 @@ mod tests {
     #[test_case(FastSupport::Supported, true, false ; "supported_restores_fast")]
     #[test_case(FastSupport::Unsupported, false, false ; "unsupported_clears_saved_intent")]
     fn resume_fast_support(support: FastSupport, fast: bool, pending: bool) {
-        let mut config = blank().config;
+        let mut config = blank_config(String::new());
         config.fast = true;
         let mut model = test_model();
         model.supports_fast_override = Some(support);
@@ -170,7 +173,7 @@ mod tests {
     #[test_case(FastSupport::Pending, false, false, true ; "still_pending_keeps_intent")]
     #[test_case(FastSupport::Supported, true, true, false ; "switch_keeps_pending_intent")]
     fn pending_fast_model_update(support: FastSupport, switch: bool, fast: bool, pending: bool) {
-        let mut config = blank().config;
+        let mut config = blank_config(String::new());
         config.fast = true;
         let mut model = test_model();
         model.supports_fast_override = Some(FastSupport::Pending);
@@ -189,7 +192,7 @@ mod tests {
     /// turn thinking off.
     #[test]
     fn update_model_lifts_thinking_for_a_model_that_requires_it() {
-        let mut state = told(blank().config, &test_model());
+        let mut state = told(blank_config(String::new()), &test_model());
         state.thinking = ThinkingConfig::Off;
 
         let mut required = test_model();
@@ -206,7 +209,7 @@ mod tests {
     /// a smaller model's window, and lifting it brings the model's own back.
     #[test]
     fn context_window_cap_follows_the_session_across_models() {
-        let mut config = blank().config;
+        let mut config = blank_config(String::new());
         config.context_window = Some(CAP);
         let mut state = told(config, &test_model());
         assert_eq!(state.model.context_window, CAP);
@@ -238,7 +241,7 @@ mod tests {
         stored: StoredThinking,
         support: ThinkingSupport,
     ) -> ThinkingConfig {
-        let mut config = blank().config;
+        let mut config = blank_config(String::new());
         config.thinking = Some(stored.to_string());
         let model = Model {
             thinking_override: Some(support),
@@ -253,7 +256,7 @@ mod tests {
     #[test_case(StoredThinking::Effort { level: Effort::High })]
     #[test_case(StoredThinking::Budget { tokens: 8192 })]
     fn discovery_restores_thinking_after_startup_clamps_it(stored: StoredThinking) {
-        let mut config = blank().config;
+        let mut config = blank_config(String::new());
         config.thinking = Some(stored.to_string());
         let mut model = test_model();
         model.thinking_override = Some(ThinkingSupport::No);

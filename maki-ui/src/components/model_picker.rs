@@ -225,12 +225,6 @@ impl ModelPicker {
         self.memory.expanded.load_full()
     }
 
-    #[cfg(test)]
-    pub fn set_recents(&mut self, recents: Vec<String>) {
-        self.memory.recents.store(Arc::new(recents));
-        self.needs_rebuild = true;
-    }
-
     pub fn open(&mut self, current_spec: &str) {
         self.current_spec = current_spec.to_owned();
         self.anchor = None;
@@ -1370,5 +1364,12 @@ mod tests {
             .map(|e| e.id.as_str())
             .collect();
         assert_eq!(ids, ["stealth/ox-alpha", PAID_ID]);
+    }
+
+    impl ModelPicker {
+        pub fn set_recents(&mut self, recents: Vec<String>) {
+            self.memory.recents.store(Arc::new(recents));
+            self.needs_rebuild = true;
+        }
     }
 }

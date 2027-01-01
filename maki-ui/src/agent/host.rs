@@ -1113,9 +1113,10 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
-    use crate::agent::shared_queue::{self, TabQueue};
+    use crate::agent::port::tests::{Takes, queue_to};
+    use crate::agent::shared_queue::TabQueue;
     use crate::app::tests::{cancel_app, test_app};
-    use crate::app::{App, QueuedMessage, SubmitOutcome};
+    use crate::app::{App, MessageQueue, QueuedMessage, SubmitOutcome};
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{Action, Status};
     use crate::event_loop::{RunNotificationState, follow_host};
@@ -1465,13 +1466,15 @@ mod tests {
 
     impl Hosted {
         fn new() -> Self {
-            let (queue, feed, posted) = shared_queue::queue(None);
+            let (queue, feed, _) = queue_to(Arc::new(Takes::default()));
             let (tell, updates) = unbounded_channel();
+            // Each test answers for the host itself.
+            let posted = unbounded_channel().1;
             let mut host = TabHost::new((feed, posted), tell);
             host.own.push(SubscriptionId(OWN.into()));
             host.catch_up = None;
             let mut app = test_app();
-            app.queue.set_shared(queue.clone());
+            app.queue = MessageQueue::new(queue.clone());
             let mut told = Self {
                 host,
                 updates,
@@ -1778,7 +1781,7 @@ mod tests {
         let [first, second] = <[_; 2]>::try_from(told.sent.clone()).unwrap();
         told.hear(RESUMED_AT, started(RUN, &first));
         told.hear(RESUMED_AT, ended(RUN));
-        told.app.queue.remove(&second);
+        told.app.queue.tab.remove(&second);
         assert!(!told.app.is_working());
 
         told.hear(RESUMED_AT, started(NEXT_RUN, &second));

@@ -162,14 +162,14 @@ impl App {
     pub(super) fn refresh_usage(&mut self) {
         match self.cannot_ask() {
             Some(why) => self.flash(why.into()),
-            None => self.queue.read_quota(),
+            None => self.queue.tab.read_quota(),
         }
     }
 
     /// The same for the models. Without the host the picker has those it told last.
     pub(crate) fn look_for_models(&self) {
         if self.cannot_ask().is_none() {
-            self.queue.read_models();
+            self.queue.tab.read_models();
         }
     }
 

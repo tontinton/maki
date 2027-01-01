@@ -424,22 +424,6 @@ impl Typeahead {
         Some(hold.since.elapsed())
     }
 
-    /// What the keys wait for the host to answer.
-    #[cfg(test)]
-    pub fn command(&self) -> Option<CommandKey> {
-        match &self.hold.as_ref()?.by {
-            HeldBy::Host { command, .. } | HeldBy::Key { command } => Some(command.clone()),
-            HeldBy::Handler { .. } => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn age(&mut self, time: Duration) {
-        if let Some(hold) = &mut self.hold {
-            hold.since = hold.since.checked_sub(time).unwrap();
-        }
-    }
-
     /// Takes over another tab's hold and queue, so its keys still wait for
     /// the same handler, now at {focus} on the input there, {input}. The press
     /// stays behind: a fallback would land in a tab the user never pressed it
@@ -536,5 +520,21 @@ mod tests {
     fn a_hold_goes_stale(age: Duration) -> bool {
         let since = Instant::now();
         held_since(since).stale_at(since + age, || TYPING)
+    }
+
+    impl Typeahead {
+        /// What the keys wait for the host to answer.
+        pub fn command(&self) -> Option<CommandKey> {
+            match &self.hold.as_ref()?.by {
+                HeldBy::Host { command, .. } | HeldBy::Key { command } => Some(command.clone()),
+                HeldBy::Handler { .. } => None,
+            }
+        }
+
+        pub fn age(&mut self, time: Duration) {
+            if let Some(hold) = &mut self.hold {
+                hold.since = hold.since.checked_sub(time).unwrap();
+            }
+        }
     }
 }

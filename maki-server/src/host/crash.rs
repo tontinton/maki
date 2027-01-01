@@ -69,8 +69,8 @@ use maki_config::ModelPolicy;
 use maki_protocol::{
     ApiError, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, CommandAck,
     CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, DraftWriters, ExcludedTools,
-    Mode, OpenSession, PlanAct, Policy, PromptInput, QuestionMode, QueuedWork, RunCause,
-    Sequenced, SessionApi, SessionEvent, SessionId, SessionView, StartConfig, SteerKind, Subagent,
+    Mode, OpenSession, PlanAct, Policy, PromptInput, QuestionMode, QueuedWork, RunCause, Sequenced,
+    SessionApi, SessionEvent, SessionId, SessionView, StartConfig, SteerKind, Subagent,
     SubscribeRequest, Subscriber, Subscription, ThreadView, ToolCallId, ToolStatus,
 };
 use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};

@@ -14,7 +14,7 @@ use maki_agent::AgentConfig;
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, UiConfig};
 use maki_lua::{EventHandle, InputRulesReader, KeymapReader, LuaCommandReader};
-use maki_protocol::{HostLink, LinkState, SameProcess, SessionView};
+use maki_protocol::{LinkState, SessionView};
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::input_history::InputHistory;
@@ -23,7 +23,7 @@ use tokio::sync::watch;
 
 use super::session_state::SessionState;
 use super::{AUTH_EXPIRED_MSG, App, Sending, Status};
-use crate::agent::{Resync, Unanswered};
+use crate::agent::{Resync, TabQueue, Unanswered};
 use crate::chat::ChatEventResult;
 use crate::components::command::ParsedCommand;
 use crate::components::model_picker::PickerMemory;
@@ -128,10 +128,6 @@ impl Link {
             over: None,
         }
     }
-
-    pub(super) fn always_up() -> Self {
-        Self::new(None, SameProcess.state(), Arc::default())
-    }
 }
 
 /// Whole seconds up to a minute, then minutes, then hours.
@@ -163,42 +159,24 @@ impl App {
         session: MakiId,
         cwd: &Path,
         client: Client,
+        queue: TabQueue,
         unanswered: Arc<Unanswered>,
     ) -> Self {
-        let Client {
-            storage,
-            storage_writer,
-            ui_config,
-            input_history_size,
-            picker_memory,
-            host,
-            link,
-            own_host,
-        } = client;
+        let host = client.host.clone();
         // Nobody can look here for the project of a folder there.
         let project = match &host {
             Some(host) => PathBuf::from(format!("{host}:{}", cwd.display())),
             None => project_root(cwd).to_path_buf(),
         };
-        let history = InputHistory::load(&storage, &project, input_history_size);
-        let own = own_host.as_deref();
-        let mut app = Self::new(
-            SessionState::blank(session, cwd, own),
-            storage,
-            picker_memory,
-            own.map_or_else(PluginEnds::none, |own| own.plugins.clone()),
-            storage_writer,
-            ui_config,
-            history,
-        );
+        let history = InputHistory::load(&client.storage, &project, client.input_history_size);
+        let state = SessionState::blank(session, cwd, client.own_host.as_deref());
+        let mut app = Self::new(state, client, queue, history, unanswered);
         if let Some(host) = &host {
             app.permission_prompt.name_host(host);
             app.host_windows.name_host(host);
             app.status_bar.name_host(host);
             app.mcp_picker.name_host(host);
         }
-        app.link = Link::new(host, link, unanswered);
-        app.own_host = own_host;
         app
     }
 
@@ -206,10 +184,6 @@ impl App {
     /// come first, as the tab starts from them. The draft is the user's own
     /// from before.
     pub(crate) fn show_told(&mut self, view: SessionView) {
-        #[cfg(test)]
-        {
-            self.alone.is_hosted = true;
-        }
         if let Some(config) = &view.config {
             self.show_config(config);
         }

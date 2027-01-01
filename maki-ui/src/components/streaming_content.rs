@@ -126,11 +126,6 @@ impl StreamingContent {
         self.typewriter.take_all()
     }
 
-    #[cfg(test)]
-    pub fn text(&self) -> &str {
-        self.typewriter.buffer()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.typewriter.is_empty()
     }
@@ -154,11 +149,6 @@ impl StreamingContent {
         self.prefix_style = prefix_style;
         self.cache.invalidate();
         self.tail = None;
-    }
-
-    #[cfg(test)]
-    pub fn cached_lines(&self) -> &[Line<'static>] {
-        &self.cache.lines
     }
 
     pub fn render_lines(&mut self, width: u16) -> &[Line<'static>] {
@@ -193,16 +183,6 @@ impl StreamingContent {
             self.tail = Some((key, lines));
         }
         self.tail.as_ref().and_then(|(_, lines)| lines.as_deref())
-    }
-
-    #[cfg(test)]
-    pub fn buffer(&self) -> &str {
-        self.typewriter.buffer()
-    }
-
-    #[cfg(test)]
-    pub fn set_buffer(&mut self, text: &str) {
-        self.typewriter.set_buffer(text);
     }
 }
 
@@ -601,5 +581,23 @@ mod tests {
             !cache.lines.is_empty(),
             "empty content should still produce lines"
         );
+    }
+
+    impl StreamingContent {
+        pub fn text(&self) -> &str {
+            self.typewriter.buffer()
+        }
+
+        pub fn cached_lines(&self) -> &[Line<'static>] {
+            &self.cache.lines
+        }
+
+        pub fn buffer(&self) -> &str {
+            self.typewriter.buffer()
+        }
+
+        pub fn set_buffer(&mut self, text: &str) {
+            self.typewriter.set_buffer(text);
+        }
     }
 }

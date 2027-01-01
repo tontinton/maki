@@ -31,16 +31,6 @@ impl Bind {
     pub fn matches(&self, key: KeyEvent) -> bool {
         key.code == self.code && key.modifiers == self.modifiers
     }
-
-    #[cfg(test)]
-    pub const fn to_key_event(self) -> KeyEvent {
-        KeyEvent {
-            code: self.code,
-            modifiers: self.modifiers,
-            kind: crossterm::event::KeyEventKind::Press,
-            state: crossterm::event::KeyEventState::NONE,
-        }
-    }
 }
 
 pub mod key {
@@ -221,15 +211,6 @@ impl KeyLabel {
                     ResolvedLabel::Multi(normal)
                 }
             }
-        }
-    }
-
-    #[cfg(test)]
-    fn flat_str(&self) -> String {
-        match self.resolve() {
-            ResolvedLabel::Single(s) => s.to_string(),
-            ResolvedLabel::Alt(a, b) => format!("{a}/{b}"),
-            ResolvedLabel::Multi(keys) => keys.join("/"),
         }
     }
 }
@@ -431,6 +412,27 @@ mod tests {
                         a.context,
                     );
                 }
+            }
+        }
+    }
+
+    impl Bind {
+        pub const fn to_key_event(self) -> KeyEvent {
+            KeyEvent {
+                code: self.code,
+                modifiers: self.modifiers,
+                kind: crossterm::event::KeyEventKind::Press,
+                state: crossterm::event::KeyEventState::NONE,
+            }
+        }
+    }
+
+    impl KeyLabel {
+        fn flat_str(&self) -> String {
+            match self.resolve() {
+                ResolvedLabel::Single(s) => s.to_string(),
+                ResolvedLabel::Alt(a, b) => format!("{a}/{b}"),
+                ResolvedLabel::Multi(keys) => keys.join("/"),
             }
         }
     }

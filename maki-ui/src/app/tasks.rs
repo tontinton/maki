@@ -231,7 +231,10 @@ impl App {
                         call.tool
                     )));
             } else {
-                let answer = self.queue.move_to_background(&call.id);
+                let answer = self
+                    .queue
+                    .tab
+                    .move_to_background(ToolCallId(call.id.clone()));
                 self.background_moves.pending.push(answer);
             }
         }
@@ -1253,8 +1256,7 @@ mod tests {
         app.checkpoint();
 
         assert!(
-            app
-                .session()
+            app.session()
                 .subagents()
                 .iter()
                 .all(|sub| sub.tool_use_id != part)

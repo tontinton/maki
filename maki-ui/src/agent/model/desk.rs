@@ -668,7 +668,7 @@ impl Desk {
                 let own = self.queue.own_panel();
                 if let Some(at) = pick(nth, own.len()) {
                     let item = &own[at];
-                    self.app.queue.remove(item);
+                    self.app.queue.tab.remove(item);
                     self.waiting.remove(item);
                     self.doom(item, Fate::Removed);
                     self.removed.insert(item.clone());
@@ -1171,7 +1171,7 @@ impl Desk {
         ensure(is_idle && !app.is_working(), || {
             format!("{NEVER_IDLE} as {:?}", app.status)
         })?;
-        ensure(app.queue.panel_len(app.told()) == 0, || {
+        ensure(app.queue.tab.panel_len(app.told()) == 0, || {
             PANEL_NOT_EMPTY.into()
         })?;
         ensure(!self.notifications.waiting_for_drain(), || {

@@ -73,7 +73,12 @@ impl There {
 
     /// What each row says, and which other client sent it.
     fn panel(&self) -> Vec<(String, Option<String>)> {
-        let rows = self.app.queue.panel_entries(self.app.told()).into_iter();
+        let rows = self
+            .app
+            .queue
+            .tab
+            .panel_entries(self.app.told())
+            .into_iter();
         rows.map(|row| (row.text.into_owned(), row.client))
             .collect()
     }
@@ -111,7 +116,7 @@ fn the_panel_has_what_waits_of_every_client_in_the_order_it_runs() {
         row(&format!("{COMPACT} {LINE}"), None),
     ];
     assert_eq!(there.panel(), expected);
-    assert!(there.app.queue.text_messages().is_empty());
+    assert!(there.app.queue.tab.text_messages().is_empty());
 }
 
 /// The row goes at once, as one of his own does.

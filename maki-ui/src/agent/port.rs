@@ -22,3 +22,46 @@ pub(crate) trait SessionPort: Send + Sync {
     /// the next one has a log of its own.
     fn resubscribe(&self, resume: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>>;
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::future::pending;
+    use std::sync::{Arc, Mutex};
+
+    use maki_server::persist::Draft;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::agent::shared_queue::{Posted, QueueFeed, Start, TabQueue, queue};
+    use crate::app::session_state::blank_config;
+
+    const MODEL: &str = "test-model";
+
+    /// Takes note of what the host gets, and never answers.
+    #[derive(Default)]
+    pub(crate) struct Takes(pub(crate) Mutex<Vec<Command>>);
+
+    impl SessionPort for Takes {
+        fn post(&self, _: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
+            self.0.lock().unwrap().push(command);
+            Box::pin(pending())
+        }
+
+        fn leave(&self) {}
+
+        fn resubscribe(&self, _: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
+            Box::pin(pending())
+        }
+    }
+
+    /// The queue of a tab on a session `host` runs, which has nothing yet.
+    pub(crate) fn queue_to(
+        host: Arc<dyn SessionPort>,
+    ) -> (TabQueue, QueueFeed, UnboundedReceiver<Posted>) {
+        queue(Start {
+            host,
+            config: blank_config(MODEL.into()),
+            draft: Draft::default(),
+        })
+    }
+}

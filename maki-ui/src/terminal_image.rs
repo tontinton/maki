@@ -142,16 +142,6 @@ impl InlineImage {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_prepared(source: ImageSource, picker: &Picker, width: u16) -> Result<Self> {
-        let protocol = encode(&source, picker, width)?;
-        Ok(Self {
-            source,
-            state: ImageState::Ready { width, protocol },
-            fallback: None,
-        })
-    }
-
     pub fn source(&self) -> &ImageSource {
         &self.source
     }
@@ -390,5 +380,20 @@ mod tests {
         tracker.clear();
         assert!(!tracker.is_active());
         assert!(!tracker.changed(FontSize::new(18, 36)));
+    }
+
+    impl InlineImage {
+        pub(crate) fn new_prepared(
+            source: ImageSource,
+            picker: &Picker,
+            width: u16,
+        ) -> Result<Self> {
+            let protocol = encode(&source, picker, width)?;
+            Ok(Self {
+                source,
+                state: ImageState::Ready { width, protocol },
+                fallback: None,
+            })
+        }
     }
 }

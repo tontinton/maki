@@ -3211,7 +3211,7 @@ mod tests {
             let boxed = tab.app.input_box.buffer.value();
             assert_eq!(boxed, [WAITING, TYPED].join(TEXT_GAP));
             assert!(tab.app.is_over() && !tab.app.is_working());
-            assert_eq!(tab.app.queue.panel_len(tab.app.told()), 0);
+            assert_eq!(tab.app.queue.tab.panel_len(tab.app.told()), 0);
         });
     }
 

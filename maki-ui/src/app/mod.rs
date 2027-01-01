@@ -2,8 +2,6 @@
 //! Double-esc: first esc flashes a hint, second within `flash_duration` cancels/rewinds.
 
 mod agent_events;
-#[cfg(test)]
-mod alone;
 mod btw;
 mod commands;
 pub(crate) mod host;
@@ -35,6 +33,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agent::shared_queue::{is_of_a_plugin, mint_key};
+use crate::agent::{TabQueue, Unanswered};
 use crate::app::tasks::{BackgroundMoves, TaskOutcome, TaskStatus, count_phrase};
 use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ERROR_TEXT};
@@ -51,7 +50,7 @@ use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::lua_float::FloatManager;
 use crate::components::mcp_picker::McpPicker;
 use crate::components::messages::RowAsk;
-use crate::components::model_picker::{ModelPicker, ModelPickerAction, PickerMemory};
+use crate::components::model_picker::{ModelPicker, ModelPickerAction};
 use crate::components::pack_review::{PackReview, PackReviewAction};
 use crate::components::permission_prompt::{AnsweredRequest, PermissionPrompt};
 use crate::components::permissions_picker::PermissionsPicker;
@@ -97,11 +96,9 @@ use tokio::sync::oneshot;
 
 pub(crate) use crate::agent::QueuedMessage;
 #[cfg(test)]
-use agent_events::TabProjection;
-use host::{Link, PluginEnds};
-#[cfg(test)]
 pub(crate) use host::NOT_HERE_MSG;
 pub(crate) use host::{Client, OwnHost};
+use host::{Link, PluginEnds};
 use host_lists::HostLists;
 use host_windows::HostWindows;
 pub(crate) use host_windows::clean;
@@ -669,10 +666,9 @@ pub struct App {
     root_cut: bool,
     /// Somebody deleted the session.
     is_deleted: bool,
+    /// What stands in for the host in a test that has none.
     #[cfg(test)]
-    pub(super) projection: TabProjection,
-    #[cfg(test)]
-    pub(crate) alone: alone::Alone,
+    pub(crate) alone: Option<tests::alone::Alone>,
 
     pub(crate) storage: StateDir,
     /// The side question the modal shows, and where its answer goes.
@@ -719,19 +715,28 @@ pub struct App {
 impl App {
     pub(crate) fn new(
         state: SessionState,
-        storage: StateDir,
-        picker_memory: Arc<PickerMemory>,
-        plugins: PluginEnds,
-        storage_writer: Arc<StorageWriter>,
-        ui_config: UiConfig,
+        client: Client,
+        queue: TabQueue,
         history: InputHistory,
+        unanswered: Arc<Unanswered>,
     ) -> Self {
+        let Client {
+            storage,
+            storage_writer,
+            ui_config,
+            picker_memory,
+            host,
+            link,
+            own_host,
+            ..
+        } = client;
+        let plugins = own_host.as_deref().map(|own| own.plugins.clone());
         let PluginEnds {
             commands,
             keymaps: keymap_reader,
             input_rules: input_rules_reader,
             events: lua_event_handle,
-        } = plugins;
+        } = plugins.unwrap_or_else(PluginEnds::none);
         scrollbar::set_enabled(ui_config.scrollbar);
         let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
@@ -776,7 +781,7 @@ impl App {
             exit_request: ExitRequest::None,
             exit_on_done: None,
             background_deadline: None,
-            queue: MessageQueue::default(),
+            queue: MessageQueue::new(queue),
             recoverable_queue: Vec::new(),
             prompts_opened: 0,
             retry_info: None,
@@ -794,15 +799,13 @@ impl App {
             root_cut: false,
             is_deleted: false,
             #[cfg(test)]
-            alone: alone::Alone::default(),
-            #[cfg(test)]
-            projection: agent_events::projection(),
+            alone: None,
             storage,
             btw: None,
             paste_rx: vec![],
             mouse_paste_rx: vec![],
-            link: Link::always_up(),
-            own_host: None,
+            link: Link::new(host, link, unanswered),
+            own_host,
             next: None,
             first: None,
             storage_writer,
@@ -1533,7 +1536,10 @@ impl App {
             }),
             KeyboardOwner::PlanForm => match self.plan_form.handle_key(key) {
                 PlanFormAction::Passthrough => None,
-                action => Some(self.handle_plan_form_action(action)),
+                action => {
+                    self.handle_plan_form_action(action);
+                    Some(vec![])
+                }
             },
             KeyboardOwner::Help => {
                 self.help_modal.handle_key(key);
@@ -1673,7 +1679,7 @@ impl App {
             }
             KeyboardOwner::McpPicker => {
                 if let Some((server, enabled)) = self.mcp_picker.handle_key(key) {
-                    self.queue.toggle_mcp(server, enabled);
+                    self.queue.tab.toggle_mcp(server, enabled);
                 }
                 Some(vec![])
             }
@@ -1869,7 +1875,8 @@ impl App {
                     self.flash(FLASH_NO_PLAN.into());
                     return (false, vec![]);
                 }
-                return (true, self.act_on_plan(PlanAct::Edit));
+                self.act_on_plan(PlanAct::Edit);
+                true
             }
             BuiltinAction::EditInput => return (true, vec![Action::EditInputInEditor]),
             BuiltinAction::PopQueue => {
@@ -2417,7 +2424,7 @@ impl App {
     /// and restored queue items never pass through `start_run`, so the status
     /// alone would miss them.
     fn runs_turn(&self) -> bool {
-        self.in_turn() || !self.queue.is_empty()
+        self.in_turn() || !self.queue.tab.is_empty()
     }
 
     /// Whether Esc has something to stop in the main chat.
@@ -2434,7 +2441,8 @@ impl App {
             && !self.is_over()
             && !self.holds_wakes()
             && self.open_run().is_none()
-            && queued.all(|queued| self.queue.is_own(queued) || is_of_a_plugin(queued))
+            && queued
+                .all(|queued| self.queue.tab.is_own(queued.by.as_ref()) || is_of_a_plugin(queued))
     }
 
     fn status_motion(&self) -> Motion<'_> {
@@ -2877,7 +2885,7 @@ impl App {
         for idx in 0..self.chats.len() {
             for RowAsk { call, click } in self.chats[idx].take_row_asks() {
                 let child = self.maker_of(idx, &call);
-                self.queue.draw_call(ToolCallId(call), child, click);
+                self.queue.tab.draw_call(ToolCallId(call), child, click);
             }
         }
     }

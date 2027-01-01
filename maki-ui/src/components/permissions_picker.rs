@@ -159,11 +159,6 @@ impl PermissionsPicker {
         self.picker.is_open()
     }
 
-    #[cfg(test)]
-    pub(crate) fn alert_text(&self) -> Option<&str> {
-        self.picker.alert_text()
-    }
-
     pub fn close(&mut self) {
         self.picker.close();
     }
@@ -502,5 +497,11 @@ mod tests {
         assert!(matches!(action, PermissionsPickerAction::Consumed));
         assert!(picker.is_open());
         assert!(picker.alert_text().is_none());
+    }
+
+    impl PermissionsPicker {
+        pub(crate) fn alert_text(&self) -> Option<&str> {
+            self.picker.alert_text()
+        }
     }
 }

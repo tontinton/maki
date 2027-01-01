@@ -1154,7 +1154,7 @@ fn a_prompt_of_a_session_that_is_closed_is_told() {
         ensure(!ran.told && queued.told, || {
             format!("the user is told {:?}", wire.flash())
         })?;
-        let left = wire.tab.app.queue.panel_len(wire.tab.app.told());
+        let left = wire.tab.app.queue.tab.panel_len(wire.tab.app.told());
         ensure(left == 0, || PANEL_NOT_EMPTY.into())
     });
 }

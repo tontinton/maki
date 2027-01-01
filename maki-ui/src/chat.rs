@@ -186,13 +186,6 @@ impl Chat {
         }
     }
 
-    /// A plugin task that still answers to its plugin. Its session lives in
-    /// the Lua host, so neither a rewind nor a reload of the chrome ends it.
-    #[cfg(test)]
-    pub(crate) fn is_live_plugin_task(&self) -> bool {
-        self.plugin.is_some() && !self.is_finished()
-    }
-
     /// An ending said already what nobody read.
     pub(crate) fn show_inbox(&mut self, told: &[Unread]) {
         if !self.is_finished() {
@@ -793,11 +786,6 @@ impl Chat {
         self.messages_panel.set_background_outcome(tool_id, outcome);
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_background_badge(&self, tool_id: &str) -> bool {
-        self.messages_panel.has_background_badge(tool_id)
-    }
-
     pub(crate) fn background_badges(&self) -> Vec<BackgroundBadge> {
         self.messages_panel.background_badges()
     }
@@ -844,61 +832,6 @@ impl Chat {
     /// The row of a command line of the user, as it is now.
     pub fn shell(&mut self, shell: &ShellRun) {
         self.messages_panel.tool_call(CallRow::of_shell(shell));
-    }
-
-    #[cfg(test)]
-    pub fn message_count(&self) -> usize {
-        self.messages_panel.message_count()
-    }
-
-    #[cfg(test)]
-    pub fn message_at(&self, index: usize) -> Option<&DisplayMessage> {
-        self.messages_panel.message_at(index)
-    }
-
-    #[cfg(test)]
-    pub fn in_progress_count(&self) -> usize {
-        self.messages_panel.in_progress_count()
-    }
-
-    #[cfg(test)]
-    pub fn last_message_text(&self) -> &str {
-        self.messages_panel.last_message_text()
-    }
-
-    #[cfg(test)]
-    pub fn last_message_is_plan(&self) -> bool {
-        self.messages_panel.last_message_is_plan()
-    }
-
-    #[cfg(test)]
-    pub fn last_message_role(&self) -> Option<&DisplayRole> {
-        self.messages_panel.last_message_role()
-    }
-
-    #[cfg(test)]
-    pub fn streaming_text_is_empty(&self) -> bool {
-        self.messages_panel.streaming_text_is_empty()
-    }
-
-    #[cfg(test)]
-    pub fn streaming_text(&self) -> &str {
-        self.messages_panel.streaming_text()
-    }
-
-    #[cfg(test)]
-    pub fn streaming_thinking_is_empty(&self) -> bool {
-        self.messages_panel.streaming_thinking_is_empty()
-    }
-
-    #[cfg(test)]
-    pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
-        self.messages_panel.tool_turn_usage(tool_id)
-    }
-
-    #[cfg(test)]
-    pub fn tool_annotation(&self, tool_id: &str) -> Option<&str> {
-        self.messages_panel.tool_annotation(tool_id)
     }
 }
 
@@ -2899,5 +2832,61 @@ mod tests {
         chat.apply_chat_item(&chat_item(ChatItemStatus::Cancelled, None));
         let (role, _) = item_role(&chat, 0);
         assert_eq!(role.status, ChatItemStatus::Cancelled);
+    }
+
+    impl Chat {
+        /// A plugin task that still answers to its plugin. Its session lives in
+        /// the Lua host, so neither a rewind nor a reload of the chrome ends it.
+        pub(crate) fn is_live_plugin_task(&self) -> bool {
+            self.plugin.is_some() && !self.is_finished()
+        }
+
+        pub(crate) fn has_background_badge(&self, tool_id: &str) -> bool {
+            self.messages_panel.has_background_badge(tool_id)
+        }
+
+        pub fn message_count(&self) -> usize {
+            self.messages_panel.message_count()
+        }
+
+        pub fn message_at(&self, index: usize) -> Option<&DisplayMessage> {
+            self.messages_panel.message_at(index)
+        }
+
+        pub fn in_progress_count(&self) -> usize {
+            self.messages_panel.in_progress_count()
+        }
+
+        pub fn last_message_text(&self) -> &str {
+            self.messages_panel.last_message_text()
+        }
+
+        pub fn last_message_is_plan(&self) -> bool {
+            self.messages_panel.last_message_is_plan()
+        }
+
+        pub fn last_message_role(&self) -> Option<&DisplayRole> {
+            self.messages_panel.last_message_role()
+        }
+
+        pub fn streaming_text_is_empty(&self) -> bool {
+            self.messages_panel.streaming_text_is_empty()
+        }
+
+        pub fn streaming_text(&self) -> &str {
+            self.messages_panel.streaming_text()
+        }
+
+        pub fn streaming_thinking_is_empty(&self) -> bool {
+            self.messages_panel.streaming_thinking_is_empty()
+        }
+
+        pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
+            self.messages_panel.tool_turn_usage(tool_id)
+        }
+
+        pub fn tool_annotation(&self, tool_id: &str) -> Option<&str> {
+            self.messages_panel.tool_annotation(tool_id)
+        }
     }
 }

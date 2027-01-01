@@ -194,7 +194,7 @@ impl App {
     pub(super) fn stop_shells(&self) {
         let sent = self.sent_lines.iter().map(|sent| &sent.id);
         for id in self.running_shells().chain(sent) {
-            self.queue.stop_shell(id.clone());
+            self.queue.tab.stop_shell(id.clone());
         }
     }
 }

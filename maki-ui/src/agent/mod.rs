@@ -1,7 +1,7 @@
 mod host;
 #[cfg(test)]
 mod model;
-mod port;
+pub(crate) mod port;
 mod remote;
 mod settings;
 pub(crate) mod shared_queue;
@@ -22,9 +22,8 @@ impl TabQueue {
     /// The tab shows the host's settings under its own changes the host has
     /// not shown yet, and the host announced new ones or refused a change.
     pub(crate) fn follow_config(&self, app: &mut App) {
-        if let Some(shown) = self.shown_config()
-            && shown != app.state.config
-        {
+        let shown = self.shown_config();
+        if shown != app.state.config {
             app.show_config(&shown);
         }
     }
@@ -1472,7 +1471,7 @@ maki.api.register_tool({
         let mut handles = stub();
         let mut app = handles.app();
         let gone = TempDir::new().unwrap().path().join(LOST_ID);
-        app.queue.set_cwd(gone);
+        app.queue.tab.set_cwd(gone);
         let refused = |update: &HostUpdate| matches!(update, HostUpdate::Refused { .. });
         let said = told_until(&mut handles, refused);
         take(&mut app, &handles, said);

@@ -67,7 +67,8 @@ impl There {
 
     /// As once a client has the plan carried out.
     fn tell_taken(&mut self) {
-        self.tell(SessionEvent::Config { config: config() });
+        self.announce(config());
+        self.queue.follow_config(&mut self.app);
         let (path, shown) = (None, false);
         self.tell(SessionEvent::PlanFile { path, shown });
     }
@@ -162,11 +163,12 @@ fn the_plan_is_carried_out_in_the_chat(edited: Option<&str>, plans: usize) {
 }
 
 /// It goes ahead of what the user types while the host opens the next session.
-#[test]
-fn a_cleared_session_starts_with_the_plan() {
+#[test_case(There::tell_taken ; "once_the_mode_is_told")]
+#[test_case(|_| {} ; "ahead_of_the_mode")]
+fn a_cleared_session_starts_with_the_plan(told: fn(&mut There)) {
     let mut there = There::open(planned(offer(STEP)));
     there.pick_row(CLEAR);
-    there.tell_taken();
+    told(&mut there);
     let actions = there.app.plan_taken();
     let [Action::OpenElsewhere { request, .. }] = &actions[..] else {
         panic!("the host opens a session");

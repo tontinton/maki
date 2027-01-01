@@ -167,7 +167,7 @@ impl App {
                         if !cut {
                             self.hold_back_prompts(cause.items());
                         }
-                        self.queue.started(cause.items());
+                        self.queue.tab.started(cause.items());
                         if !cut {
                             self.run_began();
                             if !self.queue.has_any(cause.items()) {
@@ -177,7 +177,7 @@ impl App {
                     }
                     SessionEvent::Steered {
                         item: Some(item), ..
-                    } => self.queue.started(slice::from_ref(item)),
+                    } => self.queue.tab.started(slice::from_ref(item)),
                     SessionEvent::ItemDropped { item, .. } => {
                         self.queue.settled(slice::from_ref(item), &self.view);
                         self.settle_status();
@@ -768,7 +768,7 @@ impl App {
         let ran = |item: &QueueItemId| root.runs.iter().any(|it| it.cause.items().contains(item));
         self.queue
             .resync(&running, |item| is_told(item) || ran(item));
-        let is_cut = self.queue.is_cut(&running);
+        let is_cut = self.queue.tab.is_cut(&running);
         for item in &running {
             if !is_told(item) && self.queue.is_unheard(item, &self.view) {
                 break;
@@ -1172,8 +1172,8 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
-    use super::super::agent_events::{TabProjection, project, projection};
     use super::super::tasks::TaskStatus;
+    use super::super::tests::alone::{TabProjection, project, projection};
     use super::super::tests::{
         MOVE_RECEIPT, MOVED_ID, RESEARCH_NAME, SLOW_TOOL, agent_msg, app_with_moved_call,
         app_with_plugin_task, app_with_subagent_call, build_rewind_app, cancel_app, done,
@@ -2003,7 +2003,7 @@ mod tests {
                 store(app, envelope);
             }
             for told in told {
-                app.follow(told, |_| {});
+                app.follow_alone(told, |_| {});
             }
         }
         app.refresh();
@@ -2145,7 +2145,7 @@ mod tests {
         let mut app = streaming_app();
         from_run(&mut app, FIRST_RUN, tool_start(MOVED_ID, SLOW_TOOL));
         cancel_app(&mut app);
-        app.alone.is_cut = true;
+        app.alone_mut().is_cut = true;
         let transcript = AgentEvent::SubagentHistory {
             tool_use_id: NESTED_ID.into(),
             messages: vec![Message::user(PROMPT.into())],

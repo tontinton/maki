@@ -452,38 +452,22 @@ fn open_items(told: &SessionView) -> &[QueueItemId] {
     open.map_or(&[][..], |record| record.cause.items())
 }
 
-/// The session on its host, and what the tab told it.
-struct Host {
-    session: Arc<dyn SessionPort>,
+struct Shared {
+    entries: Mutex<Entries>,
+    /// The session on its host, and what the tab told it.
+    host: Arc<dyn SessionPort>,
     /// The session's settings as the tab shows them.
     settings: Mutex<Settings>,
     said: Mutex<Said>,
 }
 
-struct Shared {
-    entries: Mutex<Entries>,
-    /// `None` for a tab no host serves, which shows what it queues and
-    /// sends it nowhere.
-    host: Option<Host>,
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Shared {
     fn entries(&self) -> MutexGuard<'_, Entries> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn host(&self) -> Option<&dyn SessionPort> {
-        self.host.as_ref().map(|host| &*host.session)
-    }
-
-    fn settings(&self) -> Option<MutexGuard<'_, Settings>> {
-        let settings = &self.host.as_ref()?.settings;
-        Some(settings.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-
-    fn said(&self) -> Option<MutexGuard<'_, Said>> {
-        let said = &self.host.as_ref()?.said;
-        Some(said.lock().unwrap_or_else(PoisonError::into_inner))
+        lock(&self.entries)
     }
 }
 
@@ -507,16 +491,13 @@ pub(crate) struct Start {
     pub(crate) draft: Draft,
 }
 
-pub(crate) fn queue(start: Option<Start>) -> (TabQueue, QueueFeed, UnboundedReceiver<Posted>) {
+pub(crate) fn queue(start: Start) -> (TabQueue, QueueFeed, UnboundedReceiver<Posted>) {
     let (posted, posted_rx) = unbounded_channel();
-    let host = start.map(|start| Host {
-        settings: Mutex::new(Settings::new(start.config)),
-        said: Mutex::new(Said::starting(start.draft)),
-        session: start.host,
-    });
     let shared = Arc::new(Shared {
         entries: Mutex::default(),
-        host,
+        host: start.host,
+        settings: Mutex::new(Settings::new(start.config)),
+        said: Mutex::new(Said::starting(start.draft)),
     });
     (
         TabQueue {
@@ -536,12 +517,10 @@ impl TabQueue {
         let command = queued.command();
         let mut entries = self.shared.entries();
         let item = entries.list(&key, queued)?;
-        if let Some(host) = self.shared.host() {
-            let _ = self.posted.send(Posted {
-                asked: Asked::Item(item.clone()),
-                ack: host.post(key, command),
-            });
-        }
+        let _ = self.posted.send(Posted {
+            asked: Asked::Item(item.clone()),
+            ack: self.shared.host.post(key, command),
+        });
         Some(item)
     }
 
@@ -695,14 +674,17 @@ impl TabQueue {
     /// more to a run. So all that is queued stays queued, for the session file.
     pub(crate) fn close(&self) {
         self.shared.entries().withdrawn = true;
-        if let Some(host) = self.shared.host() {
-            host.leave();
-        }
+        self.shared.host.leave();
     }
 
     /// Whether the tab sent what the host lists as sent by `by`.
     pub(crate) fn is_own(&self, by: Option<&SubscriptionId>) -> bool {
         by.is_some_and(|by| self.shared.entries().own.contains(by))
+    }
+
+    /// Whether the tab shows what a plugin of the host shows `to` one client, or to all.
+    pub(crate) fn is_for_tab(&self, to: Option<&SubscriptionId>) -> bool {
+        to.is_none() || self.is_own(to)
     }
 
     /// Who the tab is to its host, `None` before it subscribed.
@@ -868,9 +850,7 @@ impl TabQueue {
     /// For a command whose refusal changes nothing the tab shows: one that
     /// names what already left, or a session that ended.
     fn post(&self, command: Command) {
-        if let Some(host) = self.shared.host() {
-            drop(host.post(mint_key(), command));
-        }
+        drop(self.shared.host.post(mint_key(), command));
     }
 
     /// For a command that stops something. The tab shows it as over, so the user has to
@@ -882,10 +862,8 @@ impl TabQueue {
     /// For a command the tab shows as done already: its refusal comes back
     /// as what it undoes, see [`super::HostUpdate`].
     fn ask(&self, key: CommandKey, command: Command, asked: Asked) {
-        if let Some(host) = self.shared.host() {
-            let ack = host.post(key, command);
-            let _ = self.posted.send(Posted { asked, ack });
-        }
+        let ack = self.shared.host.post(key, command);
+        let _ = self.posted.send(Posted { asked, ack });
     }
 
     /// A change that leaves what the tab shows as it is, like connecting
@@ -902,16 +880,13 @@ impl TabQueue {
     /// client can have changed it since, and the tab has yet to hear of that.
     pub(crate) fn change(&self, change: ConfigChange) {
         let key = mint_key();
-        if let Some(mut settings) = self.shared.settings() {
-            settings.sent(&change, &key);
-        }
+        lock(&self.shared.settings).sent(&change, &key);
         self.ask_change(key, change);
     }
 
     /// Tells the host the `draft` if it does not know it yet, see [`Said::news`].
     pub(crate) fn sync_draft(&self, draft: Draft, draft_gap: Duration) {
-        let said = self.shared.said();
-        let news = said.and_then(|mut said| said.news(draft, draft_gap));
+        let news = lock(&self.shared.said).news(draft, draft_gap);
         if let Some(command) = news {
             self.post(command);
         }
@@ -921,8 +896,8 @@ impl TabQueue {
     /// when it differs from what was said last, so no way out of a form can leave a hold
     /// behind.
     pub(crate) fn sync_hold(&self, on: bool) {
-        let said = self.shared.said();
-        if said.is_some_and(|mut said| said.holds_wakes(on)) {
+        let is_news = lock(&self.shared.said).holds_wakes(on);
+        if is_news {
             self.post(Command::HoldWakes { on });
         }
     }
@@ -937,8 +912,8 @@ impl TabQueue {
     }
 
     /// The host's settings under the tab's changes it has not shown yet.
-    pub(crate) fn shown_config(&self) -> Option<SessionConfig> {
-        self.shared.settings().map(|settings| settings.shown())
+    pub(crate) fn shown_config(&self) -> SessionConfig {
+        lock(&self.shared.settings).shown()
     }
 
     /// Has the host act on the plan, see [`super::HostUpdate::PlanTaken`].
@@ -1027,62 +1002,6 @@ impl TabQueue {
         mem::take(&mut self.shared.entries().resend)
     }
 
-    /// What the tab still keeps track of, by the map that holds it.
-    #[cfg(test)]
-    pub(crate) fn tracked(&self) -> Vec<&'static str> {
-        let entries = self.shared.entries();
-        let mut names = entries.stopped.iter().chain(&entries.taken_back);
-        [
-            ("sent", entries.live().next().is_some()),
-            ("open", entries.open.is_some()),
-            ("listed", !entries.listed.is_empty()),
-            ("ended", entries.ended),
-            ("resend", !entries.resend.is_empty()),
-            ("names", names.any(|item| !entries.has_sent(item))),
-        ]
-        .into_iter()
-        .filter_map(|(name, held)| held.then_some(name))
-        .collect()
-    }
-
-    /// All the screen has yet to hear the end of, and what the bubble of each says.
-    #[cfg(test)]
-    pub(crate) fn unsettled(&self) -> Vec<(QueueItemId, Option<String>)> {
-        let entries = self.shared.entries();
-        let sent = entries.sent.iter();
-        let unsettled = sent.filter(|entry| entry.heard != Heard::End);
-        let said = |entry: &Entry| Some(entry.queued.message()?.text.clone());
-        unsettled.map(|it| (it.item.clone(), said(it))).collect()
-    }
-
-    /// The prompt that says `text` and is not on screen, which the agent's own events do not
-    /// name.
-    #[cfg(test)]
-    pub(crate) fn undrawn(&self, text: &str) -> Option<QueueItemId> {
-        let entries = self.shared.entries();
-        let mut undrawn = entries.sent.iter().filter(|entry| !entry.queued.drawn);
-        let says = undrawn.find(|entry| {
-            let message = entry.queued.message();
-            message.is_some_and(|message| message.text == text)
-        });
-        says.map(|entry| entry.item.clone())
-    }
-
-    /// The rows of the panel the tab sent itself.
-    #[cfg(test)]
-    pub(super) fn own_panel(&self) -> Vec<QueueItemId> {
-        let entries = self.shared.entries();
-        entries.panel().map(|entry| entry.item.clone()).collect()
-    }
-
-    /// What the tab posted and no run has yet, by item.
-    #[cfg(test)]
-    pub(super) fn items(&self) -> Vec<QueueItemId> {
-        let entries = self.shared.entries();
-        let items = entries.waiting();
-        items.map(|entry| entry.item.clone()).collect()
-    }
-
     /// The prompts of the tab that the panel shows.
     pub(crate) fn prompts(&self) -> Vec<Waiting> {
         let entries = self.shared.entries();
@@ -1120,26 +1039,22 @@ impl QueueFeed {
     /// A hold goes with its subscription, so a new one needs it said again. That goes out
     /// under the lock, or it could follow the word of the tab that it holds no more.
     pub(super) fn hold_again(&self) {
-        if let (Some(said), Some(host)) = (self.shared.said(), self.shared.host())
-            && said.is_holding_wakes()
-        {
-            drop(host.post(mint_key(), Command::HoldWakes { on: true }));
+        let said = lock(&self.shared.said);
+        if said.is_holding_wakes() {
+            let hold = Command::HoldWakes { on: true };
+            drop(self.shared.host.post(mint_key(), hold));
         }
     }
 
     /// The session's settings as the host announced them.
     pub(super) fn announced(&self, config: SessionConfig) {
-        if let Some(mut settings) = self.shared.settings() {
-            settings.announced(config);
-        }
+        lock(&self.shared.settings).announced(config);
     }
 
     /// The host answered the setting change `key`. `true` when it was still
     /// pending, so what the tab shows may change.
     pub(super) fn settled(&self, key: &CommandKey) -> bool {
-        self.shared
-            .settings()
-            .is_some_and(|mut settings| settings.settled(key))
+        lock(&self.shared.settings).settled(key)
     }
 
     /// The host's queue now. What the open run has is in there too, until its message is
@@ -1322,12 +1237,11 @@ fn permission(answer: AgentAnswer) -> PermissionAnswer {
 
 #[cfg(test)]
 mod tests {
-    use std::future::pending;
-
-    use maki_protocol::{CursorSide, MessageId, Mode, ResumePoint, Subscription};
+    use maki_protocol::{CursorSide, MessageId};
     use maki_providers::ImageMediaType;
     use test_case::test_case;
 
+    use super::super::port::tests::{Takes, queue_to};
     use super::*;
 
     const FIRST: &str = "first";
@@ -1358,7 +1272,7 @@ mod tests {
     }
 
     fn detached() -> (TabQueue, QueueFeed) {
-        let (tx, feed, _posted) = queue(None);
+        let (tx, feed, _posted) = queue_to(Arc::new(Takes::default()));
         (tx, feed)
     }
 
@@ -1627,30 +1541,13 @@ mod tests {
         assert_eq!(commands, Vec::from_iter(cut));
     }
 
-    /// Takes note of what the host gets.
-    #[derive(Default)]
-    struct Takes(Mutex<Vec<Command>>);
-
-    impl SessionPort for Takes {
-        fn post(&self, _: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
-            self.0.lock().unwrap().push(command);
-            Box::pin(pending())
-        }
-
-        fn leave(&self) {}
-
-        fn resubscribe(&self, _: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
-            Box::pin(pending())
-        }
-    }
-
     /// Between two commands the cut run could end, and a prompt that still waits would start
     /// one more.
     #[test_case(true ; "of_a_run_the_tab_knows")]
     #[test_case(false ; "of_a_run_the_tab_has_yet_to_hear_of")]
     fn an_esc_stops_what_waits_ahead_of_the_run(is_heard: bool) {
         let takes = Arc::new(Takes::default());
-        let (tab, feed, _posted) = hosted(Arc::clone(&takes) as _);
+        let (tab, feed, _posted) = queue_to(Arc::clone(&takes) as _);
         let running = tab.push(message(FIRST, true)).unwrap();
         let covered = tab.push(message(SECOND, false)).unwrap();
         let run = run();
@@ -1674,7 +1571,7 @@ mod tests {
     #[test]
     fn a_prompt_goes_out_as_typed_with_its_pictures() {
         let takes = Arc::new(Takes::default());
-        let (tab, _feed, _posted) = hosted(Arc::clone(&takes) as _);
+        let (tab, _feed, _posted) = queue_to(Arc::clone(&takes) as _);
         let picture = ImageSource::new(ImageMediaType::Png, Arc::from(SECOND));
         let input = PromptInput {
             text: COMMAND_LINE.into(),
@@ -1794,24 +1691,6 @@ mod tests {
         assert_eq!(tab.text_messages(), [SECOND]);
     }
 
-    /// A tab whose session `host` runs.
-    fn hosted(host: Arc<dyn SessionPort>) -> (TabQueue, QueueFeed, UnboundedReceiver<Posted>) {
-        queue(Some(Start {
-            host,
-            config: SessionConfig {
-                model: SESSION.into(),
-                mode: Mode::Build,
-                thinking: None,
-                thinking_picked: false,
-                fast: false,
-                yolo: false,
-                workflow: false,
-                context_window: None,
-            },
-            draft: Draft::default(),
-        }))
-    }
-
     fn started(feed: &QueueFeed, run: &RunId, item: &QueueItemId) {
         let items = vec![item.clone()];
         feed.run_started(run.clone(), RunCause::Prompt { items });
@@ -1829,5 +1708,58 @@ mod tests {
 
         let kept = recovered.into_iter().map(|(item, _)| item);
         assert_eq!(kept.chain(tab.items()).collect::<Vec<_>>(), [item]);
+    }
+
+    impl TabQueue {
+        /// What the tab still keeps track of, by the map that holds it.
+        pub(crate) fn tracked(&self) -> Vec<&'static str> {
+            let entries = self.shared.entries();
+            let mut names = entries.stopped.iter().chain(&entries.taken_back);
+            [
+                ("sent", entries.live().next().is_some()),
+                ("open", entries.open.is_some()),
+                ("listed", !entries.listed.is_empty()),
+                ("ended", entries.ended),
+                ("resend", !entries.resend.is_empty()),
+                ("names", names.any(|item| !entries.has_sent(item))),
+            ]
+            .into_iter()
+            .filter_map(|(name, held)| held.then_some(name))
+            .collect()
+        }
+
+        /// All the screen has yet to hear the end of, and what the bubble of each says.
+        pub(crate) fn unsettled(&self) -> Vec<(QueueItemId, Option<String>)> {
+            let entries = self.shared.entries();
+            let sent = entries.sent.iter();
+            let unsettled = sent.filter(|entry| entry.heard != Heard::End);
+            let said = |entry: &Entry| Some(entry.queued.message()?.text.clone());
+            unsettled.map(|it| (it.item.clone(), said(it))).collect()
+        }
+
+        /// The prompt that says `text` and is not on screen, which the agent's own events do not
+        /// name.
+        pub(crate) fn undrawn(&self, text: &str) -> Option<QueueItemId> {
+            let entries = self.shared.entries();
+            let mut undrawn = entries.sent.iter().filter(|entry| !entry.queued.drawn);
+            let says = undrawn.find(|entry| {
+                let message = entry.queued.message();
+                message.is_some_and(|message| message.text == text)
+            });
+            says.map(|entry| entry.item.clone())
+        }
+
+        /// The rows of the panel the tab sent itself.
+        pub(in crate::agent) fn own_panel(&self) -> Vec<QueueItemId> {
+            let entries = self.shared.entries();
+            entries.panel().map(|entry| entry.item.clone()).collect()
+        }
+
+        /// What the tab posted and no run has yet, by item.
+        pub(in crate::agent) fn items(&self) -> Vec<QueueItemId> {
+            let entries = self.shared.entries();
+            let items = entries.waiting();
+            items.map(|entry| entry.item.clone()).collect()
+        }
     }
 }

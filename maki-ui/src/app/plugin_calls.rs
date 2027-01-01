@@ -117,7 +117,7 @@ impl App {
         let asked = &self.view.ui_calls;
         let asked = asked
             .iter()
-            .filter(|asked| self.queue.is_for_tab(Some(&asked.to)));
+            .filter(|asked| self.queue.tab.is_for_tab(Some(&asked.to)));
         let asked: Vec<_> = asked.cloned().collect();
         for asked in asked {
             self.begin_call(&asked.call, &asked.ask);
@@ -125,7 +125,7 @@ impl App {
     }
 
     pub(crate) fn answer_call(&self, call: UiCallId, answer: UiAnswer) {
-        self.queue.tell_ui(UiInput::Reply { call, answer });
+        self.queue.tab.tell_ui(UiInput::Reply { call, answer });
     }
 
     /// The editor is closed.
