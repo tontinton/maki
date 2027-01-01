@@ -12,6 +12,8 @@ mod outbox;
 mod rtt;
 mod stay;
 mod stop;
+#[cfg(unix)]
+mod terminal;
 mod trust;
 
 use std::array;

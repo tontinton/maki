@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use maki_lua::{
     BuiltinAction, CommandCaller, LuaCommandInfo, PackCommand, PackPreparation, PluginReach,
 };
-use maki_protocol::ConfigChange;
+use maki_protocol::{ConfigChange, TerminalProgram};
 use maki_storage::input_history::InputHistory;
 use maki_storage::paths;
 
@@ -14,9 +14,20 @@ use super::{
     YOLO_OFF_MSG, YOLO_ON_MSG,
 };
 use crate::agent::shared_queue::mint_key;
-use crate::components::command::{ParsedCommand, needs_of};
+use crate::components::command::{ParsedCommand, USER_ONLY_SUFFIX, needs_of};
 use crate::components::permissions_picker::PermissionsPickerAction;
 use crate::components::{Action, ExitRequest, Needs, Status};
+
+/// The user typed the command or picked it from the list. Only this module makes one, so what
+/// takes one never happens because a plugin, a tool, a host or a link wants it.
+pub struct ByUser(());
+
+#[cfg(test)]
+impl ByUser {
+    pub(crate) fn in_a_test() -> Self {
+        Self(())
+    }
+}
 
 impl App {
     /// Entry point for `maki.api.run_command`: splits a command line into the
@@ -43,16 +54,26 @@ impl App {
             args: args.trim().to_string(),
             bang: false,
         };
-        Ok(self.execute_at(cmd, depth))
+        Ok(self.execute_at(cmd, depth, None))
     }
 
     /// The user typed or picked it.
     pub(crate) fn execute_command(&mut self, cmd: ParsedCommand) -> Vec<Action> {
-        self.execute_at(cmd, 0)
+        self.execute_at(cmd, 0, Some(ByUser(())))
+    }
+
+    /// A plugin pressed Enter on it.
+    pub(super) fn execute_submitted(&mut self, cmd: ParsedCommand) -> Vec<Action> {
+        self.execute_at(cmd, 0, None)
     }
 
     /// {depth} is the `maki.api.run_command` hop count, 0 for what the user did.
-    fn execute_at(&mut self, cmd: ParsedCommand, depth: u8) -> Vec<Action> {
+    fn execute_at(
+        &mut self,
+        cmd: ParsedCommand,
+        depth: u8,
+        by_user: Option<ByUser>,
+    ) -> Vec<Action> {
         let offered = self.command_palette.offered(&cmd.name);
         let is_of_a_plugin = offered.is_some_and(|command| command.plugin);
         let needs = match offered {
@@ -104,10 +125,12 @@ impl App {
                 self.mcp_picker.open(&self.view);
                 vec![]
             }
-            "/login" => {
+            "/login" if self.own_host.is_some() => {
                 self.login_picker.open(self.storage.clone());
                 vec![]
             }
+            "/login" => self.step_aside(TerminalProgram::Login, &cmd, by_user),
+            "/terminal" => self.step_aside(TerminalProgram::Shell, &cmd, by_user),
             name @ ("/cd" | "/reload" | "/trust") => match (name, self.own_host.clone()) {
                 (_, None) => self.run_there(name, &cmd),
                 ("/cd", Some(_)) => self.cmd_cd(&cmd.args),
@@ -176,6 +199,23 @@ impl App {
             _ if is_of_a_plugin => self.run_on_host(cmd.line()),
             _ => vec![],
         }
+    }
+
+    fn step_aside(
+        &mut self,
+        program: TerminalProgram,
+        cmd: &ParsedCommand,
+        by_user: Option<ByUser>,
+    ) -> Vec<Action> {
+        if !self.meets(Needs::Session) {
+            return vec![];
+        }
+        match (by_user, self.out_of_reach()) {
+            (Some(by_user), None) => return vec![Action::OpenTerminal { program, by_user }],
+            (Some(_), Some(away)) => self.flash(away.into()),
+            (None, _) => self.flash(format!("{}{USER_ONLY_SUFFIX}", cmd.name)),
+        }
+        vec![]
     }
 
     /// The palette has what the host offers, on every tab.

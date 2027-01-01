@@ -23,7 +23,7 @@ const TIMEOUT: Duration = Duration::from_millis(500);
 const DA1: &[u8] = b"\x1b[c";
 
 #[cfg(unix)]
-fn tty() -> Option<OwnedFd> {
+pub(crate) fn tty() -> Option<OwnedFd> {
     match stdin().is_terminal() {
         true => stdin().as_fd().try_clone_to_owned().ok(),
         false => File::open("/dev/tty").ok().map(OwnedFd::from),

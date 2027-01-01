@@ -315,7 +315,7 @@ impl App {
         let Some(host) = &self.link.host else {
             return AUTH_EXPIRED_MSG.to_owned();
         };
-        format!("Token expired. Run `maki auth login` on {host}, then press Enter to retry.")
+        format!("Token expired. Type /login to sign in on {host}, then press Enter to retry.")
     }
 
     /// `message`, and the machine to log in on if it asks for that.

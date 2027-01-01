@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use maki_agent::headless::SessionSetup;
+use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::permissions::{PermissionManager, PluginRuleStore};
 use maki_agent::tools::{LocalTools, ToolRegistry};
 use maki_agent::{AgentConfig, CancelToken, HostPrompt, ToolOutputLines};
@@ -17,6 +17,7 @@ use maki_providers::model::Model;
 use maki_storage::StateDir;
 
 use crate::host::{SessionFactory, SetupRequest};
+use crate::services::first_login::FirstLogin;
 use crate::services::mcp::SharedMcp;
 use crate::services::trust;
 
@@ -27,6 +28,8 @@ use crate::services::trust;
 /// the runtime.
 pub struct StackFactory {
     pub model: Model,
+    /// Set if `model` only stands in for the one that nobody signed in for yet.
+    pub first_login: Option<Arc<FirstLogin>>,
     pub config: AgentConfig,
     pub tool_output_lines: ToolOutputLines,
     pub timeouts: Timeouts,
@@ -89,8 +92,12 @@ impl SessionFactory for StackFactory {
         };
         let servers = self.mcp.join(folder, &mcp_servers, project_config.clone());
         let (mcp_handle, mcp_error) = servers.await;
+        let found = match &self.first_login {
+            Some(login) => login.model().await,
+            None => None,
+        };
         Ok(SessionSetup {
-            model: self.model.clone(),
+            model: found.unwrap_or_else(|| self.model.clone()),
             registry: Arc::clone(ToolRegistry::global_arc()),
             config: self.config.clone(),
             tool_output_lines: self.tool_output_lines,
@@ -114,6 +121,18 @@ impl SessionFactory for StackFactory {
 
     fn model_policy(&self) -> Arc<ModelPolicy> {
         Arc::clone(&self.model_policy)
+    }
+
+    fn connector(&self) -> Option<Arc<dyn Connector>> {
+        let login = Arc::clone(self.first_login.as_ref()?);
+        Some(login)
+    }
+
+    async fn after_login(&self, model: String) -> String {
+        match &self.first_login {
+            Some(login) => login.instead_of(model).await,
+            None => model,
+        }
     }
 }
 
@@ -153,6 +172,7 @@ enabled = false
     fn factory(state: &TempDir) -> StackFactory {
         StackFactory {
             model: Model::from_spec(MODEL).unwrap(),
+            first_login: None,
             config: AgentConfig::default(),
             tool_output_lines: OUTPUT_LINES,
             timeouts: Timeouts::default(),

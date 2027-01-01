@@ -151,7 +151,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
-        needs: Needs::OwnHost,
+        needs: Needs::Nothing,
     },
     BuiltinCommand {
         name: "/cd",
@@ -228,6 +228,14 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand {
         name: "/permissions",
         description: "View and remove permission rules",
+        max_args: 0,
+        bang: false,
+        plugin_access: PluginAccess::UserOnly,
+        needs: Needs::Session,
+    },
+    BuiltinCommand {
+        name: "/terminal",
+        description: "Open a shell where the session runs (exit comes back)",
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,

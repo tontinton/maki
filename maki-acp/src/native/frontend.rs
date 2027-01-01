@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 use futures::{FutureExt, StreamExt};
 use maki_protocol::{
     ApiError, Command, EventStream, Sequenced, SessionApi, SessionId, SubscribeRequest,
-    Subscription, SubscriptionId, is_for_a_plugin,
+    Subscription, SubscriptionId, TerminalInput, is_for_a_plugin,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -20,10 +20,11 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::unconstrained;
 use tracing::{debug, warn};
 
+use super::terminal::{self, Inlet};
 use super::{
     CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, FILES, INFO, LIST, Listed, OPEN,
-    SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, TRUST, Tagged,
-    initialize, rpc_error,
+    SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, TERMINAL,
+    TERMINAL_INPUT, TRUST, Tagged, initialize, rpc_error,
 };
 use crate::connection::{
     Connection, Handler, METHOD_NOT_FOUND, Notification, Request, Responder, RpcError, lock,
@@ -47,18 +48,20 @@ pub(crate) fn frontend(
 ) -> (Native, Writer) {
     let (writes, queued) = unbounded_channel();
     let writer = Writer {
-        conn,
+        conn: conn.clone(),
         writes: queued,
         streams: Streams::default(),
     };
     let native = Native {
         host,
+        conn,
         writes,
         link: Link {
             lanes: Arc::default(),
             seats,
         },
         subscribing: Arc::default(),
+        typed: Inlet::default(),
     };
     (native, writer)
 }
@@ -67,11 +70,14 @@ pub(crate) fn frontend(
 /// answer goes through the [`Writer`].
 pub(crate) struct Native {
     host: Arc<dyn SessionApi>,
+    conn: Connection,
     writes: UnboundedSender<Write>,
     link: Link,
     /// The streams whose subscribe the host has not answered yet. Giving
     /// one up takes it out, so it never attaches.
     subscribing: Arc<Mutex<HashSet<StreamTag>>>,
+    /// What the client types in its terminal.
+    typed: Inlet<TerminalInput>,
 }
 
 /// The commands that wait behind the one the host is applying, per subscription.
@@ -180,6 +186,11 @@ impl Handler for Native {
             INFO => request.respond(encode(self.host.info())),
             SEND => self.send(request),
             SUBSCRIBE => self.subscribe(request),
+            TERMINAL => {
+                let host = Arc::clone(&self.host);
+                terminal::open(host, self.conn.clone(), &self.typed, request);
+            }
+            TERMINAL_INPUT => self.typed.take(request),
             OPEN | LIST | DETACH | CLOSE | DELETE | FILES | TRUST => self.call(request),
             _ => return Some(request),
         }

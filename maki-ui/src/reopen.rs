@@ -22,7 +22,7 @@ const SHORT_LIFE: Duration = Duration::from_secs(60);
 pub(crate) const SHORT_LIVES_MAX: u32 = 5;
 const DIES_EACH_TIME: &str = "the host ended each time right after it was asked for the session";
 const NOT_RENEWED: &str = "Not reloaded, as the host still works";
-const IN_THE_BACKGROUND: &str = "in the background, see /tasks";
+const IN_THE_BACKGROUND: &str = "in the background, see /tasks, or in a terminal";
 const UNTITLED: &str = "a new session";
 
 /// How long the hosts lasted that a tab had one after the other.

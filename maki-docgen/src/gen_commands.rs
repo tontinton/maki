@@ -174,7 +174,7 @@ fn write_plugin_access(out: &mut String, bundled: &[LuaCommandInfo]) {
     .unwrap();
     writeln!(
         out,
-        "- Only when you type it: {}. These change permissions, folder trust, or installed packages.",
+        "- Only when you type it: {}. These change permissions, folder trust, or installed packages, or open a shell.",
         builtin_names(PluginAccess::UserOnly).join(", ")
     )
     .unwrap();

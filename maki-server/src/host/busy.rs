@@ -6,16 +6,17 @@ use super::driver::Driver;
 use super::{COMMANDS_MAX, LocalHost};
 
 impl LocalHost {
-    /// Whether any session has a run, a prompt that waits, an ask, a `!`, a background task
-    /// or a result that is about to start a run. A result that waits for a prompt counts only
-    /// while a client is there, or a host nobody comes back to would stay for good. One that
-    /// does not answer keeps the caller waiting, so a session that hangs never looks idle.
+    /// Whether any session has a run, a prompt that waits, an ask, a `!`, a terminal, a
+    /// background task or a result that is about to start a run. A result that waits for a
+    /// prompt counts only while a client is there, or a host nobody comes back to would stay for
+    /// good. One that does not answer keeps the caller waiting, so a session that hangs never
+    /// looks idle.
     pub async fn is_busy(&self) -> bool {
         let sessions = self.registry.sessions().clone();
         let sessions = sessions.values();
         let are_busy = sessions.map(|hosted| hosted.look(&hosted.name, Driver::is_busy));
         // One that ended meanwhile is saved.
-        join_all(are_busy).await.contains(&Ok(true))
+        join_all(are_busy).await.contains(&Ok(true)) || self.registry.terminals.is_any_open()
     }
 
     /// Whether the host may go now. Then it takes no command any more, so no run starts

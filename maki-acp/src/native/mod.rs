@@ -10,6 +10,7 @@
 mod contract;
 mod frontend;
 mod serve;
+pub(crate) mod terminal;
 
 pub(crate) use frontend::Seats;
 pub(crate) use serve::serve;
@@ -59,11 +60,15 @@ pub(crate) const CLOSE: &str = "maki/close";
 pub(crate) const DELETE: &str = "maki/delete";
 pub(crate) const FILES: &str = "maki/files";
 pub(crate) const TRUST: &str = "maki/trust";
+pub(crate) const TERMINAL: &str = "maki/terminal";
+pub(crate) const TERMINAL_INPUT: &str = "maki/terminal/input";
 /// The notification of the client.
 pub(crate) const DROP: &str = "maki/drop";
 /// Notifications of the host.
 pub(crate) const EVENT: &str = "maki/event";
 pub(crate) const END: &str = "maki/end";
+/// The request of the host.
+pub(crate) const TERMINAL_OUTPUT: &str = "maki/terminal/output";
 /// Every refusal of the host. `data` is the `ApiError` itself.
 pub(crate) const API_ERROR: i32 = -32001;
 
@@ -231,12 +236,16 @@ pub(crate) fn api_error(method: &str, error: RpcError) -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use maki_protocol::{AskKinds, ClientInfo, ClientKind, RejectCode, Subscriber};
+    use maki_protocol::{
+        AskKinds, Bytes, ClientInfo, ClientKind, OpenTerminal, RejectCode, Subscriber,
+        TerminalProgram, TerminalSize,
+    };
     use maki_providers::LOG_FORMAT_VERSION;
     use maki_storage::paths::fnv1a_64;
     use serde_json::to_string;
     use test_case::test_case;
 
+    use super::terminal::{Exited, Opening, Piece};
     use super::*;
     use crate::connection::INTERNAL_ERROR;
 
@@ -418,6 +427,23 @@ mod tests {
                 sequenced: (),
             }),
             to_string(&Tagged { stream: 1 }),
+            to_string(&Opening {
+                terminal: 1,
+                subscription: subscription(),
+                open: OpenTerminal {
+                    program: TerminalProgram::Shell,
+                    term: String::new(),
+                    size: TerminalSize {
+                        rows: 1,
+                        columns: 1,
+                    },
+                },
+            }),
+            to_string(&Piece {
+                terminal: 1,
+                piece: Bytes(Vec::new()),
+            }),
+            to_string(&Exited { code: 1 }),
         ]
     }
 
@@ -428,8 +454,22 @@ mod tests {
         let schema = SCHEMA.lines().skip(1);
         let schema = schema.skip_while(|line| *line != END_OF_HEADER);
         let methods = [
-            INFO, OPEN, LIST, SEND, SUBSCRIBE, DETACH, CLOSE, DELETE, FILES, TRUST, DROP, EVENT,
+            INFO,
+            OPEN,
+            LIST,
+            SEND,
+            SUBSCRIBE,
+            DETACH,
+            CLOSE,
+            DELETE,
+            FILES,
+            TRUST,
+            DROP,
+            EVENT,
             END,
+            TERMINAL,
+            TERMINAL_INPUT,
+            TERMINAL_OUTPUT,
         ];
         let samples: Vec<String> = samples().into_iter().map(Result::unwrap).collect();
         let numbers = format!("{API_ERROR} {LOG_FORMAT_VERSION}");

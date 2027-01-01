@@ -3,6 +3,7 @@
 
 pub(crate) mod btw;
 pub mod commands;
+pub mod first_login;
 pub mod mcp;
 pub mod models;
 pub mod question;

@@ -144,6 +144,10 @@ When the agent finished a plan, every terminal on the session shows it and asks 
 
 A `!` or `!!` command runs on the host, as the user of the host, in the folder of the session. It gets the env of the host and not that of your terminal here, without the API keys of the providers. Maki asks for no permission, since you typed the command. Every terminal on the session shows it with its output. `Esc Esc` during a run stops it too. If you quit, it goes on, and it ends by itself after 5 minutes. When the session ends, as with `maki serve stop`, the command ends with it.
 
+`/terminal` opens a shell on the host, in the folder of the session. The TUI steps aside for it, as it does for `$EDITOR`, and `exit` brings the chat back. It is your login shell there (`$SHELL -l`), with the env of a `!` command. Every key goes to the shell, `Ctrl+C` and `Ctrl+Z` included. It uses the connection that is open, so it asks for no password and works in a container and on a [port](#a-port-preview) too. Nobody else on the session sees it, and the model does not read it. The session goes on meanwhile.
+
+The shell ends when you quit, when the link drops or when the session ends. Use `tmux` or `nohup` in it for work that should stay. Like any shell you reach by ssh, a hostile host can send escape codes to your terminal while it is open. Only you can open one, by typing the command.
+
 When the host was stopped or crashed, the TUI starts it again and opens the session by itself. The chat says so. A run that was going is cut off. Prompts that waited are in the input, above what you were typing, and so are those you sent while the host was away. They keep their images. None of them runs until you press `Enter`. If several terminals are on the session, each of them has the prompts that waited, so send them from one.
 
 A queued `/compact` is dropped, and the chat names it, like a `!` command that may have run. `/yolo` and the permission rules of the session are gone with the host. If the next host cannot open the session after ten tries, or five hosts in a row end within a minute of being asked for it, the chat says why and the input keeps its text.
@@ -166,8 +170,9 @@ Maki says so when you try something that does not work on a remote session yet:
 
 | Missing | Instead |
 |---------|---------|
-| `/login`, `/packupdate`, `/packdel` | Run Maki on the host |
-| Tiers in `/model`, `/context model` | Run Maki on the host |
+| `/packupdate`, `/packdel` | Run `maki` in `/terminal`, then `/reload` |
+| Tiers in `/model`, `/context model` | Run `maki` in `/terminal`, then `/reload` |
+| Signing in to an MCP server | Run `maki mcp auth NAME` in `/terminal` |
 
 The host's plugins run there, and your TUI draws their windows, lists, keymaps, hint lines and commands. Plugins of this machine do not run in a remote session. `@` opens the file picker, without the sources of plugins.
 
@@ -183,7 +188,7 @@ maki --remote docker://box
 ```
 
 - **Maki** has to be on the `PATH` of the container. If it is missing or too old, Maki prints the one command that puts it into `/usr/local/bin` there. With a release for Linux that command is a `docker cp` of your own Maki. Otherwise it runs the installer there, which needs `curl`. To keep it when the container is made anew, install it in the image.
-- **Keys and tools** come from the container. A host gets every variable of `docker run -e` and of the image, and no login shell runs, so `.bashrc` and `.profile` are not read. Nothing of the env here goes in. You can also sign in there, with `docker exec -it box maki auth login`.
+- **Keys and tools** come from the container. A host gets every variable of `docker run -e` and of the image, and no login shell runs, so `.bashrc` and `.profile` are not read. Nothing of the env here goes in. You can also sign in there, with `/login`.
 - **The user** is the one the container runs as, which is often root. Its home has the sessions, logins and trust decisions of the container. Put `~/.local/state/maki` on a volume to keep the sessions when the container is made anew.
 - **The folder** is an absolute path in the container. A name is that of a container that runs, or its id.
 
@@ -315,11 +320,13 @@ After `maki serve stop` or a crash Maki starts a new host while the editor is op
 
 A host opens no network port. From another machine it is reached over ssh, or by a [listener](#a-port-preview) that you start. It refuses a connection from another user, and a client refuses a socket another user owns or can reach.
 
-Credentials stay on the host. Sign in there, with `maki auth login` in a shell (`ssh -t devbox maki auth login`) or `/login` in a TUI that runs on that machine.
+Credentials stay on the host. `/login` runs `maki auth login` there in place of the chat, and brings the chat back at its end. What you type goes to that command alone. On a machine with a browser it may open the page there, so pick the device code login where there is one.
 
-If the host cannot reach the model of a session as it opens, the session stays open and the chat says why. Pick another model with `/model`. If a login was missing, sign in on the host first.
+A host without any login starts too. The chat says that there is no model, and so does the answer to each prompt. After `/login` the next prompt runs on the model of that login, and the model also reads what you sent before.
 
-If a login expires in the middle of a run, the run waits and the chat names the host. Sign in there, then press Enter in the TUI. One Enter retries every run of the session that waits, subagents included. Esc stops the run instead. If no TUI is attached when the login expires, the run fails with the login error.
+If the host cannot reach the model of a session as it opens, the session stays open and the chat says why. Sign in with `/login`, or pick another model with `/model`.
+
+If a login expires in the middle of a run, the run waits and the chat names the host. Sign in with `/login`, then press Enter. One Enter retries every run of the session that waits, subagents included. Esc stops the run instead. If no TUI is attached when the login expires, the run fails with the login error.
 
 ## Versions
 

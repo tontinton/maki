@@ -45,6 +45,7 @@ mod backend;
 mod event_loop;
 mod input;
 mod present;
+mod remote_terminal;
 mod reopen;
 mod terminal;
 mod terminal_image;

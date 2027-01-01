@@ -9,7 +9,7 @@ use color_eyre::Result;
 use color_eyre::eyre::Context;
 use maki_acp::daemon::{IDLE_LIMIT, Listening, Place, say_started, use_lent_agent};
 use maki_server::services::models::Models;
-use maki_server::{LocalHost, PluginUi};
+use maki_server::{LocalHost, PluginUi, TerminalPrograms};
 
 use super::acp::host_params;
 use crate::bootstrap::{Bootstrap, Mode};
@@ -38,6 +38,7 @@ pub async fn run(cli: Cli, socket: PathBuf, folder: PathBuf) -> Result<()> {
     params.models = Models::discover(params.factory.model_policy());
     params.settings.folder = Some(folder);
     params.ui = PluginUi::of(&mut stack.plugin_host, None);
+    params.terminals = TerminalPrograms::of_this_process();
     let host = Arc::new(LocalHost::new(params));
     listening.serve(host, IDLE_LIMIT, interrupt.stop()).await;
     teardown.finish(stack.plugin_host);

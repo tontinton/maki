@@ -42,7 +42,8 @@ use maki_agent::{BufferSnapshot, TaskEnd, ToolInput, ToolOutput};
 use maki_lua::{ChatItemStatus, PackCommand, PackPlan};
 use maki_protocol::{
     AskAnswer, AskId, Cursor, FileSearch, FoundFiles, OpenSession as HostedSession,
-    PermissionAnswer, SessionId, ShellId, ToolCallId, ToolStatus as WireToolStatus, UiCallId,
+    PermissionAnswer, SessionId, ShellId, TerminalProgram, ToolCallId,
+    ToolStatus as WireToolStatus, UiCallId,
 };
 use maki_providers::{ImageSource, ModelTier};
 use ratatui::Frame;
@@ -57,6 +58,7 @@ use tokio::sync::oneshot;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::agent::QueuedMessage;
+use crate::app::ByUser;
 
 pub(crate) use maki_providers::IMAGE_PLACEHOLDER;
 
@@ -387,6 +389,11 @@ pub enum Action {
     },
     /// `/cd` to this folder of another host, as the user typed it.
     MoveThere(String),
+    /// The host's bytes go to the real terminal as they are, so only the user can ask for it.
+    OpenTerminal {
+        program: TerminalProgram,
+        by_user: ByUser,
+    },
     Suspend,
 }
 
@@ -426,6 +433,7 @@ impl Action {
             | Self::AnswerForm { .. }
             | Self::ChangeModel(_)
             | Self::Compact(_)
+            | Self::OpenTerminal { .. }
             | Self::Btw(_) => Needs::Session,
             Self::RebuildModel
             | Self::RefreshProvider { .. }

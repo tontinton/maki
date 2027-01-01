@@ -72,6 +72,8 @@ impl LocalHost {
             })
         });
         let all_ended = timeout(limit, join_all(ends)).await.is_ok();
+        // The process exits without a drop, and nothing may be left behind in one.
+        self.registry.terminals.end().await;
         if !all_ended {
             let hanging = self.registry.live();
             warn!(?hanging, ?limit, "sessions outlived the shutdown");

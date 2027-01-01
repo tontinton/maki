@@ -198,8 +198,8 @@ not a dead end.
 ## 9. Remote login
 
 **Decision.** Credentials live on the server, and the user signs in there, with
-`maki auth login` at a terminal or `/login` in a TUI on that machine. No wire carries a
-login (decision 41).
+`maki auth login` at a terminal or `/login` in a TUI on that machine. No message of the wire
+carries a login (decision 41). `/login` from elsewhere is that command in a terminal (decision 46).
 
 **Why.** The server makes the provider calls. Secrets must never sit in a generic form a
 third-party client may log.
@@ -2168,7 +2168,7 @@ server for every change of the protocol. maki processes speak the native wire.
 - Once an editor ships v2, port it back from the tag in one go, against the schema of then.
 - A client that asks for v2 or later at `initialize` is answered with v1, and decides whether
   it speaks that.
-- `/login` in the TUI of a remote session says that it is not there. `/reload` has the host end
+- `/login` in the TUI of a remote session is decision 46. `/reload` has the host end
   (`SessionApi::end_if_idle`, by the `EndIfIdle` of `maki/host/status`), and the TUI starts the next
   one of the folder by its redial. A host with work of anybody stays, and no client can force it.
 - The todo list is in the last `todo_write` call (`ToolOutput::TodoList`).
@@ -2278,3 +2278,28 @@ the data, since its loop does both. So it stays whole, and only what it shows cr
   until the next one is there, by the same ranking, so typing does not wait for the link.
 - **Tools of plugins** work on any session. A call, its output, its live body (decision 34) and
   the asks it raises (decision 7) are session events.
+
+## 46. One terminal over the wire
+
+**Decision.** Jan 1. `/terminal` shows a login shell of the host's user in the folder of the
+session, and `/login` on a host elsewhere shows `maki auth login` there. The TUI steps aside for it
+as for `$EDITOR`. It goes by the link that is there (`SessionApi::terminal`), on every way in.
+
+**Why.** It is one answer for all that is rare, like tiers, packages and logins. `ssh -t` would ask
+for the password again, and a port has no ssh.
+
+**Consequences.**
+- **A client picks a program and never names one** (`TerminalProgram`), so no later bug makes it a
+  free command. It gives no right that `!` does not give: the same user, folder and env.
+- **Only the user opens one.** The bytes reach his terminal raw, as with ssh. The UI needs a
+  `ByUser` for it, which only a command that he typed or picked has. ACP, the SDK and `-p` have no
+  terminals to give (`HostParams::terminals`).
+- **It is no event.** Nothing of it is in the log or the view, nobody else sees it, and nothing is
+  told again. After a lost link it is over.
+- **Its life is that of one request** (`maki/terminal`), answered with the exit code. A cancel, a
+  lost link, the end of the subscription, of the session or of the host hangs it up, with a kill
+  after a second. A client has one at a time.
+- **Each piece is a request too**, answered once it was taken, with 8 ahead at most. So a side that
+  does not read stops the other one, and no event waits behind more than 32 KiB of output.
+- **A host without a login starts** and says so in each session. After `/login` every session
+  connects to its model again, or to the one that was found only then.

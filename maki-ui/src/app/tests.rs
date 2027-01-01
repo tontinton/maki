@@ -5491,6 +5491,7 @@ fn run_cmdline_refuses_session_commands_without_their_permission(
 #[test_case("/trust" ; "trust")]
 #[test_case(PACKUPDATE ; "packupdate")]
 #[test_case("/packdel" ; "packdel")]
+#[test_case("/terminal" ; "terminal")]
 fn run_cmdline_leaves_user_only_commands_to_the_user(cmdline: &str) {
     let mut app = test_app();
 
@@ -8361,6 +8362,7 @@ fn current_submit(app: &App, caller: PluginReach) -> InputSubmit {
 /// The agent is busy, so a message that got out would sit in the queue next
 /// to the one already there. A user-only command is left to the user.
 #[test_case(|_| {}, "/yolo", &format!("/yolo{USER_ONLY_SUFFIX}") ; "a_user_only_command")]
+#[test_case(|_| {}, "/terminal", &format!("/terminal{USER_ONLY_SUFFIX}") ; "a_terminal")]
 #[test_case(|app| app.help_modal.toggle(), "hello", SUBMIT_NOT_LIVE_ERR ; "a_modal_is_open")]
 #[test_case(|app| app.queue.set_focus_at(0, &app.view), "hello", SUBMIT_NOT_LIVE_ERR ; "the_queue_has_the_keyboard")]
 #[test_case(|_| {}, "  ", NOTHING_TO_SEND_ERR ; "blank")]

@@ -16,10 +16,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::Stream;
 use maki_protocol::{
-    ApiError, Command, CommandAck, CommandKey, FileSearch, FoundFiles, HostInfo, HostLink,
-    LinkState, ListFilter, OpenSession, RejectCode, Sequenced, SessionApi, SessionId, SessionInfo,
-    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
-    TrustGrant,
+    ApiError, Bytes, Command, CommandAck, CommandKey, FileSearch, FoundFiles, HostInfo, HostLink,
+    LinkState, ListFilter, OpenSession, OpenTerminal, RejectCode, Sequenced, SessionApi, SessionId,
+    SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscription,
+    SubscriptionId, Terminal, TrustGrant,
 };
 use maki_storage::id::MakiId;
 use serde::Serialize;
@@ -33,15 +33,16 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 use crate::connection::{
-    Connection, Handler, Notification, PARSE_ERROR, ResponseFuture, RpcError, lock,
+    Connection, Handler, Notification, PARSE_ERROR, Request, ResponseFuture, RpcError, lock,
 };
 #[cfg(unix)]
 use crate::daemon::{STATUS, Status, Wants};
 use crate::front::INITIALIZE;
+use crate::native::terminal::{Inlet, Opening, follow};
 use crate::native::{
     self, API_ERROR, CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, FILES, INFO,
     LIST, Listed, OPEN, SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed,
-    TRUST, Tagged, api_error,
+    TERMINAL_OUTPUT, TRUST, Tagged, api_error,
 };
 
 pub(crate) const PEER: &str = "the maki host";
@@ -114,6 +115,8 @@ pub(crate) struct Shared {
     state: watch::Sender<LinkState>,
     info: Mutex<HostInfo>,
     feeds: Mutex<Feeds>,
+    /// What the terminal prints that a caller opened. Without one nothing gets in here.
+    printed: Arc<Inlet<Bytes>>,
 }
 
 enum Link {
@@ -126,6 +129,13 @@ enum Link {
 struct Feeds {
     last_tag: StreamTag,
     open: HashMap<StreamTag, Feed>,
+}
+
+impl Feeds {
+    fn next_tag(&mut self) -> StreamTag {
+        self.last_tag += 1;
+        self.last_tag
+    }
 }
 
 /// One stream. Its caller hands each event on at once, so it is not bounded.
@@ -184,6 +194,7 @@ impl Shared {
             state: watch::channel(LinkState::Down { since, why: None }).0,
             info: Mutex::default(),
             feeds: Mutex::default(),
+            printed: Arc::default(),
         })
     }
 
@@ -277,8 +288,7 @@ impl Shared {
     fn open_feed(self: &Arc<Self>) -> (StreamTag, FeedStream) {
         let (events, received) = unbounded_channel();
         let mut feeds = lock(&self.feeds);
-        feeds.last_tag += 1;
-        let tag = feeds.last_tag;
+        let tag = feeds.next_tag();
         let feed = Feed {
             events,
             subscription: None,
@@ -629,6 +639,23 @@ impl SessionApi for RemoteHost {
         call(&self.shared.up()?, TRUST, Session { session: id }).await
     }
 
+    async fn terminal(
+        &self,
+        sub: &SubscriptionId,
+        open: OpenTerminal,
+    ) -> Result<Terminal, ApiError> {
+        let conn = self.shared.up()?;
+        let opening = Opening {
+            terminal: lock(&self.shared.feeds).next_tag(),
+            subscription: sub.clone(),
+            open,
+        };
+        let (terminal, end) = Terminal::pair();
+        let printed = Arc::clone(&self.shared.printed);
+        tokio::spawn(follow(conn, printed, opening, end));
+        Ok(terminal)
+    }
+
     /// The word of `maki serve` and `maki trust add`.
     #[cfg(unix)]
     async fn end_if_idle(&self) -> Result<bool, ApiError> {
@@ -691,6 +718,16 @@ struct Demux {
 }
 
 impl Handler for Demux {
+    fn request(&self, request: Request) -> Option<Request> {
+        match self.shared.upgrade() {
+            Some(shared) if request.method == TERMINAL_OUTPUT => {
+                shared.printed.take(request);
+                None
+            }
+            _ => Some(request),
+        }
+    }
+
     fn notification(&self, notification: Notification) {
         let Some(shared) = self.shared.upgrade() else {
             return;

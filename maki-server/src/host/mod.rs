@@ -30,6 +30,7 @@ mod rules;
 mod shell;
 mod shutdown;
 mod stored;
+mod terminal;
 mod ui;
 
 use std::collections::{HashMap, HashSet};
@@ -57,6 +58,8 @@ use maki_protocol::{
     SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
     TrustGrant, UiAnswer, UiAsk, UiCallId, last_cut,
 };
+#[cfg(unix)]
+use maki_protocol::{OpenTerminal, Terminal};
 use maki_providers::Message;
 use maki_providers::model::Model;
 use maki_storage::StateDir;
@@ -79,6 +82,8 @@ pub use self::driver::{WRITER_DRAIN, stored_title};
 pub use self::earlier::stored_view;
 use self::paths::{Found, Plans, named_plan};
 pub use self::shutdown::{SHUTDOWN_LIMIT, Shutdown};
+pub use self::terminal::TerminalPrograms;
+use self::terminal::Terminals;
 pub use self::ui::PluginUi;
 use self::ui::{Readers, Windows};
 use crate::lua::LuaHost;
@@ -138,6 +143,11 @@ pub trait SessionFactory: Send + Sync {
     fn connector(&self) -> Option<Arc<dyn Connector>> {
         None
     }
+
+    /// The model that a session on `model` goes on with, now that somebody signed in here.
+    async fn after_login(&self, model: String) -> String {
+        model
+    }
 }
 
 /// One session to set up. The host owns ids, claims and transcripts, and
@@ -168,6 +178,8 @@ pub struct HostParams {
     pub writer: Option<Arc<StorageWriter>>,
     /// What `SessionEvent::Models` tells, as it grows.
     pub models: Models,
+    /// What runs in the terminals of the clients. Any host but that of a TUI refuses them.
+    pub terminals: Option<TerminalPrograms>,
 }
 
 impl HostParams {
@@ -183,6 +195,7 @@ impl HostParams {
             is_tui: false,
             writer: None,
             models: Models::default(),
+            terminals: None,
         }
     }
 }
@@ -279,6 +292,8 @@ struct Registry {
     sessions: Mutex<HashMap<MakiId, Hosted>>,
     subscriptions: Mutex<HashMap<SubscriptionId, SessionId>>,
     rules: Arc<SavedRules>,
+    /// Each goes with the subscription it is of.
+    terminals: Terminals,
     /// The session a client looked at last, or the one of [`LocalHost::runs_only`]. A plugin
     /// that names none means this one.
     looked_at: watch::Sender<Option<MakiId>>,
@@ -356,6 +371,7 @@ impl Registration {
     fn unsubscribed(&self, subscription: &SubscriptionId) {
         if let Some(registry) = self.registry.upgrade() {
             registry.subscriptions().remove(subscription);
+            registry.terminals.hang_up(subscription);
         }
     }
 
@@ -369,6 +385,7 @@ impl Registration {
             let mut registered = registry.subscriptions();
             for subscription in subscriptions {
                 registered.remove(subscription);
+                registry.terminals.hang_up(subscription);
             }
         }
         if let Some(own) = self.requests.upgrade() {
@@ -1014,6 +1031,15 @@ impl SessionApi for LocalHost {
 
     async fn trust(&self, id: SessionId) -> Result<TrustGrant, ApiError> {
         self.grant_trust(&id).await
+    }
+
+    #[cfg(unix)]
+    async fn terminal(
+        &self,
+        sub: &SubscriptionId,
+        open: OpenTerminal,
+    ) -> Result<Terminal, ApiError> {
+        self.open_terminal(sub, open).await
     }
 
     fn info(&self) -> HostInfo {

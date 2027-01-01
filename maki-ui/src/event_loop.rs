@@ -31,7 +31,7 @@ use maki_lua::{InputMode, InputRequest, Key, PackCommand, PackPreparation, UiAct
 use maki_protocol::{
     ApiError, CompactionStage, ConfigChange, Draft, HostLink, LinkState,
     OpenSession as HostedSession, RunCause, RunOutcome, SessionApi, SessionEvent, SessionId,
-    SessionInfo, SessionView, StartConfig, UiAnswer, UiCallId,
+    SessionInfo, SessionView, StartConfig, SubscriptionId, TerminalProgram, UiAnswer, UiCallId,
 };
 use maki_providers::model_registry;
 use maki_providers::provider::login_model;
@@ -55,7 +55,7 @@ use crate::app::next::{STAYED_MSG, UNSENT_DRAFT};
 use crate::app::plugin_calls::EditedCopy;
 use crate::app::session::policy;
 use crate::app::{
-    App, Attention, Client, Msg, Notification, OwnHost, QueuedMessage, normalize_preview,
+    App, Attention, ByUser, Client, Msg, Notification, OwnHost, QueuedMessage, normalize_preview,
     turn_response,
 };
 use crate::appearance::{self, Background};
@@ -71,7 +71,7 @@ use crate::input::InputReader;
 use crate::present::{Caret, present};
 use crate::reopen::{Lives, renew};
 use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
-use crate::{Exit, InputLeft, LeftUi, OpenedTab, TabLeft};
+use crate::{Exit, InputLeft, LeftUi, OpenedTab, TabLeft, remote_terminal};
 
 use crate::terminal::{
     self, BlockedKind, ProgramResumeReporter, ProgramState, ProgramStatusReporter, cursor_style,
@@ -101,6 +101,8 @@ const STARTS_ANOTHER: &str = "/new starts another";
 const REOPEN_TRIES: u32 = 10;
 const REOPEN_PAUSE: Duration = Duration::from_secs(1);
 const NOT_REOPENED: &str = "the host could not open it again";
+const SIGNED_IN: &str = "Signed in. /model lists the models";
+const TERMINAL_OVER: &str = "The terminal is over";
 const LEAVING_OFFLINE: &str = "Leaving, waiting up to 3s for";
 const MODEL_POLICY_ERR: &str = "Model is not allowed by policy";
 const INVALID_MODEL_ERR: &str = "Invalid model";
@@ -799,6 +801,8 @@ pub(crate) struct EventLoop<'t> {
     openings: VecDeque<Opening>,
     /// The other host is asked to end, see [`renew`].
     renewal: Option<AbortOnDropHandle<Renewal>>,
+    /// The terminal that takes the place of the screen before anything else happens.
+    steps_aside: Option<(SubscriptionId, TerminalProgram, ByUser)>,
     /// Whether the cwd was gone last frame, so the flash shows once per loss.
     cwd_lost: bool,
     /// The sessions the tabs left, each until its host heard of that. They end with what the
@@ -1248,6 +1252,7 @@ impl<'t> EventLoop<'t> {
             pack: None,
             openings: VecDeque::new(),
             renewal: None,
+            steps_aside: None,
             cwd_lost: false,
             left: Vec::new(),
             on_started,
@@ -1358,6 +1363,11 @@ impl<'t> EventLoop<'t> {
         let mut last_paint: Option<Instant> = None;
         let mut input_owed = false;
         loop {
+            if let Some((client, program, by_user)) = self.steps_aside.take() {
+                self.show_terminal(&client, program, by_user).await;
+                dirty = Dirty::YES;
+                input_owed = true;
+            }
             dirty |= self.tick();
             match self.drain_channels().await {
                 Ok((d, input)) => {
@@ -1365,6 +1375,9 @@ impl<'t> EventLoop<'t> {
                     input_owed |= input;
                 }
                 Err(e) => break Err(e),
+            }
+            if self.steps_aside.is_some() {
+                continue;
             }
             self.tell_sight();
             for rt in &mut self.sessions {
@@ -1567,6 +1580,10 @@ impl<'t> EventLoop<'t> {
         let mut input = false;
         // Leftovers beyond the budget are picked up right after the next draw.
         for _ in 0..DRAIN_BUDGET {
+            // The next key is for the shell.
+            if self.steps_aside.is_some() {
+                break;
+            }
             match self.pending_wake().await {
                 Some(wake) => {
                     input |= matches!(wake, Wake::Input(_));
@@ -1694,6 +1711,32 @@ impl<'t> EventLoop<'t> {
                 self.sessions[idx].app.flash(e);
                 -1
             }
+        }
+    }
+
+    /// The session goes on meanwhile, and its news are on the screen that comes back.
+    async fn show_terminal(
+        &mut self,
+        client: &SubscriptionId,
+        program: TerminalProgram,
+        by_user: ByUser,
+    ) {
+        self.clear_program_status();
+        self.focused_app().forget_typeahead();
+        let is_login = program == TerminalProgram::Login;
+        let ended = {
+            let _pause = self.input.pause();
+            let (host, stop) = (&*self.ctx.api, &self.stop);
+            remote_terminal::show(self.terminal, host, client, program, by_user, stop).await
+        };
+        self.focus.on_resume();
+        if let Some(reporter) = &mut self.program_resume {
+            reporter.repeat();
+        }
+        match ended {
+            Ok(0) if is_login => self.focused_app().flash(SIGNED_IN.into()),
+            Ok(_) => {}
+            Err(why) => self.focused_app().flash(format!("{TERMINAL_OVER}: {why}")),
         }
     }
 
@@ -2024,7 +2067,7 @@ impl<'t> EventLoop<'t> {
     /// So the keys typed after `/fork` land in the fork. Every round replays
     /// at least one key, so this ends.
     fn replay_typeahead(&mut self) {
-        loop {
+        while self.steps_aside.is_none() {
             let actions = self.focused_app().replay_typeahead();
             if actions.is_empty() {
                 return;
@@ -2166,6 +2209,10 @@ impl<'t> EventLoop<'t> {
             Action::PreparePack(command) => self.start_pack(idx, command),
             Action::RenewHost { trusts } => self.renew_host(idx, trusts),
             Action::MoveThere(folder) => self.move_there(idx, folder),
+            Action::OpenTerminal { program, by_user } => {
+                let client = self.sessions[idx].end.queue.subscription();
+                self.steps_aside = client.map(|client| (client, program, by_user));
+            }
             Action::Suspend if !terminal::can_suspend() => {
                 self.sessions[idx].app.flash(SUSPEND_UNAVAILABLE_MSG.into())
             }

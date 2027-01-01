@@ -11,6 +11,7 @@ use crate::ask::AskKinds;
 use crate::command::{Command, Cursor, Mode};
 use crate::event::Sequenced;
 use crate::ids::{CommandKey, LogEpoch, QueueItemId, Seq, SessionId, SubscriptionId};
+use crate::terminal::{OpenTerminal, Terminal};
 
 pub const NOT_SUPPORTED_BY_HOST: &str = "is not supported by host";
 const FILES: &str = "files";
@@ -71,6 +72,19 @@ pub trait SessionApi: Send + Sync {
     async fn trust(&self, _id: SessionId) -> Result<TrustGrant, ApiError> {
         Err(ApiError::Unsupported {
             feature: TRUST.into(),
+        })
+    }
+    /// A terminal in the folder of the session of `sub`, which has one at most: the next one takes
+    /// the place of the last. It ends with that subscription too. Only for a user who typed the
+    /// command, as the bytes go to his own terminal as they are. Out of reach this fails at once,
+    /// and a refusal can also come as the end of the output.
+    async fn terminal(
+        &self,
+        _sub: &SubscriptionId,
+        _open: OpenTerminal,
+    ) -> Result<Terminal, ApiError> {
+        Err(ApiError::Unsupported {
+            feature: feature::TERMINAL.into(),
         })
     }
     /// Ends the process of the host unless anything works there, and says whether it does. Its
@@ -272,6 +286,8 @@ pub mod feature {
     pub const READ_PERMISSION_RULES: &str = "read_permission_rules";
     /// Only `maki host` draws the windows of its plugins at a client.
     pub const UI: &str = "ui";
+    /// Only for clients that have a real terminal: none of ACP, the SDK or `-p`.
+    pub const TERMINAL: &str = "terminal";
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

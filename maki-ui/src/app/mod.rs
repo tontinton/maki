@@ -95,6 +95,7 @@ use strum::{EnumIter, IntoEnumIterator};
 use tokio::sync::oneshot;
 
 pub(crate) use crate::agent::QueuedMessage;
+pub use commands::ByUser;
 #[cfg(test)]
 pub(crate) use host::NOT_HERE_MSG;
 pub(crate) use host::{Client, OwnHost};
@@ -1790,7 +1791,10 @@ impl App {
                 }
                 self.input_box.discard();
                 self.set_active_chat(MAIN_CHAT);
-                PaletteKey::Handled(self.execute_command(cmd))
+                PaletteKey::Handled(match caller {
+                    Some(_) => self.execute_submitted(cmd),
+                    None => self.execute_command(cmd),
+                })
             }
             CommandAction::Complete(text) => {
                 self.input_box.rewrite_input(&text);
@@ -2240,6 +2244,11 @@ impl App {
         let input = to.input_at();
         to.typeahead
             .adopt(mem::take(&mut self.typeahead), focus, input);
+    }
+
+    /// Drops the keys that were held behind a `/terminal`, as they were for the shell.
+    pub(crate) fn forget_typeahead(&mut self) {
+        self.typeahead = Typeahead::default();
     }
 
     fn tick_typeahead(&mut self) -> Dirty {

@@ -20,6 +20,7 @@ use maki_server::services::mcp::{McpStartup, SharedMcp};
 use maki_server::services::models::Models;
 use maki_server::{
     Fixed, HostParams, HostSettings, LocalHost, LuaHost, PluginUi, Shutdown, StackFactory,
+    TerminalPrograms,
 };
 use maki_storage::id::MakiId;
 use maki_storage::sessions::SAVE_FAILED;
@@ -243,6 +244,8 @@ async fn run_rounds(
                 permissions: Arc::clone(&permissions),
             }),
             mcp: SharedMcp::new(McpStartup::Background).signing_in(),
+            // The login picker is open by then, and switches the session itself.
+            first_login: None,
             ..stack.session_factory(&launch, McpStartup::Background, CancelToken::none())
         });
         let model_policy = Arc::clone(&factory.model_policy);
@@ -254,6 +257,7 @@ async fn run_rounds(
             lua: Some(LuaHost::shared(stack.plugin_host.event_handle())),
             ui: PluginUi::of(&mut stack.plugin_host, Some(direct)),
             writer: Some(Arc::clone(&storage_writer)),
+            terminals: TerminalPrograms::of_this_process(),
             settings: HostSettings {
                 ends_left: true,
                 // A tab that falls behind draws from the fold, and no link here drops.

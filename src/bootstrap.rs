@@ -22,7 +22,9 @@ use maki_lua::{
 };
 use maki_providers::Timeouts;
 use maki_providers::model::Model;
+use maki_providers::provider::BoxFuture;
 use maki_server::StackFactory;
+use maki_server::services::first_login::FirstLogin;
 use maki_server::services::mcp::{McpStartup, SharedMcp};
 use maki_storage::StateDir;
 
@@ -49,7 +51,8 @@ pub enum Mode {
     /// Starts as `Print` does, but serves the folders an editor opens, which
     /// are usually not the folder ACP was started in.
     Acp,
-    /// `Acp` for clients that draw what plugins show.
+    /// `Acp` for clients that draw what plugins show. Without a model it starts all the same,
+    /// since a client can sign in there.
     #[cfg(unix)]
     Host,
 }
@@ -71,6 +74,16 @@ impl Mode {
     /// the run works in.
     fn works_in_launch_folder(self) -> bool {
         matches!(self, Self::Tui | Self::Print)
+    }
+
+    /// Whether somebody can sign in once it runs.
+    fn takes_a_login(self) -> bool {
+        match self {
+            Self::Tui => true,
+            #[cfg(unix)]
+            Self::Host => true,
+            Self::Print | Self::Acp => false,
+        }
     }
 
     /// Whether startup catches SIGINT and SIGTERM for the run. `-p` races its
@@ -114,7 +127,8 @@ pub struct Stack {
     pub config: Config,
     pub model: Model,
     /// Why [`Self::model`] is only a placeholder: a first build found no model
-    /// to start on. The UI opens on login, a headless start fails with it.
+    /// to start on. The UI opens on login, the sessions of a host say what to do, and a
+    /// headless start fails with it.
     pub model_error: Option<Report>,
 }
 
@@ -133,6 +147,7 @@ impl Stack {
     ) -> StackFactory {
         StackFactory {
             model: self.model.clone(),
+            first_login: self.model_error.is_some().then(|| self.first_login(launch)),
             config: self.config.agent.clone(),
             tool_output_lines: self.config.ui.tool_output_lines,
             timeouts: self.timeouts(),
@@ -148,6 +163,20 @@ impl Stack {
             mcp: SharedMcp::new(mcp),
             stop,
         }
+    }
+
+    /// Looks for a model as this start did.
+    fn first_login(&self, launch: &Launch) -> Arc<FirstLogin> {
+        let config = Arc::new(self.config.provider.clone());
+        let storage = launch.storage.clone();
+        let find = move || -> BoxFuture<'static, Option<Model>> {
+            let (config, storage) = (Arc::clone(&config), storage.clone());
+            Box::pin(async move {
+                let found = setup::resolve_model(None, &config, &storage).await;
+                found.ok().map(|(model, _)| model)
+            })
+        };
+        Arc::new(FirstLogin::new(&self.model, Box::new(find)))
     }
 }
 
@@ -308,8 +337,13 @@ impl Bootstrap {
             report_warnings(mem::take(&mut warnings));
             // After the warnings, which may say why: a provider package that
             // failed to load, say.
-            if let Some(error) = stack.model_error.take() {
-                return Err(error);
+            match stack.model_error.take() {
+                Some(error) if mode.takes_a_login() => {
+                    report_warnings([format!("{error:#}")]);
+                    stack.model_error = Some(error);
+                }
+                Some(error) => return Err(error),
+                None => {}
             }
         }
 

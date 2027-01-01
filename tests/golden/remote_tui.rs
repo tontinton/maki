@@ -1,6 +1,7 @@
 //! The TUI on a host elsewhere, with the real binary on both ends and a terminal in
 //! memory: over the fake ssh of [`crate::remote`], and beside it on this machine.
 
+use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -87,6 +88,24 @@ const FORCED_RELOAD_LINE: &str = "/reload!\r";
 const STOPS_A_HOST: &str = "maki serve stop";
 const NOT_RELOADED: &str = "Not reloaded, as the host still works";
 const CONNECT_AGAIN: &str = "Enter: connect again";
+const TERMINAL_LINE: &str = "/terminal\r";
+const LEAVE_SHELL: &str = "exit\r";
+/// The shell works it out, so its echo does not have it.
+const SUM: &str = "echo $((6 * 7))-there\r";
+const SUMMED: &str = "42-there";
+/// What a program that died leaves on: another screen, other mouse and cursor keys, no echo.
+const BREAKS: &str = r"printf '\033[?1049h\033[?1005h\033[?1h'; stty -echo";
+/// Where a terminal may switch to its other screen without the cursor, or with it.
+const OTHER_SCREEN: [&str; 2] = ["1047", "1049"];
+/// The cursor and the end of a frame, which maki switches as it draws.
+const OF_A_FRAME: [&str; 2] = ["25", "2026"];
+const COMES_BACK: &str = "`exit` goes back to the chat";
+const KEY_LINE: &str = "export ANTHROPIC_API_KEY=";
+const PROFILE: &str = ".profile";
+const LOGIN_COMMAND: &str = "/login";
+const LOGIN_SHELL: [&str; 2] = ["/bin/sh", "-l"];
+const LEFT_ON: &str = "the terminal is not as it was before the shell";
+const SHELL_STAYED: &str = "the shell outlived its terminal";
 const UNSENT: &str = "Not sent, still in the input: ";
 const CTRL_C: &str = "\u{3}";
 /// 128 and the number of SIGINT.
@@ -126,6 +145,8 @@ struct Screen {
     cut: String,
     /// The last [`RESUME_REPORT`].
     resume: String,
+    /// What is switched on.
+    modes: BTreeSet<String>,
     /// Somebody asked where the cursor is, as the trust card does.
     is_asked: bool,
     /// Nobody reads on.
@@ -141,6 +162,7 @@ impl Screen {
             column: 0,
             cut: String::new(),
             resume: String::new(),
+            modes: BTreeSet::new(),
             is_asked: false,
             is_closed: false,
             ended: false,
@@ -199,6 +221,11 @@ impl Screen {
             return;
         };
         let (numbers, end) = sequence.split_at(sequence.len() - 1);
+        if let Some(modes) = numbers.strip_prefix('?')
+            && ["h", "l"].contains(&end)
+        {
+            return self.switch(modes, end == "h");
+        }
         let mut numbers = numbers.split(';').map(|number| number.parse().ok());
         let mut number = || numbers.next().flatten().unwrap_or(1).max(1) - 1;
         let at = self.row * COLUMNS + self.column.min(COLUMNS - 1);
@@ -208,6 +235,19 @@ impl Screen {
             "J" => self.cells.fill(' '),
             "K" => self.cells[at..(self.row + 1) * COLUMNS].fill(' '),
             _ => {}
+        }
+    }
+
+    fn switch(&mut self, modes: &str, is_on: bool) {
+        for mode in modes.split(';').filter(|mode| !OF_A_FRAME.contains(mode)) {
+            let mode = match OTHER_SCREEN.contains(&mode) {
+                true => OTHER_SCREEN[0],
+                false => mode,
+            };
+            match is_on {
+                true => self.modes.insert(mode.to_owned()),
+                false => self.modes.remove(mode),
+            };
         }
     }
 }
@@ -299,6 +339,11 @@ impl Tui {
 
     fn shows(&self, text: &str) -> String {
         self.until(text, |screen| screen.text().contains(text))
+    }
+
+    fn modes(&self) -> BTreeSet<String> {
+        let screen = self.shown.0.lock().unwrap_or_else(PoisonError::into_inner);
+        screen.modes.clone()
     }
 
     fn lacks(&self, text: &str) {
@@ -1128,6 +1173,93 @@ fn a_new_session_outlives_its_host_before_the_first_answer() {
         let last = requests[1].to_string();
         assert_eq!(last.matches(said).count(), 1, "{last}");
     }
+}
+
+/// The shell is in the folder of the session, leaves everything on, and then the chat is as it
+/// was and takes the next prompt.
+#[test]
+fn a_shell_of_the_host_answers_and_the_chat_comes_back() {
+    let sandbox = Sandbox::new();
+    let provider =
+        ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER), Turn::Text(SECOND_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut far = answered(remote.command(&sandbox, &provider));
+    let modes = far.modes();
+
+    far.types(TERMINAL_LINE);
+    far.shows(COMES_BACK);
+    far.types(SUM);
+    far.shows(SUMMED);
+    far.types("pwd\r");
+    far.shows(&format!("\n{}\n", sandbox.cwd().display()));
+    far.types(&format!("{BREAKS}{ENTER}"));
+    far.types(LEAVE_SHELL);
+
+    far.lacks(SUMMED);
+    far.shows(FIRST_ANSWER);
+    far.shows(READY);
+    assert_eq!(far.modes(), modes, "{LEFT_ON}");
+    far.types(&format!("{SECOND}{ENTER}"));
+    far.shows(SECOND_ANSWER);
+    far.types(EXIT_LINE);
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let asked = requests[1].to_string();
+    assert!(!asked.contains(SUMMED), "{LEAKED}: {asked}");
+}
+
+/// The window of the user closes, or its maki is killed, with the shell still at its prompt.
+#[test_case(Signal::HUP ; "hung_up")]
+#[test_case(Signal::KILL ; "killed")]
+fn no_shell_outlives_its_tui(signal: Signal) {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut far = answered(remote.command(&sandbox, &provider));
+    far.types(TERMINAL_LINE);
+    far.shows(COMES_BACK);
+    far.types(SUM);
+    far.shows(SUMMED);
+    let shells = || {
+        let running = processes_under(sandbox.home()).into_iter();
+        running
+            .filter(|(_, args)| args.ends_with(&LOGIN_SHELL.map(String::from)))
+            .count()
+    };
+    assert_eq!(shells(), 1);
+
+    kill_process(Pid::from_child(&far.maki), signal).expect(NEVER_ENDED);
+
+    assert!(poll(HANG_GUARD, || shells() == 0), "{SHELL_STAYED}");
+}
+
+/// As on a machine that was set up just now. What he sent is not lost.
+#[test]
+fn a_host_without_a_login_starts_and_says_so() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(Vec::new());
+    let remote = Remote::new(&sandbox, &provider);
+    let profile = sandbox.home().join(PROFILE);
+    let exports = fs::read_to_string(&profile).expect(NO_HOST);
+    let exports = exports.lines().filter(|line| !line.starts_with(KEY_LINE));
+    let exports: Vec<&str> = exports.collect();
+    fs::write(&profile, exports.join("\n")).expect(NO_HOST);
+    let mut command = remote.command(&sandbox, &provider);
+    command.args([REMOTE_FLAG, HOST]);
+    let mut far = Tui::start(command);
+
+    let said = far.shows(LOGIN_COMMAND);
+    assert!(said.contains("no model"), "{said}");
+    far.shows(READY);
+    far.types(&format!("{FIRST}{ENTER}"));
+
+    let text = far.until("the answer", |screen| {
+        screen.text().matches(LOGIN_COMMAND).count() > 1
+    });
+    assert!(text.contains(FIRST), "{text}");
+    assert!(provider.requests().is_empty(), "{text}");
 }
 
 fn place(sandbox: &Sandbox) -> Place {

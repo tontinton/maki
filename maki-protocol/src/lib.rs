@@ -19,6 +19,7 @@ pub mod outbox;
 mod plain;
 mod session;
 mod tasks;
+mod terminal;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod ui;
@@ -56,6 +57,10 @@ pub use session::{
     Subscriber, Subscription, TokenUsage, TrustGrant, feature,
 };
 pub use tasks::{Task, TaskOwner, TaskStatus, is_wrapper, moves_tasks, part_task_id};
+pub use terminal::{
+    Bytes, OpenTerminal, Terminal, TerminalEnd, TerminalInput, TerminalOutput, TerminalProgram,
+    TerminalSize,
+};
 pub use ui::{
     OpenPick, OpenWindow, PendingCall, UiAnswer, UiAsk, UiBinding, UiEvent, UiInput, UiKey, UiLists,
 };
@@ -126,6 +131,7 @@ mod tests {
     const COMMAND: &str = "notify";
     const MCP_COMMAND: &str = "/usr/bin/mcp-server";
     const URL: &str = "https://mcp.example.com";
+    const TERM: &str = "xterm-256color";
     const HEADER: &str = "Authorization";
     const LOGIN_PROVIDER: &str = "openai";
     const SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
@@ -189,6 +195,13 @@ mod tests {
 
     fn session() -> SessionId {
         SessionId(SESSION.into())
+    }
+
+    fn terminal_size() -> TerminalSize {
+        TerminalSize {
+            rows: 40,
+            columns: 120,
+        }
     }
 
     fn subscription() -> SubscriptionId {
@@ -1488,6 +1501,14 @@ mod tests {
                 TrustGrant::AlreadyTrusted,
                 TrustGrant::NothingToTrust,
             ],
+            TerminalProgram as "terminal_program" => [
+                TerminalProgram::Shell,
+                TerminalProgram::Login,
+            ],
+            TerminalInput as "terminal_input" => [
+                TerminalInput::Keys { keys: Bytes(TEXT.into()) },
+                TerminalInput::Size { size: terminal_size() },
+            ],
         }
         structs {
             PermissionAsk => [
@@ -1602,6 +1623,13 @@ mod tests {
             ],
             FileSearch => [FileSearch { cwd: CWD.into(), query: TEXT.into() }],
             FoundFiles => [FoundFiles { paths: vec![PATH.into()], complete: true }],
+            OpenTerminal => [OpenTerminal {
+                program: TerminalProgram::Shell,
+                term: TERM.into(),
+                size: terminal_size(),
+            }],
+            TerminalSize => [terminal_size()],
+            Bytes => [Bytes(TEXT.into())],
             SessionTotals => [totals(), SessionTotals { cost: None, list_cost: None, ..totals() }],
             TokenUsage => [totals().usage],
             Subscriber => [subscriber()],

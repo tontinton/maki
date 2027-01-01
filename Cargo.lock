@@ -4173,6 +4173,7 @@ name = "maki-protocol"
 version = "0.8.3"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "futures",
  "insta",
  "maki-agent",
@@ -4245,6 +4246,7 @@ dependencies = [
  "maki-storage",
  "notify",
  "proptest",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",

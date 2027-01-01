@@ -219,7 +219,7 @@ mod tests {
         PermissionAnswer, PermissionAsk, PermissionRule, PermissionRules, PlanAct, PlanFile,
         ProjectAnswers, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork, RejectCode,
         RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate, StartConfig,
-        SubscriptionId, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus, UiCallId,
+        SubscriptionId, TerminalProgram, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus, UiCallId,
     };
     use maki_providers::{
         ContentBlock, ImageMediaType, ImageSource, Message, Model, ModelTier, Role,
@@ -244,7 +244,7 @@ mod tests {
     use crate::app::host::{YOLO_NOT_TAKEN_MSG, model_not_taken};
     use crate::app::session::policy;
     use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes, test_app};
-    use crate::app::{MessageQueue, Mode as AppMode, Msg, NOT_HERE_MSG, QueuedMessage};
+    use crate::app::{ByUser, MessageQueue, Mode as AppMode, Msg, NOT_HERE_MSG, QueuedMessage};
     use crate::components::command::BUILTIN_COMMANDS;
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{
@@ -285,7 +285,7 @@ mod tests {
     const REASON: &str = "No route to host";
     const SAID_BY_SSH: &str = "ssh: connect to host box port 22: No route to host";
     const LOGIN_ON_HOST: &str =
-        "Token expired. Run `maki auth login` on box, then press Enter to retry.";
+        "Token expired. Type /login to sign in on box, then press Enter to retry.";
     const BAD_KEY: &str = "authentication failed, run `maki auth login` or check your API key";
     const HOSTS_IMAGE: &str = "/srv/project/no-such-file-here/shot.png";
     const SCREEN: (u16, u16) = (120, 40);
@@ -654,6 +654,7 @@ mod tests {
             | Action::Btw(_)
             | Action::RenewHost { .. }
             | Action::MoveThere(_)
+            | Action::OpenTerminal { .. }
             | Action::Suspend => false,
         }
     }
@@ -1641,6 +1642,10 @@ mod tests {
             Action::PreparePack(PackCommand::parse("/packupdate", "", false).unwrap()),
             Action::RenewHost { trusts: true },
             Action::MoveThere(name()),
+            Action::OpenTerminal {
+                program: TerminalProgram::Shell,
+                by_user: ByUser::in_a_test(),
+            },
             Action::Suspend,
         ]
     }
@@ -1792,6 +1797,49 @@ mod tests {
         assert!(there.app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
         let reach = PluginReach::new(PluginPermissions::trusted());
         assert!(there.app.run_cmdline("/trust", 1, &reach).is_err());
+    }
+
+    fn asked_for(actions: &[Action]) -> Vec<TerminalProgram> {
+        let asked = actions.iter().filter_map(|action| match action {
+            Action::OpenTerminal { program, .. } => Some(program.clone()),
+            _ => None,
+        });
+        asked.collect()
+    }
+
+    #[test_case("/terminal", TerminalProgram::Shell ; "a_shell")]
+    #[test_case("/login", TerminalProgram::Login ; "a_login")]
+    fn what_he_types_opens_a_terminal_there(line: &str, program: TerminalProgram) {
+        let mut there = There::open(view_with(config()));
+        assert_eq!(asked_for(&there.run(line, "")), [program]);
+
+        let since = Instant::now();
+        let away = LinkState::Down { since, why: None };
+        there.link.send_replace(away);
+        assert_eq!(asked_for(&there.run(line, "")), []);
+        assert!(!there.flash().is_empty());
+    }
+
+    /// The bytes of the host would reach the real terminal, and the shell there has all rights
+    /// of its user. So no grant is enough, whichever way a plugin takes.
+    #[test_case("/terminal" ; "a_shell")]
+    #[test_case("/login" ; "a_login")]
+    fn no_plugin_opens_a_terminal(line: &str) {
+        let reach = PluginReach::new(PluginPermissions::trusted());
+
+        let mut there = There::open(view_with(config()));
+        for depth in [0, 1] {
+            let run = there.app.run_cmdline(line, depth, &reach);
+            assert_eq!(asked_for(&run.unwrap_or_default()), []);
+        }
+    }
+
+    /// He may not have read what stands in his input.
+    #[test]
+    fn no_plugin_has_him_open_a_terminal() {
+        let mut there = There::open(view_with(config()));
+        plugin_writes(&mut there.app, "/terminal");
+        assert!(there.app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
     }
 
     fn picture() -> ImageSource {
