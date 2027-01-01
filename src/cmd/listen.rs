@@ -37,12 +37,12 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tracing::{debug, info, warn};
 
-use super::attach::{BRIDGE_ARGS, END_OF_OPTIONS, REDIAL};
 use super::knock::{
     ALPN, Answer, HELLO_MAX, Hello, KNOCK_LIMIT, REACHED, Refusal, Secret, Sha256Sum, Token,
     encode, keep_alive, listener_tls, read_line, sum, write_line,
 };
 use super::serve;
+use super::way::{BRIDGE_ARGS, END_OF_OPTIONS, REDIAL};
 use crate::interrupt::Interrupt;
 use crate::remote::{Address, Machine, Target};
 use crate::setup;

@@ -1142,7 +1142,7 @@ listener in front of the same bridge.
   The run goes on on the host.
 - **Connecting again.** On a link that is gone Enter ends the TUI, and the same process dials with
   the plain terminal as at its start and opens all tabs again (`Exit::Redial`, `Rounds` in
-  `src/cmd/attach.rs`). A link never asks for anything itself. The next tab puts into its input
+  `src/cmd/remote_tui.rs`). A link never asks for anything itself. The next tab puts into its input
   what the last one had typed or sent, less what the host has by the ids of its queue, its runs and
   its transcript. Nothing is sent. `/cd` is the same with another target: the host of that folder
   has to answer before the session is closed on the one before, so an error changes nothing. A

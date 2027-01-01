@@ -30,13 +30,14 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::{AlertDescription, Error as TlsError};
 use tracing::info;
 
-use super::attach::{HANDSHAKE_TIMEOUT, PROBE_INTERVAL, REDIAL_TIMEOUT, TTY, said_by, say};
 use super::knock::{
     ANSWER_MAX, Answer, Hello, KNOCK_LIMIT, Refusal, Secret, Sha256Sum, client_tls, connect,
     encode, keep_alive, read_line, write_line,
 };
+use super::link::{HANDSHAKE_TIMEOUT, PROBE_INTERVAL, REDIAL_TIMEOUT, said_by, say};
 use crate::remote::Address;
 
+pub(super) const TTY: &str = "/dev/tty";
 /// For one address of a name, so one that drops packets leaves time for the next.
 const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 const PROMPT: &str = "Secret, as `maki serve secret` shows it there: ";

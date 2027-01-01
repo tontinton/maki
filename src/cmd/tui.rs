@@ -161,7 +161,7 @@ async fn exit_unless_answered(answered: bool) {
 async fn remote_ui(cli: Cli, target: Option<Target>, legacy_notice: Option<String>) -> Result<()> {
     // The plain terminal is still the user's, and ssh may ask on it next.
     report_warnings(legacy_notice);
-    super::attach::tui(cli, target).await
+    super::remote_tui::run(cli, target).await
 }
 
 #[cfg(not(unix))]

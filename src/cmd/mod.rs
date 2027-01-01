@@ -6,19 +6,25 @@ mod host;
 #[cfg(unix)]
 mod knock;
 #[cfg(unix)]
+mod link;
+#[cfg(unix)]
 mod listen;
 mod migrate;
 #[cfg(unix)]
 mod port;
+#[cfg(unix)]
+mod remote_tui;
 #[cfg(unix)]
 mod serve;
 mod session;
 mod subcmd;
 mod tui;
 mod usage;
+#[cfg(unix)]
+mod way;
 
 #[cfg(unix)]
-pub use attach::hang_up;
+pub use link::hang_up;
 
 use std::env;
 use std::net::SocketAddr;
