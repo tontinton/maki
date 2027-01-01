@@ -18,7 +18,8 @@
 //! A write that failed is tried again on a timer that slows down, until it
 //! lands or the writer shuts down and names the session.
 //!
-//! Only one writer of a process writes at a time, see [`Pen`].
+//! A TUI has one for its whole process. A `/reload` does not wait for a disk that hangs, and
+//! what one writer still had to do could land on top of what the next one wrote.
 //!
 //! Other state files have no session to coalesce under, so they ride the
 //! wake itself as one-off jobs and land in the order they were queued.
@@ -47,7 +48,7 @@ use maki_storage::sessions::{
 };
 use maki_storage::{StateDir, StorageError, blocking};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::oneshot;
 use tokio::time::{self, timeout};
 use tracing::{error, warn};
 
@@ -72,11 +73,6 @@ const MAX_REST: Duration = Duration::from_secs(30);
 /// up to [`MAX_RETRY_DELAY`].
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
-
-/// A writer holds it from before its first write until after its last. A `/reload` does
-/// not wait for a disk that hangs, so it starts a writer while the last one still has
-/// work. Without a pen for both, that older work could land on top of what is new.
-pub type Pen = Arc<AsyncMutex<()>>;
 
 type SharedQueue = Arc<Mutex<Queue>>;
 
@@ -155,6 +151,8 @@ struct Queue {
     told: HashSet<MakiId>,
     /// See [`StorageWriter::tell`].
     listeners: HashMap<MakiId, UnboundedSender<String>>,
+    /// The sessions whose listener has yet to hear that a write fails. One before it may have.
+    unwarned: HashSet<MakiId>,
 }
 
 impl Queue {
@@ -222,17 +220,11 @@ pub struct StorageWriter {
 impl StorageWriter {
     /// Spawns the writer task, so it needs a runtime.
     pub fn new(dir: StateDir, warn_tx: UnboundedSender<String>) -> Self {
-        Self::with_pen(Pen::default(), dir, warn_tx)
-    }
-
-    /// [`Self::new`] for one that takes over from another, under the pen of both.
-    pub fn with_pen(pen: Pen, dir: StateDir, warn_tx: UnboundedSender<String>) -> Self {
         let queue: SharedQueue = Arc::default();
         let writer_queue = Arc::clone(&queue);
         let (wake, mut wake_rx) = unbounded_channel::<Wake>();
 
         tokio::spawn(async move {
-            let _pen = pen.lock_owned().await;
             let mut writer = Writer {
                 dir,
                 warn_tx,
@@ -375,7 +367,7 @@ impl StorageWriter {
     /// The session `id` as the disk has yet to get it, `None` once the file has all of it.
     /// Whoever opens it again in this process takes this and not the file, which is older or
     /// not there. The claim comes with it, since nobody else gets one until then.
-    pub(crate) fn unsaved(&self, id: MakiId) -> Option<Unsaved> {
+    pub fn unsaved(&self, id: MakiId) -> Option<Unsaved> {
         lock(&self.queue).unsaved(id)
     }
 
@@ -387,6 +379,7 @@ impl StorageWriter {
         let mut queue = lock(&self.queue);
         queue.listeners.retain(|_, listener| !listener.is_closed());
         queue.listeners.insert(id, tell);
+        queue.unwarned.insert(id);
         told
     }
 
@@ -429,7 +422,7 @@ impl StorageWriter {
 
     /// Returns the sessions whose last write never reached disk. The caller
     /// reports them, since the screen is still up here. A writer that is not done by
-    /// `limit` goes on until it is, and the next one waits for it, see [`Pen`].
+    /// `limit` goes on until it is.
     #[must_use]
     pub async fn shutdown(&self, limit: Duration) -> Vec<MakiId> {
         let (done, drained) = oneshot::channel();
@@ -597,9 +590,9 @@ impl Writer {
             Ok(()) => self.failing.remove(&id).then(|| SAVE_RECOVERED.to_string()),
             Err(e) => {
                 warn!(error = %e, %id, "session write failed");
-                self.failing
-                    .insert(id)
-                    .then(|| format!("{SAVE_FAILED_PREFIX}: {e}"))
+                let is_unwarned = lock(queue).unwarned.remove(&id);
+                let is_news = self.failing.insert(id) || is_unwarned;
+                is_news.then(|| format!("{SAVE_FAILED_PREFIX}: {e}"))
             }
         };
         let Some(news) = news else {
@@ -787,7 +780,6 @@ mod tests {
     use maki_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR};
     use tempfile::TempDir;
     use test_case::test_case;
-    use tokio::runtime::Runtime;
     use tokio::sync::oneshot;
 
     use super::*;
@@ -822,7 +814,7 @@ mod tests {
     const OWED: &str = "a flush must name the sessions it still owes";
     const STILL_HELD: &str = "the write was not held up";
     const NAMED_ONCE: &str = "a session that ends unsaved is named once, whoever ends with it";
-    const NEWEST: &str = "what a writer still has to do goes ahead of the next one's";
+    const HEARD_ONCE: &str = "a listener hears once that its session is not saved";
     const NOT_HANDED_OUT: &str = "a session is in its file or with the writer, never in neither";
     const NOT_DUE: &str = "a failed save waits for its turn, or for something new";
     const BOTH_ANSWERED: &str = "each caller of a delete must hear how it went";
@@ -1088,75 +1080,6 @@ mod tests {
             sorted(vec![held, id]),
             "{REPORTED_UNSAVED}"
         );
-    }
-
-    /// What a writer has yet to do as its disk hangs.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Left {
-        /// It hangs at this one.
-        Begun,
-        Save,
-        /// A save, and what only the archive gets.
-        Cut,
-        Delete,
-    }
-
-    /// A `/reload` gives up on a disk that hangs and goes on from memory, so all the last
-    /// writer has left is older than what the next one gets. It still has to land, or the
-    /// archive would miss what a cut dropped.
-    #[test_case(Left::Begun ; "a_save_it_is_at")]
-    #[test_case(Left::Save ; "a_save")]
-    #[test_case(Left::Cut ; "a_cut")]
-    #[test_case(Left::Delete ; "a_delete")]
-    #[tokio::test(start_paused = true)]
-    async fn a_writer_never_writes_over_the_next_one(left: Left) {
-        let (_tmp, dir) = state_dir();
-        let pen = Pen::default();
-        let writer = || StorageWriter::with_pen(pen.clone(), dir.clone(), unbounded_channel().0);
-        // The clock stands still while a write is under way in its own runtime.
-        let elsewhere = Runtime::new().unwrap();
-        let last = {
-            let _there = elsewhere.enter();
-            writer()
-        };
-        let (session, claim) = with_a_message(&dir);
-        let mut session = StoredSession::clone(&session);
-        let snapshot = Arc::new(session.clone());
-        let release = match left {
-            Left::Begun => hold_at(&last, snapshot, claim.clone()).await,
-            Left::Save | Left::Cut | Left::Delete => {
-                let (_, release) = hold(&last, &dir).await;
-                last.send(snapshot, claim.clone());
-                release
-            }
-        };
-        if left == Left::Cut {
-            session.replace_messages(vec![user_message(1)]);
-            last.send(Arc::new(session.clone()), claim.clone());
-        }
-        if left == Left::Delete {
-            last.delete(session.id, Some(claim.clone()), |_| {});
-        }
-        assert!(!last.shutdown(Duration::ZERO).await.is_empty());
-
-        let next = writer();
-        session.push_message(Message::user(RESUMED_MSG.into()));
-        next.send(Arc::new(session.clone()), claim);
-        let early = timeout(DRAIN_TIMEOUT, next.flush()).await;
-        drop(release);
-        last.wake.closed().await;
-        assert!(next.flush().await.is_empty(), "{OWED}");
-
-        let stored = StoredSession::load(session.id, &dir).unwrap();
-        assert_eq!(message_texts(&stored), message_texts(&session), "{NEWEST}");
-        assert!(early.is_err(), "{NEWEST}");
-        let windows = StoredSession::archive_windows(session.id, &dir);
-        assert_eq!(
-            windows.len(),
-            usize::from(left == Left::Cut),
-            "{NOT_ARCHIVED}"
-        );
-        elsewhere.shutdown_background();
     }
 
     /// Each session is named once, by its own owner while the host goes on and
@@ -1521,6 +1444,25 @@ mod tests {
         assert_eq!(next_warning(heard).await, SAVE_RECOVERED);
         assert!(others.try_recv().is_err());
         assert!(!is_live || warn_rx.is_empty());
+    }
+
+    /// After a `/reload` the tab is a new one, and its session is still not saved.
+    #[tokio::test]
+    async fn the_next_listener_hears_that_writes_still_fail() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let (session, claim) = with_a_message(&dir);
+        let id = session.id;
+        block_log(&dir, id);
+        writer.send(session, claim);
+        for _ in 0..2 {
+            let mut told = writer.tell(id);
+            assert_eq!(writer.flush().await, [id]);
+            assert_eq!(writer.flush().await, [id]);
+            let warning = next_warning(&mut told).await;
+            assert!(warning.starts_with(SAVE_FAILED_PREFIX), "{warning}");
+            assert!(told.try_recv().is_err(), "{HEARD_ONCE}");
+        }
     }
 
     /// An owner that swaps its session out drops its claim right after

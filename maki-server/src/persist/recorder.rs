@@ -230,6 +230,15 @@ pub struct Taken {
     pub is_on_disk: bool,
 }
 
+impl Taken {
+    /// The input box as whoever opens the session next shows it, with the prompts that
+    /// never ran behind the draft.
+    pub fn held(&self) -> Draft {
+        let held = Held::of(&self.session.meta);
+        held.whole().unwrap_or(held.draft)
+    }
+}
+
 /// The one writer of an open session. Every clone is the same recorder, so
 /// whoever takes the session back with [`Self::take`] seals it for the driver
 /// too: a sealed recorder does nothing, however late it is asked. The default

@@ -48,7 +48,6 @@ mod terminal_image;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
@@ -56,21 +55,23 @@ use maki_acp::RemoteHost;
 use maki_agent::{CancelToken, SessionMailbox};
 use maki_config::UiConfig;
 use maki_lua::PackPlan;
-use maki_protocol::{SessionApi, SessionInfo};
-// The host's writer, under the name the tabs have always used for it.
-use maki_server::persist as storage_writer;
+use maki_protocol::{SessionApi, SessionInfo, StartConfig};
+#[cfg(test)]
 use maki_server::persist::Taken;
+// The host's writer, under the name the tabs have always used for it.
+use maki_server::persist::{self as storage_writer, Draft};
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SAVE_FAILED, SessionClaim, SessionError};
 use maki_storage::{StateDir, blocking, eprintln};
+
+use self::components::ExitRequest;
 
 /// The tabs keep their own name, but the type is the same one the drivers
 /// persist, by construction rather than by coincidence.
 pub use maki_agent::session::StoredSession as AppSession;
 
 /// A session for a tab to open, with the right to write it. Kept as one value so a
-/// tab never gets a session without its claim. The host of the tab takes the claim,
-/// and a `/reload` gets it back with the session.
+/// tab never gets a session without its claim, which the host of the tab takes.
 pub struct OpenSession {
     pub session: AppSession,
     pub claim: SessionClaim,
@@ -79,7 +80,8 @@ pub struct OpenSession {
     pub is_on_disk: bool,
 }
 
-/// The generation before had it open.
+/// A tab had it open. Only the model of the tabs still hands over whole sessions.
+#[cfg(test)]
 impl From<Taken> for OpenSession {
     fn from(taken: Taken) -> Self {
         Self {
@@ -146,6 +148,16 @@ impl OpenSession {
     }
 }
 
+/// What opens a tab again once the host of its session went, as at a `/reload`. A session
+/// with messages comes back from its file. One without has none, so this is all there is.
+pub struct TabLeft {
+    pub id: MakiId,
+    pub cwd: PathBuf,
+    pub config: StartConfig,
+    /// The input box, with the prompts that never ran behind what was typed.
+    pub draft: Draft,
+}
+
 /// Width of the controlling terminal, if any. Answers even when stdout is
 /// redirected, so callers that care gate on [`std::io::IsTerminal`].
 pub fn terminal_width() -> Option<u16> {
@@ -155,28 +167,20 @@ pub fn terminal_width() -> Option<u16> {
 pub use event_loop::EventLoopParams;
 pub use terminal::set_resume_token;
 
-/// How a UI generation ended. On `Reload`, each tab carries its in-memory
-/// session so the caller reopens everything without re-reading from disk, and
-/// its claim, so no other process can take the session while the UI rebuilds,
-/// and their mailboxes, which go back in as `EventLoopParams::handed_over`.
+/// How a UI generation ended. On `Reload` the caller opens each of the `tabs` again, of which
+/// there is at least one. Until then nobody holds their sessions. The mailboxes go back in as
+/// `EventLoopParams::handed_over`.
 pub enum RunOutcome {
     Exit {
         session_id: Option<MakiId>,
         code: i32,
     },
     Reload {
-        tabs: Vec<OpenSession>,
+        tabs: Vec<TabLeft>,
         focused: usize,
         pack: Option<PackPlan>,
         mailboxes: Vec<SessionMailbox>,
     },
-}
-
-/// Of the `unsaved` sessions those nobody writes any more. If the process `goes_on`, its next
-/// generation has those of the `tabs` in memory and saves them, or names them in the end.
-fn lost(unsaved: Vec<MakiId>, tabs: &[OpenSession], goes_on: bool) -> Vec<MakiId> {
-    let is_kept = |id: &MakiId| goes_on && tabs.iter().any(|tab| tab.session.id == *id);
-    unsaved.into_iter().filter(|id| !is_kept(id)).collect()
 }
 
 pub async fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<RunOutcome> {
@@ -195,45 +199,28 @@ pub async fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Res
         exit,
         tabs,
         focused,
+        resumable,
         unsaved,
         mailboxes,
     } = report;
-    let goes_on = matches!(
-        exit,
-        components::ExitRequest::Reload | components::ExitRequest::Pack(_)
-    );
-    for id in lost(unsaved, &tabs, goes_on) {
+    for id in unsaved {
         eprintln!("{SAVE_FAILED}{id}");
     }
-    Ok(match exit {
-        components::ExitRequest::Reload => RunOutcome::Reload {
-            tabs,
-            focused,
-            pack: None,
-            mailboxes,
-        },
-        components::ExitRequest::Pack(request) => RunOutcome::Reload {
-            tabs,
-            focused,
-            pack: Some(request),
-            mailboxes,
-        },
+    let pack = match exit {
+        ExitRequest::Reload => None,
+        ExitRequest::Pack(plan) => Some(plan),
         exit => {
-            let session_id = tabs
-                .get(focused)
-                .filter(|tab| app::session_has_content(&tab.session))
-                .map(|tab| tab.session.id);
-            let started = Instant::now();
-            drop(tabs);
-            tracing::info!(
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "session buffers dropped"
-            );
-            RunOutcome::Exit {
-                session_id,
+            return Ok(RunOutcome::Exit {
+                session_id: resumable,
                 code: exit.code(),
-            }
+            });
         }
+    };
+    Ok(RunOutcome::Reload {
+        tabs,
+        focused,
+        pack,
+        mailboxes,
     })
 }
 
@@ -302,28 +289,4 @@ pub async fn run_remote(
     terminal::detect_ctrl_h();
     let el = event_loop::EventLoop::there(&mut terminal, params, (tab, view)).await?;
     Ok(el.run_there(initial_prompt).await)
-}
-
-#[cfg(test)]
-mod tests {
-    use maki_server::testing::sessions::state_dir;
-    use test_case::test_case;
-
-    use super::*;
-
-    const SPEC: &str = "anthropic/claude-sonnet-4-5";
-    const CWD: &str = "/project";
-
-    /// A line on stderr that a reload leaves is read at the quit, when all is saved by then.
-    #[test_case(true, 1 ; "a_reload_goes_on_with_its_tabs")]
-    #[test_case(false, 2 ; "a_quit_loses_them_all")]
-    fn only_a_session_nobody_saves_any_more_is_named(goes_on: bool, named: usize) {
-        let state = state_dir();
-        let storage = StateDir::from_path(state.path().to_path_buf());
-        let tabs = [OpenSession::fresh(SPEC, CWD, &storage)];
-        let left = MakiId::generate();
-        let named_ones = lost(vec![tabs[0].session.id, left], &tabs, goes_on);
-        assert_eq!(named_ones.len(), named);
-        assert!(named_ones.contains(&left));
-    }
 }

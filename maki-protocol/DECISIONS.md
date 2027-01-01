@@ -1796,11 +1796,14 @@ a tab.
   missing too. A permission ask waits for no disk, as the host does not read the file it is
   about. Only editors show the change, so `maki acp` reads the file itself. It runs on the machine
   and in the folder of its host, with `--attach` too.
-- **A disk that hangs through a `/reload`** keeps the writer of the last generation busy, and
-  nobody can call off a write that began. So the writers of a TUI process share a `Pen`, and the
-  next one touches no file until the last one is done. A number in the claim that makes older
-  writes void would lose the turns that only a queued snapshot from before a cut still has. A
-  headless host needs no pen, since an owed write holds the claim, and nobody opens the session
+- **A disk that hangs or is full through a `/reload`** keeps the writer busy, and nobody can call
+  off a write that began. So a TUI process has one writer, which all its generations share, and a
+  session goes on from what that still owes (`StorageWriter::unsaved`). Any other session is let
+  go of and opened again from its file. Another process can take it in between, and then the tab
+  says so and has a new session with what was in its input. A tab without a message has no file,
+  so the process hands on its id, folder, settings and draft (`TabLeft`). A new writer for each
+  generation could write something older over what the next one wrote. A headless host ends its
+  writer with its last session, since an owed write holds the claim, and nobody opens the session
   before it landed. Where the filesystem has no locks, nothing protects that one.
 - **A compaction, a rewind and a fork** store no more than something still reaches: a call
   of the transcript, one of a kept subagent, or work that still runs. A subagent is reached

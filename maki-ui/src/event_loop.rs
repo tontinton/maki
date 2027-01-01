@@ -59,7 +59,7 @@ use crate::app::elsewhere::{STAYED_MSG, policy, unknown_model};
 use crate::app::plugin_calls::EditedCopy;
 use crate::app::{
     App, Attention, Client, Msg, NOT_HERE_MSG, Notification, QueuedMessage, normalize_preview,
-    turn_response,
+    session_has_content, turn_response,
 };
 use crate::appearance::{self, Background};
 use crate::backend::Tui;
@@ -73,9 +73,9 @@ use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
 use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
-use crate::{LeftRemote, OpenSession, RemoteParams};
+use crate::{LeftRemote, OpenSession, RemoteParams, TabLeft};
 
-use crate::storage_writer::{Pen, StorageWriter};
+use crate::storage_writer::{Recorder, StorageWriter};
 use crate::terminal::{
     self, BlockedKind, ProgramResumeReporter, ProgramState, ProgramStatusReporter, cursor_style,
 };
@@ -115,15 +115,17 @@ const CWD_GONE_FLASH: &str = "current directory no longer exists. /cd to move el
 const RESTART_FOR_BACKGROUND: &str =
     "ui.theme: restart Maki to detect the terminal background, using dark until then";
 
-/// Tabs carry their in-memory sessions so `/reload` reopens them without a
-/// disk round-trip; `session_has_content` tells which ones were saved.
 pub(crate) struct ShutdownReport {
     pub exit: ExitRequest,
-    pub tabs: Vec<OpenSession>,
+    /// Every tab, in order, for `/reload` to open them again.
+    pub tabs: Vec<TabLeft>,
     pub focused: usize,
-    /// Sessions whose transcript never reached disk. The caller prints them
-    /// after dropping the terminal guard, so the line is not lost with the
-    /// alternate screen.
+    /// The session of the focused tab, if it has something to come back to.
+    pub resumable: Option<MakiId>,
+    /// Sessions whose transcript never reached disk, and now never will. The
+    /// caller prints them after dropping the terminal guard, so the line is
+    /// not lost with the alternate screen. None at a `/reload`, as the writer
+    /// goes on.
     pub unsaved: Vec<MakiId>,
     /// A result that settled but no run drained yet lives only in its
     /// session's mailbox. `/reload` carries these over so the next generation
@@ -143,8 +145,8 @@ pub struct EventLoopParams {
     /// Open the session picker, unless a login has to come first.
     pub pick_session: bool,
     pub storage: StateDir,
-    /// The same for every generation of the process.
-    pub pen: Pen,
+    /// The same for every generation of the process, which a quit shuts down.
+    pub storage_writer: Arc<StorageWriter>,
     pub ui_config: UiConfig,
     pub input_history_size: usize,
     /// Caps stderr.log, where the TUI sends fd 2.
@@ -1040,6 +1042,17 @@ async fn open_stored(
     Ok(open)
 }
 
+/// The session of a tab is written no more, and is free for whoever opens it next. Its host
+/// knows best which prompts never ran, so what is in the box comes from there. Returns whether
+/// the session has anything in it.
+fn take_back(tab: &mut TabLeft, saved: &Recorder) -> bool {
+    let Some(taken) = saved.take() else {
+        return false;
+    };
+    tab.draft = taken.held();
+    session_has_content(&taken.session)
+}
+
 /// The first host update or model of a login from any session.
 async fn session_wake(sessions: &mut [SessionTab]) -> Wake {
     let waits: Vec<LocalBoxFuture<'_, Wake>> = sessions
@@ -1115,7 +1128,7 @@ impl<'t> EventLoop<'t> {
             startup_alert,
             pick_session,
             storage,
-            pen,
+            storage_writer,
             ui_config,
             input_history_size,
             max_log_bytes: _,
@@ -1136,8 +1149,6 @@ impl<'t> EventLoop<'t> {
 
         let model_policy = Arc::clone(host.model_policy());
         let (warn_tx, warn_rx) = unbounded_channel();
-        let writer = StorageWriter::with_pen(pen, storage.clone(), warn_tx.clone());
-        let storage_writer = Arc::new(writer);
         host.save_through(&storage_writer);
 
         let recent_models = read_recents(&storage)
@@ -1240,7 +1251,7 @@ impl<'t> EventLoop<'t> {
         apply_theme(&ui_config, &mut warnings);
         warm_up();
         let (warn_tx, warn_rx) = unbounded_channel();
-        let writer = StorageWriter::with_pen(Pen::default(), storage.clone(), warn_tx.clone());
+        let writer = StorageWriter::new(storage.clone(), warn_tx.clone());
         let there = There {
             link: host.link(),
             way: Arc::clone(&host) as _,
@@ -2482,11 +2493,12 @@ impl<'t> EventLoop<'t> {
         for rt in &self.sessions {
             rt.end.queue().sync_hold(true);
         }
-        // `/reload` hands these same sessions to the next generation, so
-        // their handlers must not hear that the process is quitting.
-        let reason = match exit {
-            ExitRequest::Reload => SessionEndReason::Reload,
-            _ => SessionEndReason::Shutdown,
+        // The next generation opens these same sessions again, so their
+        // handlers must not hear that the process is quitting.
+        let goes_on = matches!(exit, ExitRequest::Reload | ExitRequest::Pack(_));
+        let reason = match goes_on {
+            true => SessionEndReason::Reload,
+            false => SessionEndReason::Shutdown,
         };
         let tabs = self.sessions.iter_mut();
         self.ctx
@@ -2514,7 +2526,7 @@ impl<'t> EventLoop<'t> {
             };
             // `app` drops at the end of this iteration, closing the
             // channels the agent loop waits on, so `join_all` can finish.
-            stopping.push(app.saved.clone());
+            stopping.push((app.tab_left(), app.saved.clone()));
             let mailbox = session.mailbox();
             info!(
                 session = %mailbox.session_id(),
@@ -2529,16 +2541,26 @@ impl<'t> EventLoop<'t> {
         let join_agents_ms = lap();
         // A session whose agent still runs is taken as it is. Whatever that says from
         // here on has nowhere to go.
-        let tabs: Vec<OpenSession> = stopping
-            .into_iter()
-            .filter_map(|saved| saved.take())
-            .map(OpenSession::from)
-            .collect();
+        let mut tabs = Vec::with_capacity(stopping.len());
+        let mut resumable = None;
+        for (at, (mut tab, saved)) in stopping.into_iter().enumerate() {
+            let has_content = take_back(&mut tab, &saved);
+            if has_content && at == self.focused {
+                resumable = Some(tab.id);
+            }
+            tabs.push(tab);
+        }
         if let Some(host) = self.ctx.here() {
             host.seal_sessions();
         }
         let writer = &self.ctx.storage_writer;
-        let unsaved = writer.shutdown(AGENT_SHUTDOWN_TIMEOUT).await;
+        let unsaved = if goes_on {
+            // What is not done by then, the next UI gets from the writer.
+            let _ = timeout(AGENT_SHUTDOWN_TIMEOUT, writer.flush()).await;
+            Vec::new()
+        } else {
+            writer.shutdown(AGENT_SHUTDOWN_TIMEOUT).await
+        };
         let storage_drain_ms = lap();
         info!(
             session_end_ms,
@@ -2552,6 +2574,7 @@ impl<'t> EventLoop<'t> {
             exit,
             tabs,
             focused: self.focused,
+            resumable,
             unsaved,
             mailboxes,
         }
@@ -3175,6 +3198,20 @@ mod tests {
         let meta = opened.map(|open| open.session.meta).unwrap();
         assert!(meta.queued_messages.is_empty());
         assert_eq!(meta.input_draft.unwrap().trim_end(), QUEUED);
+    }
+
+    /// A `/reload` can come before the run of a first prompt, and then no file has it.
+    #[test]
+    fn a_blank_tab_leaves_what_waited_in_its_box() {
+        let mut app = test_app();
+        app.state.session_mut().meta.queued_messages = vec![QUEUED.into()];
+        app.refresh();
+        let mut tab = app.tab_left();
+
+        assert!(!take_back(&mut tab, &app.saved));
+
+        assert_eq!(tab.id, app.state.id);
+        assert_eq!(tab.draft.text.trim_end(), QUEUED);
     }
 
     const LOGIN_MODEL: &str = "copilot/listed-model";

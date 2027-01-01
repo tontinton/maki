@@ -20,6 +20,7 @@ use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_protocol::{
     CommandKey, CommittedMessage, Cursor, CursorSide, DraftWriters, PlanFile, SessionView,
+    StartConfig,
 };
 use maki_providers::{Message, Model};
 use maki_server::last_cut;
@@ -31,12 +32,13 @@ use maki_storage::sessions::{
     DEFAULT_TITLE, SessionClaim, SessionMeta, StoredTokenUsage, StoredWriters,
 };
 
-use crate::{AppSession, OpenSession};
+use crate::{AppSession, OpenSession, TabLeft};
 
 pub(crate) use maki_server::persist::session_has_content;
 
 #[cfg(test)]
 use super::agent_events;
+use super::elsewhere::start_config;
 use super::session_state::SessionState;
 use super::{App, MAIN_CHAT, Mode, PendingRewind, PlanState, Sending, Status};
 
@@ -211,6 +213,20 @@ impl App {
         }
     }
 
+    /// What opens the tab again in the next UI of the process.
+    pub(crate) fn tab_left(&self) -> TabLeft {
+        TabLeft {
+            id: self.state.id,
+            cwd: self.state.cwd.clone(),
+            config: StartConfig {
+                // One that only `--yolo` or the config gave is no setting of this session.
+                yolo: self.permissions.persisted_yolo(),
+                ..start_config(self.session_config())
+            },
+            draft: self.kept().draft,
+        }
+    }
+
     /// Names the session, which every reader sees at once. The host then tells it to all. It
     /// does so itself for `/rename`.
     #[cfg(test)]
@@ -327,10 +343,10 @@ impl App {
         self.has_content() || !self.view.draft.is_empty() || !self.stored_queue().is_empty()
     }
 
-    /// Resume at process start, or a stored session loaded, forked or handed
-    /// over by `/reload` into a new tab: the agent was already spawned with
-    /// this history, so no attach follows and the restored queue must be
-    /// flushed here. Its host drew the rest, see [`Self::show_opened`].
+    /// Resume at process start or after a `/reload`, or a stored session loaded
+    /// or forked into a new tab: the agent was already spawned with this
+    /// history, so no attach follows and the restored queue must be flushed
+    /// here. Its host drew the rest, see [`Self::show_opened`].
     pub(crate) fn restore_resumed_session(&mut self) {
         #[cfg(test)]
         self.open_alone();
@@ -730,11 +746,38 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use crate::app::tests::test_app;
-    use crate::app::{App, FAST_OFF_MSG, FAST_PENDING_MSG};
+    use crate::app::tests::{test_app, test_permissions};
+    use crate::app::{App, FAST_OFF_MSG, FAST_PENDING_MSG, Mode};
     use crate::components::command::ParsedCommand;
+    use maki_protocol::{ConfigChange, Mode as SessionMode};
     use maki_providers::model::FastSupport;
     use test_case::test_case;
+
+    const LEVEL: &str = "high";
+    const NOT_ITS_OWN: &str = "a yolo of this run of maki is no setting of the session";
+
+    /// A blank tab has no file, so after a `/reload` this is all it comes back from. A yolo
+    /// of `--yolo` must not get into the file with the first prompt.
+    #[test]
+    fn a_tab_leaves_the_settings_that_are_its_own() {
+        let (mut picky, mut plain) = (test_app(), test_app());
+        let level = Some(LEVEL.to_owned());
+        picky.change(ConfigChange::Yolo { on: true });
+        picky.change(ConfigChange::Workflow { on: true });
+        picky.change(ConfigChange::Thinking { thinking: level });
+        picky.set_mode(Mode::Plan);
+        plain.permissions = test_permissions(true);
+
+        let (picky, plain) = (picky.tab_left().config, plain.tab_left().config);
+
+        assert_eq!((picky.yolo, picky.workflow), (Some(true), Some(true)));
+        assert_eq!(picky.thinking.as_deref(), Some(LEVEL));
+        let plan = picky.mode;
+        assert!(matches!(plan, Some(SessionMode::Plan { path: Some(_) })));
+        assert_eq!(plain.yolo, None, "{NOT_ITS_OWN}");
+        assert_eq!((plain.workflow, plain.thinking), (Some(false), None));
+        assert_eq!(plain.mode, Some(SessionMode::Build));
+    }
 
     fn pending_app() -> App {
         let mut app = test_app();

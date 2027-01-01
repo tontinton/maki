@@ -73,7 +73,7 @@ A prompt argument or piped stdin becomes the first message in the TUI. With `--p
 
 - `-r <id>` in another directory moves the session there.
 - The system prompt flags are not stored, so pass them again. Other text, or none, rebuilds the prompt and [starts the cache over](/docs/context/#one-prompt-per-session).
-- In the TUI, prompts that were still queued wait in the input box until you press Enter, also in a session you open from `/sessions`. Their images are gone, so attach them again. With `--exit-on-done` Maki sends them itself.
+- In the TUI, prompts that were still queued wait in the input box until you press Enter, also after `/reload` and in a session you open from `/sessions`. Their images are gone, so attach them again. With `--exit-on-done` Maki sends them itself.
 
 ### Tool name lists
 

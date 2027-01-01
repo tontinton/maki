@@ -6,6 +6,7 @@
 use std::fmt::Display;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Report, eyre};
@@ -13,13 +14,14 @@ use maki_acp::router::plain_line;
 use maki_agent::session::StoredSession;
 use maki_otel::emit::{START_CONTINUE, START_FRESH, START_RESUME};
 use maki_protocol::{
-    ApiError, HostInfo, ListFilter, OpenSession as HostOpen, Policy, RejectCode, SessionApi,
+    ApiError, HostInfo, ListFilter, Mode, OpenSession as HostOpen, Policy, RejectCode, SessionApi,
     SessionId, SessionInfo, StartConfig,
 };
+use maki_server::persist::StorageWriter;
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
-use maki_storage::sessions::{SessionClaim, SessionError};
-use maki_ui::OpenSession;
+use maki_storage::sessions::{SessionClaim, SessionError, StoredMode, StoredThinking};
+use maki_ui::{OpenSession, TabLeft};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -32,6 +34,9 @@ const LATEST_UNREADABLE: &str = "failed to load latest session, starting new";
 /// Between them the id, and why behind them.
 const LAST_SESSION: &str = "The last session here";
 const STARTS_OVER: &str = "cannot be opened, so this is a new one:";
+/// The same for a tab of a `/reload`.
+const LOST_SESSION: &str = "A tab could not go on with its session";
+const INPUT_STAYS: &str = "so it has a new one, with what was in its input:";
 const PICKER_NEEDS_ID: &str = "-r/--resume needs a session id with --print or --fork-session";
 const ID_IN_USE: &str = "--session-id names a session that already exists";
 const ID_IN_USE_HINT: &str = "pass -r/--resume to continue it, or --fork-session to copy it";
@@ -64,20 +69,6 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    /// A session no flag asked for: the replacement tab `/reload` opens when a
-    /// reload closed the last one. Minting the id here keeps every session id
-    /// in the process coming from the same place, claim included.
-    pub fn fresh(storage: &StateDir) -> Self {
-        let claim = SessionClaim::fresh(storage);
-        Self {
-            id: SessionRef::from(claim.id()),
-            start_type: START_FRESH,
-            claim,
-            session: None,
-            notice: None,
-        }
-    }
-
     /// What the TUI needs: the stored session itself, or a fresh one. Either
     /// way it carries [`Self::id`], so a tab cannot open under one id while the
     /// run writes another.
@@ -224,6 +215,78 @@ pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
         session,
         notice,
     })
+}
+
+/// Opens a tab again that the UI before a `/reload` left. Its session comes from the `writer`
+/// if no disk has all of it yet, else from its file. Without either it never had a message, and
+/// starts anew under its id.
+///
+/// Nobody held the session meanwhile, so another maki can have it by now. Then the tab gets a
+/// new one, and the user has to hear what comes along with it.
+pub fn reopen(
+    left: TabLeft,
+    writer: &StorageWriter,
+    storage: &StateDir,
+) -> (OpenSession, Option<String>) {
+    let id = left.id;
+    if let Some((session, claim)) = writer.unsaved(id) {
+        let unsaved = OpenSession {
+            session: Arc::unwrap_or_clone(session),
+            claim,
+            is_on_disk: false,
+        };
+        return (unsaved, None);
+    }
+    match reload(&left, storage) {
+        Ok(tab) => (tab, None),
+        Err(error) => {
+            warn!(%error, session_id = %id, "a tab lost its session over a reload");
+            let notice = plain_line(&format!("{LOST_SESSION}, {id}, {INPUT_STAYS} {error}"));
+            (anew(&left, SessionClaim::fresh(storage)), Some(notice))
+        }
+    }
+}
+
+/// Not through [`OpenSession::loaded`], which has `-c` go on with the session. That stays the
+/// one the user opened last, which need not be in the last tab.
+fn reload(left: &TabLeft, storage: &StateDir) -> Result<OpenSession, SessionError> {
+    let claim = SessionClaim::acquire(left.id, storage)?;
+    let session = match StoredSession::load_claimed(&claim, storage) {
+        Err(error) if error.is_not_found() => return Ok(anew(left, claim)),
+        loaded => loaded?,
+    };
+    Ok(OpenSession {
+        session,
+        claim,
+        is_on_disk: true,
+    })
+}
+
+/// A session with nothing in it but what the tab had.
+fn anew(left: &TabLeft, claim: SessionClaim) -> OpenSession {
+    let config = &left.config;
+    let model = config.model.as_deref().unwrap_or_default();
+    let mut session = StoredSession::new(model, &left.cwd.to_string_lossy());
+    session.id = claim.id();
+    let meta = &mut session.meta;
+    if let Some(Mode::Plan { path }) = &config.mode {
+        meta.mode = Some(StoredMode::Plan);
+        // Most blank tabs have only the name of a file yet, and the next name does as well.
+        let plan = path.as_ref().filter(|path| path.exists());
+        meta.plan_path = plan.map(|path| path.to_string_lossy().into_owned());
+    }
+    let level = config.thinking.as_deref();
+    meta.thinking = level.and_then(|level| StoredThinking::parse_setting(level).ok());
+    meta.thinking_explicit = meta.thinking.is_some();
+    meta.fast = config.fast.unwrap_or_default();
+    meta.workflow = config.workflow.unwrap_or_default();
+    meta.yolo = config.yolo;
+    left.draft.store(meta);
+    OpenSession {
+        session,
+        claim,
+        is_on_disk: false,
+    }
 }
 
 /// [`resolve`] for a user who can open another TUI: a session that a background host of
