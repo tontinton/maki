@@ -4,7 +4,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::{Future, pending};
-use std::io::{self, Write as _};
 use std::iter;
 use std::mem;
 use std::panic::{AssertUnwindSafe, resume_unwind};
@@ -35,7 +34,7 @@ use maki_protocol::{
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, Role};
 use maki_storage::StateDir;
-use maki_storage::sessions::{SAVE_FAILED, StoredThinking, normalize_title};
+use maki_storage::sessions::{StoredThinking, normalize_title};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{self, AbortHandle};
@@ -64,7 +63,7 @@ use super::{
 use crate::asks::{AskRouter, RaisedQuestion, Waiter};
 use crate::clock::{epoch_ms, now_ms, until};
 use crate::lua::LuaHost;
-use crate::persist::{Recorder, StorageWriter};
+use crate::persist::Recorder;
 use crate::projection::{self, Child, Input, Projected, Projection, changed_inboxes};
 use crate::runtime::{JoinKey, RuntimeEvents, SessionRuntime, Steering};
 use crate::services::btw::BtwRequest;
@@ -257,11 +256,6 @@ pub(super) struct Driver {
     recorder: Recorder,
     /// What the user has to hear of the writes of the session.
     saves: UnboundedReceiver<String>,
-    /// The host's one writer, which lives as long as a session of it stores through it.
-    /// `None` when that is the one of the process, see [`HostParams::writer`].
-    ///
-    /// [`HostParams::writer`]: super::HostParams::writer
-    writer: Option<Arc<StorageWriter>>,
     raised: UnboundedReceiver<RaisedQuestion>,
     requests: UnboundedReceiver<Request>,
     requests_ended: bool,
@@ -486,25 +480,14 @@ impl Driver {
 
     /// Stores what is left and lets go of the recorder, and so of the claim if
     /// nobody else has a clone. Then the session can open again as soon as it
-    /// ended. The host's last live session shuts the writer down too, with its
-    /// last try at every write still owed. A session that ends without its last
-    /// write is named on stderr, since a host draws no screen and its process may
-    /// exit right after. The writer of the process is not the host's to shut down,
-    /// and the process names what it could not write.
+    /// ended. What the disk does not take by [`WRITER_DRAIN`] stays with the writer,
+    /// and the process names it if it ends without.
     fn save_last(&mut self) -> Finish {
         let recorder = mem::take(&mut self.recorder);
         recorder.finish(&self.log.view, self.root_running());
         tell_spend(&recorder, &mut self.log);
-        let id = recorder.session().map(|session| session.id);
-        let writer = self.writer.take();
-        let flushed = writer.is_none().then(|| recorder.flush()).flatten();
+        let flushed = recorder.flush();
         Box::pin(async move {
-            if let Some(writer) = writer {
-                for unsaved in writer.part(id, WRITER_DRAIN).await {
-                    // `eprintln!` would panic if whoever read it is gone too.
-                    let _ = writeln!(io::stderr(), "{SAVE_FAILED}{unsaved}");
-                }
-            }
             if let Some(flushed) = flushed {
                 let _ = time::timeout(WRITER_DRAIN, flushed).await;
             }

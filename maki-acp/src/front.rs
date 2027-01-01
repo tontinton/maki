@@ -9,12 +9,11 @@ use std::sync::{Arc, Weak};
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId as AcpSessionId};
 use futures::future::join_all;
-use maki_agent::SessionEndReason;
 use maki_protocol::{
     ApiError, BackgroundMode, ExcludedTools, HostInfo, Policy, QuestionMode, RejectCode,
     SessionApi, SubscriptionId,
 };
-use maki_server::{LocalHost, SHUTDOWN_LIMIT};
+use maki_server::LocalHost;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
@@ -124,8 +123,7 @@ pub(crate) async fn wind_down(
         pumps,
     } = leftover;
     if let Some(own) = own {
-        let left = own.shutdown(SessionEndReason::Shutdown, SHUTDOWN_LIMIT);
-        if !left.await.all_ended {
+        if !own.end().await {
             // The pump of a session that hangs would never end, and the
             // others had the whole wait to drain.
             return;

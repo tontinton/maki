@@ -18,8 +18,9 @@
 //! A write that failed is tried again on a timer that slows down, until it
 //! lands or the writer shuts down and names the session.
 //!
-//! A TUI has one for its whole process. A `/reload` does not wait for a disk that hangs, and
-//! what one writer still had to do could land on top of what the next one wrote.
+//! A process has one for all its life, also a TUI whose hosts follow each other. A `/reload`
+//! does not wait for a disk that hangs, and what one writer still had to do could land on top
+//! of what the next one wrote.
 //!
 //! Other state files have no session to coalesce under, so they ride the
 //! wake itself as one-off jobs and land in the order they were queued.
@@ -149,8 +150,6 @@ struct Queue {
     /// The saves that failed, until they are due again. One with something newer
     /// in `pending` is not in here.
     failed: HashMap<MakiId, Save>,
-    /// The sessions somebody was told of as unsaved, see [`StorageWriter::part`].
-    told: HashSet<MakiId>,
     /// See [`StorageWriter::tell`].
     listeners: HashMap<MakiId, UnboundedSender<String>>,
     /// The sessions whose listener has yet to hear that a write fails. One before it may have.
@@ -393,30 +392,6 @@ impl StorageWriter {
         async move { flushed.await.unwrap_or_else(|_| lock(&queue).owed()) }
     }
 
-    /// Flushes for an owner whose session `id` ended, and shuts the writer down
-    /// for the last one. Waits no longer than `limit`. Returns the sessions
-    /// whose last write is still owed and that no other owner was told of:
-    /// `id`, or what is left with the last owner.
-    pub async fn part(self: Arc<Self>, id: Option<MakiId>, limit: Duration) -> Vec<MakiId> {
-        let deadline = time::Instant::now() + limit;
-        let queue = Arc::clone(&self.queue);
-        let flushed = timeout(limit, self.flush()).await;
-        let mut owed = match Arc::into_inner(self) {
-            Some(writer) => {
-                let left = deadline.saturating_duration_since(time::Instant::now());
-                writer.shutdown(left).await
-            }
-            None => {
-                let mut owed = flushed.unwrap_or_else(|_| lock(&queue).owed());
-                owed.retain(|owed| Some(*owed) == id);
-                owed
-            }
-        };
-        let told = &mut lock(&queue).told;
-        owed.retain(|id| told.insert(*id));
-        owed
-    }
-
     /// Returns the sessions whose last write never reached disk. The caller
     /// reports them, since the screen is still up here. A writer that is not done by
     /// `limit` goes on until it is.
@@ -519,10 +494,7 @@ impl Writer {
             // retry. The claim stays queued with it, so the session stays
             // locked while a write is owed.
             match (&result, queue.pending.get_mut(&id)) {
-                (Ok(()), _) => {
-                    drop(save);
-                    queue.told.remove(&id);
-                }
+                (Ok(()), _) => drop(save),
                 (Err(_), Some(Entry::Save(newer))) => newer.follow(save),
                 (Err(_), Some(Entry::Delete(delete))) => {
                     delete.replaced.get_or_insert(save);
@@ -800,7 +772,6 @@ mod tests {
     const URGENT: &str = "what is asked for at once must not wait for the disk to rest";
     const OWED: &str = "a flush must name the sessions it still owes";
     const STILL_HELD: &str = "the write was not held up";
-    const NAMED_ONCE: &str = "a session that ends unsaved is named once, whoever ends with it";
     const HEARD_ONCE: &str = "a listener hears once that its session is not saved";
     const NOT_HANDED_OUT: &str = "a session is in its file or with the writer, never in neither";
     const NOT_DUE: &str = "a failed save waits for its turn, or for something new";
@@ -1073,41 +1044,6 @@ mod tests {
             sorted(unsaved),
             sorted(vec![held, id]),
             "{REPORTED_UNSAVED}"
-        );
-    }
-
-    /// Each session is named once, by its own owner while the host goes on and
-    /// by the last one for the rest, on a disk that fails or hangs.
-    #[test_case(false ; "failing")]
-    #[test_case(true ; "hanging")]
-    #[tokio::test]
-    async fn an_owner_that_leaves_names_what_is_owed_once(hangs: bool) {
-        let (_tmp, dir) = state_dir();
-        let (writer, _warn_rx) = writer(&dir);
-        let writer = Arc::new(writer);
-        let (sick, claim) = with_a_message(&dir);
-        let id = sick.id;
-        block_log(&dir, id);
-        writer.send(sick, claim);
-        assert_eq!(writer.flush().await, [id]);
-        let mut last = Vec::new();
-        let mut _held = None;
-        let mut limit = DRAIN_TIMEOUT;
-        if hangs {
-            let (held, release) = hold(&writer, &dir).await;
-            last.push(held);
-            _held = Some(release);
-            limit = Duration::ZERO;
-        }
-        let another = MakiId::generate();
-
-        let part = |writer: &Arc<StorageWriter>, id| Arc::clone(writer).part(Some(id), limit);
-        assert!(part(&writer, another).await.is_empty(), "{NAMED_ONCE}");
-        assert_eq!(part(&writer, id).await, [id], "{NAMED_ONCE}");
-        assert_eq!(
-            writer.part(Some(another), limit).await,
-            last,
-            "{NAMED_ONCE}"
         );
     }
 

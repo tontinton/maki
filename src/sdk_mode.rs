@@ -218,9 +218,7 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
     let mut sdk = Sdk::new(session, lines, mode, cli.include_partial_messages);
 
     let served = serve(&mut sdk, boot).await;
-    if served.is_err() {
-        sdk.session.end().await;
-    }
+    sdk.session.end().await;
     let unwritten = sdk.session.unwritten();
     drop(sdk);
     // First, as `served` only knows that the lines went nowhere, not why.

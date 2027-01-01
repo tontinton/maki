@@ -1789,9 +1789,11 @@ a tab.
   go of and opened again from its file. Another process can take it in between, and then the tab
   says so and has a new session with what was in its input. A tab without a message has no file,
   so the process hands on its id, folder, settings and draft (`TabLeft`). A new writer for each
-  generation could write something older over what the next one wrote. A headless host ends its
-  writer with its last session, since an owed write holds the claim, and nobody opens the session
-  before it landed. Where the filesystem has no locks, nothing protects that one.
+  generation could write something older over what the next one wrote. Any other process has one
+  host, which ends its writer as the process goes (`LocalHost::end`) and names on stderr what no disk
+  took. Until then it tries again, and a closed session opens there from what is owed. An owed write
+  holds the claim, so no other process opens the session before it landed. Where the filesystem has
+  no locks, nothing protects that one.
 - **A compaction, a rewind and a fork** store no more than something still reaches: a call
   of the transcript, one of a kept subagent, or work that still runs. A subagent is reached
   through the call it ran under, stored as `parent_call`. A rewind and a fork also keep the

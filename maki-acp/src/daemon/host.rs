@@ -8,9 +8,9 @@ use std::process;
 use std::sync::Arc;
 use std::time::Duration;
 
-use maki_agent::{CancelToken, SessionEndReason};
+use maki_agent::CancelToken;
 use maki_protocol::{ApiError, ListFilter, SessionApi};
-use maki_server::{LocalHost, SHUTDOWN_LIMIT};
+use maki_server::LocalHost;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::task::JoinSet;
@@ -100,9 +100,7 @@ impl Listening {
         if timeout(FLUSH_LIMIT, flushed).await.is_err() {
             warn!(limit = ?FLUSH_LIMIT, "leaving clients that do not read");
         }
-        let host = &serving.host;
-        host.shutdown(SessionEndReason::Shutdown, SHUTDOWN_LIMIT)
-            .await;
+        serving.host.end().await;
         drop(taken);
         info!("the host stopped");
     }

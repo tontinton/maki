@@ -175,7 +175,6 @@ impl LocalHost {
         .await;
         // The agent reads the cap of a stored session itself, and no other.
         runtime.cap_context(context_cap);
-        let writer = self.writer();
         let (recorder, unpriced) = Recorder::open(Recording {
             is_lasting: self.params.is_tui || is_served,
             restores_rights,
@@ -188,7 +187,7 @@ impl LocalHost {
             mailbox: runtime.mailbox().clone(),
             permissions: Arc::clone(&permissions),
             spend: runtime.spend().clone(),
-            writer: Arc::downgrade(&writer),
+            writer: Arc::clone(&self.writer),
         });
         if self.registry.blanks().remove(&chat) {
             recorder.delete_emptied();
@@ -328,7 +327,6 @@ impl LocalHost {
             project_answers,
             saves: recorder.hear_writer(),
             recorder,
-            writer: self.params.writer.is_none().then_some(writer),
             raised,
             requests: inbox,
             requests_ended: false,

@@ -2,12 +2,14 @@
 //! only in memory by then.
 
 use std::collections::HashMap;
+use std::io::{self, Write as _};
 use std::time::Duration;
 
 use futures::future::join_all;
 use maki_agent::{SessionEndReason, SessionMailbox};
 use maki_protocol::EndReason;
 use maki_storage::id::MakiId;
+use maki_storage::sessions::SAVE_FAILED;
 use tokio::time::timeout;
 use tracing::warn;
 
@@ -15,9 +17,13 @@ use super::{LocalHost, Request, WRITER_DRAIN, request, session_ref};
 use crate::persist::{Draft, Recorder};
 
 /// Room for a run to stop and then for the last write. `maki serve stop` and the relay
-/// of maki-acp kill a process 40 seconds after they asked it to end, so this has to stay
-/// below that.
+/// of maki-acp kill a process 45 seconds after they asked it to end, so this has to stay
+/// below that with its [`LAST_TRY`].
 pub const SHUTDOWN_LIMIT: Duration = WRITER_DRAIN.saturating_add(Duration::from_secs(5));
+
+/// Each session that ended waited for its last write, so this is for one more try, and for
+/// the last write of one that hung.
+const LAST_TRY: Duration = Duration::from_secs(3);
 
 /// What a host leaves behind.
 pub struct Shutdown {
@@ -33,6 +39,18 @@ pub struct Shutdown {
 }
 
 impl LocalHost {
+    /// [`Self::shutdown`] and the end of the writer, for a process that goes with its one host.
+    /// What no disk took is named on stderr. Returns whether every session ended in time.
+    pub async fn end(&self) -> bool {
+        let left = self.shutdown(SessionEndReason::Shutdown, SHUTDOWN_LIMIT);
+        let all_ended = left.await.all_ended;
+        for unsaved in self.writer.shutdown(LAST_TRY).await {
+            // `eprintln!` would panic if whoever read it is gone too.
+            let _ = writeln!(io::stderr(), "{SAVE_FAILED}{unsaved}");
+        }
+        all_ended
+    }
+
     /// Ends every session and waits until each is on disk and its plugins
     /// heard `SessionEnd` with the reason `plugins`. Dropping the host ends them
     /// too, but nobody can wait for that.
@@ -91,6 +109,7 @@ mod tests {
     };
     use maki_storage::StateDir;
     use tempfile::TempDir;
+    use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
     use tokio::time::Instant;
 
@@ -281,10 +300,18 @@ end }})"#
         }
 
         fn host(&self, script: Vec<Turn>) -> LocalHost {
+            self.host_through(Some(Arc::clone(&self.writer)), script)
+        }
+
+        fn host_through(
+            &self,
+            writer: Option<Arc<StorageWriter>>,
+            script: Vec<Turn>,
+        ) -> LocalHost {
             let stack = ScriptedStack::new(ScriptedProvider::new(script));
             LocalHost::new(HostParams {
                 is_tui: true,
-                writer: Some(Arc::clone(&self.writer)),
+                writer,
                 ..HostParams::new(Arc::new(stack), self.storage.clone())
             })
         }
@@ -332,6 +359,30 @@ end }})"#
 
         process.unblock(&session);
         host.close(session.clone()).await.unwrap();
+        assert!(process.is_stored(&session), "{NOT_SAVED}");
+    }
+
+    /// Its last session ended long ago, as that of a `-p` has by then.
+    #[test_case(false ; "by_its_end")]
+    #[test_case(true ; "as_it_opens_again")]
+    #[tokio::test(start_paused = true)]
+    async fn a_host_has_what_no_disk_took(opens: bool) {
+        let process = Process::new();
+        let host = process.host_through(None, vec![Turn::Text(REPLY)]);
+        let (session, mut watch) = open(&host, process.cwd.path(), BackgroundMode::Blocking).await;
+        process.block(&session);
+        send(&host, &watch, prompt()).await;
+        watch.run_ended().await;
+        host.close(session.clone()).await.unwrap();
+        assert!(!process.is_stored(&session), "{NOT_BLOCKED}");
+
+        if opens {
+            host.open(resume(&session)).await.expect(NOT_KEPT);
+            let watch = attach(&host, &session).await;
+            assert_eq!(texts(&watch), [Some(PROMPT), Some(REPLY)], "{NOT_KEPT}");
+        }
+        process.unblock(&session);
+        assert!(host.end().await, "{NOT_ENDED}");
         assert!(process.is_stored(&session), "{NOT_SAVED}");
     }
 

@@ -161,9 +161,9 @@ pub struct HostParams {
     /// The own host of a TUI. The person in front of it opened each session here, so one
     /// brings back the permission rules and the yolo of its file, which no other host does.
     pub is_tui: bool,
-    /// The one of a process whose hosts follow each other, which outlives them all. A session
-    /// that no disk took yet opens from it again, and what it cannot write is the process's to
-    /// say in the end. `None` gives the host one that ends with its last session.
+    /// The one of a process whose hosts follow each other, which outlives them all. What it
+    /// cannot write is the process's to say in the end. `None` gives the host one of its own,
+    /// which ends with [`LocalHost::end`].
     pub writer: Option<Arc<StorageWriter>>,
     /// What `SessionEvent::Models` tells, as it grows.
     pub models: Models,
@@ -264,11 +264,8 @@ pub struct Hosting {
     /// Each command on its way to its session holds a permit.
     /// [`LocalHost::leave_if_idle`] takes them all.
     commands: Semaphore,
-    /// The writer every live session shares, so one writer holds every
-    /// session's rules. Weak, so the last session to end shuts it down (its
-    /// driver's `save_last`), and the next one to open spawns another.
-    writer: Mutex<Weak<StorageWriter>>,
-    warn_tx: UnboundedSender<String>,
+    /// The one writer of the process. A session that no disk took yet opens from it again.
+    writer: Arc<StorageWriter>,
     /// `None` for a host without [`HostParams::ui`].
     plugins: Option<Readers>,
 }
@@ -569,21 +566,16 @@ fn carried(stored: &StoredSession, unpriced: Unpriced) -> Carried {
 }
 
 impl LocalHost {
-    /// Spawns the reporter of failed writes, so it needs a runtime.
+    /// Spawns the writer, so it needs a runtime.
     pub fn new(mut params: HostParams) -> Self {
         let ui = params.ui.take();
-        let (warn_tx, mut warnings) = unbounded_channel();
-        tokio::spawn(async move {
-            while let Some(warning) = warnings.recv().await {
-                let _ = writeln!(io::stderr(), "{WRITE_WARNING_PREFIX}{warning}");
-            }
-        });
+        let writer = params.writer.clone();
+        let writer = writer.unwrap_or_else(|| own_writer(params.storage.clone()));
         let host = Self(Arc::new(Hosting {
             commands: Semaphore::new(COMMANDS_MAX as usize),
             params,
             registry: Arc::default(),
-            writer: Mutex::default(),
-            warn_tx,
+            writer,
             plugins: ui.as_ref().map(|ui| ui.readers.clone()),
         }));
         if let Some(PluginUi { shown, direct, .. }) = ui {
@@ -603,31 +595,6 @@ impl LocalHost {
             looked_at,
             self.params.is_tui,
         ))
-    }
-
-    fn writer_slot(&self) -> MutexGuard<'_, Weak<StorageWriter>> {
-        self.writer.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn writer(&self) -> Arc<StorageWriter> {
-        if let Some(writer) = &self.params.writer {
-            return Arc::clone(writer);
-        }
-        let mut writer = self.writer_slot();
-        writer.upgrade().unwrap_or_else(|| {
-            let spawned = Arc::new(StorageWriter::new(
-                self.params.storage.clone(),
-                self.warn_tx.clone(),
-            ));
-            *writer = Arc::downgrade(&spawned);
-            spawned
-        })
-    }
-
-    /// See [`StorageWriter::unsaved`]. Not for a session that is open, which goes on.
-    fn unsaved(&self, id: MakiId) -> Option<(Arc<StoredSession>, SessionClaim)> {
-        let own = self.params.writer.clone();
-        own.or_else(|| self.writer_slot().upgrade())?.unsaved(id)
     }
 
     /// Whether the live session goes on, which it then does at least until its next client
@@ -846,7 +813,7 @@ impl LocalHost {
                 if still_open.is_some_and(|(_, hosted)| hosted.live()) {
                     return Err(ApiError::AlreadyOpen { session: id });
                 }
-                let unsaved = self.unsaved(stored);
+                let unsaved = self.writer.unsaved(stored);
                 let is_on_disk = unsaved.is_none();
                 let (session, claim) = match unsaved {
                     Some((session, claim)) => (Arc::unwrap_or_clone(session), claim),
@@ -1034,12 +1001,12 @@ impl SessionApi for LocalHost {
         let stored = session_ref(&id)?.id();
         let storage = self.params.storage.clone();
         // Its first write may be the one that failed.
-        let existed = self.writer().owes(stored)
+        let existed = self.writer.owes(stored)
             || blocking(move || StoredSession::exists(stored, &storage)).await?;
         // Through the writer, which may still try a write that failed, and
         // would bring the session back.
         let (done, deleted) = oneshot::channel();
-        self.writer().delete(stored, None, move |result| {
+        self.writer.delete(stored, None, move |result| {
             let _ = done.send(result);
         });
         let deleted = deleted.await.map_err(|e| internal(&e))?;
@@ -1064,6 +1031,17 @@ impl SessionApi for LocalHost {
             version: VERSION.into(),
         }
     }
+}
+
+/// For a process with one host. What no session tells its clients goes to stderr.
+fn own_writer(storage: StateDir) -> Arc<StorageWriter> {
+    let (warn_tx, mut warnings) = unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(warning) = warnings.recv().await {
+            let _ = writeln!(io::stderr(), "{WRITE_WARNING_PREFIX}{warning}");
+        }
+    });
+    Arc::new(StorageWriter::new(storage, warn_tx))
 }
 
 async fn request<T>(
@@ -4428,8 +4406,6 @@ maki.api.register_tool({{
         let cwd = TempDir::new().unwrap();
         let host = scripted_host(vec![Turn::Text(REPLY), Turn::Text(REPLY)], &state);
         let (session, mut subscription) = subscribed(&host, &cwd).await;
-        // Keeps the writer up once the other one ended.
-        let _open = subscribed(&host, &cwd).await;
         let blocker = state.path().join(SESSIONS_DIR);
         let blocker = blocker.join(format!("{session}.jsonl.tmp"));
         fs::create_dir_all(&blocker).unwrap();
@@ -4442,7 +4418,7 @@ maki.api.register_tool({{
             "{STAYS_DELETED}"
         );
         fs::remove_dir(&blocker).unwrap();
-        assert!(host.writer().flush().await.is_empty(), "{STAYS_DELETED}");
+        assert!(host.writer.flush().await.is_empty(), "{STAYS_DELETED}");
         assert!(load(&state, &session).is_err(), "{STAYS_DELETED}");
         let never = SessionId(mint());
         assert_eq!(host.delete(never.clone()).await, Err(not_found(&never)));
@@ -4834,7 +4810,7 @@ maki.api.register_tool({{
         let (session, mut subscription) = subscribed(&host, &cwd).await;
         send(&host, &subscription, FIRST, prompt()).await;
         next_run_end(&mut subscription).await;
-        host.writer().flush().await;
+        host.writer.flush().await;
         assert!(load(&state, &session).is_err(), "{UNBORN_UNWRITTEN}");
 
         send(&host, &subscription, SECOND, prompt()).await;
@@ -4862,7 +4838,7 @@ maki.api.register_tool({{
         next_ask(&mut subscription).await;
 
         time::sleep(GRACE_MARGIN * 2).await;
-        host.writer().flush().await;
+        host.writer.flush().await;
 
         let stored = load(&state, &session).expect(SAVED_AS_IT_GOES);
         let calls = stored.messages().iter().flat_map(tool_use_ids);

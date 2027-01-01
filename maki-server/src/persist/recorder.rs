@@ -83,9 +83,7 @@ pub struct Recording {
     pub mailbox: SessionMailbox,
     pub permissions: Arc<PermissionManager>,
     pub spend: SessionSpend,
-    /// Weak, so an owner that shuts its writer down never waits on a driver
-    /// that is stuck.
-    pub writer: Weak<StorageWriter>,
+    pub writer: Arc<StorageWriter>,
 }
 
 /// A prompt that did not run yet, by the id its message will have.
@@ -157,7 +155,7 @@ enum State {
     /// The session ended and is written no more, but can still be read.
     Closed {
         session: Arc<StoredSession>,
-        writer: Weak<StorageWriter>,
+        writer: Arc<StorageWriter>,
     },
     #[default]
     Sealed,
@@ -195,7 +193,7 @@ struct Record {
     /// What it was heard to spend since. The ledger is ahead of the events, and
     /// a file that took its total from there would name a spend no model has.
     heard: RunTotals,
-    writer: Weak<StorageWriter>,
+    writer: Arc<StorageWriter>,
     /// What the transcript last measured.
     context_size: u32,
     /// The file follows the settings and the plan file of the fold. What only the opener of
@@ -390,8 +388,8 @@ impl Recorder {
 
     /// See [`StorageWriter::tell`].
     pub(crate) fn hear_writer(&self) -> UnboundedReceiver<String> {
-        let told = self.with(|record| Some(record.writer.upgrade()?.tell(record.session.id)));
-        told.flatten().unwrap_or_else(|| unbounded_channel().1)
+        let told = self.with(|record| record.writer.tell(record.session.id));
+        told.unwrap_or_else(|| unbounded_channel().1)
     }
 
     /// The fold is up. What opening alone changed, like a model that is gone or a
@@ -529,9 +527,8 @@ impl Recorder {
     /// goes, whoever wrote it. The next answer writes it again.
     pub fn delete_emptied(&self) {
         self.with(|record| {
-            if !session_has_content(&record.session)
-                && let Some(writer) = record.writer.upgrade()
-            {
+            if !session_has_content(&record.session) {
+                let writer = &record.writer;
                 writer.delete(record.session.id, Some(record.claim.clone()), |_| {});
                 record.sent = Sent::default();
             }
@@ -555,12 +552,11 @@ impl Recorder {
     /// Resolves once the disk had its try at all that was written so far. The wait
     /// holds neither the recorder nor the writer. `None` once sealed.
     pub fn flush(&self) -> Option<impl Future<Output = Vec<MakiId>> + Send + 'static + use<>> {
-        let writer = match &*lock(&self.0) {
-            State::Open(record) => record.writer.upgrade(),
-            State::Closed { writer, .. } => writer.upgrade(),
+        match &*lock(&self.0) {
+            State::Open(record) => Some(record.writer.flush()),
+            State::Closed { writer, .. } => Some(writer.flush()),
             State::Sealed => None,
-        };
-        writer.map(|writer| writer.flush())
+        }
     }
 
     pub(crate) fn downgrade(&self) -> WeakRecorder {
@@ -981,8 +977,8 @@ impl Record {
     /// `paced` waits for the gap and for the disk.
     fn write(&mut self, paced: bool) {
         self.offer(paced);
-        if !paced && let Some(writer) = self.writer.upgrade() {
-            writer.hurry();
+        if !paced {
+            self.writer.hurry();
         }
     }
 
@@ -1008,10 +1004,8 @@ impl Record {
             self.due = due;
             return;
         }
-        let Some(writer) = self.writer.upgrade() else {
-            return;
-        };
-        writer.offer(Arc::clone(&self.session), self.claim.clone());
+        self.writer
+            .offer(Arc::clone(&self.session), self.claim.clone());
         self.sent = Sent::of(&self.session, Some(now));
     }
 
@@ -1446,7 +1440,7 @@ mod tests {
             mailbox: mailbox.clone(),
             permissions: Arc::clone(&permissions),
             spend: spend.clone(),
-            writer: Arc::downgrade(&writer),
+            writer: Arc::clone(&writer),
         });
         let mut rig = Rig {
             dir,

@@ -1229,7 +1229,7 @@ impl World {
             ..Floor::default()
         };
         sleep(A_WHILE).await;
-        self.host.writer().flush().await;
+        self.host.writer.flush().await;
         self.look();
         if self.blocked {
             return Ok(());

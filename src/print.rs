@@ -138,9 +138,7 @@ pub async fn run(boot: &Bootstrap) -> Result<bool> {
         images,
     };
     let answered = answer(boot, &mut session, input).await;
-    if answered.is_none() {
-        session.end().await;
-    }
+    session.end().await;
     output::written().with_context(|| session.unwritten())?;
     answered.ok_or_else(|| eyre!(session.unwritten()))
 }

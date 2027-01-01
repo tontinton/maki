@@ -363,7 +363,7 @@ async fn a_session_of_a_folder_has_a_file_before_its_first_answer() {
     rig.prompts(&mut tab, SAID).await;
     tab.hear(|event| matches!(event, SessionEvent::MessageChunk { .. }))
         .await;
-    rig.host.writer().flush().await;
+    rig.host.writer.flush().await;
     assert_eq!(rig.stored(&session).messages().len(), 1);
     rig.host.close(session).await.unwrap();
 }
