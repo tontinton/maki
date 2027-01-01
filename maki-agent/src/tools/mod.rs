@@ -1394,7 +1394,11 @@ mod tests {
             .iter()
             .chain(maki_config::NON_TOOL_BUILTINS)
         {
-            assert!(maki_config::DEFAULT_BUILTINS.contains(&name), "{name}");
+            assert!(
+                maki_config::DEFAULT_BUILTINS.contains(&name)
+                    || maki_config::OPT_IN_BUILTINS.contains(&name),
+                "{name}"
+            );
             assert!(!is_builtin_tool(name), "{name}");
             assert!(!all_builtin_tool_names().contains(&name), "{name}");
         }

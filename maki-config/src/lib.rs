@@ -157,7 +157,6 @@ pub const MIN_RETRY_BASE_MS: u64 = 1;
 pub const MIN_RETRY_MAX_MS: u64 = 1;
 
 pub const DEFAULT_BUILTINS: &[&str] = &[
-    "attribution",
     "bash",
     "batch",
     "code_execution",
@@ -202,7 +201,7 @@ pub const PROVIDER_BUILTINS: &[&str] = &[
     "tensorx",
 ];
 
-/// The [`DEFAULT_BUILTINS`] that only add UI, commands or slot layers and
+/// The defaults and opt-ins that only add UI, commands or slot layers and
 /// register no tool, so their names stay free for MCP servers and are not valid tool names.
 pub const NON_TOOL_BUILTINS: &[&str] = &[
     "attribution",
@@ -212,6 +211,10 @@ pub const NON_TOOL_BUILTINS: &[&str] = &[
     "sessions",
     "thinking",
 ];
+
+/// Bundled plugins that are not defaults: their names validate like builtins,
+/// but they load only when the config enables them explicitly.
+pub const OPT_IN_BUILTINS: &[&str] = &["attribution"];
 
 /// Tools the edit plugin provides alongside `edit`, toggled through its options.
 pub const EDIT_SUB_TOOLS: &[&str] = &["edit_lines", "insert_lines", "multiedit"];
@@ -759,11 +762,16 @@ impl RawConfig {
         let mut unknown: Vec<&String> = self
             .plugins
             .keys()
-            .filter(|name| !DEFAULT_BUILTINS.contains(&name.as_str()) && !packages.contains(name))
+            .filter(|name| {
+                !DEFAULT_BUILTINS.contains(&name.as_str())
+                    && !OPT_IN_BUILTINS.contains(&name.as_str())
+                    && !packages.contains(name)
+            })
             .collect();
         unknown.sort();
         if let Some(&plugin) = unknown.first() {
             let mut valid: Vec<&str> = DEFAULT_BUILTINS.to_vec();
+            valid.extend(OPT_IN_BUILTINS.iter().copied());
             valid.extend(packages.iter().map(String::as_str));
             valid.sort_unstable();
             return Err(ConfigError::UnknownPlugin {
@@ -2444,6 +2452,16 @@ impl PluginsConfig {
             .filter(|name| enabled(name))
             .collect();
 
+        // Opt-ins load on an explicit `enabled = true` alone, unlike defaults,
+        // which load unless disabled.
+        all.extend(
+            OPT_IN_BUILTINS
+                .iter()
+                .copied()
+                .filter(|name| plugins.get(*name).and_then(|t| t.enabled) == Some(true))
+                .map(|s| (*s).to_owned()),
+        );
+
         let mut enabled_packages: Vec<String> = packages
             .iter()
             .filter(|name| !DEFAULT_BUILTINS.contains(&name.as_str()))
@@ -2457,6 +2475,7 @@ impl PluginsConfig {
             .iter()
             .filter(|(name, cfg)| {
                 !DEFAULT_BUILTINS.contains(&name.as_str())
+                    && !OPT_IN_BUILTINS.contains(&name.as_str())
                     && !packages.contains(name)
                     && cfg.enabled.unwrap_or(false)
             })
@@ -5541,6 +5560,21 @@ mod tests {
             extras,
             vec!["alpha", "zeta"],
             "extras sorted alphabetically"
+        );
+    }
+
+    #[test]
+    fn opt_in_builtins_load_only_when_enabled() {
+        let config = RawConfig::default().into_config(&[]).unwrap();
+        assert!(
+            !config.plugins.names.iter().any(|n| n == "attribution"),
+            "off by default"
+        );
+        let raw: RawConfig = toml::from_str("[plugins.attribution]\nenabled = true\n").unwrap();
+        let config = raw.into_config(&[]).unwrap();
+        assert!(
+            config.plugins.names.iter().any(|n| n == "attribution"),
+            "enabled explicitly"
         );
     }
 

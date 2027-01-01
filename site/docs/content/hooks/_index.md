@@ -70,6 +70,11 @@ end)
 `rg` and `grep -r` do not search the same files: `rg` skips what `.gitignore`
 lists, hidden files, and binaries. That is why maki does not do this for you.
 
+One built-in layer does this: `attribution`. It appends a `--trailer` to
+every `git commit` the bash tool runs, so the message names the model behind
+the change, the way mail carries `Signed-off-by`. It is off by default.
+`plugins.attribution = { enabled = true }` turns it on.
+
 ### Blocking a command
 
 When there is no good rewrite, stop the call and say why. The reason reaches

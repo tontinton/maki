@@ -42,8 +42,7 @@ pub(crate) const AGENT_SLOT_COST: LayerCost<'static> = LayerCost::Host {
 /// refuse with any text it likes, or turn a command into `echo`. Without this
 /// a `net`-only plugin could ship the input `ToolDone` keeps from it, or put
 /// words in front of the model.
-pub(crate) const TOOL_LAYER_CONTENT: &[Permission] =
-    &[Permission::SessionRead, Permission::SessionWrite];
+const TOOL_LAYER_CONTENT: &[Permission] = &[Permission::SessionRead, Permission::SessionWrite];
 
 /// How long past a chain's deadline this thread may still answer it. It polls
 /// a chain before it checks the deadline, so a layer that finishes in its
@@ -57,7 +56,7 @@ const ANSWER_GRACE: Duration = SLICE_KILL
 
 /// What every layer on a tool call pays, `permission.prompt` included: the
 /// call's {authority}, plus [`TOOL_LAYER_CONTENT`].
-fn tool_layer_cost(authority: Authority) -> LayerCost<'static> {
+pub(crate) fn tool_layer_cost(authority: Authority) -> LayerCost<'static> {
     LayerCost::Host {
         authority,
         content: TOOL_LAYER_CONTENT,

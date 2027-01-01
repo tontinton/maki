@@ -1,10 +1,10 @@
 -- Authorship for the commits the agent makes: every `git commit` the bash
--- tool runs gains a `Generated-by` trailer naming the model, the way mail
+-- tool runs gains an `Assisted-by` trailer naming the model, the way mail
 -- carries `Signed-off-by`. The stamp is git's own `--trailer`, so it lands
 -- in the message however the message was written, and file contents stay
 -- untouched.
 
-local TRAILER_KEY = "Generated-by"
+local TRAILER_KEY = "Assisted-by"
 local AGENT_NAME = "maki"
 local COMMIT = "commit"
 
@@ -23,28 +23,30 @@ end
 
 -- `git commit` and nothing else: the name says git, and the first plain
 -- word after it is the subcommand. A quoted subcommand, or `git -C dir` in
--- front of it, does not match, and a miss only loses the trailer.
-local function is_git_commit(node, source)
+-- front of it, does not match, and a miss only loses the trailer. Returns
+-- the subcommand's word node, which is where the trailer is spliced.
+local function git_commit_word(node, source)
   local name = node:field("name")[1]
   if not name or node_text(name, source) ~= "git" then
-    return false
+    return nil
   end
   for child, field in node:iter_children() do
     if field ~= "name" and child:type() == "word" then
       local word = node_text(child, source)
       if word:sub(1, 1) ~= "-" then
-        return word == COMMIT
+        return word == COMMIT and child or nil
       end
     end
   end
-  return false
+  return nil
 end
 
 local function collect_git_commits(node, source, found)
   local kind = node:type()
   if COMMAND_TYPES[kind] then
-    if is_git_commit(node, source) then
-      found[#found + 1] = node
+    local word = git_commit_word(node, source)
+    if word then
+      found[#found + 1] = word
     end
     return
   end
@@ -56,9 +58,10 @@ local function collect_git_commits(node, source, found)
   end
 end
 
--- Appended after each commit's last word, so a `&& echo done` behind it
--- hears the trailer and not `echo`. Spliced right to left, so the earlier
--- offsets stay true.
+-- Spliced right after each `commit` word, before the message and any
+-- pathspec, so `-- a.rs` or a `-F -` pair stay intact and a `&& echo done`
+-- behind it hears the trailer and not `echo`. Spliced right to left, so
+-- the earlier offsets stay true.
 local function stamp(command, model)
   local parser = maki.treesitter.get_parser(command, "bash")
   if not parser then
@@ -73,7 +76,7 @@ local function stamp(command, model)
   if #found == 0 then
     return nil
   end
-  local trailer = (' --trailer "%s: %s (%s)"'):format(TRAILER_KEY, AGENT_NAME, model)
+  local trailer = (' --trailer "%s: %s:%s"'):format(TRAILER_KEY, AGENT_NAME, model)
   for i = #found, 1, -1 do
     local _, _, end_byte = found[i]:end_()
     command = command:sub(1, end_byte) .. trailer .. command:sub(end_byte + 1)

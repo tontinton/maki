@@ -3198,7 +3198,7 @@ mod bundled_manifests {
     use include_dir::{Dir, DirEntry, File};
     use maki_agent::tools::hook::Authority;
     use maki_agent::tools::{ToolReach, ToolRegistry};
-    use maki_config::{DEFAULT_BUILTINS, PluginsConfig};
+    use maki_config::{DEFAULT_BUILTINS, OPT_IN_BUILTINS, PluginsConfig};
     use strum::VariantArray;
     use test_case::test_case;
 
@@ -3207,7 +3207,7 @@ mod bundled_manifests {
     use crate::api::slot::host_slot_target;
     use crate::api::util::command::BuiltinAction;
     use crate::docs::{DocKind, api_docs};
-    use crate::hook::{AGENT_SLOT_COST, TOOL_LAYER_CONTENT};
+    use crate::hook::{AGENT_SLOT_COST, tool_layer_cost};
     use crate::plugin_permissions::{Permission, PluginPermissions, SENDS_PROMPT};
 
     const TEST_DIR: &str = "tests";
@@ -3461,12 +3461,12 @@ mod bundled_manifests {
     }
 
     /// `NON_TOOL_BUILTINS` keeps a UI-only plugin's name from reading as a
-    /// tool, so it must list exactly the defaults that register neither.
+    /// tool, so it must list exactly the builtins that register neither.
     #[test]
-    fn non_tool_builtins_are_the_defaults_that_register_no_tool_or_provider() {
+    fn non_tool_builtins_are_the_builtins_that_register_no_tool_or_provider() {
         let mut silent: Vec<&str> = BUNDLED_PLUGINS
             .iter()
-            .filter(|p| DEFAULT_BUILTINS.contains(&p.name))
+            .filter(|p| DEFAULT_BUILTINS.contains(&p.name) || OPT_IN_BUILTINS.contains(&p.name))
             .filter(|p| {
                 !runtime_sources(&p.dir)
                     .iter()
@@ -3490,7 +3490,7 @@ mod bundled_manifests {
         // ships no manifest and its modules answer to whoever requires them.
         for plugin in BUNDLED_PLUGINS
             .iter()
-            .filter(|p| DEFAULT_BUILTINS.contains(&p.name))
+            .filter(|p| DEFAULT_BUILTINS.contains(&p.name) || OPT_IN_BUILTINS.contains(&p.name))
         {
             let declared = bundled_permissions(plugin).expect("every builtin ships a plugin.toml");
             // Each permission paired with the usage demanding it, so a failure
@@ -3537,38 +3537,24 @@ mod bundled_manifests {
                 }
                 // A host tool slot costs what every layer pays, plus what the
                 // tool it names declares: the runtime prices the chain off the
-                // tool's reach, not off anything the layer plugin writes. A
-                // wildcard, or a name this build holds no tool under, fires on
-                // tools that declare no reach, so it carries the widest price.
+                // tool's reach with this same function, not off anything the
+                // layer plugin writes. A wildcard, or a name this build holds
+                // no tool under, fires on tools that declare no reach, so it
+                // carries the widest price.
                 for slot in layered_slots(source) {
                     let Some((tool, _)) = host_slot_target(slot) else {
                         continue;
                     };
-                    for &content in TOOL_LAYER_CONTENT {
-                        needed
-                            .entry(content)
-                            .or_insert_with(|| format!("a layer on {slot}"));
-                    }
                     let declared = reaches
                         .iter()
                         .find(|(_, name, _)| name == tool)
                         .and_then(|(_, _, reach)| *reach);
-                    match declared {
-                        Some(ToolReach::Capability { permission, .. }) => {
-                            needed
-                                .entry(permission)
-                                .or_insert_with(|| format!("a layer on {slot}"));
-                        }
-                        Some(ToolReach::Inert) => {}
-                        None => {
-                            for &permission in Permission::ALL {
-                                if Authority::Unbounded.requires(permission) {
-                                    needed
-                                        .entry(permission)
-                                        .or_insert_with(|| format!("a layer on {slot}"));
-                                }
-                            }
-                        }
+                    for permission in tool_layer_cost(Authority::from(declared))
+                        .missing(&PluginPermissions::denied())
+                    {
+                        needed
+                            .entry(permission)
+                            .or_insert_with(|| format!("a layer on {slot}"));
                     }
                 }
                 // An agent slot is priced when its chain fires, so the API

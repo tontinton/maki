@@ -1114,34 +1114,41 @@ fn load_attribution(host: &PluginHost) {
     .expect("attribution loads with the grants its manifest declares");
 }
 
-/// The stamp: git's own `--trailer`, so the message keeps its shape, naming
+/// The stamp: git's own `--trailer`, spliced in right after the `commit`
+/// word, so the message keeps its shape however it was written, naming
 /// the model [`MODEL_SPEC`] carries into `ctx`.
-fn stamped(prefix: &str, tail: &str) -> String {
-    format!("{prefix} --trailer \"Generated-by: maki ({MODEL_SPEC})\"{tail}")
+fn stamped(command: &str) -> String {
+    let split = command.find("commit").expect("the command commits") + "commit".len();
+    format!(
+        "{} --trailer \"Assisted-by: maki:{MODEL_SPEC}\"{}",
+        &command[..split],
+        &command[split..]
+    )
 }
 
-#[test_case(r#"git commit -m "fix things""#, ""; "quoted_message")]
-#[test_case("git commit --amend -m wip", ""; "amend")]
-#[test_case("git commit", ""; "editor_opens")]
-#[test_case("git commit -m x", " && echo done"; "chain_tail")]
-fn a_git_commit_gains_a_generated_by_trailer(prefix: &str, tail: &str) {
+#[test_case(r#"git commit -m "fix things""#; "quoted_message")]
+#[test_case("git commit --amend -m wip"; "amend")]
+#[test_case("git commit"; "editor_opens")]
+#[test_case("git commit -m x && echo done"; "chain_tail")]
+#[test_case("git commit -m x -- a.rs"; "pathspec_survives")]
+#[test_case("git commit -F - <<'EOF'\nmsg\nEOF"; "heredoc_message_keeps_its_pair")]
+fn a_git_commit_gains_an_assisted_by_trailer(command: &str) {
     let (reg, host) = host();
     bash_probe(&host);
     load_attribution(&host);
 
-    let command = format!("{prefix}{tail}");
-    let (replaced, denial) = input(&reg, "bash", &command);
+    let (replaced, denial) = input(&reg, "bash", command);
     assert_eq!(denial, None, "attribution never refuses a call");
     assert_eq!(
         replaced.as_deref(),
-        Some(stamped(prefix, tail).as_str()),
-        "the trailer lands after the commit's last word"
+        Some(stamped(command).as_str()),
+        "the trailer lands right after the commit word"
     );
 }
 
 #[test_case("git log --oneline -5"; "not_a_commit")]
 #[test_case(r#"echo "git commit -m x""#; "quoted_text")]
-#[test_case(r#"git commit -m "x" --trailer "Generated-by: someone else""#; "already_trailered")]
+#[test_case(r#"git commit -m "x" --trailer "Assisted-by: someone else""#; "already_trailered")]
 fn other_calls_pass_through_unchanged(command: &str) {
     let (reg, host) = host();
     bash_probe(&host);
