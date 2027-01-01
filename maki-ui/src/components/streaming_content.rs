@@ -114,6 +114,11 @@ impl StreamingContent {
         self.typewriter.push(text);
     }
 
+    /// See [`Typewriter::reveal`].
+    pub fn reveal(&mut self) {
+        self.typewriter.reveal();
+    }
+
     pub fn clear(&mut self) {
         self.take_all();
     }

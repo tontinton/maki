@@ -3095,7 +3095,7 @@ fn rendered_buffer(app: &mut App) -> Buffer {
     draw_sized(app, RENDERED_WIDTH, RENDERED_HEIGHT).1
 }
 
-fn rendered(app: &mut App) -> String {
+pub(super) fn rendered(app: &mut App) -> String {
     buffer_text(&rendered_buffer(app))
 }
 

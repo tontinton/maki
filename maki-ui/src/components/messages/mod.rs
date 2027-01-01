@@ -285,6 +285,32 @@ impl MessagesPanel {
         self.half_said.clear();
     }
 
+    /// Replaces all rows, what still streams too. What the user unfolded stays so.
+    pub fn redraw(&mut self, mut msgs: Vec<DisplayMessage>) {
+        self.flush();
+        let unfolded = self.messages.iter();
+        let unfolded = unfolded.filter(|msg| msg.thinking_expanded || msg.detail_expanded);
+        for old in unfolded {
+            let mut news = msgs.iter_mut();
+            // It may have gone on since.
+            let is_same =
+                |msg: &&mut DisplayMessage| msg.role == old.role && msg.text.starts_with(&old.text);
+            if let Some(msg) = news.find(is_same) {
+                msg.thinking_expanded = old.thinking_expanded;
+                msg.detail_expanded = old.detail_expanded;
+            }
+        }
+        let expanded_tools = mem::take(&mut self.expanded_tools);
+        self.load_messages(msgs);
+        self.expanded_tools = expanded_tools;
+    }
+
+    /// What streams is on screen at once, as in a tab that heard it come.
+    pub fn reveal(&mut self) {
+        self.streaming_thinking.reveal();
+        self.streaming_text.reveal();
+    }
+
     pub fn remove_bubble(&mut self, text: &str) {
         let is_bubble = |row: &DisplayMessage| row.role == DisplayRole::User && row.text == text;
         if let Some(index) = self.messages.iter().rposition(is_bubble) {

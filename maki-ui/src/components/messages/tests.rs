@@ -2152,6 +2152,42 @@ fn expanded_live_thinking_stays_expanded_after_the_flush() {
     );
 }
 
+/// The tab draws all rows anew once it missed some. The thought went on meanwhile.
+#[test]
+fn what_the_user_unfolded_stays_so_in_rows_drawn_anew() {
+    const THOUGHT: &str = "secret reasoning";
+    let noticed = || {
+        let mut row = DisplayMessage::new(DisplayRole::Notice, NOTICE_TEXT.into());
+        row.detail = Some(NoticeDetail {
+            text: NOTICE_DETAIL.into(),
+            markdown: false,
+        });
+        row
+    };
+    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
+    let unfolded = SectionFlags {
+        output: true,
+        ..SectionFlags::default()
+    };
+    panel.expanded_tools.insert("t1".into(), unfolded);
+    panel.thinking_delta(THOUGHT);
+    panel.live_thinking_expanded = true;
+    panel.flush();
+    panel.push(DisplayMessage {
+        detail_expanded: true,
+        ..noticed()
+    });
+
+    let thought = DisplayMessage::new(DisplayRole::Thinking, format!("{THOUGHT} and more"));
+    let another = DisplayMessage::new(DisplayRole::Thinking, NEW_COMMAND.into());
+    panel.redraw(vec![thought, noticed(), another]);
+
+    assert!(panel.expanded_tools["t1"].output);
+    assert!(panel.messages[1].detail_expanded);
+    let thoughts = [0, 2].map(|at| panel.messages[at].thinking_expanded);
+    assert_eq!(thoughts, [true, false]);
+}
+
 #[test]
 fn stream_reset_clears_thinking_expand_state() {
     let mut panel = thinking_panel(ThinkingLines::Tail(0));

@@ -877,6 +877,8 @@ impl App {
         if let Some(asked) = &mut self.pending_rewind {
             asked.is_resynced = true;
         }
+        // The fold knows of none, and the next word of the run may take long.
+        self.retry_info = None;
         self.settle_rewind();
         if let Some(size) = size {
             self.set_context_size(size);
@@ -919,8 +921,6 @@ impl App {
             // A host that restarted tells no rules until somebody asks.
             self.open_permissions();
         }
-        // The rows were drawn anew, without the plan.
-        self.shown_plan = None;
         self.follow_plan_file();
         self.follow_plan_offer();
         self.remake_host_windows();
@@ -963,10 +963,18 @@ impl App {
     /// The main chat from the fold: a client cut the session, or the tab missed what
     /// changed.
     pub(crate) fn redraw(&mut self) {
+        let (scroll, is_pinned) = {
+            let chat = self.main_chat();
+            (chat.scroll_pos(), chat.auto_scroll())
+        };
         self.draw_thread(MAIN_CHAT, None);
+        // No message has the plan, so it goes on screen again once it is offered.
+        self.shown_plan = None;
         self.show_untold_prompts();
         self.show_sent_lines();
-        self.chats[MAIN_CHAT].request_restores();
+        let chat = self.main_chat();
+        chat.restore_scroll(scroll, is_pinned);
+        chat.request_restores();
     }
 
     /// The prompts on screen that the transcript does not hold yet, below it.
@@ -1166,6 +1174,7 @@ impl App {
                 });
             }
         }
+        chat.reveal();
         for state in unnamed.into_iter().filter(|_| !is_cut) {
             chat.tool_call(row_of(view, child, state));
             draw_body(chat, state);
@@ -1256,7 +1265,7 @@ mod tests {
         ToolOutput, ToolPart, TurnCompleteEvent, tool_results,
     };
     use maki_protocol::{
-        AskId, CommittedMessage, MessageId, RunCause, Seq, SpentOn, SubagentStatus,
+        AskId, CommittedMessage, MessageId, PlanOffer, RunCause, Seq, SpentOn, SubagentStatus,
     };
     use maki_providers::{ImageMediaType, ImageSource, Message, Role};
     use maki_server::testing::{LiveBody, body_edit, body_runner};
@@ -1271,8 +1280,8 @@ mod tests {
         MONITOR_ID, MOVE_RECEIPT, MOVED_ID, RESEARCH_NAME, SLOW_TOOL, agent_msg,
         app_with_moved_call, app_with_plugin_task, app_with_subagent_call, build_rewind_app,
         cancel_app, done, end_moved_call, end_turn, host_asks, moved_call_ended, moved_done,
-        moved_subagent_event, plugin_event, rewind_confirmed, rewind_to_second_turn, streaming_app,
-        subagent_info, test_app, tool_start,
+        moved_subagent_event, plugin_event, rendered, rewind_confirmed, rewind_to_second_turn,
+        streaming_app, subagent_info, test_app, tool_start,
     };
     use super::*;
     use crate::agent::HostUpdate;
@@ -1318,6 +1327,7 @@ mod tests {
     /// Each case builds an app.
     const CASES: u32 = 64;
     const MAX_EDITS: usize = 40;
+    const PLAN: &str = "/state/plans/calm-red-fox.md";
     const CALLED_AT_MS: u64 = 1_700_003_600_000;
     const CUT_RUN_SHOWN: &str = "a run the tab stopped following still draws";
 
@@ -2621,6 +2631,94 @@ mod tests {
             assert_eq!(drawn(&mut app), whole, "after {heard}");
             assert_eq!(app.status, status);
         }
+    }
+
+    fn tell(app: &mut App, event: SessionEvent) {
+        app.follow(Sequenced {
+            seq: Seq(0),
+            origin: None,
+            by: None,
+            event,
+        });
+    }
+
+    /// The fold cannot say when the next attempt comes, or whether it came.
+    #[test]
+    fn a_resync_ends_the_countdown_to_a_retry() {
+        let mut app = streaming_app();
+        tell(
+            &mut app,
+            SessionEvent::Retry {
+                attempt: 1,
+                delay_ms: 0,
+                message: OVERLOADED.into(),
+            },
+        );
+        let view = Box::new(app.view.clone());
+
+        app.resync(view);
+
+        assert!(app.retry_info.is_none());
+    }
+
+    /// What the user read already does not type itself once more.
+    #[test]
+    fn a_resync_shows_what_streams_at_once() {
+        let mut app = streaming_app();
+        from_run(&mut app, FIRST_RUN, text(STALE_TEXT));
+        let view = Box::new(app.view.clone());
+
+        app.resync(view);
+
+        assert!(rendered(&mut app).contains(STALE_TEXT));
+    }
+
+    /// He reads further up, and his prompt is in no message yet.
+    #[test]
+    fn a_resync_leaves_the_user_where_he_scrolled_to() {
+        let mut app = test_app();
+        submit(&mut app, PROMPT);
+        app.main_chat().scroll_to_top();
+        let view = Box::new(app.view.clone());
+
+        app.resync(view);
+
+        assert_eq!(rows(app.main_chat()), [PROMPT]);
+        assert!(!app.main_chat().auto_scroll());
+    }
+
+    /// A rewind takes it off the screen like all that is in no message.
+    #[test]
+    fn a_plan_offered_again_after_a_cut_comes_with_its_text() {
+        let mut app = streaming_app();
+        let cut = SessionEvent::HistoryReset {
+            keep_through: None,
+            messages: Vec::new(),
+        };
+        let file = SessionEvent::PlanFile {
+            path: Some(PLAN.into()),
+            shown: true,
+        };
+        let offer = |offer| SessionEvent::PlanOffer { offer };
+        let open = offer(PlanOffer::Open { text: REPLY.into() });
+        let plans = |app: &mut App| {
+            rows(app.main_chat())
+                .iter()
+                .filter(|row| *row == REPLY)
+                .count()
+        };
+
+        for event in [file, open.clone()] {
+            tell(&mut app, event);
+        }
+        assert_eq!(plans(&mut app), 1);
+        for event in [cut, offer(PlanOffer::Closed)] {
+            tell(&mut app, event);
+        }
+        assert_eq!(plans(&mut app), 0);
+        tell(&mut app, open);
+
+        assert_eq!(plans(&mut app), 1);
     }
 
     #[test]

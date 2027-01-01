@@ -141,6 +141,11 @@ impl Typewriter {
         self.anim_target = 0;
     }
 
+    /// Types nothing of what is there.
+    pub fn reveal(&mut self) {
+        self.advance_visible(self.anim_target);
+    }
+
     fn advance_visible(&mut self, new_len: usize) {
         let skip = new_len - self.visible_len;
         if skip > 0 {

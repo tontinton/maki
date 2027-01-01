@@ -747,8 +747,11 @@ impl Chat {
     /// Replaces everything shown, what is still streaming included.
     pub fn redraw(&mut self, msgs: Vec<DisplayMessage>) {
         self.pending_turn_usage = None;
-        self.messages_panel.stream_reset();
-        self.load_messages(msgs);
+        self.messages_panel.redraw(msgs);
+    }
+
+    pub fn reveal(&mut self) {
+        self.messages_panel.reveal();
     }
 
     /// Whether the transcript already shows what the subagent was asked.
