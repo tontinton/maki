@@ -13,7 +13,6 @@ use std::env;
 use std::future::{Future, pending, ready};
 use std::mem;
 use std::path::Path;
-use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,6 +49,7 @@ use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
+use crate::agent::shared_queue::Asked;
 use crate::agent::{HostUpdate, Left, RemoteTab, TabQueue, is_refused};
 use crate::app::next::{STAYED_MSG, UNSENT_DRAFT};
 use crate::app::plugin_calls::EditedCopy;
@@ -262,7 +262,7 @@ impl RunNotificationState {
         self.pending_completion = None;
     }
 
-    /// True between a run's end and its `Drained`. An exit must
+    /// True between a run's end and the queue draining. An exit must
     /// not fire in that window: a queued follow-up may still start a new run.
     pub(crate) fn waiting_for_drain(&self) -> bool {
         matches!(
@@ -523,24 +523,29 @@ impl Tab {
     }
 
     fn follow(&mut self, update: HostUpdate) -> Vec<Action> {
-        let gone = match &update {
-            HostUpdate::ItemGone { item, .. } => Some(item),
-            _ => None,
+        let notes = self.app.queue.tab.notes(&update, self.app.told());
+        let (is_of_a_prompt, item) = match &update {
+            HostUpdate::Answered(Asked::Item(item), _) => (true, Some(item.clone())),
+            HostUpdate::Session(told) => {
+                let drops = matches!(told.event, SessionEvent::ItemDropped { .. });
+                (drops, None)
+            }
+            HostUpdate::Over(_) => (true, None),
+            _ => (false, None),
         };
-        // The chat of a tab whose host ended goes with it.
-        if let Some(note) = update.note()
-            && (gone.is_some() || self.end.starts_over())
-        {
-            if gone.is_some() {
+        if is_of_a_prompt {
+            for note in &notes {
                 self.app.show_lost(note);
             }
-            // One that the box gets is told with that.
-            if !gone.is_some_and(|item| self.end.queue.is_undelivered(item)) {
-                self.unsent.push(note.to_owned());
-            }
         }
-        let queue = &self.end.queue;
-        follow_host(&mut self.app, queue, &mut self.notifications, update)
+        let actions = follow_host(&mut self.app, &mut self.notifications, update);
+        // One that the box gets is told with that.
+        let is_kept = item.is_some_and(|item| self.end.queue.is_undelivered(&item));
+        // The chat of a tab whose host ended goes with it.
+        if (is_of_a_prompt || self.end.starts_over()) && !is_kept {
+            self.unsent.extend(notes);
+        }
+        actions
     }
 
     /// Sends the run the app just started.
@@ -608,18 +613,19 @@ impl Tab {
         let mut tab = app.tab_left();
         let draft = match behind.has_next_tab() {
             true => {
-                let unrun = end.queue.take_unrun(!tab.has_messages);
+                let unrun = app.take_unrun();
                 tab.input = Some(app.input_left(unrun));
                 String::new()
             }
             false => tab.draft.text.clone(),
         };
+        let told = app.into_told();
         let heard = async move {
             let Left {
                 notes,
                 is_told,
                 is_overwritten,
-            } = end.leave().await;
+            } = end.leave(told).await;
             let shown = unsent.into_iter().filter(|_| is_over);
             let is_there = is_told && !is_overwritten;
             let draft = Some(draft).filter(|draft| !is_there && !draft.is_empty());
@@ -634,64 +640,34 @@ impl Tab {
 /// returns.
 pub(crate) fn follow_host(
     app: &mut App,
-    queue: &TabQueue,
     notifications: &mut RunNotificationState,
     update: HostUpdate,
 ) -> Vec<Action> {
     match update {
         HostUpdate::Session(told) => {
+            if app.is_own_cut(&told) {
+                notifications.restart(app);
+            }
             app.follow(*told, |event| notifications.follow(event));
-            // What a plugin asked for acts ahead of the next word of the host.
-            return mem::take(&mut app.pending_actions);
         }
-        HostUpdate::Resync(resync) => {
-            notifications.resync(&resync.view);
-            app.resync(resync);
-        }
-        // Also after a run Esc cut: an end the user saw may wait for this.
-        HostUpdate::Drained => notifications.on_drain(),
-        HostUpdate::CutElsewhere => app.redraw(),
-        HostUpdate::ItemGone { item, note } => {
-            app.queue.settled(slice::from_ref(&item), &app.view);
-            app.settle_status();
-            if let Some(note) = note {
-                app.flash(note);
+        HostUpdate::Resync(view) => {
+            let missed_end = app.missed_end(&view);
+            notifications.resync(&view);
+            app.resync(view);
+            if let Some(told) = missed_end {
+                app.follow(told, |event| notifications.follow(event));
             }
         }
-        HostUpdate::Config { note } => {
-            queue.follow_config(app);
-            if let Some(note) = note {
-                app.flash(note);
-            }
-        }
-        HostUpdate::Refused { message } => {
-            // The list shows a switch as done from the key on.
-            app.mcp_picker.show(&app.view);
-            app.flash(message);
-        }
-        HostUpdate::Btw { id, update } => {
-            if !app.btw_update(&id, update) {
-                queue.cancel_btw(id);
-            }
-        }
-        HostUpdate::Rewound => {
-            notifications.restart(app);
-            return app.rewound(app.state.context_size);
-        }
-        HostUpdate::RewindTaken(key) => app.settle_rewind(Some(&key)),
-        HostUpdate::RewindSkipped { message } => app.rewind_skipped(message),
-        HostUpdate::RewindLost { key, message } => app.rewind_lost(&key, message),
-        HostUpdate::SubagentAnswered {
-            child,
-            message,
-            refusal,
-        } => app.message_answered(&child, &message, refusal.as_deref()),
-        HostUpdate::ShellRefused { id, note } => app.shell_refused(&id, &note),
-        HostUpdate::PlanTaken => return app.plan_taken(),
-        HostUpdate::PlanRefused { message } => app.plan_refused(message),
-        HostUpdate::UiAnswered { command, took } => app.host_answered(&command, took),
+        HostUpdate::Answered(asked, acked) => app.answered(asked, acked),
+        HostUpdate::Subscribed(id) => app.queue.tab.subscribed(id),
+        HostUpdate::Over(end) => app.hear_last(end),
     }
-    Vec::new()
+    // Also after a run Esc cut: an end the user saw may wait for this.
+    if app.has_drained() {
+        notifications.on_drain();
+    }
+    // What a plugin asked for acts ahead of the next word of the host.
+    mem::take(&mut app.pending_actions)
 }
 
 /// Why a tab on `host` hears no more of its session, which `told` says if anything does.
@@ -780,7 +756,7 @@ impl SpawnCtx {
                 tab.app.save_input_history();
                 let client = self.client.clone();
                 let lives = first.lives;
-                let (app, end) = first.take_over(client, &mut tab.app, &tab.end);
+                let (app, end) = first.take_over(client, &mut tab.app);
                 let next = Tab {
                     lives,
                     ..Tab::new(app, end)
@@ -795,7 +771,7 @@ impl SpawnCtx {
         };
         let Client { host, link, .. } = &self.client;
         let why = why_over(host.as_deref(), &link.borrow(), Some(&why));
-        let unrun = tab.end.queue.take_unrun(!tab.app.has_content());
+        let unrun = tab.app.take_unrun();
         tab.app.take_back(unrun);
         tab.app.lose_session(why);
     }
@@ -919,23 +895,18 @@ impl FirstTab {
         (app, tab)
     }
 
-    /// In the place of the tab that `before` and `end` are, whose host ended.
-    pub(crate) fn take_over(
-        self,
-        client: Client,
-        before: &mut App,
-        end: &RemoteTab,
-    ) -> (App, RemoteTab) {
+    /// In the place of the tab of `before`, whose host ended.
+    pub(crate) fn take_over(self, client: Client, before: &mut App) -> (App, RemoteTab) {
         let (mut app, tab) = self.seat(client);
-        let unrun = end.queue.take_unrun(!before.has_content());
+        let unrun = before.take_unrun();
         app.take_over(before, unrun);
         (app, tab)
     }
 
     /// There is no screen to show it on.
     pub(crate) async fn leave(self) {
-        let (tab, ..) = self.on_host;
-        tab.leave().await;
+        let (tab, told, _) = self.on_host;
+        tab.leave(told).await;
     }
 }
 
@@ -1665,7 +1636,7 @@ impl<'t> EventLoop<'t> {
         self.emit_notifications();
         self.emit_program_status();
         self.emit_program_resume();
-        // An `exit_on_done` exit waits on `Drained`, or on the run of a result. A dead
+        // An `exit_on_done` exit waits for the queue to drain, or for the run of a result. A dead
         // host task can never send either, so fail instead of hanging forever.
         let now = Instant::now();
         if let Some(runtime) = self.sessions.iter().find(|rt| {
@@ -2190,7 +2161,7 @@ impl<'t> EventLoop<'t> {
             Action::CancelAgent => self.sessions[idx].notifications.reset(),
             Action::CancelSubagent { tool_use_id } => {
                 let queue = &self.sessions[idx].end.queue;
-                queue.cancel_subagent(tool_use_id);
+                queue.cancel_subagent(tool_use_id, self.sessions[idx].app.told());
             }
             Action::Rewind(cursor) => self.sessions[idx].app.send_rewind(cursor),
             Action::AnswerAsk { ask, answer } => {
@@ -2594,9 +2565,9 @@ impl EventLoop<'_> {
         // The host may have opened it by now, and would keep it for nobody.
         self.left.push(tokio::spawn(async move {
             if let Some(task) = task
-                && let Ok(Ok(Ok((tab, ..)))) = timeout(AGENT_SHUTDOWN_TIMEOUT, task).await
+                && let Ok(Ok(Ok((tab, told, _)))) = timeout(AGENT_SHUTDOWN_TIMEOUT, task).await
             {
-                tab.leave().await;
+                tab.leave(told).await;
             }
             Vec::new()
         }));
@@ -2622,6 +2593,8 @@ fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use super::*;
     use crate::AppSession;
     use crate::app::next::HOST_ENDED_MSG;

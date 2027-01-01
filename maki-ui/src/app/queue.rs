@@ -7,14 +7,13 @@ use std::time::Duration;
 
 use maki_agent::ImageSource;
 use maki_protocol::{
-    Cursor, QueueItemId, QueuedWork, RunCause, RunId, RunRecord, SessionId, SessionView, Unread,
-    Waiting,
+    Cursor, QueueItemId, QueuedWork, RunCause, RunRecord, SessionId, SessionView, Unread, Waiting,
 };
 
 use super::{Action, App, Status};
 
 use crate::agent::DRAFT_GAP;
-use crate::agent::shared_queue::{QueuedInput, TabQueue, Work};
+use crate::agent::shared_queue::{QueuedInput, TabQueue, Work, open_run};
 use crate::components::ExitRequest;
 use crate::components::queue_panel::QueueEntry;
 use crate::theme;
@@ -90,8 +89,11 @@ impl MessageQueue {
     /// A run started without the prompts the tab drew as it sent them, or with
     /// others ahead of them. They wait in the panel until their turn, or their
     /// bubbles would sit above what comes first. Returns those bubbles.
-    pub(super) fn hold_back(&self, running: &[QueueItemId]) -> Vec<QueuedMessage> {
-        self.tab.hold_back(running, &self.drawn_ahead)
+    fn hold_back(&self, running: &[QueueItemId]) -> Vec<QueuedMessage> {
+        let is_drawn =
+            |item: &&QueueItemId| self.drawn_ahead.contains(*item) || self.tab.is_drawn(item);
+        let ahead: Vec<_> = running.iter().take_while(is_drawn).cloned().collect();
+        self.tab.hold_back(&ahead)
     }
 
     /// The prompts on screen that may have no message in the transcript yet.
@@ -107,21 +109,14 @@ impl MessageQueue {
         drawn.map(|(item, _)| item).collect()
     }
 
-    /// After a rebuilt catch-up, see [`TabQueue::resync`]. What another client sent goes with
-    /// its run.
-    pub(super) fn resync(
-        &mut self,
-        running: &[QueueItemId],
-        is_over: impl Fn(&QueueItemId) -> bool,
-    ) {
+    /// The rows are drawn anew, and none of what other clients sent is on screen yet.
+    pub(super) fn forget_drawn_ahead(&mut self) {
         self.drawn_ahead.clear();
-        self.tab.resync(running, is_over);
     }
 
-    /// See [`TabQueue::settled`].
-    pub(crate) fn settled(&mut self, items: &[QueueItemId], told: &SessionView) {
+    /// The host told how `items` ended.
+    pub(super) fn settled(&mut self, items: &[QueueItemId]) {
         self.drawn_ahead.retain(|item| !items.contains(item));
-        self.tab.settled(items, told);
     }
 
     /// The host cut the session, and `items` went with that.
@@ -132,20 +127,15 @@ impl MessageQueue {
 
     /// Esc, see [`TabQueue::cancel`]. What is on screen stays there until the host said how it
     /// ended. `stops_wake` if a result is about to start a run.
-    pub(super) fn cancel(
-        &mut self,
-        shown: Option<&RunId>,
-        of_plugins: Vec<QueueItemId>,
-        stops_wake: bool,
-    ) {
+    pub(super) fn cancel(&mut self, told: &SessionView, stops_wake: bool) {
         self.focus = None;
         if stops_wake {
             self.tab.stop_wake();
         }
-        self.tab.cancel(shown, of_plugins);
+        self.tab.cancel(told);
     }
 
-    /// Every item whose end the screen has yet to hear, what the bubble of one the tab sent
+    /// Every item whose end the tab has yet to hear, what the bubble of one it sent
     /// says, and whether it did.
     #[cfg(test)]
     pub(crate) fn unsettled(&self) -> Vec<(QueueItemId, Option<String>, bool)> {
@@ -170,9 +160,9 @@ impl MessageQueue {
     }
 
     /// See [`TabQueue::recover`].
-    pub(super) fn recover(&mut self) -> Vec<Waiting> {
+    pub(super) fn recover(&mut self, told: &SessionView) -> Vec<Waiting> {
         self.focus = None;
-        self.tab.recover()
+        self.tab.recover(told)
     }
 
     /// The row the keyboard is on. `None` too once a run or another client took it.
@@ -495,19 +485,18 @@ impl App {
 
     /// Whether the session runs a turn or is about to.
     pub(super) fn in_turn(&self) -> bool {
-        self.status == Status::Streaming || self.queue.tab.awaits_run()
+        self.status == Status::Streaming || self.queue.tab.awaits_run(&self.view)
     }
 
     /// The run of the session the tab heard start, and not yet end.
     pub(super) fn open_run(&self) -> Option<&RunRecord> {
-        let last = self.view.root.runs.last();
-        last.filter(|record| record.ended.is_none())
+        open_run(&self.view)
     }
 
     /// What the tab waited on is gone, and no run it follows ends to say so.
     pub(crate) fn settle_status(&mut self) {
         let runs = !self.root_cut && self.open_run().is_some();
-        if self.status == Status::Streaming && !runs && !self.queue.tab.awaits_run() {
+        if self.status == Status::Streaming && !runs && !self.queue.tab.awaits_run(&self.view) {
             self.status = Status::Idle;
         }
     }

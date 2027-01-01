@@ -13,15 +13,15 @@ use std::sync::{Arc, OnceLock};
 use futures::StreamExt;
 use maki_agent::channel::try_recv;
 use maki_protocol::{
-    ApiError, EventStream, HostLink, Seq, Sequenced, SessionApi, SessionEvent, SessionId,
-    SessionView, Subscription,
+    ApiError, HostLink, Seq, SessionApi, SessionEvent, SessionId, SessionView, Subscription,
 };
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
 
-use super::host::{DROPPED, HostUpdate, TabHost};
+use super::host::{HostUpdate, TabHost};
+use super::notes::DROPPED;
 use super::settings::told_draft;
 use super::shared_queue::{QueuedMessage, Start, TabQueue, queue};
 use super::task::{Over, TabTask, Unanswered, request};
@@ -47,8 +47,7 @@ pub(crate) struct RemoteTab {
     /// The tab's intents for the host: prompts, removals, rewinds and Esc,
     /// which is a watermark on the tab's run ids, and its settings.
     pub(crate) queue: TabQueue,
-    /// All the host tells the tab, in order: every event of the session, and
-    /// right behind it what the tab has to do about it.
+    /// All the host tells the tab, in order.
     pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
     over: Arc<OnceLock<Over>>,
     unanswered: Arc<Unanswered>,
@@ -67,17 +66,16 @@ impl RemoteTab {
         let id = session.0.parse().map_err(|_| ApiError::Internal {
             message: format!("{BAD_ID}: {session}"),
         })?;
-        let (subscription, told, view) = attach(&*host, &session).await?;
+        let (subscription, seq, view) = attach(&*host, &session).await?;
         let Some(config) = view.config.clone() else {
             let message = NO_CONFIG.into();
             return Err(ApiError::Internal { message });
         };
         let draft = told_draft(&view);
-        let (queue, feed, words) = queue(Start { config, draft });
+        let (queue, words) = queue(Start { config, draft });
+        queue.subscribed(subscription.id.clone());
         let (updates, host_rx) = unbounded_channel();
-        let mut tab = TabHost::new(feed, updates);
-        tab.attached(subscription.id.clone(), &told, &view);
-        let seq = told.last().map_or(Seq(0), |told| told.seq);
+        let tab = TabHost::new(updates);
         let task = TabTask::new((host, link), session, (&subscription, seq), (tab, words));
         let tab = Self {
             session: id,
@@ -140,9 +138,9 @@ impl RemoteTab {
         self.queue.host_ends();
     }
 
-    /// The session goes on without the tab. Waits a moment for what was posted to get
-    /// there.
-    pub(crate) async fn leave(mut self) -> Left {
+    /// The session goes on without the tab, whose app had it as `told`. Waits a moment for what
+    /// was posted to get there.
+    pub(crate) async fn leave(mut self, mut told: SessionView) -> Left {
         self.queue.close();
         let is_told = (&mut self.task).await.unwrap_or_else(|error| {
             warn!(%error, "the task of a remote tab failed");
@@ -150,11 +148,12 @@ impl RemoteTab {
         });
         let mut notes = Vec::new();
         while let Ok(update) = try_recv(&mut self.host_rx) {
-            notes.extend(update.note().map(str::to_owned));
+            notes.extend(self.queue.notes(&update, &told));
+            self.queue.hear_out(update, &mut told);
         }
         // Nobody opens the session again for them.
         if self.starts_over() {
-            let unrun = self.queue.take_unrun(false).into_iter();
+            let unrun = self.queue.take_unrun(&told, false).into_iter();
             notes.extend(unrun.map(|(_, QueuedMessage { text, .. })| format!("{DROPPED}: {text}")));
         }
         // One Esc can stop several things.
@@ -167,37 +166,24 @@ impl RemoteTab {
     }
 }
 
-/// Subscribes and reads the catch-up. Returns it with its fold.
+/// Subscribes and reads the catch-up. Returns where that ends, and its fold.
 async fn attach(
     host: &dyn SessionApi,
     session: &SessionId,
-) -> Result<(Subscription, Vec<Sequenced>, SessionView), ApiError> {
+) -> Result<(Subscription, Seq, SessionView), ApiError> {
     let mut rebind = None;
     loop {
         let request = request(session, None, rebind);
         let mut subscription = host.subscribe(request).await?;
-        let Some(told) = caught_up(&mut subscription.events).await else {
-            rebind = Some(subscription.id);
-            continue;
-        };
         let mut view = SessionView::default();
-        for event in &told {
-            view.apply(event);
+        while let Some(told) = subscription.events.next().await {
+            view.apply(&told);
+            if matches!(told.event, SessionEvent::ReplayComplete) {
+                return Ok((subscription, told.seq, view));
+            }
         }
-        return Ok((subscription, told, view));
-    }
-}
-
-/// `None` if the link was lost in the middle of it.
-async fn caught_up(events: &mut EventStream) -> Option<Vec<Sequenced>> {
-    let mut told = Vec::new();
-    loop {
-        let event = events.next().await?;
-        let is_last = matches!(event.event, SessionEvent::ReplayComplete);
-        told.push(event);
-        if is_last {
-            return Some(told);
-        }
+        // The link was lost in the middle of it.
+        rebind = Some(subscription.id);
     }
 }
 
@@ -224,9 +210,9 @@ mod tests {
         FileSearch, LinkState, Location, MessageId, Mode, ModelInfo, ModelList, OpenSession,
         PermissionAnswer, PermissionAsk, PermissionRule, PermissionRules, PlanAct, PlanFile,
         ProjectAnswers, PromptInput, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork,
-        RejectCode, RuleEffect, RuleLayer, SessionConfig, ShellEnd, ShellId, ShellUpdate,
-        StartConfig, SubscriptionId, TerminalProgram, ToolBodyPatch, ToolCall, ToolCallId,
-        ToolStatus, UiCallId,
+        RejectCode, RuleEffect, RuleLayer, Sequenced, SessionConfig, ShellEnd, ShellId,
+        ShellUpdate, StartConfig, SubscriptionId, TerminalProgram, ToolBodyPatch, ToolCall,
+        ToolCallId, ToolStatus, UiCallId,
     };
     use maki_providers::{
         ContentBlock, ImageMediaType, ImageSource, Message, Model, ModelTier, Role,
@@ -245,8 +231,7 @@ mod tests {
     use tokio::sync::{oneshot, watch};
     use tokio::time::Instant;
 
-    use super::super::host::Resync;
-    use super::super::shared_queue::{Asked, QueueFeed, Word};
+    use super::super::shared_queue::{Asked, Word};
     use super::super::task::refused;
     use super::*;
     use crate::app::host::{YOLO_NOT_TAKEN_MSG, model_not_taken};
@@ -324,7 +309,6 @@ mod tests {
         /// What the host says to each command, if it does not take them.
         refuses: Option<ApiError>,
         queue: TabQueue,
-        feed: QueueFeed,
         words: UnboundedReceiver<Word>,
         /// What the host got and no test looked at yet.
         got: Vec<Command>,
@@ -419,7 +403,7 @@ mod tests {
                 own_host: None,
             };
             let unanswered = Arc::<Unanswered>::default();
-            let (queue, feed, words) = queue(Start {
+            let (queue, words) = queue(Start {
                 config: view.config.clone().unwrap(),
                 draft: told_draft(&view),
             });
@@ -433,7 +417,6 @@ mod tests {
                 unanswered,
                 refuses: None,
                 queue,
-                feed,
                 words,
                 got: Vec::new(),
                 asked: VecDeque::new(),
@@ -452,11 +435,7 @@ mod tests {
             let mut app = test_app();
             app.alone = None;
             app.queue = MessageQueue::new(there.queue.clone());
-            app.resync(Resync {
-                view: Box::new(view),
-                missed_end: false,
-                rewind_taken: None,
-            });
+            app.resync(Box::new(view));
             there.app = app;
             there
         }
@@ -465,7 +444,7 @@ mod tests {
         fn posts(&mut self) -> Vec<Command> {
             let _ = self.app.tick();
             self.app.sync_host();
-            self.queue.follow_config(&mut self.app);
+            self.app.follow_config();
             self.app.sync_host();
             let _ = self.app.tell_plugins();
             self.sends();
@@ -482,19 +461,16 @@ mod tests {
             }
         }
 
-        /// The host answers all that was sent. Returns what the tab hears of that.
-        fn answers(mut self) -> (App, UnboundedReceiver<HostUpdate>) {
+        /// The host answers all that was sent.
+        fn answers(&mut self) {
             self.sends();
-            let (updates, heard) = unbounded_channel();
-            let mut tab = TabHost::new(self.feed, updates);
-            for asked in self.asked {
+            for asked in mem::take(&mut self.asked) {
                 let acked = match &self.refuses {
                     Some(error) => Err(error.clone()),
                     None => Ok(CommandAck::Accepted),
                 };
-                tab.answered(asked, acked);
+                self.app.answered(asked, acked);
             }
-            (self.app, heard)
         }
 
         fn changes(&mut self) -> Vec<ConfigChange> {
@@ -580,16 +556,10 @@ mod tests {
 
         /// The host tells its fold anew, in which nothing is asked any more.
         fn fall_behind(&mut self) {
-            self.app.resync(Resync {
-                view: Box::new(view_with(config())),
-                missed_end: false,
-                rewind_taken: None,
-            });
+            self.app.resync(Box::new(view_with(config())));
         }
 
-        /// The host tells its settings, which reach the feed of the tab ahead of the screen.
         fn announce(&mut self, config: SessionConfig) {
-            self.feed.announced(config.clone());
             self.tell(SessionEvent::Config { config });
         }
 
@@ -903,15 +873,13 @@ mod tests {
             text: PROMPT.into(),
             images: Vec::new(),
         });
-        let Some(Asked::Change(key)) = there.asked.pop_front() else {
-            panic!("{SAYS_NOTHING}");
-        };
+        let asked = there.asked.pop_front().unwrap();
         let told = SessionConfig {
             mode: plan(Some(PLAN)),
             ..config()
         };
         there.announce(told.clone());
-        there.feed.settled(&key);
+        there.app.answered(asked, Ok(CommandAck::Accepted));
         assert_eq!(there.posts(), []);
         assert_eq!(there.app.state.config, told);
         assert_eq!(there.app.plan_path(), Some(Path::new(PLAN)));
@@ -1087,7 +1055,10 @@ mod tests {
         let stop = |id| Command::Cancel {
             target: CancelTarget::Shell { id },
         };
-        let expected = [running, sent].map(stop);
+        let run = there.app.told().root.runs[0].run.clone();
+        let target = CancelTarget::Run { run };
+        let [running, sent] = [running, sent].map(stop);
+        let expected = [running, sent, Command::Cancel { target }];
         assert_eq!(cancels.collect::<Vec<_>>(), expected);
     }
 
@@ -1511,7 +1482,8 @@ mod tests {
         assert!(there.app.update(Msg::Key(press)).is_empty());
         let call = ToolCallId(CALL.into());
         assert_eq!(there.posts(), [Command::Background { call }]);
-        let (mut app, _heard) = there.answers();
+        there.answers();
+        let app = &mut there.app;
         let _ = app.tick();
         assert_eq!(app.flash_text(), Some(told));
     }
@@ -2422,7 +2394,7 @@ mod tests {
     #[test_case(another(), ANSWERED_BY_ANOTHER ; "of_one_that_left_since")]
     fn only_the_answer_of_another_client_is_told(by: SubscriptionId, told: &str) {
         let mut there = There::open(view_with(config()));
-        there.feed.subscribed(SubscriptionId(OWN.into()));
+        there.queue.subscribed(SubscriptionId(OWN.into()));
         there.raise(question());
         there.hear_answer(by);
         assert!(!there.app.awaiting_input());

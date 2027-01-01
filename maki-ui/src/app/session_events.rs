@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use maki_protocol::{
-    CallBody, CallState, CommandKey, CommittedMessage, CompactionStage, EndReason, ModelProvider,
-    Origin, ProviderState, QueueItemId, Sequenced, SessionEvent, SessionId, SessionTotals,
-    SessionView, Subagent, SubagentEnd, SubscriptionId, ThreadView, ToolBodyPatch, ToolCall,
-    ToolCallId, ToolStatus,
+    CallBody, CallState, CommittedMessage, CompactionStage, EndReason, ModelProvider, Origin,
+    ProviderState, QueueItemId, RunEnd, RunRecord, Seq, Sequenced, SessionEvent, SessionId,
+    SessionTotals, SessionView, Subagent, SubagentEnd, SubscriptionId, ThreadView, ToolBodyPatch,
+    ToolCall, ToolCallId, ToolStatus,
 };
 use maki_providers::{ContentBlock, TokenUsage};
 
@@ -22,7 +22,8 @@ use super::session::{cut_calls, messages_of};
 use super::shell::{show_again, with_shells};
 use super::tasks::{TaskOutcome, TaskParent, tool_owner};
 use super::{App, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION, PendingRewind};
-use crate::agent::{QueuedMessage, Resync};
+use crate::agent::QueuedMessage;
+use crate::agent::shared_queue::is_told;
 use crate::chat::{
     Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT, cap_error_text, history_to_display,
 };
@@ -110,6 +111,14 @@ fn note_cut(asked: &mut Option<PendingRewind>, transcript: &[CommittedMessage], 
     }
 }
 
+/// Only a cut sends no messages.
+fn is_cut(told: &Sequenced) -> bool {
+    let SessionEvent::HistoryReset { messages, .. } = &told.event else {
+        return false;
+    };
+    told.origin.is_none() && messages.is_empty()
+}
+
 /// Whether the run got past the failure it was about to retry.
 fn ends_retry(event: &SessionEvent) -> bool {
     match event {
@@ -137,6 +146,12 @@ impl App {
     /// is `cut`. It folds, but draws only what outlives the run: its spend, and
     /// the calls and subagents it moved to the background.
     pub(crate) fn follow(&mut self, told: Sequenced, mut heard: impl FnMut(&SessionEvent)) {
+        if let SessionEvent::Btw { id, update } = told.event {
+            if self.queue.tab.is_own(told.by.as_ref()) {
+                self.hear_btw(id, update);
+            }
+            return;
+        }
         let is_root = told.origin.is_none();
         if let SessionEvent::RunStarted { cause, .. } = &told.event
             && is_root
@@ -151,7 +166,9 @@ impl App {
             self.warn_of_offline(&list.providers);
         }
         let left = self.about_to_replace(&told);
+        let note = self.queue.tab.note_of(&told, &self.view);
         self.view.apply(&told);
+        self.queue.tab.hear(&told, &self.view);
         #[cfg(test)]
         self.refresh();
         match &told.event {
@@ -174,7 +191,6 @@ impl App {
                         if !cut {
                             self.hold_back_prompts(cause.items());
                         }
-                        self.queue.tab.started(cause.items());
                         if !cut {
                             self.run_began();
                             if !self.queue.has_any(cause.items()) {
@@ -182,24 +198,23 @@ impl App {
                             }
                         }
                     }
-                    SessionEvent::Steered {
-                        item: Some(item), ..
-                    } => self.queue.tab.started(slice::from_ref(item)),
                     SessionEvent::ItemDropped { item, .. } => {
-                        self.queue.settled(slice::from_ref(item), &self.view);
+                        self.queue.settled(slice::from_ref(item));
                         self.settle_status();
                     }
                     SessionEvent::Models(_) => self.show_models(),
                     SessionEvent::Cwd { cwd } => self.state.cwd.clone_from(cwd),
                     // Plan mode names the file too.
-                    SessionEvent::PlanFile { .. } | SessionEvent::Config { .. } => {
+                    SessionEvent::PlanFile { .. } => self.follow_plan_file(),
+                    SessionEvent::Config { .. } => {
                         self.follow_plan_file();
+                        self.follow_config();
                     }
                     SessionEvent::PlanOffer { .. } => self.follow_plan_offer(),
                     SessionEvent::RunEnded { run, .. } => {
                         let mut newest_first = self.view.root.runs.iter().rev();
                         if let Some(record) = newest_first.find(|record| record.run == *run) {
-                            self.queue.settled(record.cause.items(), &self.view);
+                            self.queue.settled(record.cause.items());
                         }
                     }
                     SessionEvent::SessionEnded { reason, .. } => {
@@ -212,6 +227,45 @@ impl App {
             }
             Some(origin) => self.follow_child(&origin, event, left),
         }
+        if let Some(note) = note {
+            self.flash(note);
+        }
+    }
+
+    /// The tab shows the host's settings under its own changes that the host has not shown
+    /// yet.
+    pub(crate) fn follow_config(&mut self) {
+        let shown = self.queue.tab.shown_config();
+        if shown != self.state.config {
+            self.show_config(&shown);
+        }
+    }
+
+    /// Whether `told` is the cut of a rewind that the tab asked for.
+    pub(crate) fn is_own_cut(&self, told: &Sequenced) -> bool {
+        is_cut(told) && self.queue.tab.is_own(told.by.as_ref())
+    }
+
+    /// The end of the last run of `view`, if the tab was in one that it never saw end.
+    pub(crate) fn missed_end(&self, view: &SessionView) -> Option<Sequenced> {
+        let open = self.open_run().map(|open| &open.run);
+        let is_missed = |record: &RunRecord| {
+            let is_awaited = open == Some(&record.run) || self.queue.has_any(record.cause.items());
+            record.ended.is_some() && is_awaited
+        };
+        let runs = &view.root.runs;
+        let last = runs.last().filter(|_| runs.iter().any(is_missed))?;
+        let RunEnd { outcome, spent } = last.ended.clone()?;
+        Some(Sequenced {
+            seq: Seq(0),
+            origin: None,
+            by: None,
+            event: SessionEvent::RunEnded {
+                run: last.run.clone(),
+                outcome,
+                spent,
+            },
+        })
     }
 
     /// Each of `providers` that was not offline as the host told last.
@@ -243,11 +297,7 @@ impl App {
                 let known = thread.and_then(|thread| thread.calls.get(&call.id));
                 return EndOutput::of(known, call);
             }
-            // Only a cut sends no messages.
-            SessionEvent::HistoryReset {
-                keep_through,
-                messages,
-            } if messages.is_empty() && told.origin.is_none() => {
+            SessionEvent::HistoryReset { keep_through, .. } if is_cut(told) => {
                 let transcript = &self.view.root.transcript;
                 let keep = keep_through.as_ref().map_or(0, |last| {
                     let mut ids = transcript.iter().map(|told| &told.id);
@@ -328,6 +378,21 @@ impl App {
                 self.drop_forgotten(&call, part.as_deref());
             }
             SessionEvent::Shell { id, update } => self.follow_shell(&id, &update),
+            SessionEvent::HistoryReset { ref messages, .. } if messages.is_empty() => {
+                if self.queue.tab.is_own(by) {
+                    let actions = self.rewound(self.state.context_size);
+                    self.pending_actions.extend(actions);
+                } else {
+                    let badges = self.chats[MAIN_CHAT].background_badges();
+                    self.redraw_cut(badges);
+                }
+            }
+            // The answer to a client's command, which for the tab is to its rewind.
+            SessionEvent::Notice { text } if by.is_some() => {
+                if self.queue.tab.is_own(by) {
+                    self.rewind_skipped(text);
+                }
+            }
             _ if cut => {}
             SessionEvent::Retry {
                 attempt,
@@ -344,8 +409,6 @@ impl App {
             SessionEvent::Steered {
                 item: Some(item), ..
             } => self.run_takes(slice::from_ref(&item)),
-            // The answer to a client's command. The tab flashes its own.
-            SessionEvent::Notice { .. } if by.is_some() => {}
             event => {
                 if let SessionEvent::RunStarted { cause, .. } = &event {
                     self.run_takes(cause.items());
@@ -727,14 +790,8 @@ impl App {
 
     /// The host told its fold in place of events the tab never got, so the
     /// chats are drawn from that.
-    pub(crate) fn resync(
-        &mut self,
-        Resync {
-            view,
-            missed_end,
-            rewind_taken,
-        }: Resync,
-    ) {
+    pub(crate) fn resync(&mut self, view: Box<SessionView>) {
+        let missed_end = self.missed_end(&view).is_some();
         let before = mem::replace(&mut self.view, *view);
         if let Some(cwd) = &self.view.cwd {
             self.state.cwd.clone_from(cwd);
@@ -760,15 +817,10 @@ impl App {
         let running = self.open_run().map(|record| record.cause.items().to_vec());
         let is_open = running.is_some();
         let running = running.unwrap_or_default();
-        let root = &self.view.root;
-        let is_told = |item: &QueueItemId| root.transcript.iter().any(|told| told.id.0 == item.0);
-        // A host that restarted has the prompts of before, but none of their runs.
-        let ran = |item: &QueueItemId| root.runs.iter().any(|it| it.cause.items().contains(item));
-        self.queue
-            .resync(&running, |item| is_told(item) || ran(item));
+        self.queue.forget_drawn_ahead();
         let is_cut = self.queue.tab.is_cut(&running);
         for item in &running {
-            if !is_told(item) && self.queue.is_unheard(item, &self.view) {
+            if !is_told(&self.view, item) && self.queue.is_unheard(item, &self.view) {
                 break;
             }
             // One the user stopped as it waited in the panel gets no bubble any more. The rest
@@ -780,9 +832,9 @@ impl App {
         let context = self.view.context.as_ref();
         let size = context.and_then(|context| context.size);
         if let Some(asked) = &mut self.pending_rewind {
-            asked.resynced = true;
+            asked.is_resynced = true;
         }
-        self.settle_rewind(rewind_taken.as_ref());
+        self.settle_rewind();
         if let Some(size) = size {
             self.set_context_size(MAIN_CHAT, size);
         }
@@ -798,11 +850,11 @@ impl App {
             self.enter_run(&items);
         }
         // No run that ended in the gap needs its names from here on.
-        self.queue.settled(&[], &self.view);
+        self.queue.tab.resync(&self.view);
         if is_open && !self.root_cut {
             self.run_began();
             // Their rows go anyway, below.
-            let _ = self.queue.hold_back(&running);
+            let _ = self.queue.tab.hold_back(&running);
         }
 
         self.redraw();
@@ -830,14 +882,17 @@ impl App {
         self.follow_plan_offer();
         self.remake_host_windows();
         self.follow_asks(|_| true);
+        // What the host knows no more is over, though its bubble stays.
+        self.queue.tab.end_unnamed(&self.view);
+        self.settle_status();
+        self.follow_config();
     }
 
-    /// The host took the rewind `taken`. If that is the one the tab waits on and
-    /// a rebuilt catch-up swallowed the word of its cut, the fold has no more
-    /// what the tab goes back to.
-    pub(crate) fn settle_rewind(&mut self, taken: Option<&CommandKey>) {
+    /// If the host took the rewind the tab waits on and a rebuilt catch-up swallowed the
+    /// word of its cut, the fold has no more what the tab goes back to.
+    pub(super) fn settle_rewind(&mut self) {
         let asked = self.pending_rewind.as_ref();
-        let Some(asked) = asked.filter(|it| it.resynced && it.key.as_ref() == taken) else {
+        let Some(asked) = asked.filter(|it| it.is_resynced && it.is_taken) else {
             return;
         };
         let transcript = &self.view.root.transcript;
@@ -874,13 +929,11 @@ impl App {
 
     /// The prompts on screen that the transcript does not hold yet, below it.
     pub(super) fn show_untold_prompts(&mut self) {
-        let transcript = &self.view.root.transcript;
-        let is_told = |item: &QueueItemId| transcript.iter().any(|told| told.id.0 == item.0);
         let running = self
             .open_run()
             .map_or(&[][..], |record| record.cause.items());
         let mut untold = self.queue.drawn(&self.view);
-        untold.retain(|(item, _)| !is_told(item));
+        untold.retain(|(item, _)| !is_told(&self.view, item));
         // In the order the run has them, which need not be the one sent.
         untold.sort_by_key(|(item, _)| {
             let at = running.iter().position(|running| running == item);
@@ -1145,7 +1198,7 @@ impl App {
                 ));
                 self.terminalize_turn(&message);
                 if is_over {
-                    self.recoverable_queue = self.queue.recover();
+                    self.recoverable_queue = self.queue.recover(&self.view);
                 }
                 if self.exits_on_done() && (is_over || !self.exits_all_the_same()) {
                     self.exit_request = ExitRequest::Error;
@@ -1183,8 +1236,8 @@ mod tests {
     use super::*;
     use crate::app::Msg;
     use crate::app::queue::{QueuedMessage, SubmitOutcome};
-    use crate::components::ToolStatus as RowStatus;
     use crate::components::tool_display::format_timestamp;
+    use crate::components::{Action, ToolStatus as RowStatus};
     use jiff::Timestamp;
 
     const PROMPT: &str = "run the build";
@@ -1435,11 +1488,7 @@ mod tests {
             ..SessionView::default()
         };
 
-        app.resync(Resync {
-            view: Box::new(view),
-            missed_end: false,
-            rewind_taken: None,
-        });
+        app.resync(Box::new(view));
 
         assert_eq!(app.spent(), missed);
         assert_eq!(app.chats[MAIN_CHAT].cost, Some(TURN_COST));
@@ -1632,11 +1681,7 @@ mod tests {
             }
         }
 
-        app.resync(Resync {
-            view,
-            missed_end: false,
-            rewind_taken: None,
-        });
+        app.resync(view);
 
         let stored = &app.session().tool_outputs()[MOVED_ID];
         assert_eq!(stored.as_text(), MOVE_RECEIPT);
@@ -2304,11 +2349,7 @@ mod tests {
             let mut app = tab(heard);
             let mut view = Box::<SessionView>::default();
             told.iter().for_each(|event| view.apply(event));
-            app.resync(Resync {
-                view,
-                missed_end: false,
-                rewind_taken: None,
-            });
+            app.resync(view);
 
             assert_eq!(drawn(&mut app), whole, "after {heard}");
             assert_eq!(app.status, Status::Streaming);
@@ -2330,11 +2371,7 @@ mod tests {
             .into(),
         }];
 
-        app.resync(Resync {
-            view,
-            missed_end: false,
-            rewind_taken: None,
-        });
+        app.resync(view);
 
         let called_at = Timestamp::from_millisecond(CALLED_AT_MS as i64).unwrap();
         let shown = format_timestamp(called_at, app.ui_config.clock_format);
@@ -2358,11 +2395,7 @@ mod tests {
         });
         view.subagents.insert(task.origin.child.clone(), task);
 
-        app.resync(Resync {
-            view,
-            missed_end: false,
-            rewind_taken: None,
-        });
+        app.resync(view);
 
         let chat = &app.chats[1];
         assert_eq!(chat.task_status(), TaskStatus::Error);
@@ -2374,7 +2407,13 @@ mod tests {
     #[test]
     fn a_rewind_the_tab_missed_still_puts_the_prompt_back() {
         let mut app = build_rewind_app();
-        app.rewind_to(rewind_to_second_turn());
+        for action in app.rewind_to(rewind_to_second_turn()) {
+            if let Action::Rewind(to) = action {
+                app.send_rewind(to);
+            }
+        }
+        let key = app.pending_rewind.as_ref().and_then(|it| it.key.clone());
+        app.rewind_taken(&key.unwrap());
         let mut view = Box::<SessionView>::default();
         let kept = app.session().messages()[..2].iter();
         let messages = kept.enumerate().map(|(index, message)| CommittedMessage {
@@ -2383,11 +2422,7 @@ mod tests {
         });
         view.root.transcript = messages.collect();
 
-        app.resync(Resync {
-            view,
-            missed_end: false,
-            rewind_taken: None,
-        });
+        app.resync(view);
 
         assert!(app.pending_rewind.is_none());
         let shown = rows(&app.chats[MAIN_CHAT]);

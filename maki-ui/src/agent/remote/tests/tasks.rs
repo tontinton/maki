@@ -14,7 +14,6 @@ use test_case::test_case;
 use super::{
     BASH, CALL, LINE, PROMPT, REASON, There, draws, finished_call, running_call, said, type_text,
 };
-use crate::agent::{HostUpdate, Resync};
 use crate::app::{App, Msg};
 use crate::components::{Action, key};
 
@@ -23,7 +22,6 @@ const FIRST: &str = "scan the docs";
 const QUEUE: &str = "╭ Queue ─";
 const TAKES_BACK: &str = "to delete";
 const DROPPED: &str = "1 queued message(s) dropped";
-const NOT_REFUSED: &str = "the tab hears of the refusal";
 
 fn ctrl(letter: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL)
@@ -190,20 +188,11 @@ async fn a_message_the_host_refused_waits_no_more() {
         code: RejectCode::NotRunning,
         message: REASON.into(),
     };
-    let there = typed_to_a_subagent(Some(refusal));
-    let (mut app, mut heard) = there.answers();
-    let Ok(HostUpdate::SubagentAnswered {
-        child,
-        message,
-        refusal,
-    }) = heard.try_recv()
-    else {
-        panic!("{NOT_REFUSED}");
-    };
-    assert_eq!(app.chats[1].unread().count(), 1);
-    app.message_answered(&child, &message, refusal.as_deref());
-    assert_eq!(app.chats[1].unread().count(), 0);
-    assert!(app.flash_text().unwrap().contains(REASON));
+    let mut there = typed_to_a_subagent(Some(refusal));
+    assert_eq!(there.app.chats[1].unread().count(), 1);
+    there.answers();
+    assert_eq!(there.app.chats[1].unread().count(), 0);
+    assert!(there.flash().contains(REASON));
 }
 
 /// The link lost it, and nobody wants it any more.
@@ -317,11 +306,7 @@ fn a_fold_tells_what_waits_after_a_gap(is_answered: bool, waits: bool) {
     let mut there = typed_to_a_subagent(None);
     let Unread { id, .. } = sent_to_the_subagent(&there);
     let view = there.app.told().clone();
-    there.app.resync(Resync {
-        view: Box::new(view),
-        missed_end: false,
-        rewind_taken: None,
-    });
+    there.app.resync(Box::new(view));
     if is_answered {
         let child = SessionId(FIRST.into());
         there.app.message_answered(&child, &id, None);

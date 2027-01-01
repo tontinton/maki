@@ -260,9 +260,9 @@ impl Tab {
         let app = &mut self.desk.app;
         app.stay();
         app.leave();
-        let (tab, goes) = (self.desk.take_tab(), self.desk.phone.leave());
+        let (leaves, goes) = (self.desk.leave(), self.desk.phone.leave());
         self.leaving = Some(tokio::spawn(async move {
-            let left = tab.leave().await;
+            let left = leaves.await;
             goes.await;
             left
         }));
@@ -389,7 +389,7 @@ impl World {
             desk.app.stay();
             desk.app.leave();
             left.push(desk.app.tab_left());
-            tabs.push(tab.leave());
+            tabs.push(tab.leave(desk.app.told().clone()));
         }
         let gone = join_all(tabs).await.into_iter();
         let unsent = gone.flat_map(|Left { notes, .. }| notes).collect();

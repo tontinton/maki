@@ -68,7 +68,7 @@ impl There {
     /// As once a client has the plan carried out.
     fn tell_taken(&mut self) {
         self.announce(config());
-        self.queue.follow_config(&mut self.app);
+        self.app.follow_config();
         let (path, shown) = (None, false);
         self.tell(SessionEvent::PlanFile { path, shown });
     }

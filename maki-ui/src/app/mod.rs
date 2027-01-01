@@ -2,6 +2,7 @@
 //! Double-esc: first esc flashes a hint, second within `flash_duration` cancels/rewinds.
 
 mod agent_events;
+mod answers;
 mod btw;
 mod commands;
 pub(crate) mod host;
@@ -97,6 +98,8 @@ use strum::{EnumIter, IntoEnumIterator};
 use tokio::sync::oneshot;
 
 pub(crate) use crate::agent::QueuedMessage;
+#[cfg(test)]
+pub(crate) use answers::NotTaken;
 pub use commands::ByUser;
 #[cfg(test)]
 pub(crate) use host::NOT_HERE_MSG;
@@ -581,9 +584,11 @@ pub(super) struct PendingRewind {
     cut: HashSet<String>,
     /// The command that asks for it, once it went out.
     key: Option<CommandKey>,
+    /// The host took that command.
+    is_taken: bool,
     /// A rebuilt catch-up came since, which may have swallowed the host's word of
     /// the cut.
-    resynced: bool,
+    is_resynced: bool,
     /// What the tab had sent that was on screen as the user asked. It goes with the cut.
     on_screen: Vec<QueueItemId>,
 }
@@ -2437,7 +2442,7 @@ impl App {
     /// and restored queue items never pass through `start_run`, so the status
     /// alone would miss them.
     fn runs_turn(&self) -> bool {
-        self.in_turn() || !self.queue.tab.is_empty()
+        self.in_turn() || !self.queue.tab.is_empty(&self.view)
     }
 
     /// Whether Esc has something to stop in the main chat.
@@ -2651,14 +2656,7 @@ impl App {
         }
         self.main_chat()
             .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
-        let open = self.open_run().map(|record| record.run.clone());
-        let of_plugins = self
-            .view
-            .queue
-            .iter()
-            .filter(|queued| is_of_a_plugin(queued));
-        let of_plugins = of_plugins.map(|queued| queued.id.clone()).collect();
-        self.queue.cancel(open.as_ref(), of_plugins, stops_wake);
+        self.queue.cancel(&self.view, stops_wake);
         // Nothing is due for the user any more, so the next key meets an idle tab. If the
         // host could not stop it, its run still shows.
         self.view.wakes &= !stops_wake;

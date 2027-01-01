@@ -393,7 +393,7 @@ impl Wire {
         let opened = opened.await;
         let (first, _) = opened.map_err(|error| error.to_string())?;
         let client = self.laptop.client(self.remote.link());
-        let (app, tab) = first.take_over(client, app, &before);
+        let (app, tab) = first.take_over(client, app);
         self.tab.go_on_in(app, tab);
         self.check_box(&had, &aside)?;
         self.follow_reopened().await;
@@ -891,7 +891,7 @@ fn a_hold_of_wakes_outlives_its_subscription() {
 fn a_result_wakes_a_session_nobody_watches() {
     let steps = [Type, Rest, Call(Moved), Rest, Finish, Rest];
     wired(REMOTE_LATENCY, &steps, async |mut wire| {
-        wire.tab.take_tab().leave().await;
+        wire.tab.leave().await;
         drop(wire.tab.phone);
         sleep(LONG).await;
         end_work(0);
@@ -1019,7 +1019,7 @@ fn a_tab_that_leaves_waits_for_what_it_sent() {
         async |mut wire| {
             let sent = wire.tab.prompts[1].text.clone();
             wire.tab.queue.close();
-            let Left { notes, is_told, .. } = wire.tab.take_tab().leave().await;
+            let Left { notes, is_told, .. } = wire.tab.leave().await;
             ensure(notes.is_empty() && is_told, || {
                 format!("the user is told {notes:?}")
             })?;
@@ -1046,7 +1046,7 @@ fn a_tab_that_leaves_offline_says_what_never_went_out(away: Duration) {
         sleep(away).await;
         wire.take(Type).await?;
         let lost = wire.tab.prompts[1].text.clone();
-        let Left { notes, is_told, .. } = wire.tab.take_tab().leave().await;
+        let Left { notes, is_told, .. } = wire.tab.leave().await;
         ensure(!is_told, || "nothing got there".into())?;
         ensure(notes.iter().any(|note| note.contains(&lost)), || {
             format!("{lost} is lost, and the user is told {notes:?}")
@@ -1192,7 +1192,7 @@ fn a_tab_that_leaves_a_host_that_restarted_says_what_went_with_it() {
         wire.hear_for(A_REST).await;
         ensure(wire.tab.is_finished(), || NEVER_NOTICED.into())?;
         let queued = wire.tab.prompts[2].text.clone();
-        let Left { notes, is_told, .. } = wire.tab.take_tab().leave().await;
+        let Left { notes, is_told, .. } = wire.tab.leave().await;
         ensure(!is_told, || "the host has none of it any more".into())?;
         let told = notes.iter().filter(|note| note.contains(&queued)).count();
         ensure(told == 1, || format!("the user is told {notes:?}"))
@@ -1207,7 +1207,7 @@ fn a_tab_that_leaves_offline_says_what_was_not_set() {
         sleep(A_TICK).await;
         wire.take(PickThinking(1)).await?;
         wire.take(Pass).await?;
-        let Left { notes, .. } = wire.tab.take_tab().leave().await;
+        let Left { notes, .. } = wire.tab.leave().await;
         ensure(notes.len() == 1, || format!("the user is told {notes:?}"))
     });
 }

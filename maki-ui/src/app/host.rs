@@ -24,7 +24,7 @@ use tokio::sync::watch;
 
 use super::session_state::SessionState;
 use super::{AUTH_EXPIRED_MSG, App, Sending, Status};
-use crate::agent::{Resync, TabQueue, Unanswered};
+use crate::agent::{TabQueue, Unanswered};
 use crate::chat::ChatEventResult;
 use crate::components::command::ParsedCommand;
 use crate::components::model_picker::PickerMemory;
@@ -187,11 +187,7 @@ impl App {
         if let Some(config) = &view.config {
             self.show_config(config);
         }
-        self.resync(Resync {
-            view: Box::new(view),
-            missed_end: false,
-            rewind_taken: None,
-        });
+        self.resync(Box::new(view));
         self.restore_draft();
     }
 
@@ -267,7 +263,7 @@ impl App {
         self.lose_copies();
     }
 
-    /// The host never got a prompt. In the chat, as a flash is gone too soon.
+    /// A prompt is over that no run took. In the chat, as a flash is gone too soon.
     pub(crate) fn show_lost(&mut self, note: &str) {
         let row = DisplayMessage::new(DisplayRole::Error, note.to_owned());
         self.main_chat().push(row);

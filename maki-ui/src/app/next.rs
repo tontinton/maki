@@ -172,8 +172,6 @@ impl App {
 
     /// The session does not come back, and the box has what the tab sent and no run took.
     pub(crate) fn take_back(&mut self, unrun: Vec<(QueueItemId, QueuedMessage)>) {
-        let items: Vec<QueueItemId> = unrun.iter().map(|(item, _)| item.clone()).collect();
-        self.queue.settled(&items, &self.view);
         self.set_active_chat(MAIN_CHAT);
         let typed = self.input_box.swap_draft(Draft::default());
         self.keep_unrun(unrun, typed);

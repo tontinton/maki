@@ -1,149 +1,41 @@
-//! What a tab makes of what its host says. The host queues, batches, steers, dispatches and
-//! cancels the tab's runs, see [`TabQueue`], and this hands the tab every event the host
-//! publishes, in order, as any other client gets it. What is read when is up to [`TabTask`].
+//! What a tab hears of its host. The host queues, batches, steers, dispatches and cancels the
+//! tab's runs, see [`TabQueue`], and this hands the tab every event the host publishes, in
+//! order, as any other client gets it. What is read when is up to [`TabTask`].
 //!
 //! [`TabQueue`]: super::shared_queue::TabQueue
 //! [`TabTask`]: super::task::TabTask
 
-use std::collections::HashMap;
 use std::future::pending;
 use std::mem;
 
-use maki_lua::MoveOutcome;
 use maki_protocol::outbox::Acked;
 use maki_protocol::{
-    ApiError, BtwId, BtwUpdate, CommandAck, CommandKey, DropReason, Mode, PlanAct, QueueItemId,
-    RunId, RunRecord, Seq, Sequenced, SessionConfig, SessionEvent, SessionId, SessionView, ShellId,
-    Subagent, Subscription, SubscriptionId, ToolBodyPatch, Waiting, splice_lines,
+    Sequenced, SessionEvent, SessionView, Subscription, SubscriptionId, ToolBodyPatch, splice_lines,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Instant, sleep_until};
 
-use super::shared_queue::{Asked, QueueFeed};
+use super::shared_queue::Asked;
 use crate::animation::SPINNER_FRAME;
-
-pub(super) const DROPPED: &str = "Not sent";
-const UNRUN: &str = "The session ended before this was seen to run";
-/// Why nobody knows what became of a command.
-pub(super) const HOST_RESTARTED: &str =
-    "the host restarted before it answered, so the command may have run";
-pub(super) const DROPPED_ON: &str = "dropped on";
-const STOP: &str = "The stop";
-const ANSWER: &str = "The answer";
-const MAY_BE_LOST: &str = "may not have reached the host";
-const CHANGED_ON: &str = "changed on";
-pub(super) const ANOTHER_CLIENT: &str = "another client";
-/// As the panel says it, behind "sent on".
-pub(super) const A_PLUGIN: &str = "behalf of a plugin";
-const ON: &str = "on";
-const OFF: &str = "off";
-const DEFAULT: &str = "default";
-const PLAN: &str = "plan";
-const BUILD: &str = "build";
-const THINKING: &str = "thinking";
-const FAST: &str = "fast";
-const YOLO: &str = "yolo";
-const WORKFLOW: &str = "workflow";
-const CONTEXT: &str = "context";
-const SETTINGS_SEPARATOR: &str = ", ";
-
-/// A session as its host's fold has it, in place of the events that led there.
-pub(crate) struct Resync {
-    pub(crate) view: Box<SessionView>,
-    /// Nothing runs any more, and the end of the last run comes right behind
-    /// this, since the tab was in a run it never saw end.
-    pub(crate) missed_end: bool,
-    /// The last rewind the host took from the tab, by its command. This may have
-    /// swallowed how it ended.
-    pub(crate) rewind_taken: Option<CommandKey>,
-}
-
-/// Why no plugin got what the user typed for one.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct NotTaken {
-    pub(crate) why: String,
-    /// The way to the host lost it, so it may go out again. The host itself would only
-    /// refuse it once more.
-    pub(crate) is_link_lost: bool,
-}
 
 /// What the host says, in the order it says it.
 pub(crate) enum HostUpdate {
     /// One event of the session, as the host published it.
     Session(Box<Sequenced>),
-    /// A catch-up the host rebuilt from its fold.
-    Resync(Resync),
-    /// A run ended, whoever sent it, and nothing is left to run.
-    Drained,
-    /// The settings the tab shows may have moved: the host announced new
-    /// ones, or answered a change the tab made. `note` says why when the
-    /// user should hear it: another client changed them, or the host
-    /// refused the tab's change.
-    Config { note: Option<String> },
-    /// The host refused a command whose effect the tab only reads back.
-    Refused { message: String },
-    /// A side question of this tab, see [`super::TabQueue::btw`].
-    Btw { id: BtwId, update: BtwUpdate },
-    /// The host cut the session for the tab's rewind and every client
-    /// heard of it. What the rest measures it tells right behind the cut.
-    Rewound,
-    /// The host took the tab's rewind. Its word of the cut follows, unless a
-    /// catch-up swallowed it.
-    RewindTaken(CommandKey),
-    /// Another client cut the session.
-    CutElsewhere,
-    /// The host refused the tab's rewind, or the agent skipped it, so
-    /// nothing was cut.
-    RewindSkipped { message: String },
-    /// The tab's rewind never got to the host, or its answer got lost. Then only what the tab
-    /// was told since says whether that cut.
-    RewindLost { key: CommandKey, message: String },
-    /// The host took `message`, typed for the subagent `child`, or it never reaches it for
-    /// a `refusal`.
-    SubagentAnswered {
-        child: SessionId,
-        message: QueueItemId,
-        refusal: Option<String>,
-    },
-    /// The host refused a command line of the user, or nobody can tell whether it got
-    /// there. Then what the tab was told since says whether it ran.
-    ShellRefused { id: ShellId, note: String },
-    /// No run will take the item: the host refused it, or it ended while the tab was
-    /// behind. `note` says so when the user still waited on it and the host said why.
-    ItemGone {
-        item: QueueItemId,
-        note: Option<String>,
-    },
-    /// The host left plan mode and let go of the plan, which this tab is to have carried out.
-    PlanTaken,
-    /// Why the host neither offers the plan nor hands it to this tab.
-    PlanRefused { message: String },
-    /// The host answered what the user typed for a plugin, behind all it told that came of
-    /// it. `took` is how many keys the window took, or why it got none.
-    UiAnswered {
-        command: CommandKey,
-        took: Result<u32, NotTaken>,
-    },
-}
-
-impl HostUpdate {
-    /// What of it the user has to hear, also if no screen is left to show the rest.
-    pub(crate) fn note(&self) -> Option<&str> {
-        match self {
-            Self::ItemGone { note, .. } | Self::Config { note } => note.as_deref(),
-            Self::Refused { message }
-            | Self::RewindSkipped { message }
-            | Self::RewindLost { message, .. } => Some(message),
-            Self::SubagentAnswered { refusal, .. } => refusal.as_deref(),
-            Self::ShellRefused { note, .. } => Some(note),
-            _ => None,
-        }
-    }
+    /// The session as its host's fold has it, in place of the events that led there.
+    Resync(Box<SessionView>),
+    /// The host answered what the tab `asked`, or nobody did. All that came of it was told
+    /// ahead.
+    Answered(Asked, Acked),
+    /// What the tab sends reaches the host as this from here on.
+    Subscribed(SubscriptionId),
+    /// The last word.
+    Over(End),
 }
 
 /// What the tab hears no more of, and so what becomes of all it has queued there.
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum End {
+pub(crate) enum End {
     /// The user left. The session goes on, and runs it.
     Tab,
     /// It never runs any more.
@@ -287,115 +179,40 @@ fn merge(held: &mut Sequenced, next: &mut Sequenced) -> bool {
     true
 }
 
+/// The catch-up after the tab came back, until it is whole.
+enum CatchUp {
+    /// It goes on from what the tab heard last, so it is followed as if it were live.
+    Replay,
+    /// The host rebuilt it from its fold. That tells the session from its start, and announces
+    /// only the asks still pending (decision 11), so it counts only once it is whole.
+    Rebuilt(Box<SessionView>),
+}
+
 pub(super) struct TabHost {
-    queue: QueueFeed,
-    /// The host took a prompt. All it told of that is read once nothing else is left to
-    /// read, and a prompt it names nowhere by then is over.
-    pub(super) took_some: bool,
     updates: UnboundedSender<HostUpdate>,
-    /// This tab's subscriptions, which name what it caused. A stream lost for
-    /// longer than the host's grace comes back under a new one, and what the
-    /// tab asked for before still comes under the old.
-    own: Vec<SubscriptionId>,
-    /// The settings the host announced last.
-    config: Option<SessionConfig>,
-    /// Who is attached, by subscription, to say who changed what.
-    clients: HashMap<SubscriptionId, String>,
-    /// What is read now was rebuilt from the host's fold, so it happened
-    /// before and names no news.
-    replaying: bool,
-    /// The catch-up after the tab came back, until it completes.
     catch_up: Option<CatchUp>,
     bodies: LiveBodies,
-    /// The last rewind the host took from the tab.
-    rewind_taken: Option<CommandKey>,
     /// See [`Self::skip`].
-    kept: Vec<HostUpdate>,
+    kept: Vec<Sequenced>,
 }
 
 impl TabHost {
-    pub(super) fn new(queue: QueueFeed, updates: UnboundedSender<HostUpdate>) -> Self {
+    pub(super) fn new(updates: UnboundedSender<HostUpdate>) -> Self {
         Self {
-            queue,
-            took_some: false,
             updates,
-            own: Vec::new(),
-            config: None,
-            clients: HashMap::new(),
-            replaying: false,
             catch_up: None,
             bodies: LiveBodies::default(),
-            rewind_taken: None,
             kept: Vec::new(),
         }
     }
 
-    /// The tab is on the session as subscription `id`. The app draws `view`, the fold of `told`,
-    /// and this takes from there what it has to know itself.
-    pub(super) fn attached(&mut self, id: SubscriptionId, told: &[Sequenced], view: &SessionView) {
-        self.subscribed(id);
-        self.replay(told, &self.known_runs(view));
-    }
-
-    /// The tab hears no more of the session, and no file of this process keeps what it
-    /// posted. So the user hears of all that was refused or never got an answer, as the last
-    /// `answers` have it, but for what the tab behind this one still has.
-    pub(super) fn settle(&mut self, end: End, answers: Vec<(Asked, Acked)>) {
-        self.tell_kept();
-        for (asked, acked) in answers {
-            if end != End::Host || !matches!(asked, Asked::Item(_)) {
-                self.answered(asked, acked);
-            }
-        }
-        let gone = match end {
-            End::Tab => Vec::new(),
-            End::Session => self.queue.unrun().into_iter().map(unrun_note).collect(),
-            End::Host => self
-                .queue
-                .compactions()
-                .into_iter()
-                .map(restart_note)
-                .collect(),
-        };
-        for (item, note) in gone {
-            let drain = drained(self.queue.dropped(&item, &DropReason::Removed));
-            self.tell(HostUpdate::ItemGone {
-                item,
-                note: Some(note),
-            });
-            if let Some(drain) = drain {
-                self.tell(drain);
-            }
-        }
-    }
-
-    /// Counts only once all the host told before is read, since that tells what it means.
-    pub(super) fn answered(&mut self, asked: Asked, acked: Acked) {
-        match acked {
-            Ok(ack) => self.accepted(asked, &ack),
-            Err(error) => self.refused(asked, &error),
-        }
-    }
-
-    fn took(&mut self, item: &QueueItemId) {
-        self.queue.took(item);
-        self.took_some = true;
-    }
-
     /// The tab lost its stream, and goes on with `subscription`.
     pub(super) fn rebound(&mut self, subscription: &Subscription) {
-        self.catch_up = Some(CatchUp {
-            rebuilt: !subscription.resumed,
-            told: Vec::new(),
+        self.catch_up = Some(match subscription.resumed {
+            true => CatchUp::Replay,
+            false => CatchUp::Rebuilt(Box::default()),
         });
-        if !self.own.contains(&subscription.id) {
-            self.subscribed(subscription.id.clone());
-        }
-    }
-
-    fn subscribed(&mut self, id: SubscriptionId) {
-        self.queue.subscribed(id.clone());
-        self.own.push(id);
+        self.tell(HostUpdate::Subscribed(subscription.id.clone()));
     }
 
     pub(super) fn is_catching_up(&self) -> bool {
@@ -404,50 +221,17 @@ impl TabHost {
 
     /// Whether what the tab hears now waits until the catch-up is whole.
     pub(super) fn holds_back(&self) -> bool {
-        self.catch_up.as_ref().is_some_and(|it| it.rebuilt)
+        matches!(self.catch_up, Some(CatchUp::Rebuilt(_)))
     }
 
-    /// A replay goes on from what the tab heard last, so it is followed as if it were live.
     pub(super) fn hear(&mut self, told: Sequenced) {
-        let is_whole = matches!(told.event, SessionEvent::ReplayComplete);
-        match &mut self.catch_up {
-            Some(catch_up) if catch_up.rebuilt && !is_whole => catch_up.told.push(told),
-            Some(_) if is_whole => {
-                if let Some(rebuilt) = self.catch_up.take().filter(|it| it.rebuilt) {
-                    self.resync(rebuilt);
-                }
+        if let Some(catch_up) = &mut self.catch_up {
+            if matches!(told.event, SessionEvent::ReplayComplete) {
+                return self.caught_up();
             }
-            _ => self.follow(told),
-        }
-    }
-
-    /// The app is far behind, and gets a fold in place of `told` and all else it has yet to hear.
-    /// What the user has to hear and no fold says is kept until that is there.
-    pub(super) fn skip(&mut self, told: Sequenced) {
-        let kept = match told.event {
-            SessionEvent::Btw { .. } => return self.follow(told),
-            SessionEvent::ItemDropped { .. } => self.dropped_elsewhere(&told),
-            SessionEvent::Notice { .. } | SessionEvent::SessionEnded { .. } => {
-                Some(HostUpdate::Session(Box::new(told)))
+            if let CatchUp::Rebuilt(view) = catch_up {
+                return view.apply(&told);
             }
-            _ => None,
-        };
-        self.kept.extend(kept);
-    }
-
-    fn tell_kept(&mut self) {
-        for update in mem::take(&mut self.kept) {
-            self.tell(update);
-        }
-    }
-
-    /// What the tab does about an event comes right behind the event.
-    fn follow(&mut self, told: Sequenced) {
-        if let SessionEvent::Btw { id, update } = told.event {
-            if told.by.is_some_and(|by| self.own.contains(&by)) {
-                self.tell(HostUpdate::Btw { id, update });
-            }
-            return;
         }
         if is_live_body(&told.event) {
             if self.bodies.hold(told) {
@@ -456,45 +240,33 @@ impl TabHost {
             return;
         }
         self.tell_bodies();
-        let gone = self.dropped_elsewhere(&told);
-        let update = self.note(&told);
         self.tell_event(told);
-        for update in gone.into_iter().chain(update) {
-            self.tell(update);
+    }
+
+    fn caught_up(&mut self) {
+        if let Some(CatchUp::Rebuilt(view)) = self.catch_up.take() {
+            // The fold has them.
+            let _ = self.bodies.take();
+            self.tell(HostUpdate::Resync(view));
+            self.tell_kept();
         }
     }
 
-    /// The host dropped a prompt the tab still waits on, which no command of
-    /// the tab asked for.
-    fn dropped_elsewhere(&self, told: &Sequenced) -> Option<HostUpdate> {
-        let SessionEvent::ItemDropped { item, reason } = &told.event else {
-            return None;
-        };
-        let why = match reason {
-            DropReason::SessionEnded => return None,
-            DropReason::Failed { message } => Some(message.clone()),
-            _ => self
-                .elsewhere(told.by.as_ref())
-                .map(|client| format!("{DROPPED_ON} {client}")),
-        };
-        let note = Some(self.drop_note(item, why.as_deref())?);
-        Some(HostUpdate::ItemGone {
-            item: item.clone(),
-            note,
-        })
+    /// The app is far behind, and gets a fold in place of `told` and all else it has yet to hear.
+    /// What the user has to hear and no fold says is told all the same, and behind the fold if
+    /// that would take it off the screen.
+    pub(super) fn skip(&mut self, told: Sequenced) {
+        match told.event {
+            SessionEvent::Btw { .. } | SessionEvent::ItemDropped { .. } => self.tell_event(told),
+            SessionEvent::Notice { .. } | SessionEvent::SessionEnded { .. } => self.kept.push(told),
+            _ => {}
+        }
     }
 
-    /// `None` unless the tab still waits on `item`.
-    fn drop_note(&self, item: &QueueItemId, why: Option<&str>) -> Option<String> {
-        let text = self.queue.waiting(item)?;
-        Some(match why {
-            Some(why) => format!("{DROPPED} ({why}): {text}"),
-            None => format!("{DROPPED}: {text}"),
-        })
-    }
-
-    fn tell_event(&self, event: Sequenced) {
-        self.tell(HostUpdate::Session(Box::new(event)));
+    fn tell_kept(&mut self) {
+        for told in mem::take(&mut self.kept) {
+            self.tell_event(told);
+        }
     }
 
     /// Resolves once [`Self::tell_bodies`] has to tell of some.
@@ -509,429 +281,31 @@ impl TabHost {
         }
     }
 
-    /// The host rebuilt the catch-up from its fold, so its events tell the
-    /// tab's transcript again. The tab takes their fold instead, then the end
-    /// of a run it knows and never saw end. A run it did hear the end of is
-    /// no news to its queue either.
-    fn resync(&mut self, catch_up: CatchUp) {
-        // The fold has them.
-        let _ = self.bodies.take();
-        let mut view = Box::<SessionView>::default();
-        for told in &catch_up.told {
-            view.apply(told);
-        }
-        let queued: Vec<_> = view.queue.iter().map(|queued| queued.id.clone()).collect();
-        self.queue.queued(&queued);
-        let known = self.known_runs(&view);
-        let runs = &view.root.runs;
-        // The run the tab is in need not be the last, others may have come and
-        // gone since.
-        let last = runs.last().filter(|_| known.len() < runs.len());
-        let missed_end = last.and_then(|record| Some((record.run.clone(), record.ended.clone()?)));
+    /// Counts only once all the host told before is read, since that tells what it means.
+    pub(super) fn answered(&self, asked: Asked, acked: Acked) {
+        self.tell(HostUpdate::Answered(asked, acked));
+    }
 
-        self.tell(HostUpdate::Resync(Resync {
-            view,
-            missed_end: missed_end.is_some(),
-            rewind_taken: self.rewind_taken.clone(),
-        }));
-        if let Some((ended, end)) = missed_end {
-            let event = SessionEvent::RunEnded {
-                run: ended,
-                outcome: end.outcome,
-                spent: end.spent,
-            };
-            let event = Sequenced {
-                seq: catch_up.told.last().map_or(Seq(0), |told| told.seq),
-                origin: None,
-                by: None,
-                event,
-            };
-            self.tell_event(event);
-        }
-        self.replay(&catch_up.told, &known);
-        self.tell_gone(self.queue.drop_unnamed());
+    /// The tab hears no more of the session, and no file of this process keeps what it
+    /// posted. So the user hears of all that was refused or never got an answer, as the last
+    /// `answers` have it, but for what the tab behind this one still has.
+    pub(super) fn settle(&mut self, end: End, answers: Vec<(Asked, Acked)>) {
         self.tell_kept();
-    }
-
-    /// The runs of `view` that ended and whose end is no news.
-    fn known_runs(&self, view: &SessionView) -> Vec<RunId> {
-        let is_known =
-            |record: &&RunRecord| record.ended.is_some() && !self.queue.awaits_end(record);
-        let known = view.root.runs.iter().filter(is_known);
-        known.map(|record| record.run.clone()).collect()
-    }
-
-    /// Takes in what the host told from its fold, less the runs that are `known`.
-    fn replay(&mut self, told: &[Sequenced], known: &[RunId]) {
-        // Only the last end can have left nothing to run.
-        let mut drain = None;
-        self.replaying = true;
-        for told in told {
-            let is_known = match &told.event {
-                SessionEvent::RunStarted { run, .. } | SessionEvent::RunEnded { run, .. } => {
-                    known.contains(run)
-                }
-                _ => false,
-            };
-            if is_known {
-                continue;
-            }
-            match self.note(told) {
-                Some(update @ HostUpdate::Drained) => drain = Some(update),
-                Some(update) => self.tell(update),
-                None if is_root_start(told) => drain = None,
-                None => {}
+        for (asked, acked) in answers {
+            if end != End::Host || !matches!(asked, Asked::Item(_)) {
+                self.answered(asked, acked);
             }
         }
-        if let Some(drain) = drain {
-            self.tell(drain);
-        }
-        self.replaying = false;
+        self.tell(HostUpdate::Over(end));
     }
 
-    pub(super) fn check_taken(&mut self) {
-        self.took_some = false;
-        self.tell_gone(self.queue.drop_unnamed());
-    }
-
-    fn tell_gone(&self, items: Vec<QueueItemId>) {
-        for item in items {
-            self.tell(HostUpdate::ItemGone { item, note: None });
-        }
-        if let Some(drain) = drained(self.queue.drained()) {
-            self.tell(drain);
-        }
+    fn tell_event(&self, event: Sequenced) {
+        self.tell(HostUpdate::Session(Box::new(event)));
     }
 
     fn tell(&self, update: HostUpdate) {
         let _ = self.updates.send(update);
     }
-
-    /// Keeps the tab's queue, settings and clients in step with an event.
-    /// Returns what the tab has to do about it.
-    fn note(&mut self, told: &Sequenced) -> Option<HostUpdate> {
-        let by = told.by.as_ref();
-        match &told.event {
-            SessionEvent::Subagent(Subagent { origin, ended, .. }) => {
-                let child = ended.is_none().then(|| origin.child.clone());
-                self.queue
-                    .subagent(origin.parent_tool_call.0.clone(), child);
-                None
-            }
-            _ if told.origin.is_some() => None,
-            SessionEvent::RunStarted { run, cause } => {
-                self.queue.run_started(run.clone(), cause.clone());
-                None
-            }
-            SessionEvent::RunEnded { run, .. } => drained(self.queue.run_ended(run)),
-            SessionEvent::Queue { items } => {
-                let queued: Vec<_> = items.iter().map(|queued| queued.id.clone()).collect();
-                self.queue.queued(&queued);
-                None
-            }
-            SessionEvent::ItemDropped { item, reason } => drained(self.queue.dropped(item, reason)),
-            SessionEvent::Steered {
-                item: Some(item), ..
-            } => {
-                self.queue.steered(item.clone());
-                None
-            }
-            SessionEvent::Clients { clients } => {
-                self.clients = clients
-                    .iter()
-                    .map(|attached| {
-                        let name = attached.subscriber.client.name.clone();
-                        (attached.subscription.clone(), name)
-                    })
-                    .collect();
-                None
-            }
-            SessionEvent::Config { config } => {
-                let note = self.changed_elsewhere(by, config);
-                self.queue.announced(config.clone());
-                self.config = Some(config.clone());
-                Some(HostUpdate::Config { note })
-            }
-            SessionEvent::Draft { text, .. } => {
-                self.queue.drafted(text);
-                None
-            }
-            event @ (SessionEvent::HistoryReset { .. } | SessionEvent::Notice { .. }) => {
-                let own = (self.own.as_slice(), self.replaying);
-                rewind_outcome(own, by, event).or_else(|| {
-                    let cut = matches!(event, SessionEvent::HistoryReset { messages, .. } if messages.is_empty());
-                    (cut && !self.replaying).then_some(HostUpdate::CutElsewhere)
-                })
-            }
-            _ => None,
-        }
-    }
-
-    /// Who else changed the settings to `config`, and what. One that
-    /// touched nothing, like a reconnect, says nothing.
-    fn changed_elsewhere(
-        &self,
-        by: Option<&SubscriptionId>,
-        config: &SessionConfig,
-    ) -> Option<String> {
-        let client = self.elsewhere(by)?;
-        let changed = changed_settings(self.config.as_ref(), config);
-        if changed.is_empty() {
-            return None;
-        }
-        Some(format!("{changed} {CHANGED_ON} {client}"))
-    }
-
-    /// The client `by` names when it is another one, as it is attached. A plugin is none.
-    fn elsewhere(&self, by: Option<&SubscriptionId>) -> Option<&str> {
-        let by = by.filter(|by| !by.is_plugins());
-        other_client((&self.own, self.replaying), &self.clients, by)
-    }
-
-    /// A setting change the host announced before it answered, so only one
-    /// it did not show still moves what the tab shows.
-    fn accepted(&mut self, asked: Asked, ack: &CommandAck) {
-        match asked {
-            Asked::Item(item) => self.took(&item),
-            Asked::Change(key) if self.queue.settled(&key) => {
-                self.tell(HostUpdate::Config { note: None });
-            }
-            Asked::Rewind(key) => {
-                self.rewind_taken = Some(key.clone());
-                self.tell(HostUpdate::RewindTaken(key));
-            }
-            Asked::Plan(PlanAct::Take) => self.tell(HostUpdate::PlanTaken),
-            Asked::SubagentSend { child, message } => {
-                self.tell(HostUpdate::SubagentAnswered {
-                    child,
-                    message,
-                    refusal: None,
-                });
-            }
-            Asked::Move(told) => {
-                let _ = told.send(MoveOutcome::Moved);
-            }
-            Asked::Ui(command) => {
-                let took = match ack {
-                    CommandAck::Took { count } => Ok(*count),
-                    _ => Ok(0),
-                };
-                self.tell(HostUpdate::UiAnswered { command, took });
-            }
-            _ => {}
-        }
-    }
-
-    /// The tab shows what it asked as done already, so a refusal undoes
-    /// it: a queued item never runs, a side question ends unanswered, and a
-    /// change gives way to the host's setting, with why.
-    fn refused(&mut self, asked: Asked, error: &ApiError) {
-        let is_lost = is_of_the_link(error);
-        let message = match error {
-            ApiError::Transport { message } => message.clone(),
-            _ => error.to_string(),
-        };
-        let update = match asked {
-            // The host may have it all the same: it listed it, or the user took it back on
-            // its way there. So a run of it that starts yet is the tab's.
-            Asked::Item(item) if is_lost && !self.queue.is_unsent(&item) => {
-                self.took(&item);
-                None
-            }
-            Asked::Item(item) => {
-                let note = match error {
-                    ApiError::Ended { .. } => None,
-                    _ => self.drop_note(&item, Some(&message)),
-                };
-                let drain = drained(match is_lost {
-                    true => self.queue.undelivered(&item),
-                    false => self.queue.refused(&item, error),
-                });
-                self.tell(HostUpdate::ItemGone { item, note });
-                drain
-            }
-            Asked::Btw(id) => Some(HostUpdate::Btw {
-                id,
-                update: BtwUpdate::Failed { message },
-            }),
-            Asked::Change(key) => {
-                self.queue.settled(&key);
-                let note = Some(message);
-                Some(HostUpdate::Config { note })
-            }
-            // The status bar says that the link is lost, and the user can ask again.
-            Asked::Quota | Asked::Models if is_lost => None,
-            Asked::McpToggle | Asked::Rules | Asked::Quota | Asked::Models => {
-                Some(HostUpdate::Refused { message })
-            }
-            Asked::Nothing | Asked::Plan(PlanAct::Dismiss) => None,
-            Asked::Plan(_) => {
-                let message = if is_lost { message } else { refusal(error) };
-                Some(HostUpdate::PlanRefused { message })
-            }
-            Asked::Rewind(key) if is_lost => Some(HostUpdate::RewindLost { key, message }),
-            Asked::Rewind(_) => Some(HostUpdate::RewindSkipped { message }),
-            Asked::SubagentSend { child, message } => {
-                let refusal = Some(refusal(error));
-                Some(HostUpdate::SubagentAnswered {
-                    child,
-                    message,
-                    refusal,
-                })
-            }
-            Asked::Shell { id, line } => {
-                let why = if is_lost { message } else { refusal(error) };
-                let note = format!("{line}: {why}");
-                Some(HostUpdate::ShellRefused { id, note })
-            }
-            Asked::Move(told) => {
-                let _ = told.send(MoveOutcome::NotMovable(refusal(error)));
-                None
-            }
-            Asked::Ui(command) => {
-                let why = if is_lost { message } else { refusal(error) };
-                let took = Err(NotTaken {
-                    why,
-                    is_link_lost: is_lost,
-                });
-                Some(HostUpdate::UiAnswered { command, took })
-            }
-            Asked::Answer => is_lost.then(|| lost(ANSWER, &message)),
-            Asked::Stop => is_lost.then(|| lost(STOP, &message)),
-            Asked::Cwd => match error {
-                ApiError::Ended { .. } => None,
-                _ => Some(HostUpdate::Refused { message }),
-            },
-        };
-        if let Some(update) = update {
-            self.tell(update);
-        }
-    }
-}
-
-fn unrun_note((item, text): Waiting) -> (QueueItemId, String) {
-    (item, format!("{UNRUN}: {text}"))
-}
-
-/// A compaction that ran leaves no message to know it by.
-fn restart_note((item, text): Waiting) -> (QueueItemId, String) {
-    (item, format!("{DROPPED} ({HOST_RESTARTED}): {text}"))
-}
-
-/// Nobody can tell whether `what` got to the host.
-fn lost(what: &str, why: &str) -> HostUpdate {
-    let message = format!("{what} {MAY_BE_LOST}: {why}");
-    HostUpdate::Refused { message }
-}
-
-fn is_root_start(told: &Sequenced) -> bool {
-    told.origin.is_none() && matches!(told.event, SessionEvent::RunStarted { .. })
-}
-
-fn drained(is_drained: bool) -> Option<HostUpdate> {
-    is_drained.then_some(HostUpdate::Drained)
-}
-
-/// The catch-up after a subscribe. One the host rebuilt from its fold tells
-/// the session from its start, and announces only the asks still pending
-/// (decision 11), so it counts only once it is whole.
-struct CatchUp {
-    rebuilt: bool,
-    /// What came so far of a rebuilt one.
-    told: Vec<Sequenced>,
-}
-
-/// Why the host refused a message typed for a subagent, or to move a call: a
-/// rejection's own message, without the prefix the error adds.
-fn refusal(error: &ApiError) -> String {
-    match error {
-        ApiError::Rejected { message, .. } => message.clone(),
-        _ => error.to_string(),
-    }
-}
-
-/// The name of the client `by` names, as `clients` lists it, when it is none
-/// of the tab's subscriptions. `own` is those and whether the stream still
-/// replays: what a replay says happened before the tab looked.
-fn other_client<'a>(
-    (own, replaying): (&[SubscriptionId], bool),
-    clients: &'a HashMap<SubscriptionId, String>,
-    by: Option<&SubscriptionId>,
-) -> Option<&'a str> {
-    if replaying {
-        return None;
-    }
-    let other = by.filter(|by| !own.contains(by))?;
-    Some(clients.get(other).map_or(ANOTHER_CLIENT, String::as_str))
-}
-
-/// How the tab's own live rewind ended, from what the host said of it to
-/// `by`: cut or skipped. `own` is the tab's
-/// subscriptions and whether its stream still replays: a replayed rewind
-/// happened before the tab looked, and another client's is that client's.
-fn rewind_outcome(
-    (own, replaying): (&[SubscriptionId], bool),
-    by: Option<&SubscriptionId>,
-    event: &SessionEvent,
-) -> Option<HostUpdate> {
-    if replaying || !by.is_some_and(|by| own.contains(by)) {
-        return None;
-    }
-    match event {
-        // Only a cut sends no messages.
-        SessionEvent::HistoryReset { messages, .. } if messages.is_empty() => {
-            Some(HostUpdate::Rewound)
-        }
-        // The one notice a command of the tab causes: a rewind the agent
-        // skipped, which no reset follows.
-        SessionEvent::Notice { text } => Some(HostUpdate::RewindSkipped {
-            message: text.clone(),
-        }),
-        _ => None,
-    }
-}
-
-/// Whether the way to the host refused it, and not the host. No session of this process
-/// has such a way.
-pub(super) fn is_of_the_link(error: &ApiError) -> bool {
-    matches!(error, ApiError::Transport { .. })
-}
-
-/// What a change from `old` to `new` touched, so a change made elsewhere
-/// reads at a glance.
-fn changed_settings(old: Option<&SessionConfig>, new: &SessionConfig) -> String {
-    let before = old.map(described);
-    described(new)
-        .into_iter()
-        .enumerate()
-        .filter(|(at, now)| before.as_ref().is_none_or(|before| before[*at] != *now))
-        .map(|(_, now)| now)
-        .collect::<Vec<_>>()
-        .join(SETTINGS_SEPARATOR)
-}
-
-/// Each setting the way the status bar names it.
-fn described(config: &SessionConfig) -> [String; 7] {
-    let toggle = |on: bool| if on { ON } else { OFF };
-    let mode = match config.mode {
-        Mode::Plan { .. } => PLAN,
-        Mode::Build => BUILD,
-    };
-    let window = config
-        .context_window
-        .map_or_else(|| DEFAULT.to_owned(), |tokens| tokens.to_string());
-    [
-        config.model.clone(),
-        mode.to_owned(),
-        format!(
-            "{THINKING} {}",
-            config.thinking.as_deref().unwrap_or(DEFAULT)
-        ),
-        format!("{FAST} {}", toggle(config.fast)),
-        format!("{YOLO} {}", toggle(config.yolo)),
-        format!("{WORKFLOW} {}", toggle(config.workflow)),
-        format!("{CONTEXT} {window}"),
-    ]
 }
 
 #[cfg(test)]
@@ -943,9 +317,10 @@ mod tests {
     use futures::{StreamExt, stream};
     use maki_agent::SnapshotLine;
     use maki_protocol::{
-        Ask, AskId, ChunkKind, CommandAck, CommittedMessage, DoneReason, DropReason, LogEpoch,
-        MessageId, PermissionAsk, ProjectAnswers, PromptInput, QueueItem, QueuedWork, RejectCode,
-        RunCause, RunId, RunOutcome, SessionId, SessionTotals, ToolCallId,
+        ApiError, Ask, AskId, ChunkKind, CommandAck, CommittedMessage, DoneReason, DropReason,
+        LogEpoch, MessageId, Mode, PermissionAsk, ProjectAnswers, PromptInput, QueueItem,
+        QueueItemId, QueuedWork, RunCause, RunId, RunOutcome, Seq, SessionTotals, ShellId,
+        ToolCallId,
     };
     use maki_providers::Message;
     use maki_server::testing::{LiveBody, body_edit, body_runner};
@@ -958,8 +333,9 @@ mod tests {
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     use super::*;
+    use crate::agent::notes::{DROPPED, HOST_RESTARTED};
     use crate::agent::shared_queue::TabQueue;
-    use crate::agent::shared_queue::tests::detached;
+    use crate::agent::shared_queue::tests::{Takes, queue_alone};
     use crate::app::tests::{cancel_app, test_app};
     use crate::app::{App, MessageQueue, QueuedMessage, SubmitOutcome};
     use crate::components::rewind_picker::RewindEntry;
@@ -971,13 +347,9 @@ mod tests {
     const OTHER: &str = "sub-other";
     const KEPT: &str = "m-kept";
     const SKIPPED: &str = "the rewind was skipped";
-    const GONE: &str = "sub-gone";
-    const PHONE: &str = "phone";
     const ASK: &str = "ask-1";
     const ASKED_CALL: &str = "toolu_asked";
-    const CHILD: &str = "child-1";
     const ASKED_TOOL: &str = "bash";
-    const NOT_RUNNING: &str = "subagent not running";
     const EPOCH: &str = "e-1";
     const RESUMED_AT: u64 = 7;
     /// Where the host's log stands when the tab resubscribes.
@@ -1099,60 +471,6 @@ mod tests {
         outcome.unwrap();
     }
 
-    const MODEL: &str = "anthropic/claude-opus-4-6";
-    const OTHER_MODEL: &str = "openai/gpt-5";
-    const CAP: u32 = 50_000;
-
-    fn settings() -> SessionConfig {
-        SessionConfig {
-            model: MODEL.into(),
-            mode: Mode::Build,
-            thinking: None,
-            thinking_picked: false,
-            fast: false,
-            yolo: false,
-            workflow: false,
-            context_window: None,
-        }
-    }
-
-    /// A notice names only what the other client changed.
-    #[test_case(SessionConfig { model: OTHER_MODEL.into(), ..settings() }, OTHER_MODEL ; "a_model_switch")]
-    #[test_case(SessionConfig { fast: true, context_window: Some(CAP), ..settings() }, "fast on, context 50000" ; "two_settings")]
-    #[test_case(settings(), "" ; "nothing")]
-    fn a_change_names_what_it_touched(new: SessionConfig, expected: &str) {
-        assert_eq!(changed_settings(Some(&settings()), &new), expected);
-    }
-
-    /// An ask settled elsewhere names the client that answered it, as it was
-    /// attached. The tab's own answer, the host's and a replayed one name
-    /// nobody.
-    #[test_case(Some(OTHER), false, Some(PHONE) ; "another_attached_client")]
-    #[test_case(Some(GONE), false, Some(ANOTHER_CLIENT) ; "a_client_that_left")]
-    #[test_case(Some(OWN), false, None ; "the_tab_itself")]
-    #[test_case(Some(OTHER), true, None ; "a_replayed_answer")]
-    #[test_case(None, false, None ; "the_host")]
-    fn an_answer_elsewhere_names_its_client(
-        by: Option<&str>,
-        replaying: bool,
-        expected: Option<&str>,
-    ) {
-        let own = SubscriptionId(OWN.into());
-        let clients = HashMap::from([(SubscriptionId(OTHER.into()), PHONE.to_owned())]);
-        let by = by.map(|by| SubscriptionId(by.into()));
-
-        let named = other_client((slice::from_ref(&own), replaying), &clients, by.as_ref());
-
-        assert_eq!(named, expected);
-    }
-
-    #[derive(Debug, PartialEq)]
-    enum Heard {
-        Cut,
-        Skipped,
-        Nothing,
-    }
-
     fn cut(keep_through: Option<&str>) -> SessionEvent {
         SessionEvent::HistoryReset {
             keep_through: keep_through.map(|id| MessageId(id.into())),
@@ -1178,33 +496,36 @@ mod tests {
 
     /// The tab hears only of its own rewind as it happens: the cut, or why it was
     /// skipped, which no reset follows.
-    #[test_case(Some(OWN), false, cut(Some(KEPT)), Heard::Cut ; "its_cut")]
-    #[test_case(Some(OWN), false, cut(None), Heard::Cut ; "its_cut_to_nothing")]
-    #[test_case(Some(OWN), false, skipped(), Heard::Skipped ; "its_skip")]
-    #[test_case(Some(OTHER), false, cut(Some(KEPT)), Heard::Nothing ; "another_clients_cut")]
-    #[test_case(Some(OWN), true, cut(Some(KEPT)), Heard::Nothing ; "a_replayed_cut")]
-    #[test_case(None, false, skipped(), Heard::Nothing ; "the_agents_own_notice")]
-    #[test_case(Some(OWN), false, rewritten(), Heard::Nothing ; "a_rewrite")]
+    #[test_case(Some(OWN), false, cut(Some(KEPT)), true ; "its_cut")]
+    #[test_case(Some(OWN), false, cut(None), true ; "its_cut_to_nothing")]
+    #[test_case(Some(OWN), false, skipped(), true ; "its_skip")]
+    #[test_case(Some(OTHER), false, cut(Some(KEPT)), false ; "another_clients_cut")]
+    #[test_case(Some(OWN), true, cut(Some(KEPT)), false ; "a_replayed_cut")]
+    #[test_case(None, false, skipped(), false ; "the_agents_own_notice")]
+    #[test_case(Some(OWN), false, rewritten(), false ; "a_rewrite")]
     fn only_the_tabs_own_live_rewind_reaches_it(
         by: Option<&str>,
         replaying: bool,
         event: SessionEvent,
-        expected: Heard,
+        is_over: bool,
     ) {
-        let own = SubscriptionId(OWN.into());
-        let by = by.map(|by| SubscriptionId(by.into()));
+        let mut told = Hosted::new();
+        told.asks_to_rewind();
+        let is_skip = is_over && event == skipped();
+        if replaying {
+            told.back(OWN, false);
+        }
+        told.host.hear(Sequenced {
+            by: by.map(|by| SubscriptionId(by.into())),
+            ..at(RESUMED_AT, event)
+        });
+        if replaying {
+            told.host.hear(at(HEAD, SessionEvent::ReplayComplete));
+        }
+        told.take();
 
-        let heard = rewind_outcome((slice::from_ref(&own), replaying), by.as_ref(), &event);
-
-        let heard = match heard {
-            Some(HostUpdate::Rewound) => Heard::Cut,
-            Some(HostUpdate::RewindSkipped { message }) => {
-                assert_eq!(message, SKIPPED);
-                Heard::Skipped
-            }
-            Some(_) | None => Heard::Nothing,
-        };
-        assert_eq!(heard, expected);
+        assert_eq!(!told.awaits_rewind(), is_over);
+        assert_eq!(told.app.flash_text() == Some(SKIPPED), is_skip);
     }
 
     fn asked() -> Box<PermissionAsk> {
@@ -1216,22 +537,6 @@ mod tests {
             reason: None,
             project_answers: ProjectAnswers::Saved,
         })
-    }
-
-    /// A refused message says why in the host's own words, without the
-    /// prefix every rejection carries. Any other refusal says what failed.
-    #[test]
-    fn a_refused_message_says_why() {
-        let rejected = ApiError::Rejected {
-            code: RejectCode::NotRunning,
-            message: NOT_RUNNING.into(),
-        };
-        let ended = ApiError::Ended {
-            session: SessionId(CHILD.into()),
-        };
-
-        assert_eq!(refusal(&rejected), NOT_RUNNING);
-        assert!(refusal(&ended).contains(CHILD));
     }
 
     fn at(seq: u64, event: SessionEvent) -> Sequenced {
@@ -1276,14 +581,16 @@ mod tests {
         queue: TabQueue,
         notifications: RunNotificationState,
         sent: Vec<QueueItemId>,
+        /// Each test answers for the host itself.
+        _takes: Takes,
     }
 
     impl Hosted {
         fn new() -> Self {
-            let (queue, feed) = detached();
+            let (queue, takes) = queue_alone();
+            queue.subscribed(SubscriptionId(OWN.into()));
             let (tell, updates) = unbounded_channel();
-            let mut host = TabHost::new(feed, tell);
-            host.own.push(SubscriptionId(OWN.into()));
+            let host = TabHost::new(tell);
             let mut app = test_app();
             app.queue = MessageQueue::new(queue.clone());
             let mut told = Self {
@@ -1291,12 +598,13 @@ mod tests {
                 updates,
                 app,
                 sent: Vec::new(),
+                _takes: takes,
                 queue,
                 notifications: RunNotificationState::default(),
             };
             told.types();
             told.types();
-            told.sent = told.queue.items();
+            told.sent = told.queue.items(told.app.told());
             told
         }
 
@@ -1351,8 +659,34 @@ mod tests {
         fn take(&mut self) {
             while let Ok(update) = self.updates.try_recv() {
                 let notifications = &mut self.notifications;
-                let _ = follow_host(&mut self.app, &self.queue, notifications, update);
+                let _ = follow_host(&mut self.app, notifications, update);
             }
+        }
+
+        fn asks_to_rewind(&mut self) {
+            let [first, second] = <[_; 2]>::try_from(self.sent.clone()).unwrap();
+            self.hear(RESUMED_AT, started(RUN, &first));
+            let prompt = CommittedMessage {
+                id: MessageId(first.0),
+                message: Message::user(PROMPT.into()).into(),
+            };
+            self.hear(RESUMED_AT, SessionEvent::MessageCommitted(prompt));
+            let (item, reason) = (second, DropReason::Cancelled);
+            self.hear(RESUMED_AT, SessionEvent::ItemDropped { item, reason });
+            let entry = RewindEntry {
+                turn_index: 0,
+                prompt_preview: String::new(),
+                prompt_text: String::new(),
+            };
+            for action in self.app.rewind_to(entry) {
+                if let Action::Rewind(to) = action {
+                    self.app.send_rewind(to);
+                }
+            }
+        }
+
+        fn awaits_rewind(&self) -> bool {
+            !self.app.tracked().is_empty()
         }
 
         fn bubbles(&mut self) -> usize {
@@ -1478,7 +812,6 @@ mod tests {
             item: second.clone(),
         };
         told.host.answered(Asked::Item(second), Ok(took));
-        told.host.check_taken();
         told.take();
         assert!(!told.app.is_working());
         assert_eq!(told.app.status, Status::Idle);
@@ -1533,15 +866,12 @@ mod tests {
         told.host.settle(End::Host, answers.into());
 
         let updates = iter::from_fn(|| told.updates.try_recv().ok());
-        let notes = updates.filter_map(|update| update.note().map(str::to_owned));
+        let notes = updates.flat_map(|update| told.queue.notes(&update, told.app.told()));
         let notes: Vec<_> = notes.collect();
         let compaction = format!("{DROPPED} ({HOST_RESTARTED}): /compact");
         assert_eq!(notes, [format!("{LINE}: {HOST_RESTARTED}"), compaction]);
-        let unrun = told
-            .queue
-            .take_unrun(false)
-            .into_iter()
-            .map(|(item, _)| item);
+        let unrun = told.queue.take_unrun(told.app.told(), false).into_iter();
+        let unrun = unrun.map(|(item, _)| item);
         assert_eq!(unrun.collect::<Vec<_>>(), [first, second]);
     }
 
@@ -1601,7 +931,7 @@ mod tests {
         assert_eq!(told.bubbles(), 2, "{DRAWN_ONCE}");
     }
 
-    /// The user hits Esc after the tab's host heard of the run and before the screen did.
+    /// The host told of the run, and the user hits Esc before the tab read that.
     #[test]
     fn esc_between_the_start_and_its_drawing_cuts_the_run() {
         let mut told = Hosted::new();
@@ -1661,28 +991,9 @@ mod tests {
     #[test_case(false ; "while_idle")]
     fn a_prompt_typed_behind_a_rewind_is_not_cut(in_run: bool) {
         let mut told = Hosted::new();
-        let [first, second] = <[_; 2]>::try_from(told.sent.clone()).unwrap();
-        told.hear(RESUMED_AT, started(RUN, &first));
-        let prompt = CommittedMessage {
-            id: MessageId(first.0),
-            message: Message::user(PROMPT.into()).into(),
-        };
-        told.hear(RESUMED_AT, SessionEvent::MessageCommitted(prompt));
-        let (item, reason) = (second, DropReason::Cancelled);
-        told.hear(RESUMED_AT, SessionEvent::ItemDropped { item, reason });
+        told.asks_to_rewind();
         if !in_run {
             told.hear(RESUMED_AT, ended(RUN));
-        }
-
-        let entry = RewindEntry {
-            turn_index: 0,
-            prompt_preview: String::new(),
-            prompt_text: String::new(),
-        };
-        for action in told.app.rewind_to(entry) {
-            if let Action::Rewind(to) = action {
-                told.app.send_rewind(to);
-            }
         }
         told.types();
         if in_run {
@@ -1693,7 +1004,7 @@ mod tests {
             ..at(RESUMED_AT, cut(None))
         });
         told.take();
-        let waiting = told.queue.items();
+        let waiting = told.queue.items(told.app.told());
         assert_eq!(waiting.len(), 1);
 
         let cause = RunCause::Prompt { items: waiting };
@@ -1709,6 +1020,7 @@ mod tests {
     #[test]
     fn a_rewind_is_the_tabs_own_after_it_got_a_new_subscription() {
         let mut told = Hosted::new();
+        told.asks_to_rewind();
         told.back(OTHER, true);
         told.host.hear(Sequenced {
             by: Some(SubscriptionId(OWN.into())),
@@ -1717,10 +1029,7 @@ mod tests {
         told.host
             .hear(at(RESUMED_AT + 1, SessionEvent::ReplayComplete));
 
-        let updates = iter::from_fn(|| told.updates.try_recv().ok());
-        let cuts: Vec<HostUpdate> = updates
-            .filter(|update| !matches!(update, HostUpdate::Session(_)))
-            .collect();
-        assert!(matches!(cuts[..], [HostUpdate::Rewound]));
+        told.take();
+        assert!(!told.awaits_rewind());
     }
 }

@@ -23,7 +23,7 @@ use super::{
     question, running_call, type_text, view_with,
 };
 use crate::agent::shared_queue::Asked;
-use crate::agent::{HostUpdate, NotTaken, Resync};
+use crate::app::NotTaken;
 use crate::app::plugin_calls::{EditedCopy, UNSURE};
 use crate::app::{
     COMMAND_DEPTH_MSG, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED, MAX_COMMAND_DEPTH, Msg,
@@ -148,13 +148,13 @@ fn told(ui: Vec<OpenWindow>) -> SessionView {
 impl There {
     fn on_plugins(view: SessionView) -> Self {
         let there = Self::open(view);
-        there.feed.subscribed(SubscriptionId(OWN.into()));
+        there.queue.subscribed(SubscriptionId(OWN.into()));
         there
     }
 
     fn on_plugins_here(view: SessionView) -> Self {
         let there = Self::here(view);
-        there.feed.subscribed(SubscriptionId(OWN.into()));
+        there.queue.subscribed(SubscriptionId(OWN.into()));
         there
     }
 
@@ -216,11 +216,7 @@ impl There {
     }
 
     fn resync(&mut self, view: SessionView) {
-        self.app.resync(Resync {
-            view: Box::new(view),
-            missed_end: false,
-            rewind_taken: None,
-        });
+        self.app.resync(Box::new(view));
     }
 }
 
@@ -837,13 +833,8 @@ async fn the_answer_of_the_host_comes_back_to_the_tab() {
     let mut there = There::on_plugins(told(Vec::new()));
     there.run(RUN, "");
     type_text(&mut there.app, "ab");
-    let (mut app, mut heard) = there.answers();
-    let Ok(HostUpdate::UiAnswered { command, took }) = heard.try_recv() else {
-        panic!("{NOTHING_TYPED}");
-    };
-    assert_eq!(took, Ok(0));
-    app.host_answered(&command, took);
-    assert_eq!(app.input_box.buffer.value(), "ab");
+    there.answers();
+    assert_eq!(there.app.input_box.buffer.value(), "ab");
 }
 
 type On = fn(SessionView) -> There;

@@ -165,7 +165,7 @@ impl Tab {
             app.draft().text
         );
         check!(view.plan_file == app.told().plan_file, "{OTHER_PLAN}");
-        check!(!self.desk.undrained, "{NEVER_DRAINED}");
+        check!(self.desk.app.has_drained(), "{NEVER_DRAINED}");
         check!(!self.in_turn, "{TURN_LEFT_OPEN}");
         let is_turn = |record: &&RunRecord| !matches!(record.cause, RunCause::Compact { .. });
         let turns = view.root.runs.iter().filter(is_turn).count();

@@ -6,7 +6,6 @@ use maki_protocol::{
 };
 
 use super::{App, MAIN_CHAT};
-use crate::agent::shared_queue::name_of;
 use crate::components::permission_prompt::Asker;
 use crate::components::{DisplayMessage, DisplayRole};
 
@@ -115,12 +114,10 @@ impl App {
         resolver: &AskResolver,
         by: Option<&SubscriptionId>,
     ) {
-        let is_own = self.queue.tab.is_own(by);
-        if let Some(by) = by.filter(|by| !is_own && !by.is_plugins())
-            && matches!(resolver, AskResolver::Answered)
-            && self.knows_ask(ask)
-        {
-            self.flash(format!("{ANSWERED_ON} {}", name_of(by, &self.view)));
+        let client = self.queue.tab.elsewhere(by, &self.view);
+        let client = client.filter(|_| matches!(resolver, AskResolver::Answered));
+        if let Some(client) = client.filter(|_| self.knows_ask(ask)) {
+            self.flash(format!("{ANSWERED_ON} {client}"));
         }
         self.follow_asks(|_| false);
     }

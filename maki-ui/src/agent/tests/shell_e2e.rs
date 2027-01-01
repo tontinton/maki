@@ -30,7 +30,7 @@ fn hear_until(app: &mut App, handles: &mut Hosted, is_last: impl Fn(&HostUpdate)
     loop {
         let update = wait_next(&mut handles.tab.host_rx, LONG_TIMEOUT).expect(HOST_SILENT);
         let is_over = is_last(&update);
-        follow_host(app, &handles.tab.queue, &mut notifications, update);
+        follow_host(app, &mut notifications, update);
         if is_over {
             break;
         }

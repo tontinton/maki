@@ -6,11 +6,11 @@ use std::sync::Arc;
 use crate::agent::told_draft;
 use crate::app::tasks::BackgroundMoves;
 use crate::chat::Chat;
-use crate::components::Action;
 use crate::components::command::PROMPT_NEEDS;
 use crate::components::input::{COMMAND_PREFIX, Draft as InputDraft, sent_text};
 use crate::components::rewind_picker::{RewindEntry, RunningTask};
 use crate::components::usage_modal::total;
+use crate::components::{Action, BackgroundBadge};
 use crate::text_buffer::Writers;
 use maki_agent::session::tool_use_ids;
 use maki_lua::{PluginPermissions, PluginReach};
@@ -129,7 +129,7 @@ impl App {
     pub(crate) fn is_blank(&self) -> bool {
         !self.has_content()
             && self.main_draft().0.is_empty()
-            && self.queue.tab.text_messages().is_empty()
+            && self.queue.tab.text_messages(&self.view).is_empty()
             && self.recoverable_queue.is_empty()
             && self.state.mode() == Mode::Build
             && self.has_idle_shells()
@@ -353,7 +353,7 @@ impl App {
             self.status_bar.flash(REWIND_PENDING_MSG.into());
             return vec![];
         }
-        if self.queue.tab.awaits_run() {
+        if self.queue.tab.awaits_run(&self.view) {
             self.status_bar.flash(PROMPT_WAITS_MSG.into());
             return vec![];
         }
@@ -370,7 +370,8 @@ impl App {
             entry,
             cursor: cursor.clone(),
             key: None,
-            resynced: false,
+            is_taken: false,
+            is_resynced: false,
             on_screen: self.queue.on_screen(),
         });
         vec![Action::Rewind(cursor)]
@@ -449,19 +450,24 @@ impl App {
         self.deleted_tasks = deleted;
         self.deleted_tasks
             .extend(dropped.iter().map(|id| id.to_string()));
-        if self.queue.tab.awaits_run() {
+        if self.queue.tab.awaits_run(&self.view) {
             self.status = Status::Streaming;
         }
         self.set_context_size(MAIN_CHAT, context_size);
         self.show_spend();
+        self.redraw_cut(badges);
+        self.box_rewound(entry.prompt_text);
+        actions
+    }
+
+    /// What a cut left of the main chat, with the `badges` it had. The fold knows nothing of
+    /// a task that the user stopped here.
+    pub(super) fn redraw_cut(&mut self, badges: Vec<BackgroundBadge>) {
         self.redraw();
         for badge in badges {
             let id = badge.id.clone();
             self.chats[MAIN_CHAT].set_tool_background(&id, badge);
         }
-
-        self.box_rewound(entry.prompt_text);
-        actions
     }
 
     /// The box has the rewound `prompt`, and behind it what stood there. That was never sent, so
@@ -499,9 +505,20 @@ impl App {
         self.flash(message);
     }
 
-    /// See [`HostUpdate::RewindLost`](crate::agent::HostUpdate::RewindLost).
+    /// The host took the rewind `key`. Its word of the cut follows, unless a catch-up
+    /// swallowed it.
+    pub(crate) fn rewind_taken(&mut self, key: &CommandKey) {
+        let asked = self.pending_rewind.as_mut();
+        if let Some(asked) = asked.filter(|asked| asked.key.as_ref() == Some(key)) {
+            asked.is_taken = true;
+            self.settle_rewind();
+        }
+    }
+
+    /// The rewind `key` never got to the host, or its answer got lost. Then only what the tab
+    /// was told since says whether that cut.
     pub(crate) fn rewind_lost(&mut self, key: &CommandKey, message: String) {
-        self.settle_rewind(Some(key));
+        self.rewind_taken(key);
         let asked = self.pending_rewind.as_ref();
         if asked.is_some_and(|asked| asked.key.as_ref() == Some(key)) {
             self.rewind_skipped(message);

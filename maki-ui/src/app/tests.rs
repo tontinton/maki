@@ -4,8 +4,8 @@ use super::session::{FORK_EMPTY_MSG, PROMPT_WAITS_MSG, turn_writers};
 use super::view::NO_INPUT_TAB_HINT;
 use super::*;
 use crate::AppSession;
+use crate::agent::shared_queue;
 use crate::agent::shared_queue::tests::queue_alone;
-use crate::agent::{Resync, shared_queue};
 use crate::app::tasks::{TaskParent, TaskStatus};
 use crate::chat::{
     CANCELLED_TEXT, DONE_TEXT, ERROR_BUBBLE_MAX_CHARS, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT,
@@ -258,7 +258,7 @@ fn build_app_with_session(
         ..own_client(dir, events)
     };
     let state = SessionState::from_session(&session, &model);
-    let (queue, _, host) = queue_alone();
+    let (queue, host) = queue_alone();
     let history = InputHistory::default();
     let mut app = App::new(state, client, queue, history, Arc::default());
     app.alone = Some(Alone::new(host, session, writer));
@@ -926,7 +926,7 @@ fn submit_during_streaming_queues_message() {
     app.update(Msg::Key(key(KeyCode::Char('b'))));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(actions.is_empty());
-    assert_eq!(app.queue.tab.len(), 1);
+    assert_eq!(app.queue.tab.len(&app.view), 1);
 }
 
 #[test]
@@ -989,7 +989,7 @@ fn agent_error_lands_in_chat(message: String, expected: String) {
 fn clears_queue(terminate: fn(&mut App)) {
     let mut app = app_with_queued_message();
     terminate(&mut app);
-    assert!(app.queue.tab.is_empty());
+    assert!(app.queue.tab.is_empty(&app.view));
 }
 
 #[test_case("/compact" ; "slash_command")]
@@ -1013,7 +1013,7 @@ fn submit_prompt_queues_while_streaming() {
         app.submit_prompt(queued_msg("hi")),
         SubmitOutcome::Queued
     ));
-    assert_eq!(app.queue.tab.len(), 1);
+    assert_eq!(app.queue.tab.len(&app.view), 1);
 }
 
 #[test]
@@ -2561,7 +2561,7 @@ fn compact_during_streaming_queues_item(cmdline: &str) {
 
     let actions = app.execute_command(cmd(cmdline));
     assert!(actions.is_empty());
-    assert_eq!(app.queue.tab.len(), 1);
+    assert_eq!(app.queue.tab.len(&app.view), 1);
     assert_eq!(app.queue.tab.panel_entries(&app.view)[0].text, cmdline);
 }
 
@@ -2828,7 +2828,7 @@ fn double_esc_stops_a_prompt_that_waits_and_opens_no_picker(status: Status) {
     app.update(Msg::Key(key(KeyCode::Esc)));
 
     assert!(!app.rewind_picker.list.is_open());
-    assert!(!app.queue.tab.awaits_run());
+    assert!(!app.queue.tab.awaits_run(&app.view));
 }
 
 /// A command of a plugin sent it while the picker was open. A run could take it right before
@@ -2844,7 +2844,7 @@ fn no_rewind_goes_out_while_a_prompt_waits() {
     assert!(actions.is_empty());
     assert!(app.pending_rewind.is_none());
     assert_eq!(app.flash_text(), Some(PROMPT_WAITS_MSG));
-    assert_eq!(app.queue.tab.text_messages(), [WAITING_PROMPT]);
+    assert_eq!(app.queue.tab.text_messages(&app.view), [WAITING_PROMPT]);
 }
 
 #[test]
@@ -4224,7 +4224,7 @@ fn queue_enter_removes_selected() {
     app.queue.set_focus_at(0, &app.view);
 
     app.update(Msg::Key(key(KeyCode::Enter)));
-    assert_eq!(app.queue.tab.len(), 1);
+    assert_eq!(app.queue.tab.len(&app.view), 1);
     assert_eq!(app.queue.tab.panel_entries(&app.view)[0].text, "second");
     assert_eq!(app.queue.focus(&app.view), Some(0));
 }
@@ -4235,7 +4235,7 @@ fn queue_enter_deletes_last_unfocuses() {
     app.queue.set_focus_at(0, &app.view);
 
     app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(app.queue.tab.is_empty());
+    assert!(app.queue.tab.is_empty(&app.view));
     assert!(app.queue.focus(&app.view).is_none());
 }
 
@@ -4246,7 +4246,7 @@ fn queue_esc_unfocuses_without_removing() {
 
     app.update(Msg::Key(key(KeyCode::Esc)));
     assert!(app.queue.focus(&app.view).is_none());
-    assert_eq!(app.queue.tab.len(), 1);
+    assert_eq!(app.queue.tab.len(&app.view), 1);
 }
 
 #[test]
@@ -4254,7 +4254,7 @@ fn ctrl_q_pops_front() {
     let mut app = app_with_queued_message();
     app.queue_and_notify(queued_msg("second"));
     app.update(Msg::Key(kb::POP_QUEUE.to_key_event()));
-    assert_eq!(app.queue.tab.len(), 1);
+    assert_eq!(app.queue.tab.len(&app.view), 1);
     assert_eq!(app.queue.tab.panel_entries(&app.view)[0].text, "second");
     assert!(
         app.queue.focus(&app.view).is_none(),
@@ -4306,7 +4306,7 @@ fn stale_done_does_not_drain_queue() {
     app.queue_and_notify(queued_msg("next"));
 
     app.update(done_event());
-    assert_eq!(app.queue.tab.len(), 1);
+    assert_eq!(app.queue.tab.len(&app.view), 1);
     assert_eq!(app.status, Status::Idle);
 }
 
@@ -4569,7 +4569,7 @@ fn a_process_start_holds_queued_prompts(draft: Option<&str>, queued: &[&str], ex
     let mut app = spawned_app(session);
     app.open_alone();
 
-    assert!(app.queue.tab.is_empty());
+    assert!(app.queue.tab.is_empty(&app.view));
     assert_eq!(app.input_box.buffer.value(), format!("{expected}\n\n"));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     let [Action::SendMessage(input)] = actions.as_slice() else {
@@ -4834,11 +4834,8 @@ fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
             let mut view = Box::<SessionView>::default();
             let left = told_alone(reset(&kept[..1], None));
             view.apply(&left);
-            app.resync(Resync {
-                view,
-                missed_end: false,
-                rewind_taken: Some(key),
-            });
+            app.rewind_taken(&key);
+            app.resync(view);
         }
     }
 
@@ -6150,11 +6147,7 @@ fn an_ask_the_tab_answered_says_only_if_it_lost(
 fn fall_behind(app: &mut App, standing: &[&str]) {
     let mut view = app.view.clone();
     view.asks.retain(|it| standing.contains(&&*it.id.0));
-    app.resync(Resync {
-        view: Box::new(view),
-        missed_end: false,
-        rewind_taken: None,
-    });
+    app.resync(Box::new(view));
 }
 
 /// After a catch-up the host rebuilt from its fold, an ask it no longer
@@ -6719,7 +6712,7 @@ fn an_error_saves_the_session_and_what_waits() {
 
     assert_eq!(app.session().messages().len(), 2);
     assert_eq!(app.session().meta.queued_messages, ["next"]);
-    assert!(app.queue.tab.is_empty());
+    assert!(app.queue.tab.is_empty(&app.view));
 
     assert_eq!(app.session().meta.queued_messages, ["next"]);
 
@@ -8395,7 +8388,7 @@ fn a_handler_edits_then_submits_like_a_typed_enter() {
     app.update(Msg::Key(key(KeyCode::Enter)));
     let (_, actions) = serve_handler(&mut app, &mut ui);
     assert!(!actions.iter().any(|a| matches!(a, Action::SendMessage(_))));
-    assert_eq!(app.queue.tab.text_messages(), ["more!"]);
+    assert_eq!(app.queue.tab.text_messages(&app.view), ["more!"]);
 
     app.input_box.history_up();
     assert_eq!(app.input_box.buffer.value(), "more!");
@@ -8428,7 +8421,7 @@ fn a_submit_is_refused_where_enter_would_not_send(setup: fn(&mut App), text: &st
     let req = current_submit(&app, trusted());
     assert_eq!(app.submit_input(req, TEST_AREA).err().as_deref(), Some(err));
     assert_eq!(app.input_box.buffer.value(), text);
-    assert_eq!(app.queue.tab.len(), 1);
+    assert_eq!(app.queue.tab.len(&app.view), 1);
     assert!(!app.state.config.yolo);
 }
 
@@ -8528,7 +8521,7 @@ fn a_submit_needs_the_grant_of_what_enter_would_do(
 ) {
     let mut app = app();
     type_keys(&mut app, text);
-    let queued = app.queue.tab.len();
+    let queued = app.queue.tab.len(&app.view);
 
     for &permission in needed {
         let refused = app.submit_input(current_submit(&app, without(permission)), TEST_AREA);
@@ -8537,7 +8530,7 @@ fn a_submit_needs_the_grant_of_what_enter_would_do(
             Some(Missing::Permission(permission).refusal(what))
         );
         assert_eq!(app.input_box.buffer.value(), text);
-        assert_eq!(app.queue.tab.len(), queued);
+        assert_eq!(app.queue.tab.len(&app.view), queued);
     }
 
     app.submit_input(current_submit(&app, only_these(needed)), TEST_AREA)
@@ -8998,7 +8991,7 @@ fn a_command_goes_to_the_host_as_it_was_typed(offer: fn(&mut App), line: &str) {
     assert_eq!(app.main_chat().last_message_text(), line);
 
     assert!(app.execute_command(cmd(line)).is_empty());
-    assert_eq!(app.queue.tab.text_messages(), [line]);
+    assert_eq!(app.queue.tab.text_messages(&app.view), [line]);
 }
 
 /// The bare line would go to the model otherwise.
@@ -11021,7 +11014,7 @@ fn submit_in_subagent_chat_queues_for_that_subagent() {
     let actions = type_and_submit(&mut app, "q");
     assert!(actions.is_empty());
     assert_eq!(inbox.texts(), ["q"]);
-    assert!(app.queue.tab.is_empty());
+    assert!(app.queue.tab.is_empty(&app.view));
     assert_eq!(app.active_queue_entries()[0].text, "q");
     assert_eq!(
         app.active_chat, 1,
@@ -11140,7 +11133,7 @@ fn finished_subagent_chat_takes_no_prompt() {
     assert!(!app.input_live(Rect::new(0, 0, 80, 24)));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(actions.is_empty());
-    assert!(app.queue.tab.is_empty());
+    assert!(app.queue.tab.is_empty(&app.view));
 }
 
 #[test]
@@ -11166,7 +11159,7 @@ fn draft_stays_with_the_chat_it_was_typed_in() {
     app.focus_task(TASK_ID).unwrap();
     app.update(Msg::Key(key(KeyCode::Enter)));
     assert_eq!(inbox.texts(), ["for sub"]);
-    assert!(app.queue.tab.is_empty());
+    assert!(app.queue.tab.is_empty(&app.view));
 }
 
 /// The box holds whichever chat is in front, and the session saved the box,
@@ -11472,7 +11465,7 @@ fn a_restored_mcp_prompt_goes_to_the_host_again_or_is_given_back(
 
     with_a_stored_queue(&mut app, stored, draft);
 
-    assert_eq!(app.queue.tab.text_messages(), queued);
+    assert_eq!(app.queue.tab.text_messages(&app.view), queued);
     assert_eq!(app.main_draft().0, input);
     app.checkpoint();
     drain_writer(app, writer);

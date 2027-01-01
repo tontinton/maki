@@ -7,7 +7,7 @@ use maki_protocol::{
 };
 
 use super::{LINE, NEXT_PROMPT, PROMPT, There, config, view_with};
-use crate::agent::host::{A_PLUGIN, ANOTHER_CLIENT};
+use crate::agent::notes::{A_PLUGIN, ANOTHER_CLIENT};
 use crate::agent::tui_subscriber;
 use crate::app::Msg;
 use crate::components::keybindings::key::POP_QUEUE;
@@ -93,7 +93,7 @@ fn the_panel_has_what_waits_of_every_client_in_the_order_it_runs() {
         there.app.queue_compact(extra);
     }
     let own = QueueItem {
-        id: there.queue.items()[0].clone(),
+        id: there.queue.items(there.app.told())[0].clone(),
         ..queued(TAKEN, PROMPT)
     };
     let of_one_who_left = QueueItem {
@@ -116,7 +116,14 @@ fn the_panel_has_what_waits_of_every_client_in_the_order_it_runs() {
         row(&format!("{COMPACT} {LINE}"), None),
     ];
     assert_eq!(there.panel(), expected);
-    assert!(there.app.queue.tab.text_messages().is_empty());
+    assert!(
+        there
+            .app
+            .queue
+            .tab
+            .text_messages(there.app.told())
+            .is_empty()
+    );
 }
 
 /// The row goes at once, as one of his own does.
@@ -150,12 +157,6 @@ fn esc_stops_what_a_plugin_has_waiting_and_nothing_of_another_client() {
         of_a_plugin,
     ]);
     there.runs_the_taken();
-    there.feed.run_started(
-        RunId(TAKEN.into()),
-        RunCause::Prompt {
-            items: vec![QueueItemId(TAKEN.into())],
-        },
-    );
     let phones = row(NEXT_PROMPT, Some(PHONE));
     assert_eq!(there.panel(), [phones.clone(), row(LINE, Some(A_PLUGIN))]);
     there.posts();

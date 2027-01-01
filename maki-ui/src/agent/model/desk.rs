@@ -33,9 +33,9 @@ use super::Step::{
 };
 use super::outline;
 use super::script::Script;
-use crate::agent::host::{DROPPED, DROPPED_ON};
-use crate::agent::shared_queue::mint_key;
-use crate::agent::{HostUpdate, RemoteTab, TabQueue, tui_subscriber};
+use crate::agent::notes::{DROPPED, DROPPED_ON};
+use crate::agent::shared_queue::{Asked, mint_key};
+use crate::agent::{HostUpdate, Left, RemoteTab, TabQueue, tui_subscriber};
 use crate::app::tests::open_pack_review;
 use crate::app::{App, Msg, QueuedMessage, SubmitOutcome};
 use crate::components::rewind_picker::{RewindEntry, RewindPicker, RewindPickerAction};
@@ -71,7 +71,6 @@ const NOT_A_STEP: &str = "is no step of a session on this host";
 const LEFT_ALREADY: &str = "the user is on the session";
 const HOST_TASK_ENDED: &str = "the tab let go of its session";
 const DRAINED_WITH_PROMPTS: &str = "the tab heard the queue drained with prompts in it";
-const DRAINED_TWICE: &str = "the tab heard the queue drained twice";
 const TAKEN_FOR_ITS_OWN: &str = "the tab takes another client's prompt for its own";
 pub(super) const IDLE_AHEAD_OF_A_WAKE: &str = "the tab read as idle ahead of the run of a result";
 const IDLE_AT_WORK: &str = "a pass reads as idle, and the host has a run or a result that waits";
@@ -398,10 +397,11 @@ struct News {
     /// What the root said.
     said: Words,
     /// An item that is over and never ran.
-    gone: Option<QueueItemId>,
+    gone: Vec<QueueItemId>,
     /// The chat may be drawn anew.
     redraws: bool,
-    drains: bool,
+    /// The host took it, and all it told of that is read.
+    took: Option<QueueItemId>,
 }
 
 pub(super) struct Desk {
@@ -438,8 +438,6 @@ pub(super) struct Desk {
     pub(super) said: HashSet<String>,
     /// Every item the tab sent.
     known: HashSet<QueueItemId>,
-    /// A run ended, and the tab has yet to hear that nothing is left.
-    pub(super) undrained: bool,
     /// The tab took a fold, which tells no single end.
     pub(super) resynced: bool,
     pub(super) compacted: bool,
@@ -494,7 +492,6 @@ impl Desk {
             said_in: HashMap::new(),
             said: HashSet::new(),
             known: HashSet::new(),
-            undrained: false,
             resynced: false,
             compacted: false,
             summaries: HashSet::new(),
@@ -515,6 +512,12 @@ impl Desk {
         self.tab.take().expect(LEFT_ALREADY)
     }
 
+    /// The user goes, and the tab hears out its host.
+    pub(super) fn leave(&mut self) -> impl Future<Output = Left> + use<> {
+        let told = self.app.told().clone();
+        self.take_tab().leave(told)
+    }
+
     /// The user goes on in another tab on the session, whose host ended under the last one.
     pub(super) fn go_on_in(&mut self, app: App, tab: RemoteTab) {
         *self.app = app;
@@ -522,7 +525,6 @@ impl Desk {
         self.tab = Some(tab);
         self.notifications = RunNotificationState::default();
         self.waiting.clear();
-        self.undrained = false;
         self.resynced = true;
         self.has_rested = false;
         self.left_wake = false;
@@ -598,7 +600,7 @@ impl Desk {
                     self.notifications = RunNotificationState::default();
                 }
                 Action::CancelSubagent { tool_use_id } => {
-                    self.queue.cancel_subagent(tool_use_id);
+                    self.queue.cancel_subagent(tool_use_id, self.app.told());
                 }
                 Action::StopTask(call) if self.is_far => self.queue.stop_task(call),
                 // No plugin host is there to stop the work of a moved call.
@@ -681,7 +683,7 @@ impl Desk {
             }
             TypeCompact => self.type_command(COMPACT_COMMAND),
             Remove(nth) => {
-                let own = self.queue.own_panel();
+                let own = self.queue.own_panel(self.app.told());
                 if let Some(at) = pick(nth, own.len()) {
                     let item = &own[at];
                     self.app.queue.tab.remove(item);
@@ -859,18 +861,28 @@ impl Desk {
         };
         trace(format!("  told {}", outline(&update)));
         let before = chat_words(&mut self.app);
+        let last_notes = match &update {
+            HostUpdate::Over(_) => self.queue.notes(&update, self.app.told()),
+            _ => Vec::new(),
+        };
         let flashed = self.app.flash_text().map(str::to_owned);
         let News {
             said,
-            gone,
+            mut gone,
             redraws,
-            drains,
+            took,
         } = self.read(&update);
-        let actions = follow_host(&mut self.app, &self.queue, &mut self.notifications, update);
+        let actions = follow_host(&mut self.app, &mut self.notifications, update);
         self.dispatch(actions);
         self.note_rest();
-        if drains {
+        if self.app.has_drained() {
             self.note_drained();
+        }
+        if let Some(item) = took {
+            let view = self.app.told();
+            let runs = open_run(view).is_some_and(|open| open.cause.items().contains(&item));
+            let waits = view.queue.iter().any(|queued| queued.id == item);
+            gone.extend((!runs && !waits).then_some(item));
         }
         let runs = self.app.told().root.runs.iter();
         for record in runs.filter(|it| it.ended.is_some()) {
@@ -878,13 +890,14 @@ impl Desk {
                 self.waiting.remove(item);
             }
         }
-        if let Some(item) = gone {
+        for item in gone {
             self.waiting.remove(&item);
             let flash = self.app.flash_text().map(str::to_owned);
             let mut prompts = self.prompts.iter_mut();
             if let Some(prompt) = prompts.find(|prompt| prompt.items.contains(&item)) {
                 let is_news = flash != flashed;
-                prompt.told |= is_news && flash.is_some_and(|it| it.contains(&prompt.text));
+                let mut heard = flash.iter().filter(|_| is_news).chain(&last_notes);
+                prompt.told |= heard.any(|it| it.contains(&prompt.text));
             }
         }
         self.note_words(&before, said, redraws);
@@ -893,12 +906,13 @@ impl Desk {
 
     /// Ahead of the tab.
     fn read(&mut self, update: &HostUpdate) -> News {
-        let mut news = News {
-            drains: matches!(update, HostUpdate::Drained),
-            ..News::default()
-        };
+        let mut news = News::default();
         match update {
             HostUpdate::Session(told) => {
+                if self.app.is_own_cut(told) {
+                    // The cut took what was on screen.
+                    self.waiting.retain(|item| !self.removed.contains(item));
+                }
                 if let Some(why) = queue_fault(self.app.told(), told) {
                     self.fail(why.into());
                 }
@@ -906,32 +920,32 @@ impl Desk {
                     self.read_event(&told.event, &mut news);
                 }
             }
-            HostUpdate::Resync(resync) => {
+            HostUpdate::Resync(view) => {
                 news.redraws = true;
                 self.resynced = true;
-                let view = &resync.view;
                 let open = open_run(view).map(|open| open.cause.items());
                 self.waiting.retain(|item| {
                     view.queue.iter().any(|queued| queued.id == *item)
                         || open.is_some_and(|items| items.contains(item))
                 });
             }
-            HostUpdate::ItemGone { item, note } => {
-                news.gone = Some(item.clone());
+            HostUpdate::Answered(Asked::Item(item), Ok(_)) => news.took = Some(item.clone()),
+            HostUpdate::Answered(Asked::Item(item), Err(_)) => {
+                // Of a prompt that may have got there the host says so later.
+                let notes = self.queue.notes(update, self.app.told());
+                let note = notes.first().map(String::as_str);
+                match note.is_some() || !self.is_far {
+                    true => news.gone.push(item.clone()),
+                    false => news.took = Some(item.clone()),
+                }
                 if self.is_far {
-                    self.read_refusal(item, note.as_deref());
+                    self.read_refusal(item, note);
                 }
             }
-            HostUpdate::CutElsewhere => news.redraws = true,
-            HostUpdate::Rewound
-            | HostUpdate::RewindSkipped { .. }
-            | HostUpdate::RewindLost { .. } => {
-                news.redraws = !matches!(update, HostUpdate::RewindSkipped { .. });
-                // The cut took what was on screen. Of a prompt that the link took the host
-                // may say so later.
-                if matches!(update, HostUpdate::Rewound) {
-                    self.waiting.retain(|item| !self.removed.contains(item));
-                }
+            HostUpdate::Answered(Asked::Rewind(_), _) => news.redraws = true,
+            HostUpdate::Over(end) => {
+                let gone = self.queue.gone_with(*end, self.app.told()).into_iter();
+                news.gone.extend(gone.map(|(item, _)| item));
             }
             _ => {}
         }
@@ -943,10 +957,10 @@ impl Desk {
             SessionEvent::MessageChunk { delta, .. } => news.said.extend(words_of(delta)),
             SessionEvent::MessageCommitted(told) => news.said = message_words(&told.message),
             SessionEvent::ToolCall { call } => news.said.push(call.id.0.clone()),
-            SessionEvent::ItemDropped { item, .. } => news.gone = Some(item.clone()),
+            SessionEvent::ItemDropped { item, .. } => news.gone.push(item.clone()),
             // The agent said so before, where a test hears that.
             SessionEvent::Compaction { .. } => self.compacted |= self.is_far,
-            SessionEvent::RunEnded { .. } => self.undrained = true,
+            SessionEvent::HistoryReset { messages, .. } => news.redraws = messages.is_empty(),
             SessionEvent::Background { wakes: true, .. } => self.left_wake = false,
             SessionEvent::RunStarted {
                 cause: RunCause::Wake,
@@ -982,7 +996,6 @@ impl Desk {
     fn note_drained(&mut self) {
         let view = self.app.told();
         let mut queue = view.queue.iter();
-        let is_twice = !mem::take(&mut self.undrained) && !self.resynced;
         let why = match open_run(view) {
             Some(open) => Some(format!(
                 "the tab heard the queue drained in run {:?}",
@@ -990,7 +1003,7 @@ impl Desk {
             )),
             None if self.is_far => None,
             None if queue.any(|it| !self.is_let_go(&it.id)) => Some(DRAINED_WITH_PROMPTS.into()),
-            None => is_twice.then(|| DRAINED_TWICE.into()),
+            None => None,
         };
         if let Some(why) = why {
             self.fail(why);

@@ -18,8 +18,8 @@ use maki_config::PermissionsConfig;
 use maki_config::project::ProjectConfig;
 use maki_protocol::{
     Command, CommittedMessage, ConfigChange, MessageId, Mode, PlanAct, PlanFile, PlanOffer,
-    PromptInput, QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionConfig, SessionEvent,
-    SessionTotals, SessionView, SpentOn, SteerKind, ToolCallId,
+    PromptInput, QueueItem, QueueItemId, QueuedWork, RunCause, Seq, Sequenced, SessionConfig,
+    SessionEvent, SessionTotals, SessionView, SpentOn, SteerKind, ToolCallId,
 };
 use maki_providers::{Message, Model, ThinkingConfig};
 use maki_server::clock::epoch_ms;
@@ -35,7 +35,6 @@ use maki_storage::plans::new_plan_path;
 use maki_storage::sessions::{SessionClaim, StoredMode, StoredThinking};
 
 use crate::AppSession;
-use crate::agent::Resync;
 use crate::agent::shared_queue::tests::Takes;
 use crate::app::session_state::SessionState;
 use crate::app::{App, FLASH_NO_PLAN, MAIN_CHAT, Mode as TabMode};
@@ -281,11 +280,7 @@ impl App {
         view.spend = self.spend_saved();
         // The files and servers they come from are not the session's.
         view.commands.clone_from(&self.view.commands);
-        self.resync(Resync {
-            view: Box::new(view),
-            missed_end: false,
-            rewind_taken: None,
-        });
+        self.resync(Box::new(view));
         // The host measures the context only with the next turn.
         self.set_context_size(MAIN_CHAT, self.state.context_size);
         self.restore_draft();
@@ -338,7 +333,7 @@ impl App {
         self.reset_ui_chrome_keeping(Chat::is_live_plugin_task);
         self.close_all_overlays();
         self.host_forms = HostForms::default();
-        self.queue.cancel(None, Vec::new(), false);
+        self.queue.cancel(&self.view, false);
         self.sent_lines.clear();
     }
 
@@ -366,7 +361,7 @@ impl App {
         }
         let draft = self.draft();
         let queued = match self.recoverable_queue.is_empty() {
-            true => self.queue.tab.text_messages(),
+            true => self.queue.tab.text_messages(&self.view),
             false => {
                 let kept = self.recoverable_queue.iter();
                 kept.map(|(_, text)| text.clone()).collect()
@@ -583,10 +578,6 @@ impl App {
         self.alone().saved.delete_emptied();
     }
 
-    pub(crate) fn told(&self) -> &SessionView {
-        &self.view
-    }
-
     pub(crate) fn flash_text(&self) -> Option<&str> {
         self.status_bar.flash_text()
     }
@@ -619,10 +610,6 @@ impl App {
             self.root_cut = false;
         }
         self.alone_mut().is_cut = self.root_cut;
-        if matches!(envelope.event, AgentEvent::RunStarted { .. }) {
-            // It is taken to have what is on screen.
-            self.queue.tab.started(&self.queue.on_screen());
-        }
         let read = match &envelope.event {
             AgentEvent::QueueItemConsumed { text, images } if envelope.subagent.is_none() => {
                 let item = self.queue.tab.undrawn(text);
@@ -643,7 +630,15 @@ impl App {
             };
             told.push(unnumbered(event));
         }
-        for told in told {
+        for mut told in told {
+            // It is taken to have what is on screen.
+            if let SessionEvent::RunStarted {
+                cause: RunCause::Prompt { items },
+                ..
+            } = &mut told.event
+            {
+                items.extend(self.queue.on_screen());
+            }
             self.follow_alone(told, &mut heard);
         }
         self.alone_mut().is_cut = false;

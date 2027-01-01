@@ -1,14 +1,13 @@
 //! `/mcp` draws and switches the servers of the host, whichever that is.
 
 use crossterm::event::KeyCode;
-use maki_protocol::{Command, McpServer, McpStatus, SessionEvent, SessionView};
+use maki_protocol::{ApiError, Command, McpServer, McpStatus, SessionEvent, SessionView};
 use test_case::test_case;
 
 use super::{REASON, There, config, view_with};
-use crate::agent::host::HostUpdate;
+use crate::agent::shared_queue::Asked;
 use crate::app::Msg;
 use crate::components::key;
-use crate::event_loop::{RunNotificationState, follow_host};
 
 const MCP: &str = "/mcp";
 const RUNS: &str = "github";
@@ -84,11 +83,9 @@ fn a_switch_the_host_refuses_shows_as_undone(on: fn(SessionView) -> There) {
     there.run(MCP, "");
     assert_eq!(there.switch(), [(RUNS.to_owned(), false)]);
 
-    let refused = HostUpdate::Refused {
-        message: REASON.into(),
-    };
-    let mut notifications = RunNotificationState::default();
-    follow_host(&mut there.app, &there.queue, &mut notifications, refused);
+    let message = REASON.into();
+    let refused = Err(ApiError::Transport { message });
+    there.app.answered(Asked::McpToggle, refused);
 
     assert_eq!(there.flash(), REASON);
     assert_eq!(there.switch(), [(RUNS.to_owned(), false)]);

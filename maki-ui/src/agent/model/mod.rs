@@ -141,6 +141,7 @@ use self::desk::{DRAFT_KEY, NEVER_WOKEN, PHONE_DRAFT, WOKEN_UNDER_A_HOLD, open_r
 pub(super) use self::process::{KNOWN_MODEL, new_session, resume};
 use self::world::World;
 use super::HostUpdate;
+use super::shared_queue::Asked;
 
 /// How many random sequences a run tries, and from which seed, see [`Hunt`].
 const CASES_VAR: &str = "MAKI_MODEL_CASES";
@@ -378,16 +379,15 @@ impl Feed {
 fn outline(update: &HostUpdate) -> String {
     match update {
         HostUpdate::Session(told) => format!("{:?}", told.event),
-        HostUpdate::Resync(resync) => format!(
-            "resync: {:?}, queued {:?}",
-            resync.view.root.runs.last(),
-            resync.view.queue
-        ),
-        HostUpdate::Drained => "drained".into(),
-        HostUpdate::ItemGone { item, note } => format!("gone {item:?} {note:?}"),
-        HostUpdate::Rewound => "rewound".into(),
-        HostUpdate::CutElsewhere => "cut elsewhere".into(),
-        _ => "other".into(),
+        HostUpdate::Resync(view) => {
+            let last = view.root.runs.last();
+            format!("resync: {last:?}, queued {:?}", view.queue)
+        }
+        HostUpdate::Answered(Asked::Item(item), acked) => format!("answered {item:?} {acked:?}"),
+        HostUpdate::Answered(Asked::Rewind(key), acked) => format!("rewind {key:?} {acked:?}"),
+        HostUpdate::Answered(..) => "answered".into(),
+        HostUpdate::Subscribed(id) => format!("subscribed {id:?}"),
+        HostUpdate::Over(_) => "over".into(),
     }
 }
 

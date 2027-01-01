@@ -37,10 +37,11 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::yield_now;
 use tokio::time::timeout;
 
+use super::drained;
 use crate::AppSession;
 use crate::agent::model::new_session;
 use crate::agent::shared_queue::{QueuedInput, Work};
-use crate::agent::{HostUpdate, QueuedMessage, RemoteTab};
+use crate::agent::{QueuedMessage, RemoteTab};
 use crate::app::tests::{enter_runtime, own_client};
 use crate::app::{App, Msg};
 use crate::components::key;
@@ -512,7 +513,7 @@ impl World {
 
     /// Esc. It lands before this returns.
     pub(super) fn cancel(&self) {
-        self.handles.tab.queue.cancel(None, Vec::new());
+        self.handles.tab.queue.cancel(&SessionView::default());
         self.handles.until_heard();
     }
 
@@ -537,11 +538,12 @@ impl World {
     /// heard ahead of that.
     #[track_caller]
     pub(super) fn wait_idle(&mut self) {
+        let is_drained = drained();
         let deadline = Instant::now() + WAIT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let update = wait_next(&mut self.handles.tab.host_rx, left).expect(HOST_SILENT);
-            if matches!(update, HostUpdate::Drained) {
+            if is_drained(&update) {
                 break;
             }
         }

@@ -21,7 +21,8 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use tracing::{debug, warn};
 
-use super::host::{End, HOST_RESTARTED, TabHost, is_of_the_link};
+use super::host::{End, TabHost};
+use super::notes::{HOST_RESTARTED, is_of_the_link};
 use super::shared_queue::{Asked, Word, lock, mint_key};
 use super::tui_subscriber;
 
@@ -197,7 +198,6 @@ impl TabTask {
                         self.tab.answered(asked, acked);
                     }
                 }
-                () = ready(()), if is_current && self.tab.took_some => self.tab.check_taken(),
                 () = ready(()), if is_heard && self.gives_up.is_some() => return true,
                 () = self.tab.bodies_due() => self.tab.tell_bodies(),
                 // Ready behind the events, which can have come between the two looks. So it waits
@@ -557,14 +557,14 @@ mod tests {
                 streams: Mutex::new(streams.into_iter().collect()),
                 ..Scripted::default()
             });
-            let (queue, feed, words) = queue(Start {
+            let (queue, words) = queue(Start {
                 config: blank_config(MODEL.into()),
                 draft: Draft::default(),
             });
             let (tell, updates) = unbounded_channel();
             let attached = streamed(OWN, false, Vec::new());
-            let mut tab = TabHost::new(feed, tell);
-            tab.attached(attached.id.clone(), &[], &SessionView::default());
+            queue.subscribed(attached.id.clone());
+            let tab = TabHost::new(tell);
             let task = TabTask::new(
                 (Arc::clone(&host) as _, Arc::new(SameProcess)),
                 SessionId(SESSION.into()),
@@ -699,7 +699,7 @@ mod tests {
             heard,
             [
                 Some(HostUpdate::Session(_)),
-                Some(HostUpdate::RewindTaken(_))
+                Some(HostUpdate::Answered(Asked::Rewind(_), Ok(_)))
             ]
         );
         assert!(is_in_order);
@@ -741,6 +741,7 @@ mod tests {
             message: WHY.into(),
         };
         let dropped = at(ATTACHED_AT, SessionEvent::ItemDropped { item, reason });
+        let drop_told = dropped.clone();
         let stale = SessionEvent::Title { title: SAID.into() };
         let missed = iter::repeat_n(at(ATTACHED_AT, stale), 2 * HELD_MAX);
         let missed = missed.chain([dropped, notice(ATTACHED_AT)]);
@@ -757,17 +758,18 @@ mod tests {
         let told = iter::from_fn(|| tab.updates.try_recv().ok()).skip(HELD_MAX);
         let told: Vec<_> = told.collect();
         let [
+            HostUpdate::Session(drops),
+            HostUpdate::Subscribed(_),
             HostUpdate::Resync(fold),
-            HostUpdate::ItemGone {
-                note: Some(note), ..
-            },
             HostUpdate::Session(last),
         ] = &told[..]
         else {
             panic!("{} {NOT_A_FOLD}", told.len());
         };
-        assert_eq!(fold.view.title.as_deref(), Some(TITLE));
+        assert_eq!(**drops, drop_told);
+        let note = tab.queue.note_of(drops, &SessionView::default()).unwrap();
         assert!(note.contains(PROMPT) && note.contains(WHY), "{note}");
+        assert_eq!(fold.title.as_deref(), Some(TITLE));
         assert_eq!(**last, notice(ATTACHED_AT));
     }
 
@@ -788,7 +790,7 @@ mod tests {
         let kept = queue.take_undelivered().into_iter();
         let kept: Vec<_> = kept.map(|(item, message)| (item, message.text)).collect();
         assert_eq!(kept, [(item, PROMPT.to_owned())]);
-        assert!(queue.take_unrun(false).is_empty());
+        assert!(queue.take_unrun(&SessionView::default(), false).is_empty());
     }
 
     /// The host let go of a tab that was gone for too long, and of its hold with it.

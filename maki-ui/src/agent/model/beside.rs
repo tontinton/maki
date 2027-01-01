@@ -50,7 +50,7 @@ use super::wire::{Laptop, open_tab};
 use super::world::{CWD, World};
 use super::{CASES_VAR, MAX_SHRINKS, MAX_STEPS, SEED_VAR, play_until, quiet_step};
 use crate::TabLeft;
-use crate::agent::host::DROPPED_ON;
+use crate::agent::notes::DROPPED_ON;
 use crate::agent::remote::RemoteTab;
 use crate::agent::task::DELETED;
 use crate::agent::{CLIENT_NAME, tui_subscriber};
@@ -261,7 +261,8 @@ impl Seat {
                 Action::SendMessage(message) => self.app.send_started(message),
                 Action::CancelAgent => {}
                 Action::CancelSubagent { tool_use_id } => {
-                    self.tab.queue.cancel_subagent(tool_use_id);
+                    let told = self.app.told();
+                    self.tab.queue.cancel_subagent(tool_use_id, told);
                 }
                 Action::AnswerAsk { ask, answer } => self.tab.queue.answer(ask, answer),
                 Action::AnswerForm { ask, answer } => self.tab.queue.answer_form(ask, answer),
@@ -284,8 +285,7 @@ impl Seat {
     async fn catch_up_for(&mut self, time: Duration) {
         sleep(time).await;
         while let Ok(update) = try_recv(&mut self.tab.host_rx) {
-            let queue = &self.tab.queue;
-            let actions = follow_host(&mut self.app, queue, &mut self.notifications, update);
+            let actions = follow_host(&mut self.app, &mut self.notifications, update);
             self.dispatch(actions);
         }
         let due = mem::take(&mut self.app.pending_actions);
@@ -349,7 +349,7 @@ impl Seat {
         let (host, way) = (Arc::clone(&self.api), Arc::clone(&self.link));
         let (first, _) = open_again(host, way, left, Lives::default()).await?;
         let client = self.laptop.client(self.link.state());
-        (self.app, self.tab) = first.take_over(client, &mut self.app, &self.tab);
+        (self.app, self.tab) = first.take_over(client, &mut self.app);
         self.catch_up().await;
         Ok(())
     }
@@ -944,7 +944,7 @@ async fn a_run_goes_on_as_the_user_quits() {
     } = there;
     app.input_box.set_input(SECOND);
     app.leave();
-    let left = tab.leave().await;
+    let left = tab.leave(app.into_told()).await;
     assert!(left.is_told && left.notes.is_empty());
     drop((api, link));
     let mut watch = Watch::attach(&*host, &session, tui_subscriber()).await;

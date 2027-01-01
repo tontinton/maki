@@ -14,9 +14,16 @@ impl App {
         self.btw = Some((id, tx));
     }
 
+    /// Has the host stop once nobody reads the answer.
+    pub(super) fn hear_btw(&mut self, id: BtwId, update: BtwUpdate) {
+        if !self.btw_update(&id, update) {
+            self.queue.tab.cancel_btw(id);
+        }
+    }
+
     /// `false` once nobody reads the answer: the modal closed, or another
     /// question took its place. The host can stop answering then.
-    pub(crate) fn btw_update(&mut self, id: &BtwId, update: BtwUpdate) -> bool {
+    fn btw_update(&mut self, id: &BtwId, update: BtwUpdate) -> bool {
         let Some((_, tx)) = self.btw.as_ref().filter(|(asked, _)| asked == id) else {
             return false;
         };
