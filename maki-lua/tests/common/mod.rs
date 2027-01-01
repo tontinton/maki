@@ -1,7 +1,7 @@
 //! Fixtures shared by the integration tests: a live chat, model calls through
 //! dispatch, the task tabs a moved call reports to, and a parked provider.
 
-#![allow(dead_code, reason = "each test binary uses a different part")]
+#![cfg_attr(not(unix), allow(dead_code, reason = "some tests of bash alone use"))]
 
 use std::fs;
 use std::path::PathBuf;

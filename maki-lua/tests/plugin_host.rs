@@ -1,7 +1,5 @@
 #![allow(clippy::disallowed_methods)]
 
-mod common;
-
 use maki_lua::test_support::wait_next;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -14,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
-use common::{end_session, next_event, poll_until};
+use crate::common::{end_session, next_event, poll_until};
 use futures::FutureExt;
 use maki_agent::agent::tool_dispatch;
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;

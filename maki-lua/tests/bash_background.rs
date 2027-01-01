@@ -3,8 +3,6 @@
 //! The bundled bash plugin moved to the background through the runtime's hook
 //! path: the receipt, the output log, the bounded tail and the timeout option.
 
-mod common;
-
 use std::collections::HashMap;
 use std::fs;
 use std::iter;
@@ -14,7 +12,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 
-use common::{Chat, Gate, WAIT, done_result, poll_until, request_move};
+use crate::common::{Chat, Gate, WAIT, done_result, poll_until, request_move};
 use maki_agent::agent::tool_dispatch;
 use maki_agent::template::Vars;
 use maki_agent::tools::{

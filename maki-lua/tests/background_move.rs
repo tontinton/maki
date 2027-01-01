@@ -1,13 +1,11 @@
 //! Moving a running tool call to the background: the receipt answers the
 //! dispatcher, the handler runs on, and its final reply reaches the chat.
 
-mod common;
-
 use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
 use std::thread::{self, JoinHandle};
 
-use common::{
+use crate::common::{
     Chat, WAIT, call_ctx, done_text, exec, next_task_done, poll_until, request_move, wait_live_buf,
     wait_movable,
 };

@@ -3,8 +3,6 @@
 
 #![allow(clippy::disallowed_methods)]
 
-mod common;
-
 use maki_lua::test_support::wait_next;
 use std::iter;
 use std::sync::Arc;
@@ -14,7 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 
-use common::{Chat, call_ctx, exec, next_task_done, poll_until, request_move};
+use crate::common::{Chat, call_ctx, exec, next_task_done, poll_until, request_move};
 use maki_agent::cancel::{CancelToken, CancelTrigger};
 use maki_agent::tools::test_support::{stub_ctx, stub_ctx_with};
 use maki_agent::tools::{ToolContext, ToolExecResult, ToolRegistry};

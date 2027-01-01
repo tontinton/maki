@@ -3,13 +3,11 @@
 
 #![allow(clippy::disallowed_methods)]
 
-mod common;
-
 use std::iter;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use common::{Chat, Parked, WAIT, call_ctx, done_text, exec, next_task_done, request_move};
+use crate::common::{Chat, Parked, WAIT, call_ctx, done_text, exec, next_task_done, request_move};
 use maki_agent::cancel::{CancelToken, CancelTrigger};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::tools::test_support::stub_ctx;

@@ -2,13 +2,11 @@
 //! asked to run in the background, and the `agent` gate on the move.
 //! Model selection inherits the test provider; the session APIs stay real.
 
-mod common;
-
 use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
 use std::thread;
 
-use common::{
+use crate::common::{
     Chat, Parked, WAIT, call_ctx, done_text, exec, next_event, next_task_event, poll_until,
     request_move,
 };

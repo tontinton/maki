@@ -4,8 +4,6 @@
 
 #![allow(clippy::disallowed_methods)]
 
-mod common;
-
 use maki_lua::test_support::wait_next;
 use std::collections::HashMap;
 use std::iter;
@@ -13,7 +11,7 @@ use std::sync::Arc;
 use std::thread;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use common::{
+use crate::common::{
     Chat as LiveChat, WAIT, call_ctx, done_result, exec, next_task_done, request_move, wait_movable,
 };
 use maki_agent::tools::{ToolContext, ToolRegistry};

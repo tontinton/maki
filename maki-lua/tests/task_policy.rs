@@ -4,8 +4,6 @@
 
 #![allow(clippy::disallowed_methods)]
 
-mod common;
-
 use std::fs;
 use std::future::pending;
 use std::iter;
@@ -15,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use common::{
+use crate::common::{
     Chat, Parked, WAIT, call_ctx, done_text, end_session, exec, next_event, next_task_done,
     poll_until, request_move, wait_live_buf, wait_movable,
 };
