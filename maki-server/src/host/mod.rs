@@ -1418,7 +1418,7 @@ mod tests {
         AskAnswer, AskId, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind,
         DraftWriters, ExcludedTools, MessageId, Origin, PermissionAnswer, PlanAct, PlanFile,
         PromptInput, QueueItemId, QueuedWork, Sequenced, SessionConfig, SessionEvent, SessionView,
-        TokenUsage, ToolCall, ToolCallId, ToolStatus, Unread,
+        Subagent, TokenUsage, ToolCall, ToolCallId, ToolStatus, Unread,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
@@ -2804,8 +2804,8 @@ maki.api.register_tool({{
         let mut waits_for_run = called == Called::Moves;
         let mut waits_for_move = called == Called::MovesAhead;
         let mut heard = events_until(&mut subscription, |event| {
-            if let SessionEvent::Subagent { origin, .. } = &event.event {
-                child = Some(origin.clone());
+            if let SessionEvent::Subagent(subagent) = &event.event {
+                child = Some(subagent.origin.clone());
             }
             waits_for_run &= !root_run_ended(event);
             waits_for_move &= !moved_a_call(event);
@@ -2845,11 +2845,11 @@ maki.api.register_tool({{
         heard.extend(rest.await.expect(HUNG));
 
         let summary = heard.iter().find_map(|event| match &event.event {
-            SessionEvent::Subagent {
+            SessionEvent::Subagent(Subagent {
                 origin,
                 ended: Some(end),
                 ..
-            } if origin.child == child => end.summary.clone(),
+            }) if origin.child == child => end.summary.clone(),
             _ => None,
         });
         let is_a_stop = summary

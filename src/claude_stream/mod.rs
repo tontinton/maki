@@ -17,7 +17,7 @@ use maki_agent::{Cutter, asks_to_go_on};
 use maki_protocol::{
     ApiError, ChunkKind, CommandAck, CommittedMessage, DoneReason, DropReason, Encoder, Failure,
     MessageId, Origin, QueueItemId, RunCause, RunOutcome, Sequenced, SessionEvent, SessionId,
-    SessionTotals, SessionView, SteerKind, StopReason, TokenUsage, ToolCall, ToolCallId,
+    SessionTotals, SessionView, SteerKind, StopReason, Subagent, TokenUsage, ToolCall, ToolCallId,
     ToolStatus,
 };
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Role};
@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 
 pub use self::host::{Frontend, HeadlessSession};
 use self::synth::StreamSynth;
-use self::tasks::{Announced, SubagentTasks, TaskMessage};
+use self::tasks::{SubagentTasks, TaskMessage};
 
 /// An accepted observation's line, such as a background result, or a failure
 /// no result carries. It goes out live only, since the stream has no history
@@ -544,9 +544,9 @@ impl ClaudeStream {
 
     /// A subagent that ended mid-message never commits it, so its open
     /// message closes here.
-    fn subagent(&mut self, subagent: Announced<'_>) {
+    fn subagent(&mut self, subagent: &Subagent) {
         if subagent.ended.is_some() {
-            self.close_message(Some(subagent.origin));
+            self.close_message(Some(&subagent.origin));
             self.children.remove(&subagent.origin.child);
         }
         for task in self.tasks.announced(subagent) {
@@ -638,7 +638,8 @@ impl ClaudeStream {
     /// only while the session runs, so the answer is kept for its end.
     fn is_apart(&mut self, view: &SessionView, event: &Sequenced) -> bool {
         let child = match (&event.event, &event.origin) {
-            (SessionEvent::Subagent { origin, .. }, _) | (_, Some(origin)) => &origin.child,
+            (SessionEvent::Subagent(subagent), _) => &subagent.origin.child,
+            (_, Some(origin)) => &origin.child,
             _ => return false,
         };
         self.apart.contains(child)
@@ -658,20 +659,7 @@ impl Encoder for ClaudeStream {
                 self.run_ended(outcome, spent)
             }
             SessionEvent::ItemDropped { item, reason } => self.dropped(item, reason),
-            SessionEvent::Subagent {
-                origin,
-                name,
-                prompt,
-                started_at,
-                ended,
-                ..
-            } => self.subagent(Announced {
-                origin,
-                name,
-                prompt: prompt.as_deref(),
-                started_at: *started_at,
-                ended: ended.as_ref(),
-            }),
+            SessionEvent::Subagent(subagent) => self.subagent(subagent),
             SessionEvent::SessionEnded { failure, .. } => self.session_ended(failure.as_ref()),
             // A plugin's compaction answers no prompt.
             _ if self.run.plugin_compaction && stamp.is_none() => {}
@@ -1200,17 +1188,19 @@ mod tests {
             child: SessionId(id.into()),
             depth: 1,
         };
-        let announced = |ended| SessionEvent::Subagent {
-            origin: origin.clone(),
-            name: PLUGIN.into(),
-            prompt: None,
-            model: None,
-            parent_call: parent_call.map(|call| ToolCallId(call.into())),
-            options: None,
-            started_at: STARTED_AT,
-            context_tokens: None,
-            ended,
-            plugin: Some(PLUGIN.into()),
+        let announced = |ended| {
+            SessionEvent::Subagent(Subagent {
+                origin: origin.clone(),
+                name: PLUGIN.into(),
+                prompt: None,
+                model: None,
+                parent_call: parent_call.map(|call| ToolCallId(call.into())),
+                options: None,
+                started_at: STARTED_AT,
+                context_tokens: None,
+                ended,
+                plugin: Some(PLUGIN.into()),
+            })
         };
         let end = SubagentEnd {
             status: SubagentStatus::Done,

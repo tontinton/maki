@@ -62,11 +62,11 @@ use maki_protocol::{
     Ask, AskAnswer, AskId, AskKinds, AskResolver, AttachedClient, BackgroundTask, ClientInfo,
     ClientKind, CommandInfo, CommandKey, CommittedMessage, Cursor, CursorSide,
     DoneReason as WireDoneReason, Failure, FailureKind, HostLink, MessageId, Mode as SessionMode,
-    ModelInfo, ModelList, ModelProvider, OpenSession as HostedSession, Origin, PermissionAsk,
-    PlanAct, PlanFile, PlanOffer, ProjectAnswers, ProviderState, Question, QueueItemId, RunCause,
-    RunId, RunOutcome, SameProcess, Seq, Sequenced, SessionEvent, SessionId, SessionTotals,
-    SessionView, ShellEnd, ShellUpdate, Subscriber, SubscriptionId, TaskOwner, ToolCallId,
-    ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
+    ModelInfo, ModelList, ModelProvider, OpenPick, OpenSession as HostedSession, OpenWindow, Origin,
+    PermissionAsk, PlanAct, PlanFile, PlanOffer, ProjectAnswers, ProviderState, Question,
+    QueueItemId, RunCause, RunId, RunOutcome, SameProcess, Seq, Sequenced, SessionEvent, SessionId,
+    SessionTotals, SessionView, ShellEnd, ShellUpdate, Subscriber, SubscriptionId, TaskOwner,
+    ToolCallId, ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
 };
 use maki_providers::{
     ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, TaskAnswer,
@@ -3028,7 +3028,7 @@ fn tell_window(
     let keys = keys
         .iter()
         .map(|(code, held)| plugin_key(*code, *held).notation());
-    app.tell_ui(UiEvent::Open {
+    app.tell_ui(UiEvent::Open(OpenWindow {
         win: win.clone(),
         to: None,
         focus,
@@ -3037,7 +3037,7 @@ fn tell_window(
         config,
         lines,
         cursor: None,
-    });
+    }));
     win
 }
 
@@ -13154,11 +13154,11 @@ fn a_question_takes_the_keys_of_a_plan_form() {
 }
 
 fn open_plugin_picker(app: &mut App) {
-    app.tell_ui(UiEvent::Pick {
+    app.tell_ui(UiEvent::Pick(OpenPick {
         win: WinId(shared_queue::mint_key().0),
         to: None,
         list: PickList::default(),
-    });
+    }));
 }
 
 /// Exhaustive on purpose: a new owner does not build until it can be opened.

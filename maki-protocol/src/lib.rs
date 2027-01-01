@@ -35,10 +35,10 @@ pub use event::{
     CompactionStage, DoneReason, DropReason, EndReason, Failure, FailureKind, Location, McpServer,
     McpStatus, ModelInfo, ModelList, ModelProvider, ModelSpend, Origin, PermissionRule,
     PermissionRules, PlanOffer, ProviderQuota, ProviderState, QueueItem, QueuedWork, QuotaLimit,
-    QuotaState, RuleEffect, RuleLayer, RunCause, RunOutcome, Sequenced, SessionConfig,
-    SessionEvent, ShellEnd, ShellUpdate, SpentOn, SteerKind, StopReason, SubagentEnd,
-    SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall, ToolInfo, ToolPart,
-    ToolStatus, Unread, splice_lines,
+    QuotaState, RuleEffect, RuleLayer, RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent,
+    ShellEnd, ShellUpdate, SpentOn, SteerKind, StopReason, Subagent, SubagentEnd, SubagentOptions,
+    SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall, ToolInfo, ToolPart, ToolStatus, Unread,
+    splice_lines,
 };
 pub use ids::{
     AskId, BtwId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId,
@@ -53,11 +53,12 @@ pub use session::{
     Subscriber, Subscription, TokenUsage, TrustGrant, feature,
 };
 pub use tasks::{Task, TaskOwner, TaskStatus, is_wrapper, moves_tasks, part_task_id};
-pub use ui::{UiAnswer, UiAsk, UiBinding, UiEvent, UiInput, UiKey, UiLists};
+pub use ui::{
+    OpenPick, OpenWindow, PendingCall, UiAnswer, UiAsk, UiBinding, UiEvent, UiInput, UiKey, UiLists,
+};
 pub use view::{
-    CallBody, CallState, Chunk, ContextFill, Encoder, OpenPick, OpenWindow, PendingAsk,
-    PendingCall, PlanFile, RunEnd, RunRecord, SessionView, ShellRun, StreamingMessage, Subagent,
-    ThreadView,
+    CallBody, CallState, Chunk, ContextFill, Encoder, PendingAsk, PlanFile, RunEnd, RunRecord,
+    SessionView, ShellRun, StreamingMessage, ThreadView,
 };
 
 #[cfg(test)]
@@ -229,8 +230,8 @@ mod tests {
         }
     }
 
-    fn window_opened() -> UiEvent {
-        UiEvent::Open {
+    fn open_window() -> OpenWindow {
+        OpenWindow {
             win: window(),
             to: Some(subscription()),
             focus: true,
@@ -239,6 +240,43 @@ mod tests {
             config: float_config(),
             lines: vec![styled_line()],
             cursor: Some(2),
+        }
+    }
+
+    fn bare_window() -> OpenWindow {
+        OpenWindow {
+            win: window(),
+            to: None,
+            focus: false,
+            keys: Vec::new(),
+            bound: Vec::new(),
+            config: float_config(),
+            lines: Vec::new(),
+            cursor: None,
+        }
+    }
+
+    fn open_pick() -> OpenPick {
+        OpenPick {
+            win: window(),
+            to: Some(subscription()),
+            list: pick_list(),
+        }
+    }
+
+    fn bare_pick() -> OpenPick {
+        OpenPick {
+            win: window(),
+            to: None,
+            list: PickList::default(),
+        }
+    }
+
+    fn pending_call() -> PendingCall {
+        PendingCall {
+            call: ui_call(),
+            to: subscription(),
+            ask: show_task(),
         }
     }
 
@@ -753,8 +791,8 @@ mod tests {
         }
     }
 
-    fn subagent() -> SessionEvent {
-        SessionEvent::Subagent {
+    fn subagent() -> Subagent {
+        Subagent {
             origin: origin(),
             name: TOOL.into(),
             prompt: Some(TEXT.into()),
@@ -1245,7 +1283,7 @@ mod tests {
                 SessionEvent::Clients { clients: vec![attached_client()] },
                 SessionEvent::Models(model_list()),
                 SessionEvent::Tools { tools: vec![ToolInfo { name: TOOL.into() }] },
-                subagent(),
+                SessionEvent::Subagent(subagent()),
                 SessionEvent::Compaction { stage: CompactionStage::Started { auto: true } },
                 SessionEvent::HistoryReset { keep_through: Some(message()), messages: vec![committed()] },
                 SessionEvent::Ui(UiEvent::Close { win: window() }),
@@ -1262,17 +1300,8 @@ mod tests {
                 PlanOffer::Open { text: TEXT.into() },
             ],
             UiEvent as "ui_event" => [
-                window_opened(),
-                UiEvent::Open {
-                    win: window(),
-                    to: None,
-                    focus: false,
-                    keys: Vec::new(),
-                    bound: Vec::new(),
-                    config: float_config(),
-                    lines: Vec::new(),
-                    cursor: None,
-                },
+                UiEvent::Open(open_window()),
+                UiEvent::Open(bare_window()),
                 window_changed(),
                 UiEvent::Change {
                     win: window(),
@@ -1282,10 +1311,10 @@ mod tests {
                     cursor: Some(2),
                 },
                 UiEvent::Close { win: window() },
-                UiEvent::Pick { win: window(), to: Some(subscription()), list: pick_list() },
-                UiEvent::Pick { win: window(), to: None, list: PickList::default() },
+                UiEvent::Pick(open_pick()),
+                UiEvent::Pick(bare_pick()),
                 UiEvent::PickChange { win: window(), patch: pick_patch() },
-                UiEvent::Call { call: ui_call(), to: subscription(), ask: show_task() },
+                UiEvent::Call(pending_call()),
                 UiEvent::CallOver { call: ui_call(), failed: Some(TEXT.into()) },
                 UiEvent::CallOver { call: ui_call(), failed: None },
                 UiEvent::Lists(ui_lists()),
@@ -1531,6 +1560,19 @@ mod tests {
             PermissionRules => [permission_rules(), PermissionRules { error: None, ..permission_rules() }],
             PermissionRule => [permission_rule(), PermissionRule { scope: None, ..permission_rule() }],
             Location => [location(), Location { branch: None, ..location() }],
+            Subagent => [
+                subagent(),
+                Subagent {
+                    prompt: None,
+                    model: None,
+                    parent_call: None,
+                    options: None,
+                    context_tokens: None,
+                    ended: None,
+                    plugin: None,
+                    ..subagent()
+                },
+            ],
             SubagentOptions => [subagent_options()],
             SubagentEnd => [
                 subagent_end(),
@@ -1559,6 +1601,9 @@ mod tests {
             ClientInfo => [subscriber().client],
             Policy => [policy()],
             ExcludedTools => [policy().tools],
+            OpenWindow => [open_window(), bare_window()],
+            OpenPick => [open_pick(), bare_pick()],
+            PendingCall => [pending_call()],
             FloatConfig => [float_config(), FloatConfig::default()],
             PickList => [pick_list(), PickList::default()],
             PickRow => [pick_row(), plain_row()],

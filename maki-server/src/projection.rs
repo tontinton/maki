@@ -578,19 +578,7 @@ struct SubagentSession {
 
 impl SubagentSession {
     fn event(&self) -> SessionEvent {
-        let announced = &self.announced;
-        SessionEvent::Subagent {
-            origin: announced.origin.clone(),
-            name: announced.name.clone(),
-            prompt: announced.prompt.clone(),
-            model: announced.model.clone(),
-            parent_call: announced.parent_call.clone(),
-            options: announced.options.clone(),
-            started_at: announced.started_at,
-            context_tokens: announced.context_tokens,
-            ended: announced.ended.clone(),
-            plugin: announced.plugin.clone(),
-        }
+        SessionEvent::Subagent(self.announced.clone())
     }
 
     /// A tab can open before its session speaks, so each field fills in from
@@ -3017,11 +3005,11 @@ mod tests {
         let closed: Vec<(String, SubagentStatus, Option<u64>)> = ended
             .into_iter()
             .filter_map(|projected| match projected.event {
-                SessionEvent::Subagent {
+                SessionEvent::Subagent(Subagent {
                     origin,
                     ended: Some(end),
                     ..
-                } => Some((origin.parent_tool_call.0, end.status, end.ended_at)),
+                }) => Some((origin.parent_tool_call.0, end.status, end.ended_at)),
                 _ => None,
             })
             .collect();
@@ -3063,9 +3051,9 @@ mod tests {
             }),
             at,
         });
-        let Some(SessionEvent::Subagent {
+        let Some(SessionEvent::Subagent(Subagent {
             ended: Some(end), ..
-        }) = closed.last().map(|projected| &projected.event)
+        })) = closed.last().map(|projected| &projected.event)
         else {
             panic!("the subagent never ended: {closed:?}");
         };
@@ -3233,7 +3221,7 @@ mod tests {
         let owners: Vec<Option<&str>> = projected
             .iter()
             .filter_map(|projected| match &projected.event {
-                SessionEvent::Subagent { plugin, .. } => Some(plugin.as_deref()),
+                SessionEvent::Subagent(subagent) => Some(subagent.plugin.as_deref()),
                 _ => None,
             })
             .collect();
@@ -3428,7 +3416,8 @@ mod tests {
         assert!(run_end.origin.is_some());
         assert!(matches!(
             &ended.event,
-            SessionEvent::Subagent { ended: Some(end), .. } if end.status == SubagentStatus::Done
+            SessionEvent::Subagent(Subagent { ended: Some(end), .. })
+                if end.status == SubagentStatus::Done
         ));
     }
 
@@ -3465,7 +3454,7 @@ mod tests {
         let states: Vec<(&Option<Origin>, &Origin, &Option<SubagentEnd>)> = projected
             .iter()
             .filter_map(|projected| match &projected.event {
-                SessionEvent::Subagent { origin, ended, .. } => {
+                SessionEvent::Subagent(Subagent { origin, ended, .. }) => {
                     Some((&projected.origin, origin, ended))
                 }
                 _ => None,

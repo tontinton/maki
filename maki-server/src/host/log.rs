@@ -579,21 +579,7 @@ fn prefix_in(piece_bytes: usize, view: &SessionView, seq: Seq) -> Vec<Sequenced>
         );
     }
     for subagent in view.subagents.values() {
-        prefix.push(
-            None,
-            SessionEvent::Subagent {
-                origin: subagent.origin.clone(),
-                name: subagent.name.clone(),
-                prompt: subagent.prompt.clone(),
-                model: subagent.model.clone(),
-                parent_call: subagent.parent_call.clone(),
-                options: subagent.options.clone(),
-                started_at: subagent.started_at,
-                context_tokens: subagent.context_tokens,
-                ended: subagent.ended.clone(),
-                plugin: subagent.plugin.clone(),
-            },
-        );
+        prefix.push(None, SessionEvent::Subagent(subagent.clone()));
     }
     for (child, thread) in &view.children {
         if let Some(subagent) = view.subagents.get(child) {
@@ -613,30 +599,13 @@ fn prefix_in(piece_bytes: usize, view: &SessionView, seq: Seq) -> Vec<Sequenced>
         prefix.ui(UiEvent::Lists(view.ui_lists.clone()));
     }
     for window in &view.ui {
-        prefix.ui(UiEvent::Open {
-            win: window.win.clone(),
-            to: window.to.clone(),
-            focus: window.focus,
-            keys: window.keys.clone(),
-            bound: window.bound.clone(),
-            config: window.config.clone(),
-            lines: window.lines.clone(),
-            cursor: window.cursor,
-        });
+        prefix.ui(UiEvent::Open(window.clone()));
     }
     for pick in &view.picks {
-        prefix.ui(UiEvent::Pick {
-            win: pick.win.clone(),
-            to: pick.to.clone(),
-            list: pick.list.clone(),
-        });
+        prefix.ui(UiEvent::Pick(pick.clone()));
     }
     for asked in &view.ui_calls {
-        prefix.ui(UiEvent::Call {
-            call: asked.call.clone(),
-            to: asked.to.clone(),
-            ask: asked.ask.clone(),
-        });
+        prefix.ui(UiEvent::Call(asked.clone()));
     }
     prefix.events
 }
@@ -845,9 +814,9 @@ mod tests {
     use maki_protocol::testing::fixtures::{Fixture, load};
     use maki_protocol::{
         AskKinds, ClientInfo, ClientKind, CommittedMessage, DraftWriters, Location, McpServer,
-        McpStatus, MessageId, PermissionRules, ProviderQuota, QueueItemId, QuotaState, RunCause,
-        RunId, SessionId, ShellEnd, ShellId, SpentOn, SteerKind, ToolCall, ToolCallId, ToolPart,
-        ToolStatus, UiAsk, UiCallId, Unread, WinId,
+        McpStatus, MessageId, OpenPick, OpenWindow, PendingCall, PermissionRules, ProviderQuota,
+        QueueItemId, QuotaState, RunCause, RunId, SessionId, ShellEnd, ShellId, SpentOn, SteerKind,
+        Subagent, ToolCall, ToolCallId, ToolPart, ToolStatus, UiAsk, UiCallId, Unread, WinId,
     };
     use maki_providers::{ContentBlock, Message, Role};
     use proptest::collection::vec;
@@ -1373,7 +1342,7 @@ mod tests {
     }
 
     fn window_opened(win: &str) -> SessionEvent {
-        SessionEvent::Ui(UiEvent::Open {
+        SessionEvent::Ui(UiEvent::Open(OpenWindow {
             win: WinId(win.into()),
             to: Some(SubscriptionId(CLIENT.into())),
             focus: true,
@@ -1382,7 +1351,7 @@ mod tests {
             config: FloatConfig::default(),
             lines: vec![plain(TITLE), plain(TOOL)],
             cursor: None,
-        })
+        }))
     }
 
     /// Wherever a client joins, it has the windows of one that was there all along,
@@ -1442,10 +1411,12 @@ mod tests {
             notice: Some(TOOL.into()),
             ..PickPatch::default()
         };
-        let asked = |call: &str| UiEvent::Call {
-            call: UiCallId(call.into()),
-            to: SubscriptionId(CLIENT.into()),
-            ask: UiAsk::ShowTask { task: CALL.into() },
+        let asked = |call: &str| {
+            UiEvent::Call(PendingCall {
+                call: UiCallId(call.into()),
+                to: SubscriptionId(CLIENT.into()),
+                ask: UiAsk::ShowTask { task: CALL.into() },
+            })
         };
         let hinted = |hint: &str| {
             UiEvent::Lists(UiLists {
@@ -1455,11 +1426,11 @@ mod tests {
         };
         let events = [
             hinted(TITLE),
-            UiEvent::Pick {
+            UiEvent::Pick(OpenPick {
                 win: WinId(PART.into()),
                 to: None,
                 list,
-            },
+            }),
             asked(PART),
             asked(OTHER_PART),
             UiEvent::PickChange {
@@ -1643,7 +1614,7 @@ mod tests {
     }
 
     fn announced() -> SessionEvent {
-        SessionEvent::Subagent {
+        SessionEvent::Subagent(Subagent {
             origin: child(),
             name: TITLE.into(),
             prompt: None,
@@ -1654,7 +1625,7 @@ mod tests {
             context_tokens: None,
             ended: None,
             plugin: Some(TOOL.into()),
-        }
+        })
     }
 
     fn part_body(part: &str, body: ToolBodyPatch) -> SessionEvent {

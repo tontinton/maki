@@ -5,8 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use maki_agent::SnapshotLine;
-use maki_agent::float::FloatConfig;
-use maki_agent::pick::{PickList, PickPatch, RowSplice};
+use maki_agent::pick::{PickPatch, RowSplice};
 use maki_providers::ContentBlock;
 
 use crate::ask::Ask;
@@ -15,14 +14,11 @@ use crate::event::{
     AttachedClient, BackgroundTask, ChunkKind, CommandInfo, CommittedMessage, CompactionStage,
     Location, McpServer, ModelList, Origin, PermissionRules, PlanOffer, ProviderQuota, QueueItem,
     RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SpentOn,
-    SubagentEnd, SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, Unread,
-    splice_lines,
+    Subagent, ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, Unread, splice_lines,
 };
-use crate::ids::{
-    AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId, UiCallId, WinId,
-};
+use crate::ids::{AskId, MessageId, RunId, SessionId, ShellId, SubscriptionId, ToolCallId};
 use crate::session::{LiveState, SessionTotals};
-use crate::ui::{UiAsk, UiBinding, UiEvent, UiLists};
+use crate::ui::{OpenPick, OpenWindow, PendingCall, UiEvent, UiLists};
 
 /// Turns the stream into a frontend's output. `on_event` runs right after
 /// `SessionView::apply` took `event`, so `view` holds the state the event
@@ -183,30 +179,6 @@ fn patch_lines(body: &mut Vec<SnapshotLine>, patch: &ToolBodyPatch) {
     }
 }
 
-/// A `UiEvent::Open` with every `UiEvent::Change` since folded in.
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpenWindow {
-    pub win: WinId,
-    /// The client that shows it, `None` for all.
-    pub to: Option<SubscriptionId>,
-    pub focus: bool,
-    pub keys: Vec<String>,
-    pub bound: Vec<UiBinding>,
-    pub config: FloatConfig,
-    pub lines: Vec<SnapshotLine>,
-    pub cursor: Option<u32>,
-}
-
-/// A `UiEvent::Pick` with every `UiEvent::PickChange` since folded in. What the user typed
-/// and where his cursor is only his client knows.
-#[derive(Debug, Clone, PartialEq)]
-pub struct OpenPick {
-    pub win: WinId,
-    /// As in [`OpenWindow`].
-    pub to: Option<SubscriptionId>,
-    pub list: PickList,
-}
-
 impl OpenPick {
     fn patch(&mut self, patch: &PickPatch) {
         let PickPatch {
@@ -233,14 +205,6 @@ impl OpenPick {
             splice_lines(&mut list.rows, *start, *end, rows.iter().cloned());
         }
     }
-}
-
-/// A `UiEvent::Call` that nothing ended yet.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PendingCall {
-    pub call: UiCallId,
-    pub to: SubscriptionId,
-    pub ask: UiAsk,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -292,21 +256,6 @@ pub struct ShellRun {
     pub ended: Option<ShellEnd>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Subagent {
-    pub origin: Origin,
-    pub name: String,
-    pub prompt: Option<String>,
-    pub model: Option<String>,
-    pub parent_call: Option<ToolCallId>,
-    pub options: Option<SubagentOptions>,
-    /// Epoch milliseconds.
-    pub started_at: u64,
-    pub context_tokens: Option<u32>,
-    pub ended: Option<SubagentEnd>,
-    pub plugin: Option<String>,
-}
-
 impl Subagent {
     /// Whether it still runs under the root call `call`, as its own `task` or
     /// as one piece of it.
@@ -326,33 +275,11 @@ impl SessionView {
                 origin: sequenced.origin.clone(),
             }),
             SessionEvent::AskResolved { id, .. } => self.asks.retain(|pending| pending.id != *id),
-            SessionEvent::Subagent {
-                origin,
-                name,
-                prompt,
-                model,
-                parent_call,
-                options,
-                started_at,
-                context_tokens,
-                ended,
-                plugin,
-            } if !self.is_forgotten(&origin.parent_tool_call, None) => {
-                self.subagents.insert(
-                    origin.child.clone(),
-                    Subagent {
-                        origin: origin.clone(),
-                        name: name.clone(),
-                        prompt: prompt.clone(),
-                        model: model.clone(),
-                        parent_call: parent_call.clone(),
-                        options: options.clone(),
-                        started_at: *started_at,
-                        context_tokens: *context_tokens,
-                        ended: ended.clone(),
-                        plugin: plugin.clone(),
-                    },
-                );
+            SessionEvent::Subagent(told)
+                if !self.is_forgotten(&told.origin.parent_tool_call, None) =>
+            {
+                self.subagents
+                    .insert(told.origin.child.clone(), told.clone());
             }
             _ => {}
         }
@@ -608,25 +535,7 @@ impl SessionView {
 
     fn apply_ui(&mut self, event: &UiEvent) {
         match event {
-            UiEvent::Open {
-                win,
-                to,
-                focus,
-                keys,
-                bound,
-                config,
-                lines,
-                cursor,
-            } => self.ui.push(OpenWindow {
-                win: win.clone(),
-                to: to.clone(),
-                focus: *focus,
-                keys: keys.clone(),
-                bound: bound.clone(),
-                config: config.clone(),
-                lines: lines.clone(),
-                cursor: *cursor,
-            }),
+            UiEvent::Open(window) => self.ui.push(window.clone()),
             UiEvent::Change {
                 win,
                 bound,
@@ -652,21 +561,13 @@ impl SessionView {
                 self.ui.retain(|window| window.win != *win);
                 self.picks.retain(|pick| pick.win != *win);
             }
-            UiEvent::Pick { win, to, list } => self.picks.push(OpenPick {
-                win: win.clone(),
-                to: to.clone(),
-                list: list.clone(),
-            }),
+            UiEvent::Pick(pick) => self.picks.push(pick.clone()),
             UiEvent::PickChange { win, patch } => {
                 if let Some(pick) = self.picks.iter_mut().find(|pick| pick.win == *win) {
                     pick.patch(patch);
                 }
             }
-            UiEvent::Call { call, to, ask } => self.ui_calls.push(PendingCall {
-                call: call.clone(),
-                to: to.clone(),
-                ask: ask.clone(),
-            }),
+            UiEvent::Call(asked) => self.ui_calls.push(asked.clone()),
             UiEvent::CallOver { call, .. } => {
                 self.ui_calls.retain(|asked| asked.call != *call);
             }
@@ -903,7 +804,8 @@ mod tests {
 
     use futures::executor::block_on;
     use futures::{FutureExt, StreamExt};
-    use maki_agent::pick::{PickRow, RowId};
+    use maki_agent::float::FloatConfig;
+    use maki_agent::pick::{PickList, PickRow, RowId};
     use maki_providers::{Message, Role};
     use serde_json::Value;
     use test_case::test_case;
@@ -914,8 +816,8 @@ mod tests {
     use crate::{
         AskKinds, ClientInfo, ClientKind, DoneReason, DropReason, EndReason, EventStream, HostInfo,
         PermissionRule, QueueItemId, QueuedWork, QuotaState, ResumePoint, RuleEffect, RuleLayer,
-        Seq, SessionApi, SessionInfo, SteerKind, SubagentStatus, SubscribeRequest, Subscriber,
-        Subscription, TokenUsage, ToolPart,
+        Seq, SessionApi, SessionInfo, SteerKind, SubagentEnd, SubagentStatus, SubscribeRequest,
+        Subscriber, Subscription, TokenUsage, ToolPart, UiAsk, UiBinding, UiCallId, WinId,
     };
 
     const SESSION: &str = "3n1JkqdKt4wRBXkNUyC5Ev";
@@ -1004,7 +906,7 @@ mod tests {
     }
 
     fn opened(plugin: Option<&str>, parent_call: Option<&str>, ended: bool) -> SessionEvent {
-        SessionEvent::Subagent {
+        SessionEvent::Subagent(Subagent {
             origin: child(),
             name: PLUGIN.into(),
             prompt: None,
@@ -1020,7 +922,7 @@ mod tests {
                 ended_at: None,
             }),
             plugin: plugin.map(str::to_owned),
-        }
+        })
     }
 
     #[test_case(None, opened(Some(PLUGIN), None, false), true ; "by_chat_session_id")]
@@ -1313,8 +1215,8 @@ mod tests {
     /// A subagent of one piece of the call, like of a `batch`.
     fn piece(ended: bool) -> SessionEvent {
         let mut opened = opened(None, Some(CALL), ended);
-        if let SessionEvent::Subagent { origin, .. } = &mut opened {
-            origin.parent_tool_call = ToolCallId(PART.into());
+        if let SessionEvent::Subagent(told) = &mut opened {
+            told.origin.parent_tool_call = ToolCallId(PART.into());
         }
         opened
     }
@@ -1901,17 +1803,7 @@ mod tests {
     }
 
     fn window_opened(win: &str) -> UiEvent {
-        let window = window(win);
-        UiEvent::Open {
-            win: window.win,
-            to: window.to,
-            focus: window.focus,
-            keys: window.keys,
-            bound: window.bound,
-            config: window.config,
-            lines: window.lines,
-            cursor: window.cursor,
-        }
+        UiEvent::Open(window(win))
     }
 
     fn window_changed(
@@ -2049,8 +1941,7 @@ mod tests {
     }
 
     fn pick_opened(win: &str, list: PickList) -> UiEvent {
-        let OpenPick { win, to, list } = pick(win, list);
-        UiEvent::Pick { win, to, list }
+        UiEvent::Pick(pick(win, list))
     }
 
     fn pick_changed(patch: PickPatch) -> UiEvent {
@@ -2108,8 +1999,7 @@ mod tests {
     }
 
     fn call_asked() -> UiEvent {
-        let PendingCall { call, to, ask } = asked();
-        UiEvent::Call { call, to, ask }
+        UiEvent::Call(asked())
     }
 
     fn hinted(hint: &str) -> UiLists {

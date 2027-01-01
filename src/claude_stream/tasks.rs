@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use maki_agent::EndReason;
-use maki_protocol::{Origin, SessionId, SubagentEnd, SubagentStatus};
+use maki_protocol::{SessionId, Subagent, SubagentEnd, SubagentStatus};
 use maki_providers::Message;
 use serde::Serialize;
 
@@ -134,15 +134,6 @@ impl Task {
     }
 }
 
-/// A subagent's own fields of a `SessionEvent::Subagent`.
-pub(crate) struct Announced<'a> {
-    pub(crate) origin: &'a Origin,
-    pub(crate) name: &'a str,
-    pub(crate) prompt: Option<&'a str>,
-    pub(crate) started_at: u64,
-    pub(crate) ended: Option<&'a SubagentEnd>,
-}
-
 pub(crate) struct SubagentTasks {
     /// In start order, so tasks that end together report in that order.
     running: Vec<Task>,
@@ -163,7 +154,7 @@ impl SubagentTasks {
 
     /// The host announces a subagent before its first event and again with
     /// its end, so the first announcement starts the task and the end ends it.
-    pub(crate) fn announced(&mut self, subagent: Announced<'_>) -> Vec<TaskMessage> {
+    pub(crate) fn announced(&mut self, subagent: &Subagent) -> Vec<TaskMessage> {
         let child = &subagent.origin.child;
         if self.ended.contains(child) {
             return Vec::new();
@@ -173,20 +164,20 @@ impl SubagentTasks {
             let id = subagent.origin.parent_tool_call.0.clone();
             messages.push(TaskMessage::Started(TaskStarted {
                 task: TaskRef::new(&id),
-                description: subagent.name.to_owned(),
+                description: subagent.name.clone(),
                 task_type: SUBAGENT_TASK_TYPE,
-                prompt: subagent.prompt.map(str::to_owned),
+                prompt: subagent.prompt.clone(),
             }));
             self.running.push(Task {
                 child: child.clone(),
                 id,
-                description: subagent.name.to_owned(),
+                description: subagent.name.clone(),
                 started_at: subagent.started_at,
                 total_tokens: 0,
                 tool_uses: 0,
             });
         }
-        if let Some(end) = subagent.ended {
+        if let Some(end) = &subagent.ended {
             let (status, summary) = verdict(end);
             messages.extend(self.end_where(|task| task.child == *child, status, summary));
         }
@@ -261,7 +252,7 @@ fn epoch_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use maki_protocol::ToolCallId;
+    use maki_protocol::{Origin, ToolCallId};
     use maki_providers::{ContentBlock, Role};
     use serde_json::{Value, json};
     use test_case::test_case;
@@ -295,13 +286,18 @@ mod tests {
         }
     }
 
-    fn announce<'a>(origin: &'a Origin, ended: Option<&'a SubagentEnd>) -> Announced<'a> {
-        Announced {
-            origin,
-            name: DESCRIPTION,
-            prompt: Some(PROMPT),
+    fn announce(origin: &Origin, ended: Option<&SubagentEnd>) -> Subagent {
+        Subagent {
+            origin: origin.clone(),
+            name: DESCRIPTION.into(),
+            prompt: Some(PROMPT.into()),
+            model: None,
+            parent_call: None,
+            options: None,
             started_at: epoch_ms(),
-            ended,
+            context_tokens: None,
+            ended: ended.cloned(),
+            plugin: None,
         }
     }
 
@@ -340,7 +336,7 @@ mod tests {
         let mut tasks = SubagentTasks::new(wire_name);
         let origin = origin(TASK_ID, CHILD);
 
-        let [(STARTED, started)] = &wire(tasks.announced(announce(&origin, None)))[..] else {
+        let [(STARTED, started)] = &wire(tasks.announced(&announce(&origin, None)))[..] else {
             panic!("the first announcement starts the task");
         };
         assert_eq!(
@@ -354,7 +350,7 @@ mod tests {
             })
         );
         assert!(
-            tasks.announced(announce(&origin, None)).is_empty(),
+            tasks.announced(&announce(&origin, None)).is_empty(),
             "{ONCE}"
         );
 
@@ -367,7 +363,7 @@ mod tests {
         assert_eq!(progress["usage"]["total_tokens"], CONTEXT_TOKENS);
 
         let done = end(SubagentStatus::Done);
-        let [(NOTIFICATION, ended)] = &wire(tasks.announced(announce(&origin, Some(&done))))[..]
+        let [(NOTIFICATION, ended)] = &wire(tasks.announced(&announce(&origin, Some(&done))))[..]
         else {
             panic!("the announced end ends the task");
         };
@@ -376,7 +372,7 @@ mod tests {
         assert_eq!(ended["output_file"], NO_OUTPUT_FILE);
 
         assert!(
-            tasks.announced(announce(&origin, Some(&done))).is_empty(),
+            tasks.announced(&announce(&origin, Some(&done))).is_empty(),
             "{ONCE}"
         );
         assert!(tasks.finish().is_empty(), "{ONCE}");
@@ -387,8 +383,8 @@ mod tests {
         let mut tasks = SubagentTasks::new(wire_name);
         let first = origin(TASK_ID, CHILD);
         let second = origin(OTHER_TASK_ID, OTHER_CHILD);
-        tasks.announced(announce(&first, None));
-        tasks.announced(announce(&second, None));
+        tasks.announced(&announce(&first, None));
+        tasks.announced(&announce(&second, None));
 
         let ended = wire(tasks.finish());
 

@@ -660,8 +660,8 @@ impl Driver {
                     let withdrawn = self.router.withdraw_settled(&self.log.view);
                     self.publish_resolved(withdrawn, AskResolver::Withdrawn);
                 }
-                SessionEvent::Subagent { origin: ref of, .. } => {
-                    let child = of.child.clone();
+                SessionEvent::Subagent(ref subagent) => {
+                    let child = subagent.origin.child.clone();
                     self.log.publish(origin, by.cloned(), event);
                     let view = &self.log.view;
                     if let Some(subagent) = view.subagents.get(&child) {

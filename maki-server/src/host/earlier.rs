@@ -16,8 +16,8 @@ use maki_agent::{
     TaskEnd, TextOutput, ToolDoneEvent, ToolOutput, ToolStartEvent, observation_detail,
 };
 use maki_protocol::{
-    CommittedMessage, MessageId, Origin, SessionEvent, SessionId, SessionTotals, SubagentEnd,
-    SubagentOptions, SubagentStatus, ToolCall, ToolCallId,
+    CommittedMessage, MessageId, Origin, SessionEvent, SessionId, SessionTotals, Subagent,
+    SubagentEnd, SubagentOptions, SubagentStatus, ToolCall, ToolCallId,
 };
 #[cfg(any(test, feature = "testing"))]
 use maki_protocol::{Seq, Sequenced, SessionView};
@@ -422,10 +422,7 @@ impl Teller<'_> {
         child: SessionId,
     ) -> Vec<Projected> {
         let opened = self.opened(task, child);
-        let SessionEvent::Subagent { origin, .. } = &opened else {
-            return Vec::new();
-        };
-        let origin = origin.clone();
+        let origin = opened.origin.clone();
         if !self.takes(&(&opened, chat)) {
             return Vec::new();
         }
@@ -453,7 +450,7 @@ impl Teller<'_> {
         };
         let opened = Projected {
             origin: None,
-            event: opened,
+            event: SessionEvent::Subagent(opened),
         };
         let said = once(reset).chain(cost).map(|event| Projected {
             origin: Some(origin.clone()),
@@ -479,7 +476,7 @@ impl Teller<'_> {
     }
 
     /// The file says how a subagent ended only if it failed.
-    fn opened(&self, task: &StoredSubagent, child: SessionId) -> SessionEvent {
+    fn opened(&self, task: &StoredSubagent, child: SessionId) -> Subagent {
         let started_at = started_at(task, self.stored);
         let status = match (&task.error, task.started_at, task.ended_at) {
             (Some(_), ..) => SubagentStatus::Error,
@@ -488,7 +485,7 @@ impl Teller<'_> {
             _ => SubagentStatus::Done,
         };
         let ended_at = task.ended_at.map(|at| at * MS_PER_SECOND);
-        SessionEvent::Subagent {
+        Subagent {
             origin: Origin {
                 parent_tool_call: ToolCallId(task.tool_use_id.clone()),
                 child,

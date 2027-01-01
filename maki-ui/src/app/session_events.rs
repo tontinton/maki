@@ -297,7 +297,7 @@ impl App {
                     self.measure_turn(MAIN_CHAT, &turn, context_size);
                 }
             }
-            SessionEvent::Subagent { origin, ended, .. } => {
+            SessionEvent::Subagent(Subagent { origin, ended, .. }) => {
                 let is_left = cut || self.outlives_its_call(&origin.child);
                 if let Some(idx) = self.follow_subagent(&origin.child, is_left) {
                     self.end_subagent(idx, ended.as_ref());

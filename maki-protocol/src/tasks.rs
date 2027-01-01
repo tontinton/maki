@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 use std::iter::once;
 
-use crate::event::{SessionEvent, SubagentStatus, ToolCall, ToolPart, ToolStatus};
+use crate::event::{SessionEvent, Subagent, SubagentStatus, ToolCall, ToolPart, ToolStatus};
 use crate::ids::{SessionId, ToolCallId};
-use crate::view::{SessionView, Subagent};
+use crate::view::SessionView;
 
 const PART_SEP: char = '/';
 
@@ -164,7 +164,7 @@ pub fn is_wrapper(is_working: bool, children: impl IntoIterator<Item = bool>) ->
 pub fn moves_tasks(event: &SessionEvent) -> bool {
     matches!(
         event,
-        SessionEvent::Subagent { .. }
+        SessionEvent::Subagent(_)
             | SessionEvent::ToolCall { .. }
             | SessionEvent::RunStarted { .. }
             | SessionEvent::RunEnded { .. }
@@ -389,7 +389,7 @@ mod tests {
             error: None,
             ended_at: Some(ENDED),
         });
-        let event = SessionEvent::Subagent {
+        let event = SessionEvent::Subagent(Subagent {
             origin: origin(call),
             name: NAME.into(),
             prompt: None,
@@ -400,7 +400,7 @@ mod tests {
             context_tokens: None,
             ended,
             plugin: Some(PLUGIN.into()),
-        };
+        });
         (None, event)
     }
 

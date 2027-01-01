@@ -6,7 +6,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::SnapshotLine;
 use maki_protocol::{
     ApiError, Command, Origin, PromptInput, QueueItemId, RejectCode, Seq, Sequenced, SessionEvent,
-    SessionId, SessionView, SteerKind, SubagentEnd, SubagentStatus, ToolCall, ToolCallId, Unread,
+    SessionId, SessionView, SteerKind, Subagent, SubagentEnd, SubagentStatus, ToolCall, ToolCallId,
+    Unread,
 };
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
@@ -44,7 +45,7 @@ fn origin(name: &str) -> Origin {
 }
 
 fn subagent(name: &str, started_at: u64, ended: Option<SubagentStatus>) -> SessionEvent {
-    SessionEvent::Subagent {
+    SessionEvent::Subagent(Subagent {
         origin: origin(name),
         name: name.into(),
         prompt: None,
@@ -60,7 +61,7 @@ fn subagent(name: &str, started_at: u64, ended: Option<SubagentStatus>) -> Sessi
             ended_at: None,
         }),
         plugin: None,
-    }
+    })
 }
 
 fn tell_child(there: &mut There, event: SessionEvent) {
@@ -164,9 +165,9 @@ fn a_subagent_that_failed_says_why(open: fn(SessionView) -> There) {
     let mut there = open(running_call());
     there.tell(subagent(FIRST, 0, None));
     let mut failed = subagent(FIRST, 0, Some(SubagentStatus::Error));
-    if let SessionEvent::Subagent {
+    if let SessionEvent::Subagent(Subagent {
         ended: Some(end), ..
-    } = &mut failed
+    }) = &mut failed
     {
         end.summary = Some(format!("{REASON}\n{PROMPT}"));
         end.error = Some(REASON.into());

@@ -38,31 +38,7 @@ pub enum UiEvent {
     /// A plugin opened a window, or the prefix tells of one that is open. The
     /// host sends it once per window and always ahead of the ack of the
     /// `UiInput::Run` that led to it.
-    Open {
-        win: WinId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        to: Option<SubscriptionId>,
-        /// The window takes the keyboard. In a prefix too, so of several the
-        /// last one has it, as if they opened one after the other.
-        focus: bool,
-        /// The keys a window without `focus` takes while it is on screen, in
-        /// `maki.keymap` notation like `<C-n>`. They never change. One with
-        /// `focus` takes every key, so it names none.
-        keys: Vec<String>,
-        /// The keys plugins bound for the text of the window. One without `focus`
-        /// takes them like `keys`, each in its mode. In one with `focus` a client
-        /// needs them only to know what each key does there.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        bound: Vec<UiBinding>,
-        /// A client places and draws the window by it on its own screen.
-        config: FloatConfig,
-        /// All of them. Their colors are names of styles, which the client
-        /// resolves with its own theme.
-        lines: Vec<SnapshotLine>,
-        /// As in `Change`, `None` until the plugin set one.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cursor: Option<u32>,
-    },
+    Open(OpenWindow),
     /// The plugin changed an open window. `None` leaves a part as it is, and
     /// at least one is set. The parts hold in the order they stand here, so
     /// the cursor is a line of the new body.
@@ -98,24 +74,14 @@ pub enum UiEvent {
     ///
     /// A client shows one list. The host closes the last one of a client ahead
     /// of the next.
-    Pick {
-        win: WinId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        to: Option<SubscriptionId>,
-        /// All rows, also those that no filter leaves.
-        list: PickList,
-    },
+    Pick(OpenPick),
     /// The plugin changed an open list. Each patch builds on the one before it.
     PickChange { win: WinId, patch: PickPatch },
     /// A plugin wants something that only the client in `to` can do, and waits
     /// for its `UiInput::Reply`. There is no deadline, as an editor can be open
     /// for an hour. A client hears of a call again in a prefix, and does it only
     /// if it did not begin before.
-    Call {
-        call: UiCallId,
-        to: SubscriptionId,
-        ask: UiAsk,
-    },
+    Call(PendingCall),
     /// The call is over. Sent once, as the `Reply` comes in or as the subscription
     /// in `to` ends. For an edited file it waits until the text is written.
     CallOver {
@@ -136,6 +102,56 @@ pub enum UiEvent {
         to: Option<SubscriptionId>,
         text: String,
     },
+}
+
+/// A window as a plugin opened it. In a fold or a prefix every `UiEvent::Change` since is
+/// in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenWindow {
+    pub win: WinId,
+    /// The client that shows it, `None` for all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<SubscriptionId>,
+    /// The window takes the keyboard. In a prefix too, so of several the
+    /// last one has it, as if they opened one after the other.
+    pub focus: bool,
+    /// The keys a window without `focus` takes while it is on screen, in
+    /// `maki.keymap` notation like `<C-n>`. They never change. One with
+    /// `focus` takes every key, so it names none.
+    pub keys: Vec<String>,
+    /// The keys plugins bound for the text of the window. One without `focus`
+    /// takes them like `keys`, each in its mode. In one with `focus` a client
+    /// needs them only to know what each key does there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound: Vec<UiBinding>,
+    /// A client places and draws the window by it on its own screen.
+    pub config: FloatConfig,
+    /// All of them. Their colors are names of styles, which the client
+    /// resolves with its own theme.
+    pub lines: Vec<SnapshotLine>,
+    /// As in `UiEvent::Change`, `None` until the plugin set one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u32>,
+}
+
+/// A list to pick from, with every `UiEvent::PickChange` since as in [`OpenWindow`]. What the
+/// user typed and where his cursor is only his client knows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenPick {
+    pub win: WinId,
+    /// As in [`OpenWindow`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<SubscriptionId>,
+    /// All rows, also those that no filter leaves.
+    pub list: PickList,
+}
+
+/// What a plugin waits for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingCall {
+    pub call: UiCallId,
+    pub to: SubscriptionId,
+    pub ask: UiAsk,
 }
 
 /// What only a client can do. All else a plugin asks for the host answers

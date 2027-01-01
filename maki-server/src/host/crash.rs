@@ -907,12 +907,12 @@ impl World {
     fn note_task(&mut self, told: &Sequenced) {
         match (&told.event, &told.origin) {
             (
-                SessionEvent::Subagent {
+                SessionEvent::Subagent(Subagent {
                     origin,
                     parent_call,
                     ended,
                     ..
-                },
+                }),
                 _,
             ) => {
                 let id = &origin.parent_tool_call.0;

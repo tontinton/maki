@@ -1512,7 +1512,7 @@ mod tests {
             });
             for projected in projected {
                 let of = match &projected.event {
-                    SessionEvent::Subagent { origin, .. } => Some(origin.child.clone()),
+                    SessionEvent::Subagent(subagent) => Some(subagent.origin.child.clone()),
                     _ => None,
                 };
                 self.view.apply(&Sequenced {

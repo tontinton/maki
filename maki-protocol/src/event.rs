@@ -292,26 +292,7 @@ pub enum SessionEvent {
         tools: Vec<ToolInfo>,
     },
     /// The subagent's whole current state, replacing the last one.
-    Subagent {
-        origin: Origin,
-        name: String,
-        prompt: Option<String>,
-        model: Option<String>,
-        /// The call it runs under when that is not its own `task` call, like
-        /// the `batch` it is a part of. Once that call moves, `/tasks` lists
-        /// the subagent under it.
-        parent_call: Option<ToolCallId>,
-        /// What it runs with. `None` reads as the parent's settings.
-        options: Option<SubagentOptions>,
-        /// Epoch milliseconds.
-        started_at: u64,
-        context_tokens: Option<u32>,
-        ended: Option<SubagentEnd>,
-        /// The plugin that opened it, its owner once the call it runs under
-        /// has a `moved_at`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        plugin: Option<String>,
-    },
+    Subagent(Subagent),
     Compaction {
         stage: CompactionStage,
     },
@@ -920,6 +901,28 @@ pub enum RuleLayer {
 pub enum RuleEffect {
     Allow,
     Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Subagent {
+    pub origin: Origin,
+    pub name: String,
+    pub prompt: Option<String>,
+    pub model: Option<String>,
+    /// The call it runs under when that is not its own `task` call, like
+    /// the `batch` it is a part of. Once that call moves, `/tasks` lists
+    /// the subagent under it.
+    pub parent_call: Option<ToolCallId>,
+    /// What it runs with. `None` reads as the parent's settings.
+    pub options: Option<SubagentOptions>,
+    /// Epoch milliseconds.
+    pub started_at: u64,
+    pub context_tokens: Option<u32>,
+    pub ended: Option<SubagentEnd>,
+    /// The plugin that opened it, its owner once the call it runs under
+    /// has a `moved_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

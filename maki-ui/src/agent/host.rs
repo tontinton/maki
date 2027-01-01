@@ -16,7 +16,7 @@ use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, BtwId, BtwUpdate, CommandAck, CommandKey, DropReason, Mode, PlanAct, QueueItemId,
     ResumePoint, RunRecord, Seq, Sequenced, SessionConfig, SessionEvent, SessionId, SessionView,
-    ShellId, Subscription, SubscriptionId, ToolBodyPatch, is_unanswered, splice_lines,
+    ShellId, Subagent, Subscription, SubscriptionId, ToolBodyPatch, is_unanswered, splice_lines,
 };
 use maki_providers::provider::BoxFuture;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -664,7 +664,7 @@ impl TabHost {
     fn note(&mut self, told: &Sequenced) -> Option<HostUpdate> {
         let by = told.by.as_ref();
         match &told.event {
-            SessionEvent::Subagent { origin, ended, .. } => {
+            SessionEvent::Subagent(Subagent { origin, ended, .. }) => {
                 let child = ended.is_none().then(|| origin.child.clone());
                 self.queue
                     .subagent(origin.parent_tool_call.0.clone(), child);

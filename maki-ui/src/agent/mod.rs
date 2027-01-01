@@ -1501,7 +1501,7 @@ maki.api.register_tool({
             run_id: FIRST_RUN,
         };
         handles.stream().send_envelope(envelope).unwrap();
-        let opened = |event: &SessionEvent| matches!(event, SessionEvent::Subagent { .. });
+        let opened = |event: &SessionEvent| matches!(event, SessionEvent::Subagent(_));
         let said = told_until(&mut handles, |update| is_told(update, opened));
         take(&mut app, &handles, said);
 

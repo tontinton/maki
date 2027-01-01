@@ -17,7 +17,8 @@ use maki_acp::router::plain_line;
 use maki_agent::SnapshotLine;
 use maki_lua::{Border, Dimension, FloatConfig, InputMode, Key, PASTE, SLICE_WARN, TitlePos};
 use maki_protocol::{
-    CommandKey, OpenWindow, SessionView, UiBinding, UiCallId, UiEvent, UiInput, UiKey, WinId,
+    CommandKey, OpenPick, OpenWindow, PendingCall, SessionView, UiBinding, UiCallId, UiEvent,
+    UiInput, UiKey, WinId,
 };
 #[cfg(test)]
 use maki_protocol::{Seq, Sequenced, SessionEvent};
@@ -364,7 +365,7 @@ impl App {
     /// `event` is in the fold already.
     pub(super) fn follow_ui(&mut self, event: &UiEvent) {
         match event {
-            UiEvent::Open { win, to, .. } => {
+            UiEvent::Open(OpenWindow { win, to, .. }) => {
                 if self.queue.tab.is_for_tab(to.as_ref())
                     && let Some(told) = told(&self.view, win)
                 {
@@ -415,13 +416,13 @@ impl App {
                     self.show_due_flash();
                 }
             }
-            UiEvent::Pick { win, to, .. } => {
+            UiEvent::Pick(OpenPick { win, to, .. }) => {
                 if self.queue.tab.is_for_tab(to.as_ref()) {
                     self.show_pick(win);
                 }
             }
             UiEvent::PickChange { win, patch } => self.change_pick(win, patch),
-            UiEvent::Call { call, to, ask } => {
+            UiEvent::Call(PendingCall { call, to, ask }) => {
                 if self.queue.tab.is_for_tab(Some(to)) {
                     self.begin_call(call, ask);
                 }

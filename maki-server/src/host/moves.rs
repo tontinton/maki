@@ -842,7 +842,7 @@ maki.api.register_tool({
         ];
         let (rig, mut watch) = Rig::new(turns, BackgroundMode::Detached).await;
         let opened = |event: &Sequenced| match &event.event {
-            SessionEvent::Subagent { origin, .. } => Some(origin.clone()),
+            SessionEvent::Subagent(subagent) => Some(subagent.origin.clone()),
             _ => None,
         };
         let own = find(&mut watch, opened).await;
@@ -850,7 +850,7 @@ maki.api.register_tool({
         let stopped = rig.send(&watch, SECOND, stop_task(&call)).await;
         assert_eq!(stopped, Ok(CommandAck::Accepted));
         let ended = |event: &Sequenced| match &event.event {
-            SessionEvent::Subagent { ended, .. } => ended.clone(),
+            SessionEvent::Subagent(subagent) => subagent.ended.clone(),
             _ => None,
         };
         let end = find(&mut watch, ended).await;

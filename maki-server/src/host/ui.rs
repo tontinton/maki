@@ -25,9 +25,9 @@ use maki_lua::{
     changed_lines,
 };
 use maki_protocol::{
-    ApiError, CommandAck, CommandInfo, CommandKey, OpenWindow, RejectCode, SessionEvent,
-    SubscriptionId, ToolBodyPatch, UiAnswer, UiAsk, UiBinding, UiCallId, UiEvent, UiInput, UiKey,
-    UiLists, WinId,
+    ApiError, CommandAck, CommandInfo, CommandKey, OpenPick, OpenWindow, PendingCall, RejectCode,
+    SessionEvent, SubscriptionId, ToolBodyPatch, UiAnswer, UiAsk, UiBinding, UiCallId, UiEvent,
+    UiInput, UiKey, UiLists, WinId,
 };
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -443,7 +443,7 @@ impl Windows {
                 };
                 let bound = float.bound(&self.readers.keys);
                 let window = Window::new(client, Some(float), event_tx, cmd_rx);
-                let opened = UiEvent::Open {
+                let opened = UiEvent::Open(OpenWindow {
                     win: window.win.clone(),
                     to: window.to.clone(),
                     focus,
@@ -452,7 +452,7 @@ impl Windows {
                     config,
                     lines,
                     cursor: None,
-                };
+                });
                 self.open(window, focus, opened, log, acks);
             }
             UiAction::OpenPick {
@@ -463,11 +463,11 @@ impl Windows {
                 ..
             } => {
                 let window = Window::new(client, None, event_tx, cmd_rx);
-                let opened = UiEvent::Pick {
+                let opened = UiEvent::Pick(OpenPick {
                     win: window.win.clone(),
                     to: window.to.clone(),
                     list,
-                };
+                });
                 self.open(window, true, opened, log, acks);
             }
             UiAction::FlashFor { client, text, .. } => {
@@ -561,11 +561,11 @@ impl Windows {
         };
         let call = UiCallId(mint());
         let writes = matches!(ask, UiAsk::Edit { text: Some(_), .. });
-        let asked = UiEvent::Call {
+        let asked = UiEvent::Call(PendingCall {
             call: call.clone(),
             to: to.clone(),
             ask,
-        };
+        });
         tell(log, asked);
         self.let_go(&to, acks);
         self.calls.push(Call {
@@ -897,8 +897,8 @@ mod tests {
     use maki_lua::{EventHandle, Interaction, NO_UI_ERR, SessionRequest, UiReply};
     use maki_protocol::{
         AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, ConfigChange,
-        ExcludedTools, ListFilter, Mode, OpenPick, OpenSession, PlanAct, Policy, PromptInput,
-        QuestionMode, RunOutcome, SessionApi, SessionId, StartConfig, Subscriber, feature,
+        ExcludedTools, ListFilter, Mode, OpenSession, PlanAct, Policy, PromptInput, QuestionMode,
+        RunOutcome, SessionApi, SessionId, StartConfig, Subscriber, feature,
     };
     use maki_providers::Role;
     use maki_providers::test_support::isolated_home;
@@ -1425,7 +1425,7 @@ maki.api.register_command({
     }
 
     fn opened(watch: &Watch) -> usize {
-        let is_open = |event: &&UiEvent| matches!(event, UiEvent::Open { .. });
+        let is_open = |event: &&UiEvent| matches!(event, UiEvent::Open(_));
         told(watch).filter(is_open).count()
     }
 
@@ -1871,7 +1871,7 @@ maki.api.register_command({
         assert_eq!(ran, Ok(CommandAck::Accepted));
         let known = format!("0 {STATUS_IDLE} {MAIN_TASK_ID}");
         until(&mut watch, |watch| flashed(watch, &me, &known)).await;
-        assert!(told(&watch).all(|event| !matches!(event, UiEvent::Call { .. })));
+        assert!(told(&watch).all(|event| !matches!(event, UiEvent::Call(_))));
     }
 
     #[test_case(UiAnswer::Done, "true" ; "it_went")]

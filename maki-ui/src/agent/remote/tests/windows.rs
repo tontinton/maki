@@ -92,16 +92,7 @@ fn window(to: Option<&str>, line: &str) -> OpenWindow {
 }
 
 fn opened(window: OpenWindow) -> UiEvent {
-    UiEvent::Open {
-        win: window.win,
-        to: window.to,
-        focus: window.focus,
-        keys: window.keys,
-        bound: window.bound,
-        config: window.config,
-        lines: window.lines,
-        cursor: window.cursor,
-    }
+    UiEvent::Open(window)
 }
 
 fn closed() -> UiEvent {
@@ -912,11 +903,11 @@ fn list() -> PickList {
 }
 
 fn picks(list: PickList) -> UiEvent {
-    UiEvent::Pick {
+    UiEvent::Pick(OpenPick {
         win: WinId(LIST.into()),
         to: Some(SubscriptionId(OWN.into())),
         list,
-    }
+    })
 }
 
 fn did(key: &str, row: Option<&str>, query: &str, text: Option<&str>) -> UiInput {
@@ -1332,11 +1323,11 @@ fn hints_and_segments_of_plugins_are_drawn(on: On) {
 }
 
 fn asks(ask: UiAsk) -> UiEvent {
-    UiEvent::Call {
+    UiEvent::Call(PendingCall {
         call: UiCallId(CALL.into()),
         to: SubscriptionId(OWN.into()),
         ask,
-    }
+    })
 }
 
 fn replies(answer: UiAnswer) -> UiInput {

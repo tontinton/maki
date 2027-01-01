@@ -27,7 +27,7 @@ use maki_protocol::{
     Origin, PermissionAnswer, PermissionAsk, Policy, PromptInput, QuestionMode, QueueItemId,
     RejectCode, ResumePoint, RunCause, RunId, RunOutcome, Seq, Sequenced, SessionApi, SessionEvent,
     SessionId, SessionInfo, SessionSummary, SessionTotals, SessionView, StartConfig, SteerKind,
-    StopReason, SubagentEnd, SubagentStatus, SubscribeRequest, Subscriber, Subscription,
+    StopReason, Subagent, SubagentEnd, SubagentStatus, SubscribeRequest, Subscriber, Subscription,
     SubscriptionId, TaskEnd, ToolCall, ToolCallId, ToolStatus, UiInput, feature,
 };
 use maki_providers::{Message, Role};
@@ -1199,7 +1199,7 @@ async fn subagent_ask_carries_origin(api: &dyn SessionApi, cwd: &Path) {
         .expect(SEND_FAILED);
     let origin: Origin = watch
         .find(|event| match &event.event {
-            SessionEvent::Subagent { origin, .. } => Some(origin.clone()),
+            SessionEvent::Subagent(subagent) => Some(subagent.origin.clone()),
             _ => None,
         })
         .await;
@@ -2598,12 +2598,12 @@ async fn cancel_tool_stops_one_call(api: &dyn SessionApi, cwd: &Path) {
 async fn subagent_ended(watch: &mut Watch, child: &SessionId) -> SubagentEnd {
     let (end, started_at) = watch
         .find(|event| match &event.event {
-            SessionEvent::Subagent {
+            SessionEvent::Subagent(Subagent {
                 origin,
                 started_at,
                 ended: Some(end),
                 ..
-            } if origin.child == *child => Some((end.clone(), *started_at)),
+            }) if origin.child == *child => Some((end.clone(), *started_at)),
             _ => None,
         })
         .await;
@@ -2618,11 +2618,11 @@ async fn subagent_ended(watch: &mut Watch, child: &SessionId) -> SubagentEnd {
 async fn announced_child(watch: &mut Watch) -> SessionId {
     watch
         .find(|event| match &event.event {
-            SessionEvent::Subagent {
+            SessionEvent::Subagent(Subagent {
                 origin,
                 ended: None,
                 ..
-            } => Some(origin.child.clone()),
+            }) => Some(origin.child.clone()),
             _ => None,
         })
         .await
