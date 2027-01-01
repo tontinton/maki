@@ -35,7 +35,7 @@ use tokio::sync::oneshot;
 use tokio::task;
 
 use super::driver::Driver;
-use super::{Hosted, Hosting, LocalHost, Request, answered, blocking, mint, request, stored_title};
+use super::{Hosted, Hosting, LocalHost, Request, answered, blocking, mint, stored_title};
 use crate::persist::retitle_unopened;
 use crate::services::quota;
 
@@ -221,12 +221,7 @@ impl LocalHost {
         look: impl FnOnce(&Driver) -> T + Send + 'static,
     ) -> Result<T, String> {
         let (session, hosted) = self.live_of(asker)?;
-        let looked = request(&hosted.requests, &session, |reply| {
-            Request::Look(Box::new(move |driver: &Driver| {
-                let _ = reply.send(look(driver));
-            }))
-        });
-        looked.await.map_err(said)
+        hosted.look(&session, look).await.map_err(said)
     }
 
     /// A change, as a client sends it.

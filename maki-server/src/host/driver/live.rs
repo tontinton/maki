@@ -1,7 +1,7 @@
 //! What a listing says a session is at, which whoever restarts or stops its
 //! process goes by.
 
-use maki_protocol::{LiveState, SessionView, ThreadView};
+use maki_protocol::{LiveState, SessionSummary, SessionView, ThreadView};
 
 use super::{Driver, Lifecycle};
 
@@ -9,7 +9,7 @@ impl Driver {
     /// The fold's word, but never `Idle` ahead of a run no event told of yet: one
     /// that was handed over, one that waits for a rewind, or one that a result
     /// wakes in a session that ends after its background work.
-    pub(super) fn live_state(&self) -> LiveState {
+    fn live_state(&self) -> LiveState {
         let view = &self.log.view;
         let is_due = !self.rewinds.is_empty() || !view.queue.is_empty();
         let is_ending =
@@ -22,11 +22,22 @@ impl Driver {
         }
     }
 
+    pub(in crate::host) fn summary(&self) -> SessionSummary {
+        SessionSummary {
+            id: self.session.clone(),
+            cwd: self.cwd.clone(),
+            title: self.log.view.title.clone(),
+            updated_at: Some(self.log.updated_at()),
+            state: Some(self.live_state()),
+            needs_input: self.router.needs_input(),
+        }
+    }
+
     /// Whether work is lost, or never happens, if the process ends now. This is the
     /// whole list, see [`LocalHost::is_busy`].
     ///
     /// [`LocalHost::is_busy`]: crate::host::LocalHost::is_busy
-    pub(super) fn is_busy(&self) -> bool {
+    pub(in crate::host) fn is_busy(&self) -> bool {
         // A run, a prompt or a rewind that waits, and a `!`.
         self.live_state() != LiveState::Idle
             || !self.shells.is_idle()
@@ -63,7 +74,7 @@ mod tests {
         Ask, AskId, AskKinds, BackgroundMode, BackgroundTask, CancelTarget, ClientInfo, ClientKind,
         Command, CommandKey, Cursor, CursorSide, ExcludedTools, ListFilter, OpenSession,
         PendingAsk, Policy, PromptInput, QuestionMode, SessionApi, SessionEvent, SessionId,
-        SessionSummary, StartConfig, Subscriber, ToolCallId, ToolStatus,
+        StartConfig, Subscriber, ToolCallId, ToolStatus,
     };
     use tempfile::TempDir;
     use test_case::test_case;

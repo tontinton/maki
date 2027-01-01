@@ -35,7 +35,6 @@ mod ui;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::io::{self, Write as _};
-use std::mem;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -46,17 +45,17 @@ use async_trait::async_trait;
 use futures::future::join;
 use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
-use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
+use maki_agent::tools::{LocalTool, LocalTools};
 use maki_agent::{AgentMode, History, SessionEndReason, cut_size, owe_cut_answers};
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, UnattendedAsks};
-use maki_lua::{UiAction, sanitize_message};
+use maki_lua::UiAction;
 use maki_protocol::{
-    ApiError, BackgroundMode, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
-    EndReason, FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig, Mode,
-    OpenSession, Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo,
-    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId, TrustGrant, UiAnswer, UiAsk, UiCallId,
+    ApiError, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide, EndReason,
+    FileSearch, FoundFiles, HostInfo, ListFilter, McpServerConfig, Mode, OpenSession, Policy,
+    QuestionMode, RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo, SessionSummary,
+    SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
+    TrustGrant, UiAnswer, UiAsk, UiCallId,
 };
 use maki_providers::Message;
 use maki_providers::model::Model;
@@ -74,28 +73,17 @@ use tokio::time::timeout;
 use tracing::warn;
 
 use self::asked::route;
-use self::driver::{Carried, Driver, Opening, PendingCost};
+use self::driver::{Carried, Driver, PendingCost};
 pub use self::driver::{WRITER_DRAIN, stored_title};
 #[cfg(any(test, feature = "testing"))]
 pub use self::earlier::stored_view;
-use self::lists::Lists;
 use self::paths::{Found, Plans, named_plan};
-use self::place::Place;
-use self::rows::Rows;
-use self::shell::Shells;
 pub use self::shutdown::{SHUTDOWN_LIMIT, Shutdown};
 pub use self::ui::PluginUi;
 use self::ui::{Readers, Windows};
-use crate::asks::question_tool;
 use crate::lua::LuaHost;
-use crate::persist::{
-    Draft, Recorder, Recording, StorageWriter, Unpriced, WeakRecorder, remove_calls,
-    rules_from_stored, unnamed_tasks,
-};
-use crate::runtime::{RuntimeParams, SessionRuntime};
-use crate::services::commands::SessionCommands;
+use crate::persist::{Draft, StorageWriter, Unpriced, WeakRecorder, remove_calls, unnamed_tasks};
 use crate::services::models::Models;
-use crate::services::quota::Quotas;
 use crate::services::rules::SavedRules;
 use crate::services::{mcp, trust};
 
@@ -427,6 +415,20 @@ impl Hosted {
         !self.requests.is_closed()
     }
 
+    /// A read of the live session, on its driver.
+    async fn look<T: Send + 'static>(
+        &self,
+        session: &SessionId,
+        look: impl FnOnce(&Driver) -> T + Send + 'static,
+    ) -> Result<T, ApiError> {
+        request(&self.requests, session, |reply| {
+            Request::Look(Box::new(move |driver: &Driver| {
+                let _ = reply.send(look(driver));
+            }))
+        })
+        .await
+    }
+
     /// Hands `command` to the session with what it names looked up, and answers where its
     /// ack comes, see [`LocalHost::send`].
     async fn take(
@@ -476,7 +478,7 @@ enum Request {
     },
     /// What a plugin shows in the session, see [`route`].
     Shown(Box<UiAction>),
-    /// What a plugin reads of the session.
+    /// See [`Hosted::look`].
     Look(Box<dyn FnOnce(&Driver) + Send>),
     /// What a plugin wants of a client. Without an answer nobody does it.
     Ask {
@@ -504,13 +506,6 @@ enum Request {
         reason: EndReason,
         reply: oneshot::Sender<SessionTotals>,
     },
-    Summary {
-        reply: oneshot::Sender<LiveSummary>,
-    },
-    /// The history as clients were told it, for a fork.
-    Transcript {
-        reply: oneshot::Sender<Transcript>,
-    },
 }
 
 /// A live session's history as its clients know it, each message under its
@@ -523,31 +518,8 @@ struct Transcript {
     /// What the last request measured, the context the clients see.
     context_size: u32,
     model: String,
-    /// The live session's own copy, see [`Recorder::session`].
+    /// The live session's own copy, ahead of the disk.
     kept: Option<Arc<StoredSession>>,
-}
-
-struct LiveSummary {
-    cwd: PathBuf,
-    title: Option<String>,
-    state: LiveState,
-    needs_input: bool,
-    /// See [`LocalHost::is_busy`].
-    is_busy: bool,
-    /// Epoch milliseconds of the last event.
-    updated_at: u64,
-}
-
-/// A session to start, whatever opened it.
-struct Launch {
-    cwd: PathBuf,
-    resumed: Resumed,
-    claim: SessionClaim,
-    /// Whether the file has the session of `resumed` as it is.
-    is_on_disk: bool,
-    policy: Policy,
-    start: Start,
-    mcp_servers: Vec<McpServerConfig>,
 }
 
 /// What a client asked a session to start with, once nothing of it is refused.
@@ -561,9 +533,11 @@ struct Start {
     yolo: Option<bool>,
     context_window: Option<u32>,
     plans: Arc<Plans>,
+    policy: Policy,
+    mcp_servers: Vec<McpServerConfig>,
 }
 
-/// What `stored`, as its [`Recorder`] settled it, spent before this open. The
+/// What `stored`, as its recorder settled it, spent before this open. The
 /// `unpriced` rows wait for the catalog, which the open does not.
 fn carried(stored: &StoredSession, unpriced: Unpriced) -> Carried {
     let sum = |price: fn(&StoredTokenUsage) -> Option<f64>| {
@@ -745,12 +719,7 @@ impl LocalHost {
     ) -> Result<(PathBuf, Resumed, SessionClaim), ApiError> {
         let (Resumed { id: reference, .. }, claim) = self.claim_new(id).await?;
         let live = match self.live(source) {
-            Some(hosted) => Some(
-                request(&hosted.requests, source, |reply| Request::Transcript {
-                    reply,
-                })
-                .await?,
-            ),
+            Some(hosted) => Some(hosted.look(source, Driver::transcript).await?),
             None => None,
         };
         let storage = self.params.storage.clone();
@@ -797,10 +766,11 @@ impl LocalHost {
     async fn admit(
         &self,
         config: StartConfig,
-        mcp_servers: &[McpServerConfig],
+        policy: Policy,
+        mcp_servers: Vec<McpServerConfig>,
         planned: Option<PathBuf>,
     ) -> Result<Start, ApiError> {
-        mcp::check(mcp_servers)?;
+        mcp::check(&mcp_servers)?;
         let thinking = config.thinking.as_deref().map(parse_thinking).transpose()?;
         let model_policy = self.params.factory.model_policy();
         let model = match &config.model {
@@ -825,237 +795,9 @@ impl LocalHost {
             yolo: config.yolo,
             context_window: config.context_window,
             plans,
-        })
-    }
-
-    async fn spawn(&self, launch: Launch) -> Result<SessionInfo, ApiError> {
-        let Launch {
-            cwd,
-            mut resumed,
-            claim,
-            is_on_disk,
             policy,
-            start,
             mcp_servers,
-        } = launch;
-        let Start {
-            model_policy,
-            model,
-            thinking,
-            mode,
-            fast,
-            workflow,
-            yolo,
-            context_window: asked_cap,
-            plans,
-        } = start;
-        let session = SessionId(resumed.id.to_string());
-        let chat = resumed.id.id();
-        resumed.history = opened_history(mem::take(&mut resumed.history), chat);
-        let mut history_cwd = None;
-        let mut lost_plan = None;
-        if let Some(stored) = resumed.session.as_mut().map(Arc::make_mut) {
-            let ran_in = PathBuf::from(&stored.cwd);
-            history_cwd = ran_in.is_absolute().then_some(ran_in);
-            stored.set_cwd(cwd.to_string_lossy().into_owned());
-            lost_plan = stored::drop_lost_plan(&mut stored.meta);
-        }
-        let stored = resumed.session.clone();
-        let context_cap = asked_cap.or_else(|| stored.as_ref()?.meta.context_window);
-        let picked = thinking.or_else(|| {
-            let meta = &stored.as_ref()?.meta;
-            meta.thinking.filter(|_| meta.thinking_explicit)
-        });
-        let cell = Arc::new(ArcSwap::from_pointee(cwd.to_string_lossy().into_owned()));
-        let usage = usage_log(&self.params.storage, chat, Arc::clone(&cell));
-        let history = resumed.history.clone();
-        let mut setup = self
-            .params
-            .factory
-            .setup(SetupRequest {
-                cwd: cwd.clone(),
-                resumed,
-                mcp_servers,
-            })
-            .await?;
-        setup.model_policy = Arc::clone(&model_policy);
-        let mut notices = Vec::new();
-        if self.params.settings.tells_open_trust {
-            let faults = setup.permissions_config.faults.iter();
-            notices.extend(faults.map(|fault| sanitize_message(fault)));
-        }
-        notices.extend(lost_plan);
-        match (model, &stored) {
-            (Some(model), _) => setup.model = model,
-            (None, Some(stored)) => {
-                let (model, can_wait) = (&mut setup.model, !self.params.is_tui);
-                let kept = stored::keep_model(model, stored, &model_policy, can_wait);
-                notices.extend(kept.await);
-            }
-            (None, None) => {}
-        }
-        let configured = setup.defaults;
-        setup.defaults.thinking =
-            picked.or_else(|| setup.defaults.thinking_for(&setup.model.spec()));
-        let meta = stored.as_ref().map(|stored| &stored.meta);
-        if let Some(fast) = fast.or_else(|| meta.map(|meta| meta.fast)) {
-            setup.defaults.fast = fast;
-        }
-        if let Some(workflow) = workflow.or_else(|| meta.map(|meta| meta.workflow)) {
-            setup.defaults.workflow = workflow;
-        }
-        let mode = mode.unwrap_or_else(|| meta.map_or(Mode::Build, stored::mode));
-        let mode = with_plan_file(mode, &self.params.storage)?;
-        let start_mode = agent_mode(&mode)?;
-        let (trust, place) = {
-            let project = setup.project_config.clone();
-            let cwd = cwd.clone();
-            let storage = self.params.storage.clone();
-            let look = move || (trust::state(&project, &cwd, &storage), Place::at(&cwd));
-            blocking(look).await?
-        };
-        let project_answers = trust::project_answers(&trust);
-        if self.params.settings.tells_open_trust {
-            notices.extend(trust.open_notice());
-        }
-        let (raise, raised) = unbounded_channel();
-        // With the plugin off no session has the tool, whoever calls it.
-        let has_question = setup.registry.has(QUESTION_TOOL_NAME);
-        if has_question && matches!(policy.questions, QuestionMode::Ask) {
-            let tool = question_tool(raise, self.params.lua.clone());
-            setup.local_tools = with_tool(&setup.local_tools, QUESTION_TOOL_NAME, tool);
-        }
-        let commands = SessionCommands::discover(
-            self.params.settings.custom_commands,
-            cwd.clone(),
-            setup.mcp_handle.as_deref(),
-        )
-        .await;
-        let model = setup.model.clone();
-        let (defaults, mcp) = (setup.defaults, setup.mcp_handle.as_deref().cloned());
-        let models = self.params.models.clone();
-        let lists = Lists::new(models, mcp.clone(), setup.mcp_error.take());
-        let settings = self.params.settings.clone();
-        let shells = Shells::new(setup.config.clone(), settings.retained_bytes);
-        let quotas = Quotas::new(setup.timeouts);
-        let window = setup.model.context_window;
-        let context_window = context_cap.map_or(window, |cap| cap.min(window));
-        let wakes = matches!(policy.background, BackgroundMode::Wake);
-        let registry = Arc::clone(&setup.registry);
-        let tool_output_lines = setup.tool_output_lines;
-        let is_stored = stored.is_some();
-        let is_served = settings.folder.is_some();
-        // Nobody over a wire gets the rights that somebody else gave the session.
-        let restores_rights = self.params.is_tui && !is_served;
-        // All of it ahead of the start, or a plugin that hears of the session could work with
-        // rights it does not have.
-        let permissions = setup.take_up_permissions();
-        if let Some(stored) = stored.as_ref().filter(|_| restores_rights) {
-            permissions.load_session_rules(rules_from_stored(&stored.meta.session_rules));
-            permissions.set_session_yolo(stored.meta.yolo);
-        }
-        if let Some(on) = yolo {
-            permissions.set_session_yolo(Some(on));
-        }
-        let (runtime, events) = SessionRuntime::spawn(RuntimeParams {
-            setup,
-            policy,
-            mode: start_mode,
-            lua: self.params.lua.clone(),
-            connector: self.params.factory.connector(),
-            usage: Some(usage),
-            ends_without_model: self.params.settings.ends_without_model,
         })
-        .await;
-        // The agent reads the cap of a stored session itself, and no other.
-        runtime.cap_context(context_cap);
-        let writer = self.writer();
-        let (recorder, unpriced) = Recorder::open(Recording {
-            is_lasting: self.params.is_tui || is_served,
-            restores_rights,
-            claim,
-            stored,
-            is_on_disk,
-            cwd: cwd.clone(),
-            model: model.clone(),
-            transcript: Arc::clone(runtime.transcript()),
-            mailbox: runtime.mailbox().clone(),
-            permissions,
-            spend: runtime.spend().clone(),
-            writer: Arc::downgrade(&writer),
-        });
-        if self.registry.blanks().remove(&chat) {
-            recorder.delete_emptied();
-        }
-        let settled = recorder.session().filter(|_| is_stored);
-        let earlier = match &settled {
-            Some(settled) => {
-                let mailbox = runtime.mailbox().clone();
-                let queued_end = move |call: &str| mailbox.queued_end(call);
-                let budget = settings.earlier_bytes;
-                earlier::told(settled, &history, &registry, queued_end, budget).await
-            }
-            None => Vec::new(),
-        };
-        let rows = Rows::new(self.params.lua.clone(), registry, tool_output_lines);
-        let weak_recorder = recorder.downgrade();
-        let carried = settled.map(|settled| carried(&settled, unpriced));
-        let opening = Opening {
-            session: session.clone(),
-            cwd: cwd.clone(),
-            place,
-            model: model.spec(),
-            mode,
-            defaults,
-            configured,
-            notices,
-            is_thinking_picked: picked.is_some(),
-            commands,
-            mcp,
-            lists,
-            shells,
-            quotas,
-            storage: self.params.storage.clone(),
-            usage_cwd: self.params.is_tui.then_some(cell),
-            history,
-            earlier,
-            rows,
-            context_window,
-            context_cap,
-            carried,
-            project_answers,
-            settings,
-            lua: self.params.lua.clone(),
-            ui: self
-                .params
-                .lua
-                .clone()
-                .and_then(|lua| self.windows(lua, chat)),
-            wakes,
-            recorder,
-            writer: self.params.writer.is_none().then_some(writer),
-        };
-        let (requests, inbox) = unbounded_channel();
-        let registration = Registration {
-            registry: Arc::downgrade(&self.registry),
-            requests: requests.downgrade(),
-        };
-        let hosted = Hosted {
-            cwd,
-            history_cwd,
-            requests,
-            model_policy,
-            plans,
-            trust: Arc::new(trust),
-            sends: Arc::default(),
-            recorder: weak_recorder,
-        };
-        let info = self.session_info(session.clone(), &hosted);
-        // Before the driver runs, so even one that ends at once finds its
-        // entry to remove.
-        self.registry.sessions().insert(session, hosted);
-        tokio::spawn(Driver::new(opening, runtime, events, raised, inbox, registration).run());
-        Ok(info)
     }
 
     /// [`SessionApi::open`] for a tab whose session the last host of this process had. Nobody
@@ -1072,7 +814,7 @@ impl LocalHost {
     }
 
     async fn open_as(&self, req: OpenSession, is_pick: bool) -> Result<SessionInfo, ApiError> {
-        let launch = match req {
+        match req {
             OpenSession::New {
                 id,
                 cwd,
@@ -1082,16 +824,8 @@ impl LocalHost {
             } => {
                 let cwd = self.in_folder(cwd).await?;
                 let (resumed, claim) = self.claim_new(id).await?;
-                let start = self.admit(config, &mcp_servers, None).await?;
-                Launch {
-                    cwd,
-                    resumed,
-                    claim,
-                    is_on_disk: false,
-                    policy,
-                    start,
-                    mcp_servers,
-                }
+                let start = self.admit(config, policy, mcp_servers, None).await?;
+                self.spawn(cwd, resumed, claim, false, start).await
             }
             OpenSession::Resume {
                 id,
@@ -1132,21 +866,14 @@ impl LocalHost {
                     None => self.in_folder(PathBuf::from(&session.cwd)).await?,
                 };
                 let planned = session.meta.plan_path.clone().map(PathBuf::from);
-                let start = self.admit(config, &mcp_servers, planned).await?;
+                let start = self.admit(config, policy, mcp_servers, planned).await?;
                 // There is somebody to ask, so a person opened it.
-                if is_pick && matches!(policy.questions, QuestionMode::Ask) {
+                if is_pick && matches!(start.policy.questions, QuestionMode::Ask) {
                     let (claim, cwd) = (claim.clone(), cwd.clone());
                     blocking(move || stored::note_opened(&claim, &cwd)).await?;
                 }
-                Launch {
-                    cwd,
-                    resumed: Resumed::stored(reference, session),
-                    claim,
-                    is_on_disk,
-                    policy,
-                    start,
-                    mcp_servers,
-                }
+                let resumed = Resumed::stored(reference, session);
+                self.spawn(cwd, resumed, claim, is_on_disk, start).await
             }
             OpenSession::Fork {
                 source,
@@ -1163,7 +890,7 @@ impl LocalHost {
                 };
                 // The plan it copies from its source goes where plans are kept, so
                 // it knows none elsewhere.
-                let mut start = self.admit(config, &mcp_servers, None).await?;
+                let mut start = self.admit(config, policy, mcp_servers, None).await?;
                 let (cwd, resumed, claim) = self.fork(&source, id, cwd, at).await?;
                 // No client knows that copy, so one that asks for plan mode without a
                 // file goes on with it.
@@ -1172,18 +899,9 @@ impl LocalHost {
                 if is_planning && start.mode == Some(Mode::Plan { path: None }) {
                     start.mode = None;
                 }
-                Launch {
-                    cwd,
-                    resumed,
-                    claim,
-                    is_on_disk: true,
-                    policy,
-                    start,
-                    mcp_servers,
-                }
+                self.spawn(cwd, resumed, claim, true, start).await
             }
-        };
-        self.spawn(launch).await
+        }
     }
 }
 
@@ -1210,22 +928,10 @@ impl SessionApi for LocalHost {
             .collect();
         let mut summaries = Vec::new();
         for (id, hosted) in &live {
-            let Ok(summary) =
-                request(&hosted.requests, id, |reply| Request::Summary { reply }).await
-            else {
-                continue;
-            };
-            if filter.cwd.as_ref().is_some_and(|cwd| *cwd != summary.cwd) {
-                continue;
-            }
-            summaries.push(SessionSummary {
-                id: id.clone(),
-                cwd: summary.cwd,
-                title: summary.title,
-                updated_at: Some(summary.updated_at),
-                state: Some(summary.state),
-                needs_input: summary.needs_input,
-            });
+            let summary = hosted.look(id, Driver::summary).await.ok();
+            let is_listed =
+                |it: &SessionSummary| filter.cwd.as_ref().is_none_or(|cwd| *cwd == it.cwd);
+            summaries.extend(summary.filter(is_listed));
         }
         if filter.live_only {
             return Ok(summaries);
@@ -1737,18 +1443,18 @@ mod tests {
     use maki_agent::permissions::PermissionCheck;
     use maki_agent::tools::test_support::mock_tool;
     use maki_agent::tools::{
-        DescriptionContext, ParseError, Tool, ToolAudience, ToolInvocation, ToolRegistry,
-        ToolSource,
+        DescriptionContext, ParseError, QUESTION_TOOL_NAME, Tool, ToolAudience, ToolInvocation,
+        ToolRegistry, ToolSource,
     };
     use maki_agent::{AgentSeed, Cutter, TaskEnd, ToolOutput};
     use maki_config::{ModelDefaults, ToolKey, install_model_settings};
     use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
-        AskAnswer, AskId, AskKinds, CancelTarget, ClientInfo, ClientKind, DraftWriters,
-        ExcludedTools, MessageId, Origin, PermissionAnswer, PlanFile, PromptInput, QueueItemId,
-        QueuedWork, Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall,
-        ToolCallId, ToolStatus, Unread,
+        AskAnswer, AskId, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind,
+        DraftWriters, ExcludedTools, MessageId, Origin, PermissionAnswer, PlanFile, PromptInput,
+        QueueItemId, QueuedWork, Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage,
+        ToolCall, ToolCallId, ToolStatus, Unread,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
@@ -2568,9 +2274,7 @@ maki.api.register_tool({
                 let refused = post(key.into(), command, path).await.unwrap();
                 assert_eq!(refused, Err(ended(&session)));
             }
-            let summary = request(&hosted.requests, &session, |reply| Request::Summary {
-                reply,
-            });
+            let summary = hosted.look(&session, Driver::summary);
             assert_eq!(summary.await.unwrap().cwd, cwd.path());
 
             drop(hung);
@@ -3941,11 +3645,7 @@ maki.api.register_tool({{
             reply,
         };
         hosted.requests.send(subscribe).unwrap();
-        request(&hosted.requests, &session, |reply| Request::Summary {
-            reply,
-        })
-        .await
-        .unwrap();
+        hosted.look(&session, Driver::summary).await.unwrap();
 
         let registered: Vec<SubscriptionId> =
             host.registry.subscriptions().keys().cloned().collect();
@@ -4006,11 +3706,7 @@ maki.api.register_tool({{
 
         let mut later = Box::pin(host.send(&subscription.id, CommandKey(FIRST.into()), draft()));
         assert!(futures::poll!(&mut later).is_pending());
-        request(&hosted.requests, &session, |reply| Request::Summary {
-            reply,
-        })
-        .await
-        .unwrap();
+        hosted.look(&session, Driver::summary).await.unwrap();
         let drafted = iter::from_fn(|| subscription.events.next().now_or_never().flatten())
             .any(|event| matches!(event.event, SessionEvent::Draft { .. }));
         assert!(!drafted, "{OVERTAKEN}");

@@ -30,8 +30,7 @@ use maki_protocol::{
     DropReason, EndReason, MessageId, Mode, Origin, PermissionAsk, ProjectAnswers, PromptInput,
     QueueItem, QueueItemId, QueuedWork, RejectCode, ResumePoint, RunCause, RunRecord,
     SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, ShellId, SteerKind,
-    Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolInfo, ToolStatus, UiEvent,
-    feature,
+    Subscriber, Subscription, SubscriptionId, ToolCall, ToolCallId, ToolStatus, UiEvent, feature,
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message, Role};
@@ -46,7 +45,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use self::plan::{Plan, went_well};
 use self::wake::due;
 use super::acks::Acks;
-use super::earlier::committed;
 use super::inboxes::Inboxes;
 use super::lists::Lists;
 use super::log::{Client, EventLog, Gone};
@@ -59,9 +57,9 @@ use super::rules::{Rules, Work};
 use super::shell::Shells;
 use super::ui::Windows;
 use super::{
-    HostSettings, LiveSummary, Registration, Request, Transcript, agent_mode, cut_at, ended,
-    internal, looked_up, mint, not_subscribed, parse_thinking, rejected, runnable_mode,
-    session_ref, unsupported, with_plan_file,
+    Registration, Request, Transcript, agent_mode, cut_at, ended, internal, looked_up, mint,
+    not_subscribed, parse_thinking, rejected, runnable_mode, session_ref, unsupported,
+    with_plan_file,
 };
 use crate::asks::{AskRouter, RaisedQuestion, Waiter};
 use crate::clock::{epoch_ms, now_ms, until};
@@ -76,6 +74,7 @@ use crate::services::quota::{Asked, Quotas};
 use crate::testing::sessions::Gate;
 
 mod live;
+mod open;
 mod plan;
 mod plugins;
 mod wake;
@@ -101,66 +100,6 @@ const NEVER_CONNECTED: &str = "the session ended before it connected to its mode
 /// busy one can take many seconds and still work. A process that ends hosts has
 /// to give them at least this.
 pub const WRITER_DRAIN: Duration = Duration::from_secs(30);
-
-/// What a driver starts from, besides its runtime.
-pub(super) struct Opening {
-    pub(super) session: SessionId,
-    pub(super) cwd: PathBuf,
-    /// Of `cwd`.
-    pub(super) place: Place,
-    pub(super) model: String,
-    /// With its plan file named.
-    pub(super) mode: Mode,
-    pub(super) defaults: SessionDefaults,
-    /// What the config asks for, which gives each model its thinking level
-    /// until somebody picks one.
-    pub(super) configured: SessionDefaults,
-    /// What the user has to hear about how the session opened.
-    pub(super) notices: Vec<String>,
-    pub(super) is_thinking_picked: bool,
-    /// Read once at open, like the TUI does at launch.
-    pub(super) commands: SessionCommands,
-    /// Whose prompts join the commands once its servers are up, and whose
-    /// servers a client turns on and off.
-    pub(super) mcp: Option<McpHandle>,
-    pub(super) lists: Lists,
-    pub(super) shells: Shells,
-    pub(super) quotas: Quotas,
-    /// Where plan files start.
-    pub(super) storage: StateDir,
-    /// The project the session's rounds are billed in, which moves with its
-    /// folder. `None` for a session that stays in the folder it opened in.
-    pub(super) usage_cwd: Option<Arc<ArcSwap<String>>>,
-    pub(super) history: Vec<Message>,
-    /// What the turns in `history` did, see [`earlier::told`].
-    ///
-    /// [`earlier::told`]: super::earlier::told
-    pub(super) earlier: Vec<Projected>,
-    pub(super) rows: Rows,
-    /// The window it runs with.
-    pub(super) context_window: u32,
-    /// The session's own cap on that window.
-    pub(super) context_cap: Option<u32>,
-    /// What a stored session spent before this host opened it.
-    pub(super) carried: Option<Carried>,
-    /// Trust is fixed for the frame (decision 10), so this is too.
-    pub(super) project_answers: ProjectAnswers,
-    pub(super) settings: HostSettings,
-    /// Hears of asks nobody attends, and stops and moves the calls of plugins.
-    pub(super) lua: Option<LuaHost>,
-    /// `None` when no client draws what plugins show.
-    pub(super) ui: Option<Windows>,
-    /// See [`BackgroundMode::Wake`].
-    ///
-    /// [`BackgroundMode::Wake`]: maki_protocol::BackgroundMode::Wake
-    pub(super) wakes: bool,
-    pub(super) recorder: Recorder,
-    /// The host's one writer, which lives as long as a session of it stores through it.
-    /// `None` when that is the one of the process, see [`HostParams::writer`].
-    ///
-    /// [`HostParams::writer`]: super::HostParams::writer
-    pub(super) writer: Option<Arc<StorageWriter>>,
-}
 
 /// What a stored session spent before this open, as it recorded it.
 pub(super) struct Carried {
@@ -264,12 +203,14 @@ impl Dispatch {
 pub(super) struct Driver {
     session: SessionId,
     cwd: PathBuf,
+    /// Of `cwd`.
     place: Place,
     log: EventLog,
     /// Streams their readers dropped, which start a rebind grace.
     gone: UnboundedReceiver<Gone>,
+    /// Hears of asks nobody attends, and stops and moves the calls of plugins.
     lua: Option<LuaHost>,
-    /// See [`Opening::ui`].
+    /// `None` when no client draws what plugins show.
     ui: Option<Windows>,
     news: News,
     projection: Projection<fn() -> String>,
@@ -283,13 +224,15 @@ pub(super) struct Driver {
     settled: SessionTotals,
     pricing: Option<Pricing>,
     defaults: SessionDefaults,
-    /// See [`Opening::notices`], and what the session itself said since, like that its model
-    /// cannot be reached. The first client with a user gets them, since no catch-up tells
-    /// of one. `None` once it did.
+    /// What the user has to hear about how the session opened, and what it said itself
+    /// since, like that its model cannot be reached. The first client with a user gets them,
+    /// since no catch-up tells of one. `None` once it did.
     notices: Option<Vec<String>>,
-    /// See [`Opening::configured`].
+    /// What the config asks for, which gives each model its thinking level
+    /// until somebody picks one.
     configured: SessionDefaults,
     is_thinking_picked: bool,
+    /// Read once at open, like the TUI does at launch.
     commands: SessionCommands,
     /// Taken once its servers are up, when their prompts join `commands`.
     mcp_pending: Option<McpHandle>,
@@ -303,14 +246,21 @@ pub(super) struct Driver {
     plan: Plan,
     /// The runtime's, so the host takes back a model it could not connect.
     kept_model: watch::Receiver<String>,
+    /// Where plan files start.
     storage: StateDir,
-    /// See [`Opening::usage_cwd`].
+    /// The project the session's rounds are billed in, which moves with its
+    /// folder. `None` for a session that stays in the folder it opened in.
     usage_cwd: Option<Arc<ArcSwap<String>>>,
+    /// Trust is fixed for the frame (decision 10), so this is too.
     project_answers: ProjectAnswers,
     router: AskRouter,
     recorder: Recorder,
     /// What the user has to hear of the writes of the session.
     saves: UnboundedReceiver<String>,
+    /// The host's one writer, which lives as long as a session of it stores through it.
+    /// `None` when that is the one of the process, see [`HostParams::writer`].
+    ///
+    /// [`HostParams::writer`]: super::HostParams::writer
     writer: Option<Arc<StorageWriter>>,
     raised: UnboundedReceiver<RaisedQuestion>,
     requests: UnboundedReceiver<Request>,
@@ -327,7 +277,9 @@ pub(super) struct Driver {
     rewinds: VecDeque<SubscriptionId>,
     /// `SubagentSend` finds one through the fold's `Origin`.
     inboxes: Inboxes,
-    /// See [`Opening::wakes`].
+    /// See [`BackgroundMode::Wake`].
+    ///
+    /// [`BackgroundMode::Wake`]: maki_protocol::BackgroundMode::Wake
     wakes: bool,
     /// Where the run in flight takes queued prompts from. The queue stays
     /// the fold's: this only holds what the run took until it lands.
@@ -388,187 +340,6 @@ struct PermissionRequest {
 }
 
 impl Driver {
-    pub(super) fn new(
-        opening: Opening,
-        runtime: SessionRuntime,
-        events: RuntimeEvents,
-        raised: UnboundedReceiver<RaisedQuestion>,
-        requests: UnboundedReceiver<Request>,
-        registration: Registration,
-    ) -> Self {
-        let Opening {
-            session,
-            cwd,
-            mut place,
-            model,
-            mode,
-            defaults,
-            configured,
-            notices,
-            is_thinking_picked,
-            commands,
-            mcp,
-            mut lists,
-            shells,
-            quotas,
-            storage,
-            usage_cwd,
-            history,
-            earlier,
-            mut rows,
-            context_window,
-            context_cap,
-            carried,
-            project_answers,
-            settings,
-            lua,
-            ui,
-            wakes,
-            recorder,
-            writer,
-        } = opening;
-        let (gone_tx, gone) = unbounded_channel();
-        let mut log = EventLog::opening(&settings, gone_tx);
-        let tools = runtime
-            .tool_names()
-            .iter()
-            .map(|name| ToolInfo { name: name.clone() })
-            .collect();
-        log.publish(None, None, SessionEvent::Tools { tools });
-        let told_at_open = recorder.told_at_open(&mode);
-        let config = SessionConfig {
-            model,
-            mode,
-            thinking: defaults.thinking.map(|thinking| thinking.to_string()),
-            thinking_picked: is_thinking_picked,
-            fast: defaults.fast,
-            yolo: runtime.permissions().is_yolo(),
-            workflow: defaults.workflow,
-            context_window: context_cap,
-        };
-        log.publish(None, None, SessionEvent::Config { config });
-        let offered = offered(&commands, ui.as_ref());
-        log.publish(None, None, SessionEvent::Commands { commands: offered });
-        lists.tell(&mut log);
-        place.tell(&mut log);
-        let messages = committed(history);
-        let last_message = messages.last().map(|committed| committed.id.clone());
-        if !messages.is_empty() {
-            let reset = SessionEvent::HistoryReset {
-                keep_through: None,
-                messages,
-            };
-            log.publish(None, None, reset);
-        }
-        rows.ask_moved(&earlier);
-        for Projected { origin, event } in earlier {
-            log.publish(origin, None, event);
-        }
-        for event in told_at_open {
-            log.publish(None, None, event);
-        }
-        let (settled, pricing) = match carried {
-            Some(Carried {
-                totals,
-                model,
-                context_size,
-                pricing,
-            }) => {
-                // Spent before, so it rides a `Usage` whose turn spent
-                // nothing, and the view shows it from the first event.
-                log.publish(
-                    None,
-                    None,
-                    SessionEvent::Usage {
-                        message: last_message.unwrap_or_else(|| MessageId(mint())),
-                        model: model.clone(),
-                        turn: SessionTotals::default(),
-                        totals: totals.clone(),
-                        context_size,
-                        context_window,
-                        stop_reason: None,
-                    },
-                );
-                let pricing = pricing.map(|cost| Pricing { model, cost });
-                (totals, pricing)
-            }
-            None => (SessionTotals::default(), None),
-        };
-        let permissions = Arc::clone(runtime.permissions());
-        let mut driver = Self {
-            session,
-            cwd,
-            place,
-            log,
-            gone,
-            lua,
-            ui,
-            news: News::default(),
-            projection: Projection::new(mint as fn() -> String, settled.clone()),
-            rows,
-            router: AskRouter::new(runtime.answer_tx().clone(), settings.unattended_asks),
-            canceller: runtime.canceller(),
-            steering: runtime.steering(),
-            kept_model: runtime.kept_model(),
-            spend: runtime.spend().clone(),
-            lifecycle: Lifecycle::Running(Box::new(runtime)),
-            events,
-            events_ended: false,
-            settled,
-            pricing,
-            defaults,
-            configured,
-            notices: Some(notices),
-            is_thinking_picked,
-            commands,
-            mcp_pending: mcp.clone(),
-            mcp,
-            lists,
-            btws: Btws::default(),
-            moves: Moves::default(),
-            rules: Rules::new(permissions, registration.saved_rules()),
-            shells,
-            quotas,
-            plan: Plan::new(settings.folder.is_none()),
-            storage,
-            usage_cwd,
-            project_answers,
-            saves: recorder.hear_writer(),
-            recorder,
-            writer,
-            raised,
-            requests,
-            requests_ended: false,
-            registration,
-            acks: Acks::default(),
-            draft_acks: Acks::default(),
-            dispatched: None,
-            rewinds: VecDeque::new(),
-            inboxes: Inboxes::default(),
-            wakes,
-            joining: Joining::Closed,
-            input_ended: false,
-            ends_left: settings.ends_left,
-            is_left: false,
-            end_reason: None,
-            closers: Vec::new(),
-        };
-        // A result can wait from before, as over a reload. The first catch-up says so, or
-        // a client would take the session for idle until the next event.
-        driver.tell_wakes();
-        tell_spend(&driver.recorder, &mut driver.log);
-        if let Some(ui) = &driver.ui {
-            ui.tell_lists(&mut driver.log);
-            // As it opens the session is no news for plugins.
-            let mut news = News::default();
-            news.tell(&driver, true, |_| {});
-            driver.news = news;
-        }
-        driver.recorder.opened(&driver.log.view);
-        driver.log.opened();
-        driver
-    }
-
     /// The select is biased, and its order is the point. The agent's events
     /// come first, so a question or a command meets the state they led to,
     /// and a question whose call already ended is seen as ended. A dropped
@@ -1542,19 +1313,6 @@ impl Driver {
                 self.closers.push(reply);
                 self.stop(plugins, reason);
             }
-            Request::Summary { reply } => {
-                let _ = reply.send(LiveSummary {
-                    cwd: self.cwd.clone(),
-                    title: self.log.view.title.clone(),
-                    state: self.live_state(),
-                    needs_input: self.router.needs_input(),
-                    is_busy: self.is_busy(),
-                    updated_at: self.log.updated_at(),
-                });
-            }
-            Request::Transcript { reply } => {
-                let _ = reply.send(self.transcript());
-            }
         }
     }
 
@@ -2390,7 +2148,7 @@ impl Driver {
 
     /// The root history as clients were told it, and the model the session
     /// runs on. A committed message carries its id, see [`projection::named`].
-    fn transcript(&self) -> Transcript {
+    pub(super) fn transcript(&self) -> Transcript {
         let messages = self
             .log
             .view
@@ -2678,6 +2436,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::host::HostSettings;
 
     const INPUT: InputId = 3;
     const ITEM: &str = "k-1";

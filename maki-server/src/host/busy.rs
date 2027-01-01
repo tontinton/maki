@@ -2,7 +2,8 @@
 
 use futures::future::join_all;
 
-use super::{COMMANDS_MAX, LocalHost, Request, request};
+use super::driver::Driver;
+use super::{COMMANDS_MAX, LocalHost};
 
 impl LocalHost {
     /// Whether any session has a run, a prompt that waits, an ask, a `!`, a background task
@@ -13,18 +14,13 @@ impl LocalHost {
         let sessions: Vec<_> = {
             let sessions = self.registry.sessions();
             let live = sessions.iter();
-            live.map(|(id, hosted)| (id.clone(), hosted.requests.clone()))
+            live.map(|(id, hosted)| (id.clone(), hosted.clone()))
                 .collect()
         };
-        let summaries = sessions
-            .iter()
-            .map(|(id, requests)| request(requests, id, |reply| Request::Summary { reply }));
-        let summaries = join_all(summaries).await;
+        let sessions = sessions.iter();
+        let are_busy = sessions.map(|(id, hosted)| hosted.look(id, Driver::is_busy));
         // One that ended meanwhile is saved.
-        summaries
-            .into_iter()
-            .flatten()
-            .any(|summary| summary.is_busy)
+        join_all(are_busy).await.contains(&Ok(true))
     }
 
     /// Whether the host may go now. Then it takes no command any more, so no run starts
