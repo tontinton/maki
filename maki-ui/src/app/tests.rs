@@ -1,28 +1,51 @@
+use super::commands::{
+    BTW_USAGE_MSG, FAST_OFF_MSG, FAST_ON_MSG, FAST_UNSUPPORTED_MSG, WORKFLOW_OFF_MSG,
+    WORKFLOW_ON_MSG, YOLO_OFF_MSG, YOLO_ON_MSG,
+};
 use super::host::PluginEnds;
+use super::image_paste::{PastedContent, READING_CLIPBOARD_MSG};
+use super::keyboard::{ESC_ONE_RUNNING, FLASH_CANCEL};
+use super::leave::{
+    QUIT_MANY_RUNNING_SUFFIX, QUIT_ONE_RUNNING, RELOAD_ONE_RUNNING, TRUSTED_PREFIX,
+    TRUSTED_VACANT_MSG,
+};
+use super::mouse::EDGE_SCROLL_LINES;
 use super::mouse::FLASH_COPIED;
+use super::plan_form::PlanAction;
+use super::plugin_input::{
+    INPUT_NOT_LIVE_ERR, NO_COMMAND_MATCHED_ERR, NOTHING_TO_SEND_ERR, STALE_VERSION_ERR,
+    SUBMIT_NOT_LIVE_ERR,
+};
+use super::send::{
+    EXIT_WORD, INPUT_CHANGED_UNSENT, RUN_SHELL_LINE, SEND_MESSAGE, TYPE_IT_YOURSELF,
+    UNKNOWN_WRITER, WRITTEN_COMMAND, WRITTEN_MESSAGE, WRITTEN_SHELL_LINE,
+};
 use super::session::{FORK_EMPTY_MSG, PROMPT_WAITS_MSG, turn_writers};
 use super::view::NO_INPUT_TAB_HINT;
 use super::*;
 use crate::AppSession;
 use crate::agent::shared_queue;
 use crate::agent::shared_queue::tests::queue_alone;
+use crate::app::tasks::TaskOutcome;
 use crate::app::tasks::{TaskParent, TaskStatus};
 use crate::chat::{
     CANCELLED_TEXT, DONE_TEXT, ERROR_BUBBLE_MAX_CHARS, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT,
 };
 use crate::components::command::{BUILTIN_COMMANDS, PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
+use crate::components::input::Submission;
 use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
 use crate::components::messages::{ClickOutcome, ScrollPos};
 use crate::components::permission_prompt::Asker;
+use crate::components::plan_form::PlanFormAction;
 use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
 use crate::components::scrollbar::ScrollOwner;
 use crate::components::scrollbar::test_support as scrollbar_test;
 use crate::components::split_layout::MIN_CHAT_ROWS;
 use crate::components::{
-    BackgroundOutcome, DisplayRole, ExitRequest, NoticeDetail, ToolStatus, buffer_text, key,
-    test_model,
+    BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, NoticeDetail, ToolStatus,
+    buffer_text, key, test_model,
 };
 use crate::decor_worker;
 use crate::highlight::TAB_SPACES;
@@ -33,6 +56,7 @@ use crate::text_buffer::{Decoration, EDIT_CONFLICT_ERR, INPUT_REPLACED_ERR, Mark
 use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use futures::FutureExt;
+use maki_agent::AgentEvent;
 use maki_agent::SessionMailbox;
 use maki_agent::permissions::DEFAULT_DENY_GUIDANCE;
 use maki_agent::pick::PickList;
@@ -44,6 +68,7 @@ use maki_agent::{
     SpanStyle, SteerKind, SubagentInfo, TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput,
     ToolStartEvent, TurnCompleteEvent, result_notice,
 };
+use maki_config::project::GatedFile;
 use maki_config::project::{TrustQuestion, TrustState};
 use maki_config::{
     AgentConfig, DEFAULT_INPUT_HISTORY_SIZE, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
@@ -53,21 +78,23 @@ use maki_lua::test_support::{
     RequestProbe, TestBinding, keymap_reader_from, probed_event_handle, runtime, set_mode,
 };
 use maki_lua::{
-    Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, InputRequest,
-    InputSubmit, KeybindTicket, LuaCommandInfo, LuaCommandReader, Missing, PASTE, PackCommand,
-    PackPlan, PackPreparation, PackReport, Permission, PlanActionOutcome, PluginHost,
-    PluginPermissions, Split, TextEdit, UiAction,
+    Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, InputMarks,
+    InputRequest, InputSubmit, Key, KeybindTicket, LuaCommandInfo, LuaCommandReader, Missing,
+    PASTE, PackCommand, PackPlan, PackPreparation, PackReport, Permission, PlanActionOutcome,
+    PluginHost, PluginPermissions, Split, TextEdit, UiAction,
 };
+use maki_lua::{InputEdit, InputMode, PluginReach};
+use maki_protocol::ShellId;
 use maki_protocol::{
     Ask, AskAnswer, AskId, AskKinds, AskResolver, AttachedClient, BackgroundTask, BtwId, BtwUpdate,
     CancelTarget, ChunkKind, ClientInfo, ClientKind, Command, CommandInfo, CommandKey,
-    CommittedMessage, Cursor, CursorSide, DoneReason as WireDoneReason, Failure, FailureKind,
-    FoundFiles, HostLink, MessageId, Mode as SessionMode, ModelInfo, ModelList, ModelProvider,
-    Offer, Offers, OpenPick, OpenSession as HostedSession, OpenWindow, Origin, PermissionAnswer,
-    PermissionAsk, PlanAct, PlanFile, PlanOffer, ProjectAnswers, ProviderState, Question,
-    QueueItemId, RunCause, RunId, RunOutcome, SameProcess, Seq, Sequenced, SessionEvent, SessionId,
-    SessionTotals, SessionView, ShellEnd, ShellUpdate, Subscriber, SubscriptionId, TaskOwner,
-    ToolCallId, ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
+    CommittedMessage, ConfigChange, Cursor, CursorSide, DoneReason as WireDoneReason, Failure,
+    FailureKind, FoundFiles, HostLink, MessageId, Mode as SessionMode, ModelInfo, ModelList,
+    ModelProvider, Offer, Offers, OpenPick, OpenSession as HostedSession, OpenWindow, Origin,
+    PermissionAnswer, PermissionAsk, PlanAct, PlanFile, PlanOffer, ProjectAnswers, ProviderState,
+    Question, QueueItemId, RunCause, RunId, RunOutcome, SameProcess, Seq, Sequenced, SessionEvent,
+    SessionId, SessionTotals, SessionView, ShellEnd, ShellUpdate, Subscriber, SubscriptionId,
+    TaskOwner, ToolCallId, ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
 };
 use maki_providers::{
     ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, TaskAnswer,
@@ -97,6 +124,7 @@ use test_case::test_case;
 use tokio::runtime::EnterGuard;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::oneshot;
 
 pub(super) mod alone;
 mod hosted;

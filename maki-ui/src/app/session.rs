@@ -532,8 +532,9 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use crate::app::commands::{FAST_OFF_MSG, FAST_PENDING_MSG};
     use crate::app::tests::{plugin_writes, test_app};
-    use crate::app::{App, FAST_OFF_MSG, FAST_PENDING_MSG, Mode, Msg};
+    use crate::app::{App, Mode, Msg};
     use crate::components::Action;
     use crate::components::command::ParsedCommand;
     use crossterm::event::KeyCode;

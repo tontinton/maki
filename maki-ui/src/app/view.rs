@@ -16,7 +16,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Widget};
 
 use super::host_windows::clean_hints;
-use super::{App, KeyboardOwner, PICKERS};
+use super::overlays::PICKERS;
+use super::{App, KeyboardOwner};
 
 /// A tab without an input box, a finished task's or a moved call's, has
 /// only this hint to say how to get out and where to stop it.

@@ -8,14 +8,20 @@ use maki_protocol::{ConfigChange, TerminalProgram};
 use maki_storage::input_history::InputHistory;
 use maki_storage::paths;
 
-use super::{
-    App, BTW_USAGE_MSG, COMMAND_DEPTH_MSG, EXIT_COMMAND, FAST_OFF_MSG, FAST_ON_MSG,
-    FAST_PENDING_MSG, MAX_COMMAND_DEPTH, QueuedMessage, WORKFLOW_OFF_MSG, WORKFLOW_ON_MSG,
-    YOLO_OFF_MSG, YOLO_ON_MSG,
-};
+use super::{App, COMMAND_DEPTH_MSG, EXIT_COMMAND, MAX_COMMAND_DEPTH, QueuedMessage};
 use crate::agent::shared_queue::mint_key;
 use crate::components::command::{ParsedCommand, USER_ONLY_SUFFIX, needs_of};
 use crate::components::{Action, ExitRequest, Needs};
+
+pub(super) const FAST_UNSUPPORTED_MSG: &str = "Fast mode needs Anthropic Opus 4.6+ with an API key, or an eligible Codex model with a ChatGPT subscription";
+pub(super) const FAST_ON_MSG: &str = "Fast mode: on";
+pub(super) const FAST_PENDING_MSG: &str = "Fast mode: pending model discovery";
+pub(super) const FAST_OFF_MSG: &str = "Fast mode: off";
+pub(super) const WORKFLOW_ON_MSG: &str = "Workflow mode: on";
+pub(super) const WORKFLOW_OFF_MSG: &str = "Workflow mode: off";
+pub(super) const YOLO_ON_MSG: &str = "YOLO mode enabled";
+pub(super) const YOLO_OFF_MSG: &str = "YOLO mode disabled";
+pub(super) const BTW_USAGE_MSG: &str = "Usage: /btw <question>";
 
 /// The user typed the command or picked it from the list. Only this module makes one, so what
 /// takes one never happens because a plugin, a tool, a host or a link wants it.
@@ -221,6 +227,14 @@ impl App {
                 self.open_prompt(|app| app.pack_review.open(prompt, plan));
             }
         }
+    }
+
+    pub(crate) fn set_fast(&mut self, fast: bool) -> Result<(), String> {
+        if fast && !self.state.model.may_have_fast() {
+            return Err(FAST_UNSUPPORTED_MSG.into());
+        }
+        self.change(ConfigChange::Fast { on: fast });
+        Ok(())
     }
 
     fn cmd_cd(&mut self, args: &str) {
