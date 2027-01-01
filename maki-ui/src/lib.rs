@@ -90,13 +90,6 @@ impl From<Taken> for OpenSession {
     }
 }
 
-/// An [`OpenSession`] without the session, for its host.
-#[derive(Debug)]
-pub struct Claimed {
-    pub(crate) claim: SessionClaim,
-    pub(crate) is_on_disk: bool,
-}
-
 impl OpenSession {
     pub fn fresh(model_spec: &str, cwd: &str, storage: &StateDir) -> Self {
         let claim = SessionClaim::fresh(storage);
@@ -125,15 +118,6 @@ impl OpenSession {
             claim,
             is_on_disk: true,
         }
-    }
-
-    pub(crate) fn split(self) -> (AppSession, Claimed) {
-        let Self {
-            session,
-            claim,
-            is_on_disk,
-        } = self;
-        (session, Claimed { claim, is_on_disk })
     }
 
     /// [`Self::load`] with a busy claim waited out on the tokio timer. The

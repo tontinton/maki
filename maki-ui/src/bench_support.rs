@@ -57,7 +57,7 @@ const INSTANT_REVEAL: u64 = 0;
 /// building after the catalogue drops a model. No host stores the session.
 pub fn app(storage: StateDir) -> App {
     let model = Model::from_tier(PROVIDER, ModelTier::Medium).expect("provider has a default");
-    let session = AppSession::new(&model.spec(), CWD);
+    let mut session = AppSession::new(&model.spec(), CWD);
     let writer = Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0));
     let permissions = Arc::new(PermissionManager::new(
         PermissionsConfig::default(),
@@ -67,7 +67,7 @@ pub fn app(storage: StateDir) -> App {
     ));
     App::new(
         &model,
-        session,
+        &mut session,
         storage,
         Arc::default(),
         LuaCommandReader::empty(),
@@ -110,7 +110,7 @@ pub fn plugin_edit(
         anchor: None,
         version: app.input_box.buffer.version(),
         strict: false,
-        session_id: app.state.session.id.to_string(),
+        session_id: app.state.id.to_string(),
         caller: PluginReach::new(PluginPermissions::trusted()).owned_by(Arc::from(PLUGIN)),
         marks: None,
     };

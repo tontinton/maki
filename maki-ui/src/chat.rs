@@ -127,7 +127,7 @@ pub struct Chat {
 
 impl Chat {
     /// A chat belongs to one session for life: every path that changes
-    /// `App::state.session` rebuilds the chats after the swap. `task_id` is
+    /// `App::state.id` rebuilds the chats after the swap. `task_id` is
     /// `None` for the main chat, the subagent's `tool_use_id` otherwise.
     pub fn new(
         session_id: MakiId,

@@ -20,7 +20,6 @@ use maki_protocol::{
     ListFilter, OpenSession, SameProcess, SessionApi, SessionId, SessionInfo, SessionSummary,
     SessionTotals, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
 };
-use maki_providers::Message;
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick, Session, Task};
 use maki_server::testing::sessions::{Checked, Hunt, ensure, traced};
 use maki_server::testing::{
@@ -294,7 +293,6 @@ impl Seat {
         let due = mem::take(&mut self.app.pending_actions);
         self.dispatch(due);
         let _ = self.app.tick();
-        self.app.refresh();
         self.app.sync_host();
     }
 
@@ -333,8 +331,7 @@ impl Seat {
         (there, draft)
     }
 
-    /// The tab has all a client that comes now is told, reads the same session of it, and
-    /// left nothing on its machine.
+    /// The tab has all a client that comes now is told, and left nothing on its machine.
     async fn check(&self, host: &LocalHost) {
         let session = SessionId(self.app.state.session.id.to_string());
         let mut fresh = Watch::attach(host, &session, tui_subscriber()).await;
@@ -343,18 +340,6 @@ impl Seat {
         told.clients.clone_from(&self.app.told().clients);
         assert_eq!(*self.app.told(), told);
         assert_eq!(Some(self.app.session_config()), told.config);
-        let texts = |messages: &[Message]| -> Vec<_> {
-            let texts = messages
-                .iter()
-                .map(|it| (it.message_id.clone(), it.first_text_content()));
-            texts
-                .map(|(id, text)| (id, text.map(str::to_owned)))
-                .collect()
-        };
-        let transcript = told.root.transcript.iter();
-        let transcript = transcript.map(|told| Message::clone(&told.message));
-        let transcript: Vec<Message> = transcript.collect();
-        assert_eq!(texts(self.app.state.session.messages()), texts(&transcript));
         assert!(!self.notifications.waiting_for_drain());
         assert_eq!(self.laptop.check().await, Ok(()));
     }
@@ -697,7 +682,7 @@ async fn a_new_session_and_a_fork_run_on_the_same_host(is_here: bool) {
     there.type_line("/new").await;
     let (mut new, _) = there.follow_request().await;
     assert_eq!(new.app.session_config(), config);
-    assert!(new.app.state.session.messages().is_empty());
+    assert!(new.app.told().root.transcript.is_empty());
     new.type_line(FIRST).await;
     assert!(new.chat().contains(LAST_REPLY), "{}", new.chat());
     new.check(&host).await;

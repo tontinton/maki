@@ -57,8 +57,8 @@ use strum::{EnumDiscriminants, EnumIter};
 use tokio::sync::oneshot;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::OpenSession;
 use crate::agent::QueuedMessage;
-use crate::{Claimed, OpenSession};
 
 pub(crate) use maki_providers::IMAGE_PLACEHOLDER;
 
@@ -342,7 +342,7 @@ pub enum Action {
         answer: AskAnswer,
     },
     /// `/new` swapped a blank session in, which the host runs and stores from here.
-    NewSession(Claimed),
+    NewSession(Box<OpenSession>),
     /// A copy of this session, to run beside it and take the focus.
     OpenFork(Box<OpenSession>),
     /// `/new`, a fork or a stored session on another host, which `request` asks to open.

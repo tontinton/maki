@@ -56,7 +56,8 @@ const SCAN_CACHE_FILE: &str = "scan_cache.json";
 /// `warn!` in a scripted run or a status bar that is about to close, and the
 /// next `-c` would quietly continue a session missing a turn.
 pub const SAVE_FAILED: &str = "maki: failed to save session ";
-const DEFAULT_TITLE: &str = "New session";
+/// What a session goes by until something names it.
+pub const DEFAULT_TITLE: &str = "New session";
 pub const FORK_TITLE_PREFIX: &str = "fork of ";
 const MAX_TITLE_LEN: usize = 60;
 const EPOCH_CHANGED: &str = "messages were rewritten";

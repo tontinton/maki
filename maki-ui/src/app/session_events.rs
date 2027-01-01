@@ -18,7 +18,7 @@ use maki_protocol::{
 use maki_providers::{ContentBlock, TokenUsage};
 
 use super::elsewhere::as_told;
-use super::session::cut_calls;
+use super::session::{cut_calls, messages_of};
 use super::shell::{show_again, with_shells};
 use super::tasks::{TaskOutcome, TaskParent, tool_owner};
 use super::{App, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION, PendingRewind};
@@ -106,21 +106,8 @@ fn whole(body: &CallBody) -> ToolBodyPatch {
 /// way is why, or takes them too.
 fn note_cut(asked: &mut Option<PendingRewind>, transcript: &[CommittedMessage], keep: usize) {
     if let Some(asked) = asked {
-        let messages = transcript.iter().map(|committed| &*committed.message);
-        asked.cut.extend(cut_calls(messages, keep));
+        asked.cut.extend(cut_calls(messages_of(transcript), keep));
     }
-}
-
-/// Whether drawing `event` reads what the host stored with it.
-fn reads_saved(event: &SessionEvent) -> bool {
-    matches!(
-        event,
-        SessionEvent::ToolCall { .. }
-            | SessionEvent::Subagent { .. }
-            | SessionEvent::HistoryReset { .. }
-            | SessionEvent::Title { .. }
-            | SessionEvent::Usage { .. }
-    )
 }
 
 /// Whether the run got past the failure it was about to retry.
@@ -167,12 +154,10 @@ impl App {
         }
         let left = self.about_to_replace(&told);
         self.view.apply(&told);
-        self.note_told(&told);
+        #[cfg(test)]
+        self.refresh();
         if let SessionEvent::Ask { id, .. } = &told.event {
             self.show_logins(|ask, _| ask == id);
-        }
-        if reads_saved(&told.event) {
-            self.refresh();
         }
         let Sequenced {
             origin, event, by, ..
@@ -197,6 +182,7 @@ impl App {
                     } => self.queue.stop_awaiting(slice::from_ref(item)),
                     SessionEvent::ItemDropped { .. } => self.settle_status(),
                     SessionEvent::Models(_) => self.show_models(),
+                    SessionEvent::Cwd { cwd } => self.state.cwd.clone_from(cwd),
                     SessionEvent::PlanFile { .. } => self.follow_plan_file(),
                     SessionEvent::PlanOffer { .. } => self.follow_plan_offer(),
                     SessionEvent::RunEnded { run, .. } => {
@@ -311,7 +297,7 @@ impl App {
         let children = self.view.children.values();
         let theirs: Vec<_> = children.map(|child| billed(&child.totals)).collect();
         let costs = theirs.iter().map(|theirs| theirs.cost);
-        let cost = own_cost(spent.cost, costs.chain(self.untold_costs()));
+        let cost = own_cost(spent.cost, costs.chain([Some(self.untold_cost())]));
         let listed = theirs.iter().map(|theirs| theirs.subsidised_list_cost);
         let list_cost = own_cost(spent.subsidised_list_cost, listed);
         let main = self.main_chat();
@@ -781,9 +767,11 @@ impl App {
         }: Resync,
     ) {
         let before = mem::replace(&mut self.view, *view);
-        for (call, part) in self.view.forgotten.clone() {
-            self.drop_forgotten(&call, part.as_deref());
+        if let Some(cwd) = &self.view.cwd {
+            self.state.cwd.clone_from(cwd);
         }
+        #[cfg(test)]
+        self.refresh();
         self.mcp_picker.show(&self.view);
         self.offer_commands();
         self.show_models();
@@ -793,8 +781,6 @@ impl App {
             self.follow_plan_offer();
             return self.remake_host_windows();
         }
-        self.note_resync();
-        self.refresh();
         self.show_spend();
         if let Some(asked) = &self.pending_rewind {
             // The word of its cut may be in the gap, and what it took is in the fold
@@ -873,15 +859,17 @@ impl App {
     }
 
     /// What the subagents spent that no host tells of. One whose process went before it had a
-    /// chat has nothing to open, and only the file knows its cost.
-    fn untold_costs(&self) -> impl Iterator<Item = Option<f64>> {
+    /// chat has nothing to open, and only the file knows its cost. So it comes from the
+    /// recorder, and a tab on another host counts it to the main chat.
+    fn untold_cost(&self) -> f64 {
         let is_told = |id: &str| {
             let mut told = self.view.subagents.values();
             told.any(|subagent| subagent.origin.parent_tool_call.0 == id)
         };
-        let kept = self.state.session.subagents().iter();
-        kept.filter(move |kept| !is_told(&kept.tool_use_id))
-            .map(|kept| kept.cost)
+        let stored = self.saved.session();
+        let kept = stored.iter().flat_map(|stored| stored.subagents());
+        let untold = kept.filter(|kept| !is_told(&kept.tool_use_id));
+        untold.filter_map(|kept| kept.cost).sum()
     }
 
     /// The host took the rewind `taken`. If that is the one the tab waits on and

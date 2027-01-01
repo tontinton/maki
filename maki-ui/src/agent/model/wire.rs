@@ -146,7 +146,6 @@ const OTHER_CONFIG: &str = "the host has other settings than the tab";
 const OTHER_DRAFT: &str = "the host has another draft than the tab";
 const LEFT_IN_THE_DRAFT: &str = "it ran, and the draft still has";
 const REFUSED_FOR_THE_LINK: &str = "a prompt that could wait for the link was refused";
-const OTHER_DOCUMENT: &str = "the app reads another session than the host has";
 const LEFT_BEHIND: &str = "a session of another host left files here";
 const DRAINED_IN_A_RUN: &str = "the tab heard the queue drained in a run";
 const WOKEN_BY_A_LOST_RESULT: &str = "a result that went with its host started a run";
@@ -792,8 +791,7 @@ impl Wire {
     }
 
     fn rewind(&mut self, nth: u8) {
-        self.app.refresh();
-        let Some(entry) = rewind_entry(self.app.state.session.messages(), nth) else {
+        let Some(entry) = rewind_entry(self.app.told(), nth) else {
             return;
         };
         let actions = self.app.rewind_to(entry);
@@ -964,7 +962,6 @@ impl Wire {
     fn pass(&mut self) {
         let due = mem::take(&mut self.app.pending_actions);
         self.dispatch(due);
-        self.app.refresh();
         let status = SessionStatus::of(&self.app);
         let _ = self.notifications.reconcile(&status);
         self.app.sync_host();
@@ -1123,13 +1120,6 @@ impl Wire {
         let is_known = view.draft == draft || is_the_phones || is_older || is_followed;
         ensure(is_known, || {
             format!("{OTHER_DRAFT}: {:?}, not {draft:?}", view.draft)
-        })?;
-        let read = app.state.session.messages().iter();
-        let read: Vec<_> = read.map(|message| message.message_id.as_ref()).collect();
-        let told = view.root.transcript.iter();
-        let told: Vec<_> = told.map(|told| Some(&told.id.0)).collect();
-        ensure(read == told, || {
-            format!("{OTHER_DOCUMENT}: {read:?}, not {told:?}")
         })?;
         let config = Some(app.session_config());
         ensure(config == view.config, || {

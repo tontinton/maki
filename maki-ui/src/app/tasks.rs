@@ -496,7 +496,7 @@ impl App {
     ) -> usize {
         let tool: Arc<str> = Arc::from(part.tool.as_str());
         let mut chat = Chat::new(
-            self.state.session.id,
+            self.state.id,
             Some(id),
             part.name.clone(),
             self.ui_config.clone(),

@@ -1,12 +1,8 @@
-//! A tab on a session of another host. All the app knows of it is what that host told,
-//! so the read-only session every reader of [`SessionState::session`] sees is made from
-//! the fold, and the host's settings lead.
+//! A tab on a session of another host, whose settings lead.
 //!
 //! It has no file, no claim, no mailbox and no plugin here, and a folder or a
 //! login of this machine is not the host's, however alike they are named. So whatever
 //! would act on this machine is refused, see [`Reach`].
-//!
-//! [`SessionState::session`]: super::session_state::SessionState::session
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,23 +14,20 @@ use maki_config::project::ProjectConfig;
 use maki_config::{PermissionsConfig, UiConfig};
 use maki_lua::{EventHandle, InputRulesReader, KeymapReader, LuaCommandReader};
 use maki_protocol::{
-    BackgroundMode, CommittedMessage, ConfigChange, DraftWriters, ExcludedTools, LinkState,
-    Mode as SessionMode, OpenSession, Policy, QuestionMode, Sequenced, SessionConfig, SessionEvent,
-    SessionId, SessionView, StartConfig,
+    BackgroundMode, ConfigChange, ExcludedTools, LinkState, Mode as SessionMode, OpenSession,
+    Policy, QuestionMode, SessionConfig, SessionId, SessionView, StartConfig,
 };
 use maki_providers::model::FastSupport;
-use maki_providers::{
-    FactSources, Message, Model, ModelFamily, ModelPricing, ModelTier, ThinkingSupport,
-};
+use maki_providers::{FactSources, Model, ModelFamily, ModelPricing, ModelTier, ThinkingSupport};
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::input_history::InputHistory;
-use maki_storage::sessions::{StoredWriters, THINKING_OFF};
+use maki_storage::sessions::THINKING_OFF;
 use tokio::sync::watch;
 
 use super::plan_form::Implement;
 use super::session::{FORK_EMPTY_MSG, turn_writers};
-use super::{AUTH_EXPIRED_MSG, App, MAIN_CHAT, Msg, Status, session_has_content};
+use super::{AUTH_EXPIRED_MSG, App, MAIN_CHAT, Msg, Status};
 use crate::AppSession;
 use crate::agent::{Resync, Unanswered};
 use crate::chat::ChatEventResult;
@@ -81,10 +74,8 @@ pub(crate) struct Client {
     pub(crate) link: watch::Receiver<LinkState>,
 }
 
-/// What stands in for the stored session of a tab on another host.
+/// What only a tab on another host has.
 pub(crate) struct Elsewhere {
-    /// The fold moved on from the session made of it.
-    is_stale: bool,
     host: Arc<str>,
     link: watch::Receiver<LinkState>,
     unanswered: Arc<Unanswered>,
@@ -205,14 +196,6 @@ pub(super) fn as_told(mut model: Model, view: &SessionView) -> Model {
     model
 }
 
-/// Under the name the host cuts by.
-fn message_of(told: &CommittedMessage) -> Message {
-    Message {
-        message_id: Some(told.id.0.clone()),
-        ..Message::clone(&told.message)
-    }
-}
-
 impl App {
     /// A tab on `session` of another host, which runs it in `cwd`. Blank until
     /// [`Self::show_told`].
@@ -242,7 +225,7 @@ impl App {
         );
         let mut app = Self::new(
             &unknown_model(""),
-            blank,
+            &mut blank,
             storage,
             Arc::default(),
             LuaCommandReader::empty(),
@@ -260,7 +243,6 @@ impl App {
         app.mcp_picker.name_host(&host);
         app.main_chat().show_tips_for_another_host();
         app.elsewhere = Some(Elsewhere {
-            is_stale: false,
             host,
             link,
             unanswered,
@@ -282,11 +264,6 @@ impl App {
         if let Some(config) = &view.config {
             self.show_config(config);
         }
-        let writers = view.draft_writers.as_ref().map(|writers| match writers {
-            DraftWriters::Agent => StoredWriters::Agent,
-            DraftWriters::Unvouched => StoredWriters::Unknown,
-        });
-        let draft = view.draft.clone();
         self.resync(Resync {
             view: Box::new(view),
             run: None,
@@ -294,64 +271,7 @@ impl App {
             missed_end: false,
             rewind_taken: None,
         });
-        if !draft.is_empty() {
-            self.restore_input(&draft, writers);
-        }
-    }
-
-    /// What `told` means for the session made of the fold. A message goes in at once, as
-    /// making all of it anew copies every other one.
-    pub(super) fn note_told(&mut self, told: &Sequenced) {
-        let Some(elsewhere) = &mut self.elsewhere else {
-            return;
-        };
-        match &told.event {
-            _ if told.origin.is_some() => {}
-            SessionEvent::MessageCommitted(committed) if !elsewhere.is_stale => {
-                let session = Arc::make_mut(&mut self.state.session);
-                session.push_message(message_of(committed));
-                if self.view.title.is_none() {
-                    session.update_title_if_default(None);
-                }
-            }
-            SessionEvent::MessageCommitted(_)
-            | SessionEvent::HistoryReset { .. }
-            | SessionEvent::Title { .. }
-            | SessionEvent::Cwd { .. }
-            | SessionEvent::Config { .. } => elsewhere.is_stale = true,
-            _ => {}
-        }
-    }
-
-    /// The fold came anew, see [`Self::resync`].
-    pub(super) fn note_resync(&mut self) {
-        if let Some(elsewhere) = &mut self.elsewhere {
-            elsewhere.is_stale = true;
-        }
-    }
-
-    /// The session as the fold has it by now. What of it the host does not tell stays
-    /// blank: the outputs of earlier processes, the frame.
-    pub(super) fn retell(&mut self) {
-        let Some(elsewhere) = self.elsewhere.as_mut().filter(|it| it.is_stale) else {
-            return;
-        };
-        elsewhere.is_stale = false;
-        let view = &self.view;
-        let messages = view.root.transcript.iter().map(message_of);
-        let session = Arc::make_mut(&mut self.state.session);
-        session.replace_messages(messages.collect());
-        match &view.title {
-            Some(title) => session.set_title(title.clone()),
-            // The host tells none it takes from the first prompt.
-            None => session.update_title_if_default(None),
-        }
-        if let Some(config) = &view.config {
-            session.set_model(config.model.clone());
-        }
-        if let Some(cwd) = &view.cwd {
-            session.set_cwd(cwd.to_string_lossy().into_owned());
-        }
+        self.restore_draft();
     }
 
     /// What is wrong with the way to the host, for the status bar. `None` if nothing is.
@@ -665,7 +585,6 @@ impl App {
             self.flash(why.into());
             return vec![];
         }
-        self.refresh();
         let at = entry
             .as_ref()
             .and_then(|entry| self.cursor_before(entry.turn_index));
@@ -674,11 +593,11 @@ impl App {
         let is_empty = entry
             .as_ref()
             .is_some_and(|entry| entry.turn_index == 0 || at.is_none());
-        if is_empty || !session_has_content(&self.state.session) {
+        if is_empty || !self.has_content() {
             self.flash(FORK_EMPTY_MSG.into());
             return vec![];
         }
-        let source = SessionId(self.state.session.id.to_string());
+        let source = SessionId(self.state.id.to_string());
         let mut action = self.open_elsewhere(|_, config| OpenSession::Fork {
             source,
             id: None,
@@ -702,7 +621,7 @@ impl App {
             *path = None;
         }
         Action::OpenElsewhere {
-            request: Box::new(request(self.state.session.cwd.clone().into(), config)),
+            request: Box::new(request(self.state.cwd.clone(), config)),
             draft: None,
         }
     }

@@ -215,7 +215,7 @@ impl App {
         lists.again_at = None;
         lists.searched = Some(query.clone());
         let search = FileSearch {
-            cwd: self.state.session.cwd.clone().into(),
+            cwd: self.state.cwd.clone(),
             query,
         };
         let reply = lists.found.ask();

@@ -26,9 +26,12 @@ const NAMES_SEP: &str = ", ";
 
 /// Whether a rewind to {turn_index} takes the call {id} out of history. A
 /// task no call in history names is not a moved call, and stays.
-pub(crate) fn drops_receipt(messages: &[Message], turn_index: usize, id: &str) -> bool {
+pub(crate) fn drops_receipt<'a>(
+    mut messages: impl Iterator<Item = &'a Message>,
+    turn_index: usize,
+    id: &str,
+) -> bool {
     messages
-        .iter()
         .position(|m| m.tool_uses().any(|(tool_id, _, _)| tool_id == id))
         .is_some_and(|at| at >= turn_index)
 }
@@ -90,14 +93,19 @@ impl RewindPicker {
         }
     }
 
-    pub fn open(&mut self, messages: &[Message], running: &[RunningTask]) -> Result<(), String> {
+    pub fn open<'a>(
+        &mut self,
+        messages: impl IntoIterator<Item = &'a Message, IntoIter: Clone>,
+        running: &[RunningTask],
+    ) -> Result<(), String> {
+        let messages = messages.into_iter();
         let mut turn_num = 0usize;
         let mut entries: Vec<RewindEntry> = Vec::new();
         // Context updates go out right before the prompt they came with, so
         // rewinding to the prompt takes them too, leaving the transcript as
         // it was before the prompt was sent.
         let mut updates_from = None;
-        for (msg_idx, msg) in messages.iter().enumerate() {
+        for (msg_idx, msg) in messages.clone().enumerate() {
             if msg.is_context_update() {
                 updates_from.get_or_insert(msg_idx);
                 continue;
@@ -134,7 +142,8 @@ impl RewindPicker {
             .filter_map(|entry| {
                 let turn = entry.turn_index;
                 let stops = |task: &&RunningTask| {
-                    (turn == 0 && task.is_of_chat) || drops_receipt(messages, turn, &task.call)
+                    (turn == 0 && task.is_of_chat)
+                        || drops_receipt(messages.clone(), turn, &task.call)
                 };
                 let stopped: Vec<_> = running.iter().filter(stops).collect();
                 (!stopped.is_empty()).then(|| (turn, stop_notice(&stopped)))

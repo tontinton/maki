@@ -786,13 +786,19 @@ impl App {
         self.queue.shared.as_ref().filter(|_| is_attached)
     }
 
-    /// Push restored queue items only here, never in `restore_display`: on
-    /// load or `/new` the display is restored before `attach` swaps the shared
-    /// queue, so pushing earlier would fill a queue that is about to die.
+    /// What waited in the file of the session. The host leaves that to the tab and tells no
+    /// event of it, so it comes from the recorder until the tab took it.
+    pub(super) fn stored_queue(&self) -> Vec<String> {
+        let stored = self.saved.session();
+        stored.map_or_else(Vec::new, |stored| stored.meta.queued_messages.clone())
+    }
+
+    /// Push restored queue items only here, once `attach` swapped the shared queue. Earlier
+    /// they would fill one that is about to die.
     pub(crate) fn flush_restored_queue(&mut self) {
         // The live queue owns the text from here on.
         self.recoverable_queue.clear();
-        let stored = self.state.session.meta.queued_messages.clone();
+        let stored = self.stored_queue();
         let mut waiting = Vec::new();
         for text in &stored {
             match self.restored_prompt(text) {

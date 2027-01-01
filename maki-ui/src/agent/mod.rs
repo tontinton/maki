@@ -35,8 +35,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 
+use crate::OpenSession;
 use crate::app::App;
-use crate::{AppSession, Claimed};
 
 use self::host::TabHost;
 pub(crate) use self::host::{HostUpdate, NotTaken, Resync, Told};
@@ -71,12 +71,10 @@ pub(crate) struct AgentDeps {
     pub(crate) connector: Option<Arc<dyn Connector>>,
 }
 
-/// What a tab starts its session on: the session, the right to write it and the
+/// What a tab starts its session on: the session with the right to write it, and the
 /// settings the tab shows. The host takes all of it over from there.
 pub(crate) struct TabStart {
-    /// As the tab opened it.
-    pub(crate) session: Arc<AppSession>,
-    pub(crate) claimed: Claimed,
+    pub(crate) open: OpenSession,
     /// As the catalog has it, before the session's cap.
     pub(crate) model: Model,
     pub(crate) config: SessionConfig,
@@ -84,10 +82,9 @@ pub(crate) struct TabStart {
 }
 
 impl TabStart {
-    pub(crate) fn of(app: &App, claimed: Claimed) -> Self {
+    pub(crate) fn of(app: &App, open: OpenSession) -> Self {
         Self {
-            session: Arc::clone(&app.state.session),
-            claimed,
+            open,
             model: app.state.catalog_model().clone(),
             config: app.session_config(),
             permissions: Arc::clone(&app.permissions),
@@ -184,14 +181,14 @@ impl TabSession {
     /// the session it serves.
     ///
     /// A plugin `asked` the session before for the next one, and hears that it is there.
-    pub(crate) fn attach_for(&mut self, asked: Option<UiCallId>, claimed: Claimed, app: &mut App) {
+    pub(crate) fn attach_for(&mut self, asked: Option<UiCallId>, open: OpenSession, app: &mut App) {
         // The session before takes nothing more. Its runs stay below those of the next, so an
         // Esc meant for that one covers nothing here. Both live here so no caller can swap
         // without them.
         self.queue.close();
         app.run_id = app.queue_run() + 1;
         let new = attach_session(
-            TabStart::of(app, claimed),
+            TabStart::of(app, open),
             app.lua_event_handle.clone(),
             self.deps.clone(),
             #[cfg(test)]
@@ -311,13 +308,18 @@ fn attach_session(
     #[cfg(test)]
     spoken.listen(&deps.host);
     let TabStart {
-        session: opened,
-        claimed: Claimed { claim, is_on_disk },
+        open:
+            OpenSession {
+                session,
+                claim,
+                is_on_disk,
+            },
         model,
         config,
         permissions,
     } = start;
     let id = claim.id();
+    let said = Said::starting(&session.meta).holding_wakes();
     // Seeded empty, as the host publishes the real snapshot before any handle
     // escapes.
     let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
@@ -331,7 +333,7 @@ fn attach_session(
         plugins,
     } = deps.host.attach(AttachRequest {
         claim,
-        stored: Arc::clone(&opened),
+        stored: Arc::new(session),
         is_on_disk,
         model,
         config: config.clone(),
@@ -348,7 +350,7 @@ fn attach_session(
     let (queue, queue_feed, posted) = shared_queue::queue(Some(shared_queue::Start {
         host: Arc::clone(&session) as _,
         config,
-        said: Said::starting(&opened.meta).holding_wakes(),
+        said,
     }));
     let (updates, host_rx) = unbounded_channel();
     let host = TabHost::new(saved.clone(), (queue_feed, posted), updates);
@@ -415,7 +417,6 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
-    use std::thread;
     use std::time::Instant;
 
     use crossterm::event::KeyCode;
@@ -470,7 +471,7 @@ pub(crate) mod tests {
     use self::harness::{Step, World, answer, call};
     use super::shared_queue::{QueuedInput, Work, mint_key};
     use super::*;
-    use crate::OpenSession;
+    use crate::AppSession;
     use crate::app::mode::PlanState;
     use crate::app::tasks::TaskStatus;
     use crate::app::tests::{
@@ -694,10 +695,8 @@ maki.api.register_tool({
             deps: AgentDeps,
         ) -> Self {
             let model = model_slot.load().model.clone();
-            let (session, claimed) = open.split();
             let start = TabStart {
-                session: Arc::new(session),
-                claimed,
+                open,
                 config: SessionConfig {
                     model: model.spec(),
                     mode: SessionMode::Build,
@@ -726,14 +725,14 @@ maki.api.register_tool({
         /// [`Self::spawn`] set up, so the slot it hands again changes nothing.
         pub(crate) fn respawn(
             &mut self,
-            claimed: Claimed,
+            open: OpenSession,
             _model_slot: &Arc<ArcSwap<ModelSlot>>,
             _config: AgentConfig,
             _tool_output_lines: ToolOutputLines,
             app: &mut App,
             _reason: Respawn,
         ) {
-            self.attach_for(None, claimed, app);
+            self.attach_for(None, open, app);
         }
     }
 
@@ -2051,7 +2050,6 @@ maki.api.register_tool({
             is_drained(run_id)(update) || (mid_run && is_told(update, streams))
         });
         let _ = take(&mut app, &world.handles, said);
-        until_stored(&mut app, |session| session.messages().len() > 2);
 
         if typed == Typed::MidRunAheadOfTheRewind {
             app.set_mode(Mode::Plan);
@@ -2093,16 +2091,6 @@ maki.api.register_tool({
         })
     }
 
-    /// The host stores what it heard a moment after it told of it.
-    fn until_stored(app: &mut App, has: impl Fn(&AppSession) -> bool) {
-        let deadline = Instant::now() + LONG_TIMEOUT;
-        while !has(&app.state.session) {
-            assert!(Instant::now() < deadline, "{NOT_STORED}");
-            thread::yield_now();
-            app.refresh();
-        }
-    }
-
     /// Picks the second prompt in the rewind picker. Returns where the host is
     /// to cut.
     fn ask_to_rewind(app: &mut App) -> Cursor {
@@ -2136,7 +2124,12 @@ maki.api.register_tool({
         for _ in 0..2 {
             let _ = world.next_request();
         }
-        until_stored(&mut app, |session| session.messages().len() > 2);
+        let is_second = |event: &SessionEvent| match event {
+            SessionEvent::MessageCommitted(told) => told.message.user_text() == Some(SECOND_PROMPT),
+            _ => false,
+        };
+        let said = told_until(&mut world.handles, |update| is_told(update, is_second));
+        let _ = take(&mut app, &world.handles, said);
 
         let to = ask_to_rewind(&mut app);
         app.send_rewind(Cursor {
@@ -2416,7 +2409,7 @@ maki.api.register_tool({
         let Ok([Action::NewSession(claimed)]) = <[Action; 1]>::try_from(actions) else {
             panic!("{NO_NEW_SESSION}");
         };
-        world.handles.attach_for(None, claimed, &mut app);
+        world.handles.attach_for(None, *claimed, &mut app);
         let denies = app.state.session.id;
         assert_ne!(allows, denies);
         run_guarded(&mut app, &mut world, ['d', 'y']);
@@ -2764,6 +2757,22 @@ maki.api.register_tool({
         assert_eq!(Phone::attach(&handles).view.draft, DRAFT);
     }
 
+    #[test]
+    fn a_loaded_session_has_its_draft_from_its_host() {
+        let _runtime = enter_runtime();
+        let (mut handles, _model_slot) = stub_spawn();
+        let mut app = test_app();
+        load_blank(&mut app, &mut handles);
+        let mut session = AppSession::new(&test_model().spec(), HOST_CWD);
+        session.meta.input_draft = Some(DRAFT.into());
+        let open = OpenSession::claimed(session, &app.storage);
+
+        let open = app.apply_loaded_session(open, &test_model());
+        handles.attach_for(None, open, &mut app);
+
+        assert_eq!(app.kept().draft.text, DRAFT);
+    }
+
     /// The process is in the folder by then, so all the user gets is why the session
     /// does not say so.
     #[test]
@@ -2949,8 +2958,11 @@ maki.api.register_tool({
         deps.host.save_through(&writer);
         let mut session = AppSession::new(&test_model().spec(), HOST_CWD);
         session.push_message(Message::user(FIRST_PROMPT.into()));
-        let (session, Claimed { claim, is_on_disk }) =
-            OpenSession::claimed(session, &storage).split();
+        let OpenSession {
+            session,
+            claim,
+            is_on_disk,
+        } = OpenSession::claimed(session, &storage);
         let id = session.id;
         let mut app = test_app();
         app.state.session = Arc::new(session);

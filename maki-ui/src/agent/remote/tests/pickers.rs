@@ -1,6 +1,5 @@
 //! The files behind an `@`, the quota, and how the providers are in a tab on another host.
 
-use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -63,7 +62,7 @@ impl There {
         loop {
             let _ = self.app.tick();
             if let Some(Action::ListFiles { search, reply }) = self.app.pending_actions.pop() {
-                assert_eq!(search.cwd, Path::new(&self.app.state.session.cwd));
+                assert_eq!(search.cwd, self.app.state.cwd);
                 return (search.query, reply);
             }
             assert!(Instant::now() < gives_up, "{NOT_ASKED}");

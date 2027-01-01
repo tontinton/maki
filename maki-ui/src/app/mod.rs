@@ -686,8 +686,8 @@ pub struct App {
     pub(crate) shared_history: Option<SharedMessages>,
     pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
-    /// The session as its host stores it, which the tab reads and never writes. Sealed
-    /// between a swap and its attach.
+    /// The file of the session, for what no event tells: how to leave it, what waited in it,
+    /// and a copy for `/fork`. Sealed between a swap and its attach.
     pub(crate) saved: Recorder,
     /// `Some` for a session of another host, of which the tab knows what that host told
     /// ([`Self::view`]) and nothing else. `saved` is sealed for good then.
@@ -732,7 +732,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         model: &Model,
-        session: AppSession,
+        session: &mut AppSession,
         storage: StateDir,
         picker_memory: Arc<PickerMemory>,
         lua_command_reader: LuaCommandReader,
@@ -754,12 +754,7 @@ impl App {
             .buffer
             .set_rules(RuleSet::with_plugins(&input_rules));
         let app = Self {
-            chats: vec![Chat::new(
-                state.session.id,
-                None,
-                "Main".into(),
-                ui_config.clone(),
-            )],
+            chats: vec![Chat::new(state.id, None, "Main".into(), ui_config.clone())],
             active_chat: 0,
             chat_index: HashMap::new(),
             deleted_tasks: HashSet::new(),
@@ -845,7 +840,7 @@ impl App {
         // The manager arrives forked from the prototype the process was
         // started with, so a tab that resumes or spawns blank runs on
         // `--yolo` until its own meta is read back here.
-        app.apply_stored_permissions(&app.state.session.meta);
+        app.apply_stored_permissions(&session.meta);
         app
     }
 
@@ -965,7 +960,7 @@ impl App {
         let waiting_on = self.awaited_tasks();
         if waiting_on > 0 {
             Placeholder::Background(waiting_on)
-        } else if self.state.session.messages().is_empty() {
+        } else if !self.has_content() {
             Placeholder::Suggestion
         } else {
             Placeholder::Blank
@@ -1023,7 +1018,7 @@ impl App {
     fn snapshot_input(&self) -> InputSnapshot {
         let buffer = &self.input_box.buffer;
         InputSnapshot {
-            session_id: self.state.session.id.to_string(),
+            session_id: self.state.id.to_string(),
             text: buffer.value().to_owned(),
             cursor: buffer.cursor_byte(),
             anchor: buffer.anchor(),
@@ -1182,7 +1177,7 @@ impl App {
     }
 
     fn check_input_session(&self, session_id: &str) -> Result<(), String> {
-        let focused = self.state.session.id.to_string();
+        let focused = self.state.id.to_string();
         if session_id != focused {
             return Err(format!(
                 "input of session {session_id} is not focused (session {focused} is)"
@@ -1269,8 +1264,7 @@ impl App {
     }
 
     pub(crate) fn fire_session_event(&self, event: HostEvent<'_>) {
-        self.lua_event_handle
-            .fire(Some(&self.state.session.id), event);
+        self.lua_event_handle.fire(Some(&self.state.id), event);
     }
 
     pub(crate) fn is_deleted(&self) -> bool {
@@ -2915,7 +2909,7 @@ impl App {
     }
 
     fn new_chat(&self, id: Option<&str>, name: String) -> Chat {
-        Chat::new(self.state.session.id, id, name, self.ui_config.clone())
+        Chat::new(self.state.id, id, name, self.ui_config.clone())
     }
 
     /// Has the host draw the rows of finished calls that came into view or were clicked.

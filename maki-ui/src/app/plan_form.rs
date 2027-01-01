@@ -250,7 +250,7 @@ impl App {
         self.plan_form.reset();
         let answer = self.lua_event_handle.open_plan_form(
             path.to_owned(),
-            self.state.session.id.to_string(),
+            self.state.id.to_string(),
             request,
             builtin_rows(),
         );
@@ -299,7 +299,7 @@ impl App {
                     .unwrap_or_default();
                 // Plan state is per session, so the handler is told which one
                 // fired instead of assuming the focused tab.
-                let session = self.state.session.id.to_string();
+                let session = self.state.id.to_string();
                 self.plan_form.reset();
                 // The generation travels with the pick, so a chain that
                 // resumed late and installed its handlers over this menu

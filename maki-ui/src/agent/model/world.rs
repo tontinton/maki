@@ -587,7 +587,7 @@ impl World {
                 }
                 Action::Rewind(cursor) => self.tab.app.send_rewind(cursor),
                 Action::Compact(extra) => self.tab.queue_compact(extra),
-                Action::NewSession(claimed) => self.tab.attach(claimed, None),
+                Action::NewSession(open) => self.tab.attach(*open, None),
                 // The plugin host stops the work of a moved call.
                 Action::StopTask(call) => {
                     self.tab.session().mailbox().cancel_call(&call.0);
@@ -947,7 +947,7 @@ impl World {
 
     fn rewind(&mut self, nth: u8) {
         let app = &mut self.tab.app;
-        let Some(entry) = rewind_entry(app.state.session.messages(), nth) else {
+        let Some(entry) = rewind_entry(app.told(), nth) else {
             return;
         };
         let actions = app.rewind_to(entry);
@@ -1336,8 +1336,12 @@ pub(super) fn is_prompt(message: &Message) -> bool {
 }
 
 /// What the rewind picker hands the tab for its `nth` prompt.
-pub(super) fn rewind_entry(messages: &[Message], nth: u8) -> Option<RewindEntry> {
-    let prompts = messages.iter().filter(|message| is_prompt(message)).count();
+pub(super) fn rewind_entry(told: &SessionView, nth: u8) -> Option<RewindEntry> {
+    let messages = told.root.transcript.iter().map(|told| &*told.message);
+    let prompts = messages
+        .clone()
+        .filter(|message| is_prompt(message))
+        .count();
     let at = pick(nth, prompts)?;
     let mut picker = RewindPicker::new();
     picker.open(messages, &[]).ok()?;

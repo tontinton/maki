@@ -223,16 +223,15 @@ fn build_app_with_session(
     dir: StateDir,
     writer: Arc<StorageWriter>,
     lua_commands: LuaCommandReader,
-    tab: OpenSession,
+    mut tab: OpenSession,
     permissions: Arc<PermissionManager>,
 ) -> App {
     // Mirrors the event loop, where the session's own spec decides and the
     // startup model catches one that will not resolve.
-    let (session, claimed) = tab.split();
-    let model = Model::from_spec(&session.model).unwrap_or_else(|_| test_model());
+    let model = Model::from_spec(&tab.session.model).unwrap_or_else(|_| test_model());
     let mut app = App::new(
         &model,
-        session,
+        &mut tab.session,
         dir,
         Arc::default(),
         lua_commands,
@@ -244,7 +243,7 @@ fn build_app_with_session(
         permissions,
         maki_lua::EventHandle::disconnected_for_test(),
     );
-    app.alone.claimed = Some(claimed);
+    app.alone.claimed = Some((tab.claim, tab.is_on_disk));
     app.refresh();
     app
 }
@@ -376,7 +375,7 @@ pub(crate) fn end_turn(app: &mut App) {
 pub(crate) fn reload(app: &mut App) {
     app.checkpoint();
     app.reset_ui_chrome();
-    app.restore_display();
+    app.open_alone();
 }
 
 pub(crate) fn subagent_info(parent_id: &str, name: &str) -> SubagentInfo {
@@ -2145,6 +2144,26 @@ fn a_restored_main_chat_shows_only_what_it_spent_itself() {
     assert_eq!(app.chats[0].cost, own);
 }
 
+/// It left no transcript, so the host has no chat to tell of.
+#[test]
+fn a_main_chat_leaves_out_a_subagent_only_the_file_has() {
+    let mut app = test_app();
+    let session = app.state.session_mut();
+    let spent = RESTORED_TOKENS.billed(Some(RESTORED_COST));
+    session.add_model_usage(RESTORED_MODEL, "anthropic", spent);
+    session.set_subagents(vec![StoredSubagent {
+        cost: Some(RESTORED_TASK_COST),
+        ..stored_task(RECEIPT_TURN_ID, None, None)
+    }]);
+    app.refresh();
+
+    app.open_alone();
+
+    assert!(app.view.subagents.is_empty());
+    let own = RESTORED_COST - RESTORED_TASK_COST;
+    assert_eq!(app.chats[0].cost, Some(own));
+}
+
 /// The sigma the status bar draws once subagents split the bill is the session
 /// total itself, so it cannot drift from what `/usage` sums.
 #[test]
@@ -3130,6 +3149,7 @@ fn double_esc_idle_opens_rewind_picker() {
     app.state
         .session_mut()
         .push_message(Message::user("hello".into()));
+    app.refresh();
 
     app.last_esc = Some(Instant::now());
     app.update(Msg::Key(key(KeyCode::Esc)));
@@ -4686,7 +4706,7 @@ fn a_stored_task_row_names_the_model(draw: fn(&mut App)) {
     session.set_subagents(vec![task]);
     session.set_subagent_messages(TASK_ID.into(), Vec::new(), |_: &Message| Vec::new());
 
-    app.restore_display();
+    app.open_alone();
     draw(&mut app);
 
     let expected = format!("{TEST_MODEL_SPEC} · 1 line");
@@ -4761,6 +4781,7 @@ fn a_tab_stays_blank_until_the_user_touches_it() {
         .state
         .session_mut()
         .push_message(Message::user("hello".into()));
+    chatted.refresh();
     assert!(!chatted.is_blank());
 
     let mut shelled = test_app();
@@ -5045,7 +5066,7 @@ fn a_reloaded_nested_task_still_knows_its_batch() {
 
     app.reset_ui_chrome();
     assert!(app.chat_of_task(NESTED_TASK).is_err());
-    app.restore_display();
+    app.open_alone();
     app.checkpoint();
 
     let row = &app.state.session.subagents()[0];
@@ -5218,6 +5239,7 @@ fn a_lost_rewind_takes_no_later_one_with_it() {
     let mut app = test_app();
     let messages = [FIRST_PROMPT_ID, SECOND_PROMPT_ID].map(|id| Message::user(id.into()));
     app.state.session_mut().replace_messages(messages.into());
+    app.refresh();
     app.rewind_to(entry_at(1));
     app.pending_rewind.as_mut().unwrap().key = Some(CommandKey(REWIND_KEY.into()));
 
@@ -5532,7 +5554,7 @@ fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(
     store_task(session, deep, DEEP_TOOL);
     let nested = stored_task(NESTED_TASK, Some(SLOW_TOOL), Some(BATCH_CALL));
     store_task(session, nested, DEEP_CALL);
-    app.restore_display();
+    app.open_alone();
 
     let cut = match forks {
         true => {
@@ -5860,7 +5882,7 @@ fn cd_command_behavior() {
     // to `/private/tmp`; production `cmd_cd` reads back `current_dir()` which
     // returns the resolved form, so the test expectation must match.
     let resolved = maki_storage::paths::canonicalize_clean(Path::new("/tmp"));
-    assert_eq!(app.state.session.cwd, resolved.to_string_lossy());
+    assert_eq!(app.state.cwd, resolved);
 
     app.execute_command(cmd("/cd /nonexistent_path_12345"));
     let flash = app.status_bar.flash_text().unwrap();
@@ -6090,6 +6112,7 @@ fn slash_noncommand_sends_as_prompt() {
 pub(super) fn build_rewind_app() -> App {
     let mut app = test_app();
     seed_rewind_session(app.state.session_mut());
+    app.refresh();
     app
 }
 
@@ -8523,6 +8546,7 @@ fn open_rewind(app: &mut App) {
     app.state
         .session_mut()
         .push_message(Message::user("test".into()));
+    app.refresh();
     app.open_rewind_picker();
 }
 
@@ -9415,7 +9439,7 @@ fn enter_on_a_restored_draft(writers: StoredWriters, text: &str) -> Result<(), S
     let meta = &mut app.state.session_mut().meta;
     meta.input_draft = Some(text.into());
     meta.input_draft_writers = Some(writers);
-    app.restore_display();
+    app.open_alone();
     assert_eq!(app.input_box.buffer.value(), text);
     press_enter(&mut app)
 }
@@ -10727,10 +10751,10 @@ fn checkpoint_preserves_thinking_until_discovery_finishes(stored: StoredThinking
     let id = app.state.session.id;
     drain_writer(app, writer);
 
-    let session = AppSession::load(id, &dir).unwrap();
+    let mut session = AppSession::load(id, &dir).unwrap();
     assert_eq!(session.meta.thinking, Some(stored));
     model.thinking_override = Some(ThinkingSupport::Yes);
-    let state = SessionState::from_session(session, &model, &dir);
+    let state = SessionState::from_session(&mut session, &model, &dir);
     assert_eq!(state.thinking, ThinkingConfig::from(stored));
 }
 
@@ -11997,6 +12021,7 @@ fn fork_opens_a_copy_and_leaves_the_original_alone() {
     let original = app.state.session.id;
 
     let fork = opened_fork(type_and_submit(&mut app, "/fork"));
+    app.refresh();
     assert_ne!(fork.id, original);
     assert_eq!(fork.title, format!("{FORK_TITLE_PREFIX}{LIVE_AGENT_TEXT}"));
     assert_eq!(
@@ -12028,6 +12053,7 @@ fn fork_during_a_run_stops_ahead_of_the_open_call() {
     let _live = attach_live_history(&mut app, vec![said, tool_use_msg(SUB_TOOL_ID)]);
 
     let fork = opened_fork(type_and_submit(&mut app, "/fork"));
+    app.refresh();
     let [kept] = fork.messages() else {
         panic!("{:?}", fork.messages());
     };
@@ -12111,6 +12137,7 @@ fn fork_to_prompt_keeps_only_the_pending_receipts_it_still_holds() {
     mailbox.track(DROPPED_RECEIPT_ID);
 
     let fork = opened_fork(app.fork_to(rewind_to_second_turn()));
+    app.refresh();
     assert_eq!(fork.meta.pending_background, [RECEIPT_TURN_ID]);
     assert_eq!(
         app.state.session.meta.pending_background,

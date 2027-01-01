@@ -207,7 +207,7 @@ impl App {
         };
         // Its windows open in this tab.
         let caller = CommandCaller {
-            session: self.state.session.id,
+            session: self.state.id,
             client: client.0.into(),
             run: mint_key().0.into(),
         };

@@ -381,7 +381,7 @@ impl World {
         let storage = StateDir::from_path(state_dir.path().to_path_buf());
         let writer = Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0));
         let open = OpenSession::fresh(&model.spec(), CWD, &storage);
-        let session = open.session.clone();
+        let mut session = open.session.clone();
         let deps = test_deps();
         deps.host.save_through(&writer);
         let handles = AgentHandles::spawn(
@@ -395,7 +395,7 @@ impl World {
         );
         let mut tab = App::new(
             &model,
-            session,
+            &mut session,
             storage.clone(),
             Arc::default(),
             LuaCommandReader::empty(),

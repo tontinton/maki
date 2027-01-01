@@ -54,13 +54,12 @@ pub(super) fn open_tab(
     disk: &Disk,
     host: &Arc<AttachingHost>,
     script: &Script,
-    open: OpenSession,
+    mut open: OpenSession,
 ) -> (SessionTab, RequestProbe) {
-    let (session, claimed) = open.split();
     let (handle, plugins) = probed_event_handle();
     let mut app = App::new(
         &test_model(),
-        session,
+        &mut open.session,
         disk.storage.clone(),
         Arc::default(),
         LuaCommandReader::empty(),
@@ -76,7 +75,7 @@ pub(super) fn open_tab(
         host: Arc::clone(host),
         connector: Some(Arc::new(script.clone())),
     };
-    let mut session = TabSession::open(TabStart::of(&app, claimed), handle, deps);
+    let mut session = TabSession::open(TabStart::of(&app, open), handle, deps);
     session.apply_to_app(&mut app);
     session.show_opened(&mut app);
     if app.has_something_to_restore() {

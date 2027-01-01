@@ -21,18 +21,19 @@ use maki_server::persist::{Recorder, Recording};
 use maki_server::projection::{Projected, changed_inboxes, spent_by_model};
 use maki_server::stored_message_id;
 use maki_server::testing::stored_view;
+use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionClaim, StoredThinking, StoredWriters};
 
 use super::{App, FLASH_NO_PLAN, Mode as TabMode, PlanState};
 use crate::agent::{Resync, Told};
 use crate::components::Action;
-use crate::{AppSession, Claimed};
+use crate::{AppSession, OpenSession};
 
 /// What stands in for the host.
 #[derive(Default)]
 pub(crate) struct Alone {
-    /// The right to write the session, until its recorder opens.
-    pub(crate) claimed: Option<Claimed>,
+    /// The right to write the session, and whether its file has it, until its recorder opens.
+    pub(super) claimed: Option<(SessionClaim, bool)>,
     /// What the agent published, as the recorder reads it.
     transcript: SharedMessages,
     /// The inbox of each subagent, by the call that opened it, until its session closes.
@@ -57,9 +58,18 @@ impl Alone {
 }
 
 impl App {
+    /// Reads back what the host stored, into the session tests look at.
+    pub(crate) fn refresh(&mut self) {
+        self.keep_alone();
+        if let Some(session) = self.saved.session() {
+            self.state.session = session;
+        }
+    }
+
     /// Opens the recorder of a session that has none, and again when the test changed
-    /// the session behind its back.
-    pub(super) fn keep_alone(&mut self) {
+    /// the session behind its back. No event tells of messages a test puts into the session
+    /// or into the history of the agent, so the fold gets them here.
+    fn keep_alone(&mut self) {
         let is_touched = self.state.take_touched();
         if self.alone.is_hosted {
             return;
@@ -67,8 +77,14 @@ impl App {
         if is_touched || self.saved.session().is_none() {
             self.record_alone();
         }
-        if let Some(mirror) = &self.shared_history {
-            self.alone.transcript.store(mirror.load_full());
+        if is_touched {
+            self.view.root.transcript = committed(&self.state.session);
+        }
+        let published = self.shared_history.as_ref().map(|it| it.load_full());
+        let news = published.filter(|it| !Arc::ptr_eq(it, &self.alone.transcript.load()));
+        if let Some(news) = news {
+            self.view.root.transcript = committed_by(self.state.id, &news.messages);
+            self.alone.transcript.store(news);
         }
     }
 
@@ -80,6 +96,9 @@ impl App {
         let mailbox = self.live_mailbox().cloned();
         let queued_end = |call: &str| mailbox.as_ref()?.queued_end(call);
         let mut view = stored_view(&self.state.session, queued_end);
+        let meta = &self.state.session.meta;
+        view.draft = meta.input_draft.clone().unwrap_or_default();
+        view.draft_writers = meta.input_draft_writers.map(told_writers);
         view.plan_file = self.kept().plan;
         view.spend = self.spend_saved();
         self.show_opened(Resync {
@@ -91,30 +110,17 @@ impl App {
         });
     }
 
-    /// The session on screen, without what waits in its queue.
-    pub(crate) fn restore_display(&mut self) {
-        self.open_alone();
-        self.restore_draft();
-    }
-
     fn record_alone(&mut self) {
         let session = &mut self.state.session;
         let id = session.id;
         name_messages(session);
         let had = self.saved.session().filter(|had| had.id == id);
         let had = had.and_then(|_| self.saved.take());
-        let had = had.map(|taken| Claimed {
-            claim: taken.claim,
-            is_on_disk: false,
-        });
-        let claimed = had.or_else(|| self.alone.claimed.take().filter(|it| it.claim.id() == id));
-        let claimed = claimed.or_else(|| {
-            Some(Claimed {
-                claim: SessionClaim::acquire(id, &self.storage).ok()?,
-                is_on_disk: false,
-            })
-        });
-        let Some(Claimed { claim, is_on_disk }) = claimed else {
+        let had = had.map(|taken| (taken.claim, false));
+        let claimed = had.or_else(|| self.alone.claimed.take().filter(|it| it.0.id() == id));
+        let acquire = || SessionClaim::acquire(id, &self.storage).ok();
+        let claimed = claimed.or_else(|| Some((acquire()?, false)));
+        let Some((claim, is_on_disk)) = claimed else {
             return;
         };
         self.alone.transcript.store(Arc::new(HistorySnapshot {
@@ -143,13 +149,14 @@ impl App {
         self.saved = saved;
     }
 
-    /// The right to write the session, for a host that takes it over.
-    pub(crate) fn claim_alone(&mut self) -> Claimed {
+    /// The session with the right to write it, for a host that takes it over.
+    pub(crate) fn claim_alone(&mut self) -> OpenSession {
         let taken = self.saved.take().map(|taken| taken.claim);
-        let kept = self.alone.claimed.take().map(|claimed| claimed.claim);
+        let kept = self.alone.claimed.take().map(|(claim, _)| claim);
         let id = self.state.session.id;
         let claim = taken.or(kept).filter(|claim| claim.id() == id);
-        Claimed {
+        OpenSession {
+            session: AppSession::clone(&self.state.session),
             claim: claim.unwrap_or_else(|| {
                 SessionClaim::acquire(id, &self.storage).expect("nobody else has the session")
             }),
@@ -185,10 +192,7 @@ impl App {
         view.config = Some(self.session_config());
         view.plan_file = kept.plan;
         view.draft = kept.draft.text;
-        view.draft_writers = kept.draft.writers.map(|writers| match writers {
-            StoredWriters::Agent => DraftWriters::Agent,
-            StoredWriters::Unknown => DraftWriters::Unvouched,
-        });
+        view.draft_writers = kept.draft.writers.map(told_writers);
         view.queue = queued.into_iter().enumerate().map(queued_as).collect();
         view
     }
@@ -368,7 +372,7 @@ impl App {
         }
         self.keep_alone();
         let session = Arc::clone(&self.state.session);
-        let committed: Vec<_> = session.messages().iter().map(committed).collect();
+        let committed = committed(&session);
         let names = committed.iter().map(|committed| &committed.id.0);
         let keep = names.take_while(|name| **name != at).count();
         if let Some(mailbox) = &self.mailbox {
@@ -413,10 +417,29 @@ fn name_messages(session: &mut Arc<AppSession>) -> bool {
     is_unnamed
 }
 
-fn committed(message: &Message) -> CommittedMessage {
-    CommittedMessage {
-        id: MessageId(message.message_id.clone().unwrap_or_default()),
-        message: message.clone().into(),
+fn committed(session: &AppSession) -> Vec<CommittedMessage> {
+    committed_by(session.id, session.messages())
+}
+
+/// `messages` of the session `id`, under the names its host gives them.
+fn committed_by(id: MakiId, messages: &[Message]) -> Vec<CommittedMessage> {
+    let named = messages.iter().enumerate().map(|(index, message)| {
+        let id = stored_message_id(messages, id, index).unwrap_or_default();
+        CommittedMessage {
+            id: MessageId(id.clone()),
+            message: Arc::new(Message {
+                message_id: Some(id),
+                ..message.clone()
+            }),
+        }
+    });
+    named.collect()
+}
+
+fn told_writers(writers: StoredWriters) -> DraftWriters {
+    match writers {
+        StoredWriters::Agent => DraftWriters::Agent,
+        StoredWriters::Unknown => DraftWriters::Unvouched,
     }
 }
 

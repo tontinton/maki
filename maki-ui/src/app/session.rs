@@ -18,16 +18,20 @@ use maki_agent::session::tool_use_ids;
 use maki_agent::{SessionMailbox, cut_size, owe_cut_answers};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
-use maki_protocol::{CommandKey, Cursor, CursorSide, MessageId, PlanFile, SessionView};
+use maki_protocol::{
+    CommandKey, CommittedMessage, Cursor, CursorSide, DraftWriters, PlanFile, SessionView,
+};
 use maki_providers::{Message, Model};
+use maki_server::last_cut;
 use maki_server::persist::{
     Draft, Recorder, hold_queued_prompts, rules_from_stored, unnamed_tasks,
 };
-use maki_server::{last_cut, stored_message_id};
 use maki_storage::id::MakiId;
-use maki_storage::sessions::{SessionClaim, SessionMeta, StoredTokenUsage, StoredWriters};
+use maki_storage::sessions::{
+    DEFAULT_TITLE, SessionClaim, SessionMeta, StoredTokenUsage, StoredWriters,
+};
 
-use crate::{AppSession, Claimed, OpenSession};
+use crate::{AppSession, OpenSession};
 
 pub(crate) use maki_server::persist::session_has_content;
 
@@ -87,7 +91,7 @@ fn cut_copy(copy: &mut AppSession, keep: usize) {
     // A receipt the copy drops was never made there, so its id must not come back
     // as a lost notice.
     meta.pending_background
-        .retain(|id| !drops_receipt(&messages, keep, id));
+        .retain(|id| !drops_receipt(messages.iter(), keep, id));
     // A receipt it keeps loses the answer that came after the cut.
     owe_cut_answers(meta, kept, cut);
     // The agent restores its gauge from this, and the full size on a short copy would
@@ -96,6 +100,12 @@ fn cut_copy(copy: &mut AppSession, keep: usize) {
     let unnamed = unnamed_tasks(copy, &HashSet::new());
     copy.truncate_messages(keep);
     copy.prune_orphans(unnamed, tool_use_ids);
+}
+
+pub(super) fn messages_of(
+    transcript: &[CommittedMessage],
+) -> impl Iterator<Item = &Message> + Clone {
+    transcript.iter().map(|told| &*told.message)
 }
 
 /// The calls that go when only the first `keep` of `messages` stay. With none of
@@ -125,11 +135,21 @@ impl OpenSession {
 }
 
 impl App {
-    /// Stricter than `session_has_content`. A draft or plan mode is not worth a
+    /// As the list of sessions has it. The host names a session by its first prompt.
+    pub(crate) fn title(&self) -> &str {
+        self.view.title.as_deref().unwrap_or(DEFAULT_TITLE)
+    }
+
+    /// Whether somebody may come back for the session.
+    pub(crate) fn has_content(&self) -> bool {
+        !self.view.root.transcript.is_empty()
+    }
+
+    /// Stricter than [`Self::has_content`]. A draft or plan mode is not worth a
     /// file, but it is still worth keeping when the picker wants this tab for
     /// another session.
     pub(crate) fn is_blank(&self) -> bool {
-        !session_has_content(&self.state.session)
+        !self.has_content()
             && self.main_draft().0.is_empty()
             && self.queue.text_messages().is_empty()
             && self.recoverable_queue.is_empty()
@@ -143,24 +163,15 @@ impl App {
         #[cfg(test)]
         {
             self.alone.is_hosted = true;
+            self.refresh();
+            // A test can put a tab on a session it did not open.
+            self.state.id = self.state.session.id;
         }
-        self.refresh();
     }
 
     /// What the session spent, subagents included, as its host told last.
     pub(crate) fn spent(&self) -> StoredTokenUsage {
         total(&self.view.spend)
-    }
-
-    /// Takes over what the host stored since. It stores what an event says before it
-    /// tells of it, so a tab that hears of one finds it here.
-    pub(crate) fn refresh(&mut self) {
-        #[cfg(test)]
-        self.keep_alone();
-        self.retell();
-        if let Some(session) = self.saved.session() {
-            self.state.session = session;
-        }
     }
 
     /// Tells the host what only the tab knows, right before the tab lets go of the
@@ -212,7 +223,7 @@ impl App {
     /// The folder, which every reader sees at once as well.
     pub(super) fn set_cwd(&mut self, cwd: PathBuf) {
         self.saved.move_to(cwd.to_string_lossy().into_owned());
-        self.refresh();
+        self.state.cwd.clone_from(&cwd);
         self.queue.set_cwd(cwd);
     }
 
@@ -223,12 +234,12 @@ impl App {
         }
     }
 
-    /// Call only once `state.session` is final: the chats it builds are
+    /// Call only once `state.id` is final: the chats it builds are
     /// stamped with that session for life. A plugin task of that same session
     /// stays if it is still running: ending it here would leave a task shown
     /// as done that keeps streaming and that Esc can no longer reach.
     pub(super) fn reset_ui_chrome(&mut self) {
-        let session = self.state.session.id;
+        let session = self.state.id;
         self.reset_ui_chrome_keeping(|chat| chat.is_live_plugin_task_of(session));
         self.close_all_overlays();
         // Its host is left, and tells no more of what that session asked.
@@ -273,14 +284,21 @@ impl App {
         });
         // The host measures the context only with the next turn.
         self.set_context_size(MAIN_CHAT, self.state.context_size);
+        self.restore_draft();
     }
 
+    /// Puts what the host kept of the box back into it.
     pub(super) fn restore_draft(&mut self) {
-        let meta = &self.state.session.meta;
-        if let Some(draft) = meta.input_draft.clone() {
-            let writers = meta.input_draft_writers;
-            self.restore_input(&draft, writers);
+        let draft = self.view.draft.clone();
+        if draft.is_empty() {
+            return;
         }
+        let writers = self.view.draft_writers.as_ref();
+        let writers = writers.map(|writers| match writers {
+            DraftWriters::Agent => StoredWriters::Agent,
+            DraftWriters::Unvouched => StoredWriters::Unknown,
+        });
+        self.restore_input(&draft, writers);
     }
 
     /// A session gets a manager of its own as it takes the tab. The one before may
@@ -306,10 +324,7 @@ impl App {
     /// Whether the session a tab starts on has something to bring back. One without a
     /// message still has what waited in it, a draft or prompts no run took.
     pub(crate) fn has_something_to_restore(&self) -> bool {
-        let session = &self.state.session;
-        session_has_content(session)
-            || session.meta.input_draft.is_some()
-            || !session.meta.queued_messages.is_empty()
+        self.has_content() || !self.view.draft.is_empty() || !self.stored_queue().is_empty()
     }
 
     /// Resume at process start, or a stored session loaded, forked or handed
@@ -319,7 +334,6 @@ impl App {
     pub(crate) fn restore_resumed_session(&mut self) {
         #[cfg(test)]
         self.open_alone();
-        self.restore_draft();
         self.flush_restored_queue();
         for w in self.state.warnings.drain(..) {
             self.status_bar.flash(w);
@@ -332,7 +346,7 @@ impl App {
     pub(super) fn live_mailbox(&self) -> Option<&SessionMailbox> {
         self.mailbox
             .as_ref()
-            .filter(|mailbox| mailbox.session_id() == self.state.session.id)
+            .filter(|mailbox| mailbox.session_id() == self.state.id)
     }
 
     /// The session ends for plugins, ahead of its agent, which goes on until the host
@@ -350,7 +364,7 @@ impl App {
     /// to be the last that plugins hear.
     pub(crate) fn silence_plugins(&mut self) -> MakiId {
         mem::take(&mut self.plugins).silence();
-        self.state.session.id
+        self.state.id
     }
 
     /// The one funnel for swapping a session in that the host does not serve
@@ -385,7 +399,7 @@ impl App {
     pub(crate) fn blank_session(&self) -> OpenSession {
         let mut open = OpenSession::fresh(
             &self.state.model.spec(),
-            &self.state.session.cwd,
+            &self.state.cwd.to_string_lossy(),
             &self.storage,
         );
         open.session.meta = SessionMeta {
@@ -421,16 +435,20 @@ impl App {
             self.enter_plan();
         }
         self.end_for_plugins(SessionEndReason::Reset);
-        let (session, claimed) = self.blank_session().split();
-        self.take_permissions(&session.meta);
-        self.state.session = Arc::new(session);
+        let open = self.blank_session();
+        self.take_permissions(&open.session.meta);
+        self.state.id = open.session.id;
+        #[cfg(test)]
+        {
+            self.state.session = Arc::new(open.session.clone());
+        }
         self.reset_ui_chrome();
         maki_otel::emit::session_started(
             maki_otel::emit::START_FRESH,
-            Some(&self.state.session.id.to_string()),
+            Some(&self.state.id.to_string()),
         );
         self.drop_live_history();
-        vec![Action::NewSession(claimed)]
+        vec![Action::NewSession(Box::new(open))]
     }
 
     /// `/fork` copies the session under a fresh id. The event loop opens the
@@ -438,7 +456,9 @@ impl App {
     /// in the background, untouched. A call that still runs stays here, or the
     /// copy's model would read that its result is lost.
     pub(super) fn fork_session(&mut self) -> Vec<Action> {
-        let copy = self.copy_of_session();
+        let Some(copy) = self.copy_of_session() else {
+            return vec![];
+        };
         let keep = last_cut(copy.messages(), |message| message);
         self.fork_at(copy, keep, None)
     }
@@ -450,7 +470,9 @@ impl App {
         if self.elsewhere.is_some() {
             return self.fork_elsewhere(Some(entry));
         }
-        let copy = self.copy_of_session();
+        let Some(copy) = self.copy_of_session() else {
+            return vec![];
+        };
         self.fork_at(copy, entry.turn_index, Some(entry.prompt_text))
     }
 
@@ -461,7 +483,8 @@ impl App {
             return vec![];
         }
         let claim = SessionClaim::fresh(&self.storage);
-        let mut session = match copy.fork(claim.id(), &self.state.session.cwd, &self.storage) {
+        let cwd = self.state.cwd.to_string_lossy();
+        let mut session = match copy.fork(claim.id(), &cwd, &self.storage) {
             Ok(session) => session,
             Err(e) => {
                 self.status_bar.flash(format!("{FORK_FAILED_MSG}: {e}"));
@@ -478,12 +501,12 @@ impl App {
     }
 
     /// The session as it is right now, for a fork. The host may have yet to hear what
-    /// the tab shows.
-    fn copy_of_session(&mut self) -> AppSession {
+    /// the tab shows. `None` between a swap and its attach, when nobody can ask for one.
+    fn copy_of_session(&mut self) -> Option<AppSession> {
+        #[cfg(test)]
         self.refresh();
         self.saved.save_now();
-        self.refresh();
-        let mut copy = AppSession::clone(&self.state.session);
+        let mut copy = self.saved.session().map(Arc::unwrap_or_clone)?;
         let state = &self.state;
         let plan = self.kept().plan;
         let meta = SessionMeta {
@@ -499,7 +522,7 @@ impl App {
         };
         copy.set_meta(meta);
         copy.set_model(state.model.spec());
-        copy
+        Some(copy)
     }
 
     fn tasks_a_rewind_may_stop(&self) -> Vec<RunningTask> {
@@ -516,12 +539,9 @@ impl App {
     }
 
     pub(super) fn open_rewind_picker(&mut self) -> Vec<Action> {
-        self.refresh();
         let running = self.tasks_a_rewind_may_stop();
-        match self
-            .rewind_picker
-            .open(self.state.session.messages(), &running)
-        {
+        let messages = messages_of(&self.view.root.transcript);
+        match self.rewind_picker.open(messages, &running) {
             Ok(()) => vec![],
             Err(msg) => {
                 self.status_bar.flash(msg);
@@ -544,7 +564,8 @@ impl App {
         };
         let through = self.queue_run();
         self.least_run = through + 1;
-        let mut cut = cut_calls(self.state.session.messages().iter(), entry.turn_index);
+        let messages = messages_of(&self.view.root.transcript);
+        let mut cut = cut_calls(messages, entry.turn_index);
         if entry.turn_index == 0 {
             cut.extend(self.every_call());
         }
@@ -559,14 +580,11 @@ impl App {
         vec![Action::Rewind(cursor)]
     }
 
-    /// Where the host cuts to keep everything before the message at
-    /// `index`. A message stored before ids were kept goes by the name the
-    /// host gives it.
+    /// Where the host cuts to keep everything before the message at `index`.
     pub(super) fn cursor_before(&self, index: usize) -> Option<Cursor> {
-        let session = &self.state.session;
-        let id = stored_message_id(session.messages(), session.id, index)?;
+        let told = self.view.root.transcript.get(index)?;
         Some(Cursor {
-            message: MessageId(id),
+            message: told.id.clone(),
             side: CursorSide::Before,
         })
     }
@@ -627,7 +645,6 @@ impl App {
         if self.queue.awaits_run() {
             self.status = Status::Streaming;
         }
-        self.refresh();
         self.set_context_size(MAIN_CHAT, context_size);
         self.show_spend();
         self.redraw();
@@ -687,26 +704,27 @@ impl App {
     }
 
     /// The event loop owns the policy and the providers, so it resolves the
-    /// model and this only adopts it. Returns what the host needs to take the
-    /// session over.
-    pub(crate) fn apply_loaded_session(&mut self, open: OpenSession, model: &Model) -> Claimed {
-        let (session, claimed) = open.split();
+    /// model and this only adopts it. Returns the session for the host to take over.
+    pub(crate) fn apply_loaded_session(
+        &mut self,
+        mut open: OpenSession,
+        model: &Model,
+    ) -> OpenSession {
         self.leave();
         self.saved = Recorder::default();
-        if session.id != self.state.session.id {
+        if open.session.id != self.state.id {
             self.end_for_plugins(SessionEndReason::Load);
         }
-        self.take_permissions(&session.meta);
-        self.state = SessionState::from_session(session, model, &self.storage);
+        self.take_permissions(&open.session.meta);
+        self.state = SessionState::from_session(&mut open.session, model, &self.storage);
         for w in self.state.warnings.drain(..) {
             self.status_bar.flash(w);
         }
         self.reset_ui_chrome();
-        self.restore_draft();
         self.drop_live_history();
         #[cfg(test)]
         self.open_alone();
-        claimed
+        open
     }
 }
 

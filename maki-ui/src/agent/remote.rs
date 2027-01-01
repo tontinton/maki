@@ -680,10 +680,10 @@ mod tests {
         ShellId, ShellUpdate, StartConfig, ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
         UiCallId,
     };
-    use maki_providers::{ContentBlock, Message, Model, ModelTier};
+    use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message, Model, ModelTier};
     use maki_storage::StateDir;
     use maki_storage::input_history::InputHistory;
-    use maki_storage::sessions::{Effort, StoredThinking};
+    use maki_storage::sessions::{DEFAULT_TITLE, Effort, StoredThinking};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::Value;
@@ -697,6 +697,7 @@ mod tests {
     use super::super::port::Acked;
     use super::super::shared_queue::{Posted, QueueFeed};
     use super::*;
+    use crate::OpenSession as StoredTab;
     use crate::app::elsewhere::{YOLO_NOT_TAKEN_MSG, model_not_taken, policy};
     use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes, test_app};
     use crate::app::{Mode as AppMode, Msg, NOT_HERE_MSG, QueuedMessage};
@@ -706,7 +707,6 @@ mod tests {
         Action, ActionDiscriminants, DisplayRole, Reach, Status, buffer_text, key,
     };
     use crate::storage_writer::StorageWriter;
-    use crate::{Claimed, OpenSession as StoredTab};
 
     mod mcp;
     mod pickers;
@@ -756,6 +756,9 @@ mod tests {
     const SHOWN_LINE: &str = "! make";
     const HIDDEN_LINE: &str = "!! make";
     const MAKE: &str = "make";
+    const NAMED: &str = "the release";
+    const MOVED_TO: &str = "/srv/other";
+    const COPIED: &str = "only the fold has the messages";
 
     /// The host's end, which takes note and refuses what `refuses` says.
     #[derive(Default)]
@@ -919,7 +922,6 @@ mod tests {
 
         /// All the event loop does between two events, and what reached the host by then.
         fn posts(&mut self) -> Vec<Command> {
-            self.app.refresh();
             let _ = self.app.tick();
             self.app.sync_host();
             self.queue.follow_config(&mut self.app);
@@ -1661,6 +1663,74 @@ mod tests {
         assert_eq!(there.files(), 0);
     }
 
+    /// A copy of a message holds its pictures too. A long session that is copied at each
+    /// change gets slow.
+    #[test_case(There::open ; "on_another_host")]
+    #[test_case(There::here ; "in_this_process")]
+    fn a_change_of_config_copies_no_message(open: fn(SessionView) -> There) {
+        let data: Arc<str> = PROMPT.into();
+        // Of a call that has no row, or that would hold it as well.
+        let picture = ContentBlock::Image {
+            source: ImageSource::new(ImageMediaType::Png, Arc::clone(&data)),
+            tool_use_id: Some(CALL.into()),
+        };
+        let message = Message {
+            content: vec![ContentBlock::tool_result(CALL, PROMPT, false), picture],
+            ..Message::default()
+        };
+        let told = CommittedMessage {
+            id: MessageId(CALL.into()),
+            message: message.into(),
+        };
+        let mut there = open(SessionView {
+            root: maki_protocol::ThreadView {
+                transcript: vec![told],
+                ..Default::default()
+            },
+            ..view_with(config())
+        });
+
+        let config = SessionConfig {
+            workflow: true,
+            ..config()
+        };
+        there.tell(SessionEvent::Config { config });
+        let _ = there.posts();
+
+        let (own, folds) = (1, 1);
+        assert_eq!(Arc::strong_count(&data), own + folds, "{COPIED}");
+    }
+
+    #[test_case(There::open ; "on_another_host")]
+    #[test_case(There::here ; "in_this_process")]
+    fn every_tab_reads_its_session_from_the_fold(open: fn(SessionView) -> There) {
+        let mut there = open(SessionView {
+            cwd: Some(MOVED_TO.into()),
+            ..view_with(config())
+        });
+        assert_eq!(there.app.state.cwd, Path::new(MOVED_TO));
+        assert_eq!(there.app.title(), DEFAULT_TITLE);
+        assert!(!there.app.has_content());
+
+        for told in said(&[PROMPT, NEXT_PROMPT]) {
+            there.tell(SessionEvent::MessageCommitted(told));
+        }
+        let title = NAMED.into();
+        there.tell(SessionEvent::Title { title });
+        there.tell(SessionEvent::Cwd { cwd: CWD.into() });
+
+        assert_eq!(there.app.state.cwd, Path::new(CWD));
+        assert_eq!(there.app.title(), NAMED);
+        assert!(there.app.has_content());
+        for _ in 0..2 {
+            there.app.update(Msg::Key(key(KeyCode::Esc)));
+        }
+        let screen = there.screen();
+        for turn in [format!("1: {PROMPT}"), format!("2: {NEXT_PROMPT}")] {
+            assert!(screen.contains(&turn), "{screen}");
+        }
+    }
+
     /// Nothing of the session ends with the tab, so it does not warn.
     #[test]
     fn a_quit_leaves_background_work_alone() {
@@ -1894,13 +1964,12 @@ mod tests {
         });
         assert_eq!(there.app.input_box.buffer.value(), DRAFT);
         assert_eq!(there.posts(), [], "{SAYS_NOTHING}");
-        assert_eq!(there.app.state.session.cwd, CWD, "{BLANK}");
+        assert_eq!(there.app.state.cwd, Path::new(CWD), "{BLANK}");
         assert!(Model::from_spec(HOSTS_MODEL).is_err());
     }
 
     fn one_of_each(storage: &StateDir) -> Vec<Action> {
-        let (_, claimed): (_, Claimed) = StoredTab::fresh(KNOWN_MODEL, CWD, storage).split();
-        let fork = StoredTab::fresh(KNOWN_MODEL, CWD, storage);
+        let stored = || Box::new(StoredTab::fresh(KNOWN_MODEL, CWD, storage));
         let name = || CALL.to_owned();
         let tier = ModelTier::Medium;
         let request = OpenSession::New {
@@ -1940,8 +2009,8 @@ mod tests {
                 ask: AskId(ASK.into()),
                 answer: AskAnswer::Dismissed,
             },
-            Action::NewSession(claimed),
-            Action::OpenFork(Box::new(fork)),
+            Action::NewSession(stored()),
+            Action::OpenFork(stored()),
             Action::OpenElsewhere {
                 request: Box::new(request),
                 draft: None,

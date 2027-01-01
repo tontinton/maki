@@ -59,7 +59,7 @@ use crate::app::elsewhere::{STAYED_MSG, policy, unknown_model};
 use crate::app::plugin_calls::EditedCopy;
 use crate::app::{
     App, Attention, Client, Msg, NOT_HERE_MSG, Notification, QueuedMessage, normalize_preview,
-    session_has_content, turn_response,
+    turn_response,
 };
 use crate::appearance::{self, Background};
 use crate::backend::Tui;
@@ -73,7 +73,7 @@ use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
 use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
-use crate::{AppSession, Claimed, LeftRemote, OpenSession, RemoteParams};
+use crate::{LeftRemote, OpenSession, RemoteParams};
 
 use crate::storage_writer::{Pen, StorageWriter};
 use crate::terminal::{
@@ -348,16 +348,15 @@ fn blocked_kind(attention: &Attention) -> BlockedKind {
 }
 
 /// The terminal brings back a single session, and opening an empty tab should
-/// not make it forget the one next to it.
-fn select_program_resume<'a>(
-    mut tabs: impl Iterator<Item = &'a AppSession> + Clone,
+/// not make it forget the one next to it. Each tab says whether it has content.
+fn select_program_resume<T>(
+    mut tabs: impl Iterator<Item = (bool, T)> + Clone,
     focused: usize,
-) -> Option<&'a AppSession> {
-    let has_content = |session: &&AppSession| session_has_content(session);
-    tabs.clone()
-        .nth(focused)
-        .filter(has_content)
-        .or_else(|| tabs.find(has_content))
+) -> Option<T> {
+    let has_content = |tab: &(bool, T)| tab.0;
+    let tab = tabs.clone().nth(focused).filter(has_content);
+    let (_, tab) = tab.or_else(|| tabs.find(has_content))?;
+    Some(tab)
 }
 
 fn program_state_rank(state: ProgramState) -> u8 {
@@ -544,15 +543,14 @@ impl SessionTab {
     }
 
     fn id(&self) -> MakiId {
-        self.app.state.session.id
+        self.app.state.id
     }
 
     /// The session and its folder, if the user has a reason to open it again. A run may
     /// have started with no message told yet.
     fn worth_a_return(&self) -> Option<(MakiId, PathBuf)> {
-        let session = &self.app.state.session;
-        let is_worth = session_has_content(session) || self.app.is_working();
-        is_worth.then(|| (session.id, session.cwd.clone().into()))
+        let is_worth = self.app.has_content() || self.app.is_working();
+        is_worth.then(|| (self.id(), self.app.state.cwd.clone()))
     }
 
     #[cfg(test)]
@@ -615,10 +613,10 @@ impl SessionTab {
 
     /// The tab swapped another session in, which the host runs from here. See
     /// [`TabSession::attach_for`] for `asked`.
-    pub(crate) fn attach(&mut self, claimed: Claimed, asked: Option<UiCallId>) {
+    pub(crate) fn attach(&mut self, open: OpenSession, asked: Option<UiCallId>) {
         self.reset_run_notifications();
         if let TabEnd::Here(session) = &mut self.end {
-            session.attach_for(asked, claimed, &mut self.app);
+            session.attach_for(asked, open, &mut self.app);
         }
     }
 }
@@ -764,15 +762,14 @@ impl SpawnCtx {
     fn spawn_runtime(
         &self,
         host: &Arc<AttachingHost>,
-        open: OpenSession,
+        mut open: OpenSession,
         model: &Model,
     ) -> SessionTab {
-        let (session, claimed) = open.split();
-        let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(&session.cwd));
+        let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(&open.session.cwd));
         let project = project_root(&folder);
         let mut app = App::new(
             model,
-            session,
+            &mut open.session,
             self.storage.clone(),
             Arc::clone(&self.picker_memory),
             self.lua_command_reader.clone(),
@@ -786,7 +783,7 @@ impl SpawnCtx {
         );
         app.trust = self.trust.clone();
         let mut session = TabSession::open(
-            TabStart::of(&app, claimed),
+            TabStart::of(&app, open),
             self.lua_event_handle.clone(),
             AgentDeps {
                 host: Arc::clone(host),
@@ -1615,10 +1612,6 @@ impl<'t> EventLoop<'t> {
             }
         }
 
-        for rt in &mut self.sessions {
-            rt.app.refresh();
-        }
-
         // These only fire Lua autocmds. Anything a handler does comes back
         // as a `UiAction` on the next wake, which repaints then.
         self.announce_input_of_another_tab();
@@ -1789,11 +1782,7 @@ impl<'t> EventLoop<'t> {
         let focused = self.focused;
         let candidates = self.sessions.iter().enumerate().map(|(i, rt)| {
             let (state, msg) = rt.program_state();
-            (
-                state,
-                i == focused,
-                (rt.app.state.session.title.as_str(), msg),
-            )
+            (state, i == focused, (rt.app.title(), msg))
         });
         let Some((state, (title, msg))) = select_program_status(candidates) else {
             return;
@@ -1806,14 +1795,16 @@ impl<'t> EventLoop<'t> {
 
     fn emit_program_resume(&mut self) {
         if let Some(reporter) = &mut self.program_resume {
-            let tabs = self.sessions.iter().map(|rt| &*rt.app.state.session);
+            let tabs = self.sessions.iter().map(|rt| &rt.app);
+            let tabs = tabs.map(|app| (app.has_content(), &app.state));
             let session = select_program_resume(tabs, self.focused);
-            // `/cd` moves the whole process, but `session.cwd` only of its tab.
-            let cwd = std::env::current_dir().ok();
-            let cwd = cwd.as_ref().map(|cwd| cwd.to_string_lossy());
-            reporter.report(
-                session.map(|session| (session.id, cwd.as_deref().unwrap_or(&session.cwd))),
-            );
+            // `/cd` moves the whole process, but `state.cwd` only of its tab.
+            let here = std::env::current_dir().ok();
+            let session = session.map(|session| {
+                let cwd = here.as_deref().unwrap_or(&session.cwd);
+                (session.id, cwd.to_string_lossy())
+            });
+            reporter.report(session.as_ref().map(|(id, cwd)| (*id, &**cwd)));
         }
     }
 
@@ -2002,8 +1993,8 @@ impl<'t> EventLoop<'t> {
         {
             let idx = self.focused;
             let app = &mut self.sessions[idx].app;
-            let claimed = app.apply_loaded_session(open, model);
-            self.sessions[idx].attach(claimed, Some(asker.call.clone()));
+            let open = app.apply_loaded_session(open, model);
+            self.sessions[idx].attach(open, Some(asker.call.clone()));
             idx
         } else if let Some(host) = self.ctx.here() {
             focused.app.save_input_history();
@@ -2281,7 +2272,7 @@ impl<'t> EventLoop<'t> {
             Action::AnswerForm { ask, answer } => {
                 self.sessions[idx].end.queue().answer_form(ask, answer);
             }
-            Action::NewSession(claimed) => self.sessions[idx].attach(claimed, None),
+            Action::NewSession(open) => self.sessions[idx].attach(*open, None),
             Action::Flash(text) => self.focused_app().flash(text),
             Action::StopTask(call) => self.sessions[idx].end.queue().stop_task(call),
             Action::OpenFork(open) => self.open_fork(idx, *open),
@@ -2596,7 +2587,7 @@ impl EventLoop<'_> {
         app.awaits_next();
         app.flash(OPENING_MSG.into());
         self.opening_there = Some(OpeningThere {
-            from: app.state.session.id,
+            from: app.state.id,
             is_fork,
             draft,
             asker,
@@ -2782,6 +2773,7 @@ fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AppSession;
     use crate::agent::tests::test_deps;
     use crate::app::tests::{
         MOVED_ID, answer_permission, app_with_moved_call, ask_tool_permission, end_moved_call,
@@ -2852,18 +2844,8 @@ mod tests {
     #[test_case(&[false, true, false], 2, Some(1) ; "another_one_while_it_is_empty")]
     #[test_case(&[false, false], 0, None ; "nothing_to_come_back_to")]
     fn select_program_resume_cases(content: &[bool], focused: usize, expected: Option<usize>) {
-        let tabs: Vec<_> = content
-            .iter()
-            .map(|&has_content| {
-                let mut session = AppSession::new("test-model", "/tmp");
-                if has_content {
-                    session.push_message(Message::user("hi".into()));
-                }
-                session
-            })
-            .collect();
-        let selected = select_program_resume(tabs.iter(), focused).map(|session| session.id);
-        assert_eq!(selected, expected.map(|i| tabs[i].id));
+        let tabs = content.iter().copied().zip(0usize..);
+        assert_eq!(select_program_resume(tabs, focused), expected);
     }
 
     #[test]
