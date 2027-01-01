@@ -2,6 +2,8 @@
 
 use std::mem;
 
+use maki_protocol::{BtwId, BtwUpdate};
+
 use super::App;
 use crate::agent::HostUpdate;
 use crate::components::Action;
@@ -34,6 +36,13 @@ impl App {
         }
         // What a plugin asked for acts ahead of the next word of the host.
         mem::take(&mut self.pending_actions)
+    }
+
+    /// An answer of a `/btw`. Has the host stop once nobody reads it.
+    pub(super) fn hear_btw(&mut self, id: BtwId, update: BtwUpdate) {
+        if !self.btw_modal.hear(&id, update) {
+            self.queue.tab.cancel_btw(id);
+        }
     }
 
     /// Whatever the last run ended with is old news, and so is an `exit_on_done` exit that

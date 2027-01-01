@@ -99,7 +99,10 @@ impl App {
             "/btw" => {
                 match cmd.args.trim() {
                     "" => self.flash(BTW_USAGE_MSG.into()),
-                    question => self.ask_btw(question),
+                    question => {
+                        let asked = self.queue.tab.btw(question.to_owned());
+                        self.open_prompt(|app| app.btw_modal.open(question, asked));
+                    }
                 }
                 vec![]
             }

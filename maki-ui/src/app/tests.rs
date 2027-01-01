@@ -10,7 +10,6 @@ use crate::app::tasks::{TaskParent, TaskStatus};
 use crate::chat::{
     CANCELLED_TEXT, DONE_TEXT, ERROR_BUBBLE_MAX_CHARS, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT,
 };
-use crate::components::btw_modal::BtwEvent;
 use crate::components::command::{BUILTIN_COMMANDS, PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
 use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
@@ -60,15 +59,15 @@ use maki_lua::{
     PluginPermissions, Split, TextEdit, UiAction,
 };
 use maki_protocol::{
-    Ask, AskAnswer, AskId, AskKinds, AskResolver, AttachedClient, BackgroundTask, CancelTarget,
-    ClientInfo, ClientKind, Command, CommandInfo, CommandKey, CommittedMessage, Cursor, CursorSide,
-    DoneReason as WireDoneReason, Failure, FailureKind, FoundFiles, HostLink, MessageId,
-    Mode as SessionMode, ModelInfo, ModelList, ModelProvider, Offer, Offers, OpenPick,
-    OpenSession as HostedSession, OpenWindow, Origin, PermissionAnswer, PermissionAsk, PlanAct,
-    PlanFile, PlanOffer, ProjectAnswers, ProviderState, Question, QueueItemId, RunCause, RunId,
-    RunOutcome, SameProcess, Seq, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView,
-    ShellEnd, ShellUpdate, Subscriber, SubscriptionId, TaskOwner, ToolCallId,
-    ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
+    Ask, AskAnswer, AskId, AskKinds, AskResolver, AttachedClient, BackgroundTask, BtwId, BtwUpdate,
+    CancelTarget, ChunkKind, ClientInfo, ClientKind, Command, CommandInfo, CommandKey,
+    CommittedMessage, Cursor, CursorSide, DoneReason as WireDoneReason, Failure, FailureKind,
+    FoundFiles, HostLink, MessageId, Mode as SessionMode, ModelInfo, ModelList, ModelProvider,
+    Offer, Offers, OpenPick, OpenSession as HostedSession, OpenWindow, Origin, PermissionAnswer,
+    PermissionAsk, PlanAct, PlanFile, PlanOffer, ProjectAnswers, ProviderState, Question,
+    QueueItemId, RunCause, RunId, RunOutcome, SameProcess, Seq, Sequenced, SessionEvent, SessionId,
+    SessionTotals, SessionView, ShellEnd, ShellUpdate, Subscriber, SubscriptionId, TaskOwner,
+    ToolCallId, ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
 };
 use maki_providers::{
     ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, TaskAnswer,
@@ -3618,9 +3617,10 @@ fn open_usage(app: &mut App) {
     app.usage_modal.toggle();
 }
 
+const BTW: &str = "btw-1";
+
 fn open_btw(app: &mut App) {
-    let (_tx, rx) = unbounded_channel::<BtwEvent>();
-    app.btw_modal.open(IME_MODAL_TEXT, rx);
+    app.btw_modal.open(IME_MODAL_TEXT, BtwId(BTW.into()));
 }
 
 pub(crate) fn open_pack_review(app: &mut App) {
@@ -6391,15 +6391,16 @@ fn assert_asks_aside(app: &mut App, asked: &str) {
 #[test]
 fn btw_modal_key_routing_and_animation() {
     let mut app = test_app();
-    let (tx, rx) = unbounded_channel();
-    app.btw_modal.open("test", rx);
+    open_btw(&mut app);
 
-    // A pending stream is data, drained by `poll`. Only the typewriter
-    // revealing the answer moves on its own.
+    // Only the typewriter revealing the answer moves on its own.
     assert!(app.btw_modal.is_streaming());
     assert_eq!(app.btw_modal.cadence(), Cadence::IDLE);
-    tx.send(BtwEvent::TextDelta("hi".into())).unwrap();
-    assert_eq!(app.btw_modal.poll(), Dirty::YES);
+    let update = BtwUpdate::Chunk {
+        kind: ChunkKind::Text,
+        delta: "hi".into(),
+    };
+    assert!(app.btw_modal.hear(&BtwId(BTW.into()), update));
     assert_eq!(app.btw_modal.cadence(), Cadence::SMOOTH);
 
     let actions = app.update(Msg::Key(key(KeyCode::Char('x'))));

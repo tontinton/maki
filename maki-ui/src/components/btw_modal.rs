@@ -7,17 +7,16 @@ use crate::components::thinking;
 use crate::components::tool_display::{assistant_style, thinking_style};
 use crate::theme;
 
-use maki_agent::channel::try_recv;
 use maki_config::ThinkingLines;
+use maki_protocol::{BtwId, BtwUpdate, ChunkKind};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
-use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::repaint::{Cadence, Dirty};
+use crate::repaint::Cadence;
 
 const TITLE: &str = " /btw ";
 const H_PAD: u16 = 2;
@@ -27,14 +26,6 @@ const MAX_HEIGHT_PERCENT: u16 = 80;
 /// draws it and never promises to open.
 const CLICK_EXPANDED: bool = false;
 const CLICKABLE: bool = false;
-
-#[derive(Debug, PartialEq)]
-pub enum BtwEvent {
-    TextDelta(String),
-    ThinkingDelta(String),
-    Done,
-    Error(String),
-}
 
 pub struct BtwModal {
     open: bool,
@@ -47,7 +38,8 @@ pub struct BtwModal {
     /// number of theme switches, so this is what tells us to hand it new ones.
     theme_generation: u64,
     scroll: ModalScroll,
-    rx: Option<UnboundedReceiver<BtwEvent>>,
+    /// The question on show, while the host still answers it.
+    asked: Option<BtwId>,
 }
 
 impl BtwModal {
@@ -67,15 +59,15 @@ impl BtwModal {
             thinking_lines,
             theme_generation: theme::generation(),
             scroll: ModalScroll::new(),
-            rx: None,
+            asked: None,
         }
     }
 
-    pub fn open(&mut self, question: &str, rx: UnboundedReceiver<BtwEvent>) {
+    pub fn open(&mut self, question: &str, asked: BtwId) {
         self.close();
         self.open = true;
         self.question = question.to_string();
-        self.rx = Some(rx);
+        self.asked = Some(asked);
     }
 
     pub fn close(&mut self) {
@@ -84,12 +76,10 @@ impl BtwModal {
         self.answer.clear();
         self.thinking.clear();
         self.scroll.reset();
-        self.rx = None;
+        self.asked = None;
     }
 
     /// Only the typewriter moves on its own, and only while it is on screen.
-    /// A pending stream is drained by [`Self::poll`], which reports its own
-    /// [`Dirty`].
     pub fn cadence(&self) -> Cadence {
         let smooth = self.answer.is_animating()
             || (thinking::reveals_text(self.thinking_lines, CLICK_EXPANDED)
@@ -101,29 +91,27 @@ impl BtwModal {
         self.open
     }
 
-    pub fn poll(&mut self) -> Dirty {
-        let Some(ref mut rx) = self.rx else {
-            return Dirty::NO;
-        };
-        let mut dirty = Dirty::NO;
-        while let Ok(event) = try_recv(rx) {
-            dirty = Dirty::YES;
-            match event {
-                BtwEvent::TextDelta(text) => self.answer.push(&text),
-                BtwEvent::ThinkingDelta(text) => self.thinking.push(&text),
-                BtwEvent::Done => {
-                    self.rx = None;
-                    break;
-                }
-                BtwEvent::Error(msg) => {
-                    self.answer.clear();
-                    self.answer.push(&msg);
-                    self.rx = None;
-                    break;
-                }
+    /// `false` once nobody reads the answer to `asked`: the modal closed, or another
+    /// question took its place. The host can stop answering then.
+    pub fn hear(&mut self, asked: &BtwId, update: BtwUpdate) -> bool {
+        if self.asked.as_ref() != Some(asked) {
+            return false;
+        }
+        match update {
+            BtwUpdate::Asked { .. } => {}
+            BtwUpdate::Chunk {
+                kind: ChunkKind::Thinking,
+                delta,
+            } => self.thinking.push(&delta),
+            BtwUpdate::Chunk { delta, .. } => self.answer.push(&delta),
+            BtwUpdate::Done => self.asked = None,
+            BtwUpdate::Failed { message } => {
+                self.answer.clear();
+                self.answer.push(&message);
+                self.asked = None;
             }
         }
-        dirty
+        true
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -256,7 +244,6 @@ mod tests {
     use crossterm::event::KeyCode;
     use ratatui::style::Style;
     use test_case::test_case;
-    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
     const INSTANT: u64 = 0;
     const WIDTH: u16 = 80;
@@ -266,6 +253,8 @@ mod tests {
     const THEME_B: &str = "tokyonight";
     const REASONING: &str = "hmm, sqlite";
     const ANSWER: &str = "Because it is embedded.";
+    const ASKED: &str = "btw-1";
+    const OTHER: &str = "btw-2";
     const HIDDEN_COUNT: &str = "(1 lines)";
 
     fn modal() -> BtwModal {
@@ -283,17 +272,23 @@ mod tests {
             .join("\n")
     }
 
-    fn open_modal(m: &mut BtwModal, question: &str) -> UnboundedSender<BtwEvent> {
-        let (tx, rx) = unbounded_channel();
-        m.open(question, rx);
-        tx
+    fn open_modal(m: &mut BtwModal, question: &str) {
+        m.open(question, BtwId(ASKED.into()));
+    }
+
+    fn hear(m: &mut BtwModal, update: BtwUpdate) -> bool {
+        m.hear(&BtwId(ASKED.into()), update)
+    }
+
+    fn chunk(kind: ChunkKind, delta: &str) -> BtwUpdate {
+        let delta = delta.to_owned();
+        BtwUpdate::Chunk { kind, delta }
     }
 
     fn answer_a_question(m: &mut BtwModal) {
-        let tx = open_modal(m, "q");
-        tx.send(BtwEvent::ThinkingDelta(REASONING.into())).unwrap();
-        tx.send(BtwEvent::TextDelta(ANSWER.into())).unwrap();
-        let _ = m.poll();
+        open_modal(m, "q");
+        hear(m, chunk(ChunkKind::Thinking, REASONING));
+        hear(m, chunk(ChunkKind::Text, ANSWER));
     }
 
     fn body_text(m: &mut BtwModal) -> String {
@@ -318,7 +313,7 @@ mod tests {
     #[test]
     fn open_sets_question_and_state() {
         let mut m = modal();
-        let _tx = open_modal(&mut m, "why?");
+        open_modal(&mut m, "why?");
         assert!(m.is_open());
         assert_eq!(m.question, "why?");
         assert!(m.answer.is_empty());
@@ -341,31 +336,29 @@ mod tests {
     }
 
     #[test]
-    fn poll_accumulates_text() {
+    fn the_text_accumulates() {
         let mut m = modal();
-        let tx = open_modal(&mut m, "q");
-        tx.send(BtwEvent::TextDelta("hello ".into())).unwrap();
-        tx.send(BtwEvent::TextDelta("world".into())).unwrap();
-        let _ = m.poll();
+        open_modal(&mut m, "q");
+        hear(&mut m, chunk(ChunkKind::Text, "hello "));
+        hear(&mut m, chunk(ChunkKind::Text, "world"));
         assert!(m.answer_eq("hello world"));
     }
 
     #[test]
-    fn poll_done_sets_done_and_drops_rx() {
+    fn done_ends_the_stream() {
         let mut m = modal();
-        let tx = open_modal(&mut m, "q");
-        tx.send(BtwEvent::Done).unwrap();
-        let _ = m.poll();
+        open_modal(&mut m, "q");
+        hear(&mut m, BtwUpdate::Done);
         assert!(!m.is_streaming());
     }
 
     #[test]
-    fn poll_error_replaces_answer_and_marks_done() {
+    fn a_failure_replaces_the_answer_and_ends_the_stream() {
         let mut m = modal();
-        let tx = open_modal(&mut m, "q");
-        tx.send(BtwEvent::TextDelta("partial".into())).unwrap();
-        tx.send(BtwEvent::Error("oops".into())).unwrap();
-        let _ = m.poll();
+        open_modal(&mut m, "q");
+        hear(&mut m, chunk(ChunkKind::Text, "partial"));
+        let message = "oops".to_owned();
+        hear(&mut m, BtwUpdate::Failed { message });
         assert!(m.answer_eq("oops"));
         assert!(!m.is_streaming());
     }
@@ -375,7 +368,7 @@ mod tests {
     #[test_case(KeyCode::Char(' ') ; "space_closes")]
     fn dismiss_keys_close(code: KeyCode) {
         let mut m = modal();
-        let _tx = open_modal(&mut m, "q");
+        open_modal(&mut m, "q");
         m.handle_key(key_ev(code));
         assert!(!m.is_open());
         assert!(!m.is_streaming());
@@ -384,7 +377,7 @@ mod tests {
     #[test]
     fn other_keys_consumed_but_stay_open() {
         let mut m = modal();
-        let _tx = open_modal(&mut m, "q");
+        open_modal(&mut m, "q");
         m.handle_key(key_ev(KeyCode::Char('a')));
         assert!(m.is_open());
     }
@@ -392,7 +385,7 @@ mod tests {
     #[test]
     fn scroll_up_down() {
         let mut m = modal();
-        let _tx = open_modal(&mut m, "q");
+        open_modal(&mut m, "q");
         m.scroll.update_dimensions(100, 10);
         m.scroll.scroll(-5);
         assert_eq!(m.scroll.offset(), 90);
@@ -407,31 +400,31 @@ mod tests {
     #[test]
     fn double_open_resets_first() {
         let mut m = modal();
-        let tx1 = open_modal(&mut m, "first");
-        tx1.send(BtwEvent::TextDelta("leftover".into())).unwrap();
-        let _ = m.poll();
+        open_modal(&mut m, "first");
+        hear(&mut m, chunk(ChunkKind::Text, "leftover"));
         m.scroll.update_dimensions(100, 10);
         m.scroll.scroll(-10);
-        let _tx2 = open_modal(&mut m, "second");
+        open_modal(&mut m, "second");
         assert!(m.is_open());
         assert_eq!(m.question, "second");
         assert!(m.answer.is_empty());
         assert_eq!(m.scroll.offset(), 0);
     }
 
-    #[test]
-    fn close_drops_rx_signaling_sender() {
+    /// An update of a question nobody shows any more tells the caller to
+    /// stop it, so the host does not stream for nobody.
+    #[test_case(ASKED, true, true ; "the_open_question_is_read")]
+    #[test_case(OTHER, true, false ; "a_replaced_question_is_not")]
+    #[test_case(ASKED, false, false ; "a_closed_modal_is_not")]
+    fn an_update_reaches_only_the_question_shown(update_of: &str, open: bool, read: bool) {
         let mut m = modal();
-        let tx = open_modal(&mut m, "q");
-        m.close();
-        assert!(tx.send(BtwEvent::TextDelta("x".into())).is_err());
-    }
-
-    #[test]
-    fn poll_noop_when_no_rx() {
-        let mut m = modal();
-        let _ = m.poll();
-        assert!(!m.is_open());
+        open_modal(&mut m, "q");
+        if !open {
+            m.close();
+        }
+        let update = chunk(ChunkKind::Text, ANSWER);
+        assert_eq!(m.hear(&BtwId(update_of.into()), update), read);
+        assert_eq!(m.answer_eq(ANSWER), read);
     }
 
     /// Both deltas used to be pushed into the answer, which left the reasoning
@@ -463,9 +456,8 @@ mod tests {
     #[test_case(ThinkingLines::Tail(TAIL_ROWS), IDEA_COUNT - TAIL_ROWS + 1 ; "tail_shows_the_last_rows")]
     fn thinking_is_shown_from(thinking_lines: ThinkingLines, first_shown: usize) {
         let mut m = BtwModal::new(INSTANT, thinking_lines);
-        let tx = open_modal(&mut m, "q");
-        tx.send(BtwEvent::ThinkingDelta(ideas())).unwrap();
-        let _ = m.poll();
+        open_modal(&mut m, "q");
+        hear(&mut m, chunk(ChunkKind::Thinking, &ideas()));
         let body = body_text(&mut m);
         assert!(!body.contains(EXPAND_HINT), "nothing to click: {body}");
         for n in 1..=IDEA_COUNT {
@@ -494,7 +486,7 @@ mod tests {
 
     impl BtwModal {
         pub fn is_streaming(&self) -> bool {
-            self.rx.is_some()
+            self.asked.is_some()
         }
 
         pub fn answer_eq(&self, expected: &str) -> bool {

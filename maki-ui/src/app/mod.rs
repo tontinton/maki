@@ -3,7 +3,6 @@
 
 mod agent_events;
 mod answers;
-mod btw;
 mod commands;
 pub(crate) mod host;
 pub(crate) mod host_lists;
@@ -33,7 +32,6 @@ use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agent::shared_queue::{is_of_a_plugin, mint_key};
 use crate::agent::{TabQueue, Unanswered};
@@ -42,7 +40,7 @@ use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ERROR_TEXT};
 use crate::clipboard::ClipboardState;
 use crate::components::alert_modal::AlertModal;
-use crate::components::btw_modal::{BtwEvent, BtwModal};
+use crate::components::btw_modal::BtwModal;
 use crate::components::command::{CommandAction, CommandPalette, PluginAccess, SUBMITS_PROMPT};
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::help_modal::HelpModal;
@@ -86,7 +84,7 @@ use maki_lua::{
     is_reserved,
 };
 use maki_protocol::{
-    AskAnswer, AskId, BtwId, CommandKey, ConfigChange, Cursor, PlanAct, QueueItemId, SessionId,
+    AskAnswer, AskId, CommandKey, ConfigChange, Cursor, PlanAct, QueueItemId, SessionId,
     SessionView, ShellId, ToolCallId, Waiting,
 };
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message};
@@ -692,8 +690,6 @@ pub struct App {
     pub(crate) alone: Option<tests::alone::Alone>,
 
     pub(crate) storage: StateDir,
-    /// The side question the modal shows, and where its answer goes.
-    pub(crate) btw: Option<(BtwId, UnboundedSender<BtwEvent>)>,
     reads: Reads,
     link: Link,
     /// Only if the host of the session is in this process, see [`Self::meets`].
@@ -821,7 +817,6 @@ impl App {
             #[cfg(test)]
             alone: None,
             storage,
-            btw: None,
             reads: Reads::default(),
             link: Link::new(host, link, unanswered),
             own_host,
@@ -2822,7 +2817,6 @@ impl App {
             | self.tick_error_expiry()
             | self.poll_paste()
             | self.poll_mouse_paste()
-            | self.btw_modal.poll()
             | self.status_bar.clear_expired_hint()
             | self.model_picker.refresh()
             | self.poll_input_rules()
