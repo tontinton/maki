@@ -10,7 +10,7 @@ mod start;
 #[cfg(test)]
 mod tests;
 
-pub use agent::use_lent_agent;
+pub use agent::{AGENT_VAR, use_lent_agent};
 pub use host::{IDLE_LIMIT, Listening};
 pub use socket::{Holder, Place, SocketError};
 pub use start::{HOST_COMMAND, Launcher, SOCKET_FLAG, StartError, canonical, say_started};
@@ -47,6 +47,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a host may take to say something of itself.
 const ASK_LIMIT: Duration = Duration::from_secs(2);
 const SILENT: &str = "it does not answer";
+/// For the last word of a host to a client that is done.
+const PARTING_LIMIT: Duration = Duration::from_secs(10);
 const STOP_POLL: Duration = Duration::from_millis(50);
 /// How long a killed host may take to be gone.
 const KILL_GRACE: Duration = Duration::from_secs(5);
@@ -119,27 +121,29 @@ impl Dialer for HostDialer {
     }
 }
 
-/// `maki attach --stdio`: carries one client's bytes to the host behind `stream` and back,
-/// until the host said its last word, which it does once the client's input ended. A side
-/// that went away, like a dropped ssh link, is no failure: the host keeps the client's runs
-/// and lets it rebind.
-pub async fn bridge(
-    stream: UnixStream,
-    mut input: impl AsyncRead + Unpin,
-    mut output: impl AsyncWrite + Unpin,
+/// Carries the bytes of one client to its host and back, until the host said its last word,
+/// which it does soon after the client's input ended. A side that went away, like a dropped ssh
+/// link, is no failure: the host keeps the client's runs and lets it rebind.
+pub async fn carry(
+    (mut from_client, mut to_client): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+    (mut from_host, mut to_host): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
 ) {
-    let (mut from_host, mut to_host) = stream.into_split();
-    let up = async {
-        let sent = copy(&mut input, &mut to_host).await;
-        let _ = to_host.shutdown().await;
+    let up = async move {
+        let sent = copy(&mut from_client, &mut to_host).await;
+        // Ends the input of the host, also where that is a pipe, which no shutdown closes.
+        drop(to_host);
         sent
     };
-    let down = copy(&mut from_host, &mut output);
+    let down = async {
+        let sent = copy(&mut from_host, &mut to_client).await;
+        let _ = to_client.shutdown().await;
+        sent
+    };
     tokio::pin!(up, down);
     let ended = tokio::select! {
         ended = &mut down => ended,
         sent = &mut up => match sent {
-            Ok(_) => down.await,
+            Ok(_) => timeout(PARTING_LIMIT, down).await.unwrap_or_else(|late| Err(late.into())),
             Err(error) => Err(error),
         },
     };

@@ -152,15 +152,15 @@ pub(super) const REDIAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// open and silent too. So the host is probed on the wire as well.
 pub(super) const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 /// Ends the options, so no host name or folder reads as one.
-const END_OF_OPTIONS: &str = "--";
+pub(super) const END_OF_OPTIONS: &str = "--";
 /// What maki does there: the bridge to the host of the folder, which it starts.
-const BRIDGE_ARGS: [&str; 2] = ["attach", "--stdio"];
+pub(super) const BRIDGE_ARGS: [&str; 2] = ["attach", "--stdio"];
 /// Has the bridge exit with [`OPEN_QUESTION_EXIT_CODE`] and start nothing while the
 /// folder waits for an answer.
 const ASK: &str = "--ask";
 /// Has the bridge end no host of another wire. Only the first dial may, or two clients of two
 /// makis would end each other's in turn, for as long as both run.
-const REDIAL: &str = "--redial";
+pub(super) const REDIAL: &str = "--redial";
 const ASK_ARGS: [&str; 2] = ["trust", "ask"];
 /// `EX_CONFIG`, which no shell, ssh, docker or podman exits with by itself.
 const OPEN_QUESTION_EXIT_CODE: i32 = 78;
@@ -559,7 +559,7 @@ pub async fn bridge(folder: &Path, asks: bool, redial: bool, no_jit: bool) -> Re
     // For a listener, which has no other way to know. A client that is gone ends the bridge.
     let _ = output.write_all(&[knock::REACHED]).await;
     let _ = output.flush().await;
-    daemon::bridge(host, stdin(), output).await;
+    daemon::carry((stdin(), output), host.into_split()).await;
     Ok(())
 }
 

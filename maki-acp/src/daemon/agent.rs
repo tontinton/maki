@@ -19,7 +19,7 @@ use tracing::{debug, warn};
 
 use super::socket::{Bound, Place, SocketError, check_peer, connect, listen_as_agent, own_uid};
 
-pub(super) const AGENT_VAR: &str = "SSH_AUTH_SOCK";
+pub const AGENT_VAR: &str = "SSH_AUTH_SOCK";
 /// How soon a client that is still there takes over from a later one that left.
 pub(super) const RETAKE_POLL: Duration = Duration::from_secs(5);
 /// On macOS launchd listens for the agent, and root gets to any agent anyway.

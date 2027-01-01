@@ -21,12 +21,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
+use maki_acp::daemon::{AGENT_VAR, carry};
 use maki_acp::router::quoted;
 use maki_protocol::plain_text;
 use maki_storage::auth::{ListenAuth, listen_auth_path, load_listen_auth, save_listen_auth};
 use maki_storage::{StateDir, eprintln, paths, println};
 use rcgen::CertifiedKey;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy, split};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, split};
 use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::oneshot;
@@ -40,6 +41,7 @@ use super::knock::{
     ALPN, Answer, HELLO_MAX, Hello, KNOCK_LIMIT, REACHED, Refusal, Secret, Sha256Sum, Token,
     encode, keep_alive, listener_tls, read_line, sum, write_line,
 };
+use super::attach::{BRIDGE_ARGS, END_OF_OPTIONS, REDIAL};
 use super::serve;
 use crate::interrupt::Interrupt;
 use crate::remote::{Address, Machine, Target};
@@ -57,20 +59,12 @@ const KNOCKS_MAX: usize = 16;
 const LOOK_INTERVAL: Duration = Duration::from_secs(2);
 /// Without file descriptors `accept` fails again at once.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
-/// For the last word of the host once the client is done.
-const PARTING_LIMIT: Duration = Duration::from_secs(10);
 /// For the last lines of a bridge that ended, in case something it left behind holds its stderr
 /// open.
 const WORDS_LIMIT: Duration = Duration::from_secs(1);
 /// Of those, what goes to the client. It fits an [`Answer`] however it is escaped.
 const WORDS_MAX: usize = 16 * 1024;
 const READ_SIZE: usize = 1024;
-const BRIDGE_ARGS: [&str; 2] = ["attach", "--stdio"];
-const REDIAL: &str = "--redial";
-/// No folder reads as an option.
-const END_OF_OPTIONS: &str = "--";
-/// The port lends no host the ssh agent of the listener.
-const AGENT_VAR: &str = "SSH_AUTH_SOCK";
 /// Stands for the address when it is every one.
 const ANY_ADDRESS: &str = "ADDRESS";
 /// Nobody reads it. A client knows the certificate by its fingerprint.
@@ -341,7 +335,12 @@ where
     match door.bridge.open(&hello).await {
         Ok((open, warned)) => {
             if write_line(&mut stream, &Answer::Ok(warned)).await.is_ok() {
-                carry(stream, open).await;
+                let OpenBridge {
+                    child: _child,
+                    input,
+                    output,
+                } = open;
+                carry(split(stream), (output, input)).await;
             }
         }
         Err(why) => {
@@ -377,6 +376,7 @@ impl Bridge {
             .args(hello.redial.then_some(REDIAL))
             .args([END_OF_OPTIONS, &hello.folder])
             .current_dir(&self.home)
+            // The port lends no host the ssh agent of the listener.
             .env_remove(AGENT_VAR)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -448,35 +448,6 @@ impl Words {
     fn text(&self) -> String {
         let plain = plain_text(&String::from_utf8_lossy(&self.said));
         plain.trim().to_owned()
-    }
-}
-
-/// Until either side ends. The bridge ends by itself once its input did.
-async fn carry(stream: impl AsyncRead + AsyncWrite, open: OpenBridge) {
-    let OpenBridge {
-        child: _child,
-        mut input,
-        mut output,
-    } = open;
-    let (mut from_peer, mut to_peer) = split(stream);
-    let up = async move {
-        let sent = copy(&mut from_peer, &mut input).await;
-        // Closes the pipe, which a shutdown does not.
-        drop(input);
-        sent
-    };
-    let down = async {
-        let _ = copy(&mut output, &mut to_peer).await;
-        let _ = to_peer.shutdown().await;
-    };
-    tokio::pin!(up, down);
-    tokio::select! {
-        () = &mut down => {}
-        sent = &mut up => {
-            if sent.is_ok() {
-                let _ = timeout(PARTING_LIMIT, down).await;
-            }
-        }
     }
 }
 
