@@ -12,13 +12,13 @@ const NEW_NAME: &str = "only asks where the host is. Do without it, or list it f
 /// Our crates in `[dependencies]`, and how many product files name each.
 const CRATES: &[(&str, usize)] = &[
     ("maki-acp", 1),
-    ("maki-agent", 36),
+    ("maki-agent", 35),
     ("maki-config", 19),
     ("maki-highlight", 8),
     ("maki-lua", 34),
     ("maki-markdown", 6),
     ("maki-otel", 1),
-    ("maki-protocol", 36),
+    ("maki-protocol", 38),
     ("maki-providers", 24),
     ("maki-server", 6),
     ("maki-storage", 21),
@@ -29,7 +29,7 @@ const CRATES: &[(&str, usize)] = &[
 /// seen are a flag copied into a local, and a bool from outside. `Needs::OwnHost` alone may grow,
 /// by one for a command that comes with a merge of main.
 const WHERE_THE_HOST_IS: &[(&str, usize)] = &[
-    (".own_host", 22),
+    (".own_host", 21),
     (".client.host", 2),
     (".link.host", 2),
     ("Needs::OwnHost", 9),

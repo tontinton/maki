@@ -5681,6 +5681,38 @@ fn rewind_to_middle_truncates_and_populates_input() {
     assert_eq!(app.chats[0].context_size, SMALL_HISTORY);
 }
 
+/// Esc Esc opens the list of prompts over a text half typed, and no undo reaches back behind
+/// the rewind.
+#[test_case("half typed", "second prompt\n\nhalf typed" ; "what_he_typed")]
+#[test_case(" \n", "second prompt" ; "less_what_is_blank")]
+fn a_rewind_keeps_what_stood_in_the_box(typed: &str, expected: &str) {
+    let mut app = build_rewind_app();
+    app.input_box.set_input(typed);
+    with_image(&mut app);
+
+    rewind_confirmed(&mut app, rewind_to_second_turn());
+
+    assert_eq!(app.input_box.buffer.value(), expected);
+    assert!(app.input_box.has_images());
+}
+
+/// He went back one prompt too few. What the first rewind put there is not his.
+#[test_case("", "first prompt" ; "left_alone")]
+#[test_case(", but better", "first prompt\n\nsecond prompt, but better" ; "edited")]
+fn a_rewind_behind_another_takes_the_prompt_of_that_one_out(edit: &str, expected: &str) {
+    let mut app = build_rewind_app();
+    rewind_confirmed(&mut app, rewind_to_second_turn());
+    app.input_box.buffer.insert_text(edit);
+
+    let first = RewindEntry {
+        turn_index: 0,
+        ..rewind_to_prompt("first prompt")
+    };
+    rewind_confirmed(&mut app, first);
+
+    assert_eq!(app.input_box.buffer.value(), expected);
+}
+
 /// The host can take a while to cut, and the keys go to what opens meanwhile. A task the
 /// rewind keeps would wait for good for an answer to a prompt that is gone.
 #[test_case(open_pack_review as fn(&mut App) ; "a_package_review")]

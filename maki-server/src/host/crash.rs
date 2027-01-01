@@ -428,6 +428,9 @@ struct Past {
     /// Whose outputs were told since the open, oldest first. Not of a call a
     /// rewind had cut by then.
     answered: Vec<String>,
+    /// The calls whose output a crash kept out of the file this host opened. That of a TUI
+    /// tells what the transcript says of them.
+    without_output: HashSet<String>,
     /// The calls and the subagents told before the last rewind to nothing, which
     /// took the file and its archive, and those of a deleted task.
     forgotten: HashSet<String>,
@@ -1519,7 +1522,8 @@ impl World {
         })?;
         for call in loaded.messages().iter().flat_map(tool_use_ids) {
             let state = self.view.root.calls.get(&ToolCallId(call.clone()));
-            let has_output = state.is_some_and(|state| state.call.output.is_some());
+            let has_output = state.is_some_and(|state| state.call.output.is_some())
+                && !self.past.without_output.contains(&call);
             let kept = loaded.tool_outputs().contains_key(&call);
             ensure(kept || !has_output, || {
                 format!("the output of {call} is gone")
@@ -1747,6 +1751,9 @@ impl World {
                 self.past.owed.clone_from(&loaded.meta.pending_background);
                 let told = loaded.messages().iter().filter_map(settles);
                 self.past.told.extend(told.cloned());
+                let calls = loaded.messages().iter().flat_map(tool_use_ids);
+                let lost = calls.filter(|call| !loaded.tool_outputs().contains_key(call));
+                self.past.without_output = lost.collect();
                 for (id, transcript) in loaded.subagent_messages() {
                     sessions::hand(id.clone(), transcript.to_vec());
                 }
@@ -2056,6 +2063,9 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Whose::Script, &[Prompt, Wait(1), Censors, Prompt, Prompt, Answer(Reply::Text), Wait(1), Save, Crash(None)] ; "one_of_two_prompts_a_plugin_dropped")]
 #[test_case(Whose::Script, &[Prompt, Restart, Plan(true)] ; "plan_mode_after_a_restart")]
 #[test_case(Whose::Tui, &[Prompt, Restart, Plan(true), HandOver] ; "plan_mode_after_a_restart_and_a_reload")]
+#[test_case(Whose::Tui, &[Answer(Reply::Calls(vec![Kind::Held])), Prompt, Wait(251), Crash(None)] ; "a_call_of_a_tui_that_was_at_work")]
+#[test_case(Whose::Tui, &[Prompt, Answer(Reply::Calls(vec![Kind::Quick])), Prompt, Turns(20), Crash(Some(46129))] ; "a_call_of_a_tui_whose_end_was_cut_off")]
+#[test_case(Whose::Tui, &[Answer(Reply::Calls(vec![Kind::Quick, Kind::Quick])), Prompt, Switch(0), Answer(Reply::Text), Turns(26), Crash(Some(28230))] ; "a_call_of_a_tui_whose_output_was_cut_off")]
 #[test_case(Whose::Script, &[Prompt, Restart, Plan(true), Title, Save, Prompt, Answer(Reply::Text)] ; "plan_mode_after_a_restart_and_then_a_run")]
 #[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), PlanFile(0), Restart, PlanFile(2)] ; "a_plan_taken_back_after_a_restart")]
 #[test_case(Whose::Tui, &[BlockDisk, Prompt, Answer(Reply::Text), Turns(30), HandOver] ; "a_next_host_for_a_session_with_no_file")]

@@ -20,13 +20,13 @@ use maki_protocol::{
     SubscriptionId, ToolBodyPatch, is_unanswered, splice_lines,
 };
 use maki_providers::provider::BoxFuture;
-use maki_server::persist::Waiting;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until};
 
 use super::port::{Acked, SessionPort};
 use super::shared_queue::{Asked, Posted, QueueFeed};
 use crate::animation::SPINNER_FRAME;
+use crate::storage_writer::Waiting;
 
 pub(super) const DROPPED: &str = "Not sent";
 const UNRUN: &str = "The session ended before this was seen to run";

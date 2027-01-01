@@ -725,6 +725,7 @@ fn a_remote_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[Type, Rest, Censors, Type, Rewind(0), Type, Rest] ; "a_prompt_a_plugin_dropped_ahead_of_one_that_runs")]
 #[test_case(Feed::Kept, &[Type, Rest, Censors, Type, Call(MovedTask), Rest] ; "a_prompt_a_plugin_dropped_whose_run_goes_on")]
 #[test_case(Feed::Kept, &[Type, Rest, Censors, Type, Call(Quick), Rest, Restart] ; "a_restart_behind_a_prompt_a_plugin_dropped")]
+#[test_case(Feed::Kept, &[Type, Restart, PhonePrompt, Rest, Rewind(0)] ; "a_rewind_over_a_prompt_a_restart_left_in_the_box")]
 fn a_remote_tab_stays_in_step(feed: Feed, steps: &[Step]) {
     for latency in [NO_LATENCY, REMOTE_LATENCY] {
         if let Err(why) = play(feed, latency, steps) {

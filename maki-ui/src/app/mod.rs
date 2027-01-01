@@ -612,6 +612,9 @@ pub struct App {
     /// The rewind the host has yet to confirm or refuse, see
     /// [`Self::rewind_to`].
     pub(super) pending_rewind: Option<PendingRewind>,
+    /// The prompt that the last rewind put into the box. The next one takes it out again if the
+    /// user left it as it was.
+    pub(super) rewound_prompt: String,
     pub(super) alert_modal: AlertModal,
     pub(super) help_modal: HelpModal,
     pub(super) usage_modal: UsageModal,
@@ -752,6 +755,7 @@ impl App {
             mcp_picker: McpPicker::new(),
             rewind_picker: RewindPicker::new(),
             pending_rewind: None,
+            rewound_prompt: String::new(),
             alert_modal: AlertModal::new(),
             help_modal: HelpModal::new(),
             usage_modal: UsageModal::new(),

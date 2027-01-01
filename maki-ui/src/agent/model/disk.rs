@@ -81,6 +81,9 @@ impl Disk {
         if let Some(had) = self.document(id) {
             held.add(&had);
         }
+        for cut in self.writer.owed_archives(id) {
+            held.add(&cut);
+        }
         held
     }
 

@@ -739,6 +739,8 @@ fn a_deleted_task_stays_away(kind: Kind, nth: u8, opens: &[Step]) {
 #[test_case(Feed::Kept, &[Type, Rest, Type, Rest, Finish, Run(2), Rewind(0), RunAll, Type, Reload] ; "a_reload_behind_one_typed_since_that_rewind")]
 #[test_case(Feed::Kept, &[PhonePrompt, Rest, Call(MovedTask), Run(2), HungReload, Type, Wait, ForgetTask(0), HungReload] ; "a_task_of_the_last_process_deleted_as_the_host_hangs")]
 #[test_case(Feed::Kept, &[HungReload, Type, Wait, Wait, Call(Moved), Rewind(0)] ; "a_call_of_the_next_session_moves_as_the_last_one_ends")]
+#[test_case(Feed::Kept, &[BlockDisk, Type, Rest, Finish, Rest, Type, Rest, Finish, Rest, Rewind(0), Rest, Reload, UnblockDisk, Rest] ; "a_rewind_as_the_disk_fails")]
+#[test_case(Feed::Kept, &[BlockDisk, Type, Rest, Finish, Rest, Type, Rest, Finish, Rest, Reload, Rewind(0), Rest, Reload, UnblockDisk, Rest] ; "a_rewind_of_the_next_process_as_the_disk_fails")]
 fn what_hangs_costs_nothing(feed: Feed, steps: &[Step]) {
     replay(feed, steps);
 }

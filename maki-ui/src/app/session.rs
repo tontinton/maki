@@ -8,7 +8,7 @@ use crate::app::tasks::BackgroundMoves;
 use crate::chat::Chat;
 use crate::components::Action;
 use crate::components::command::PROMPT_NEEDS;
-use crate::components::input::{COMMAND_PREFIX, sent_text};
+use crate::components::input::{COMMAND_PREFIX, Draft as InputDraft, sent_text};
 use crate::components::rewind_picker::{RewindEntry, RunningTask};
 use crate::components::usage_modal::total;
 use crate::text_buffer::Writers;
@@ -471,8 +471,20 @@ impl App {
             self.chats[MAIN_CHAT].set_tool_background(&id, badge);
         }
 
-        self.restore_input(&entry.prompt_text, turn_writers(&entry.prompt_text));
+        self.box_rewound(entry.prompt_text);
         actions
+    }
+
+    /// The box has the rewound `prompt`, and behind it what stood there. That was never sent, so
+    /// nothing else has it.
+    fn box_rewound(&mut self, prompt: String) {
+        let mut typed = self.input_box.swap_draft(InputDraft::default());
+        self.restore_input(&prompt, turn_writers(&prompt));
+        if typed.text.trim().is_empty() || typed.text == self.rewound_prompt {
+            typed.text.clear();
+        }
+        self.add_below(typed, Self::hold);
+        self.rewound_prompt = prompt;
     }
 
     /// Every call of the chat the tab knows of, for a rewind that keeps nothing, not

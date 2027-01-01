@@ -367,6 +367,19 @@ impl StorageWriter {
         lock(&self.queue).unsaved(id)
     }
 
+    /// What the archive of the session `id` gets once the disk works again: the session from
+    /// right before each cut that the file has yet to hear of.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn owed_archives(&self, id: MakiId) -> Vec<Arc<StoredSession>> {
+        let queue = lock(&self.queue);
+        let save = match queue.pending.get(&id) {
+            Some(Entry::Save(save)) => Some(save),
+            Some(Entry::Delete(_)) => None,
+            None => queue.failed.get(&id),
+        };
+        save.map(|save| save.before.clone()).unwrap_or_default()
+    }
+
     /// The host of the session `id` hears from here on that a write of it failed and that it
     /// works again, for as long as it listens. What nobody listens for goes to the channel
     /// the writer was made with.

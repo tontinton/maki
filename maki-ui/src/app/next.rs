@@ -6,7 +6,6 @@ use std::mem;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_protocol::QueueItemId;
-use maki_server::persist::TEXT_GAP;
 
 use super::plan_form::Implement;
 use super::session::{turn_writers, unknown_writer};
@@ -14,6 +13,7 @@ use super::{App, MAIN_CHAT, Msg, QueuedMessage};
 use crate::components::Action;
 use crate::components::input::Draft;
 use crate::components::keybindings::key;
+use crate::storage_writer::TEXT_GAP;
 
 const STILL_OPENING_MSG: &str = "the new session is still on its way";
 pub(crate) const STAYED_MSG: &str = "stayed in this session";
@@ -155,7 +155,7 @@ impl App {
     }
 
     /// Joins all of `typed` to what the box holds, its text by `put`.
-    fn add_below(&mut self, typed: Draft, put: fn(&mut Self, &str)) {
+    pub(super) fn add_below(&mut self, typed: Draft, put: fn(&mut Self, &str)) {
         if !typed.text.is_empty() {
             put(self, &typed.text);
             for writer in typed.writers().iter() {
@@ -168,7 +168,7 @@ impl App {
     }
 
     /// Puts `text` behind what the box holds, apart from it.
-    fn hold(&mut self, text: &str) {
+    pub(super) fn hold(&mut self, text: &str) {
         let buffer = &mut self.input_box.buffer;
         buffer.move_to_end();
         if !buffer.is_empty() && !buffer.value().ends_with(TEXT_GAP) {

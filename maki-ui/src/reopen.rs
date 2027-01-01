@@ -5,7 +5,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use maki_acp::router::plain_line;
 use maki_protocol::{
     ApiError, ListFilter, LiveState, Mode, OpenSession, RejectCode, SessionApi, SessionId,
     SessionInfo, SessionSummary, StartConfig, TrustGrant,
@@ -13,7 +12,7 @@ use maki_protocol::{
 use tokio::time::Instant;
 
 use crate::app::session::policy;
-use crate::app::{ALREADY_TRUSTED_MSG, NOTHING_TO_TRUST_MSG, trusted_words};
+use crate::app::{ALREADY_TRUSTED_MSG, NOTHING_TO_TRUST_MSG, clean, trusted_words};
 use crate::{OpenedTab, TabLeft};
 
 const LOST_SETTING: &str = "A tab could not keep a setting:";
@@ -94,7 +93,7 @@ fn at_work(live: &[SessionSummary]) -> String {
     let titles: Vec<&str> = titles.collect();
     match titles.is_empty() {
         true => format!("{NOT_RENEWED} {IN_THE_BACKGROUND}"),
-        false => plain_line(&format!("{NOT_RENEWED} on: {}", titles.join(", "))),
+        false => clean(&format!("{NOT_RENEWED} on: {}", titles.join(", "))),
     }
 }
 
@@ -197,7 +196,7 @@ impl TabLeft {
                 return Err(error);
             }
             config = fewer;
-            notice = Some(plain_line(&format!("{LOST_SETTING} {why}")));
+            notice = Some(clean(&format!("{LOST_SETTING} {why}")));
         }
     }
 }
