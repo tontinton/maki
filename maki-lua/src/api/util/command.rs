@@ -125,7 +125,7 @@ pub struct SegmentEntry {
 /// One snapshot of what plugins asked the status bar to show: their key
 /// hints and their segments. Plugin-keyed on the way in, flattened here in
 /// plugin order, so every tab renders the same spans.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct HintSnapshot {
     pub entries: HintEntries,
     /// The segments, rendered as `[ text ]` on the right of the bar.
@@ -196,9 +196,16 @@ impl HintWriter {
         )
     }
 
+    /// A republish of what is already shown stays the same snapshot. The UI
+    /// notices an arrival by the pointer, so a fresh `Arc` would read as a
+    /// change and owe a frame even when nothing on the bar moved: a plugin
+    /// that heartbeats its segment would repaint the screen every beat.
     pub fn publish(&self, entries: HintEntries, segments: Vec<SegmentEntry>) {
-        self.store
-            .store(Arc::new(HintSnapshot { entries, segments }));
+        let next = HintSnapshot { entries, segments };
+        if **self.store.load() == next {
+            return;
+        }
+        self.store.store(Arc::new(next));
     }
 }
 
@@ -1241,6 +1248,43 @@ mod tests {
         assert_eq!(snap.segments.len(), 1);
         assert_eq!(snap.segments[0].text, "2 running");
         assert_eq!(snap.segments[0].style, "status_dim");
+    }
+
+    const REPUBLISH_MUST_KEEP: &str = "a heartbeat must not swap in a fresh snapshot";
+    const CHANGE_MUST_PUBLISH: &str = "a different bar must publish a new snapshot";
+
+    /// The UI notices a publish by the snapshot's pointer, so a heartbeat that
+    /// republishes what the bar already shows would owe a repaint every beat.
+    #[test]
+    fn republishing_the_same_hints_keeps_the_snapshot() {
+        let (writer, reader) = HintWriter::new();
+        writer.publish(
+            vec![hint(OTHER_PLUGIN, None, EVERY_TAB_HINT)],
+            vec![segment(OTHER_PLUGIN, "2 running")],
+        );
+        // Held so the address of a replaced snapshot cannot be reused.
+        let first = reader.load_full();
+        let before = Arc::as_ptr(&first);
+
+        writer.publish(
+            vec![hint(OTHER_PLUGIN, None, EVERY_TAB_HINT)],
+            vec![segment(OTHER_PLUGIN, "2 running")],
+        );
+        assert_eq!(
+            Arc::as_ptr(&reader.load_full()),
+            before,
+            "{REPUBLISH_MUST_KEEP}"
+        );
+
+        writer.publish(
+            vec![hint(OTHER_PLUGIN, None, EVERY_TAB_HINT)],
+            vec![segment(OTHER_PLUGIN, "3 running")],
+        );
+        assert_ne!(
+            Arc::as_ptr(&reader.load_full()),
+            before,
+            "{CHANGE_MUST_PUBLISH}"
+        );
     }
 
     const SHADOWED_PLUGIN: &str = "shadowed";
