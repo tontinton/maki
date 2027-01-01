@@ -16,6 +16,7 @@ const PROMPT: &str = "Create hello.txt, then run echo hi";
 const FILE_NAME: &str = "hello.txt";
 const FILE_CONTENT: &str = "hello\n";
 const COMMAND: &str = "echo hi";
+const ENDLESS_COMMAND: &str = "sleep 600";
 const ANSWER: &str = "Created hello.txt. Running echo was denied.";
 const PROVIDER_FAILURE: &str = "golden: the provider refused the request";
 const PRINT_FLAG: &str = "-p";
@@ -54,6 +55,23 @@ fn provider_failure(_: &Sandbox) -> Vec<Turn> {
     vec![Turn::Fail(PROVIDER_FAILURE)]
 }
 
+fn background_call() -> Turn {
+    let input = json!({"command": ENDLESS_COMMAND, "background": true});
+    Turn::tool("toolu_background", BASH_TOOL, input)
+}
+
+/// Waits for a result that never comes.
+fn endless_work(_: &Sandbox) -> Vec<Turn> {
+    vec![background_call(), Turn::Text(ANSWER)]
+}
+
+/// Waits for none, as the turn failed.
+fn failure_over_work(_: &Sandbox) -> Vec<Turn> {
+    vec![background_call(), Turn::Fail(PROVIDER_FAILURE)]
+}
+
+#[test_case("background_lapsed", &["--yolo", "--background-timeout", "1"], endless_work, Schemas::Digest ; "background_lapsed")]
+#[test_case("background_failed", &["--yolo", "--background-timeout", "60"], failure_over_work, Schemas::Digest ; "background_failed")]
 #[test_case("text", &["--output-format", "text"], tool_run, Schemas::Full ; "text")]
 #[test_case("json", &["--output-format", "json"], tool_run, Schemas::Digest ; "json")]
 #[test_case("json_verbose", &["--output-format", "json", "--verbose"], tool_run, Schemas::Digest ; "json_verbose")]

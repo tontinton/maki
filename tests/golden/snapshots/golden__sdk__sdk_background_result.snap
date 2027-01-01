@@ -1,0 +1,549 @@
+---
+source: tests/golden/sdk.rs
+expression: "sandbox.golden(&provider, run, Schemas::Digest)"
+---
+exit code: Some(0)
+
+--- transcript ---
+>> {
+  "type": "control_request",
+  "request_id": "req_initialize",
+  "request": {
+    "subtype": "initialize"
+  }
+}
+<< {
+  "type": "system",
+  "subtype": "init",
+  "cwd": "[CWD]",
+  "tools": [
+    "Index",
+    "WebFetch",
+    "WebSearch",
+    "Bash",
+    "batch",
+    "Grep",
+    "Glob",
+    "Skill",
+    "TodoWrite",
+    "Read",
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "edit_lines",
+    "Memory",
+    "task_stop",
+    "task_message",
+    "Task",
+    "CodeExecution",
+    "view_image",
+    "list"
+  ],
+  "model": "claude-sonnet-4-5",
+  "permissionMode": "bypassPermissions",
+  "apiKeySource": "ANTHROPIC_API_KEY",
+  "mcp_servers": [],
+  "slash_commands": [
+    "compact"
+  ],
+  "output_style": "default",
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "control_response",
+  "response": {
+    "subtype": "success",
+    "request_id": "req_initialize",
+    "response": {
+      "commands": [
+        {
+          "name": "compact",
+          "description": "Summarize and compact conversation history (optional guidance)",
+          "argumentHint": "optional guidance"
+        }
+      ]
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+>> {
+  "type": "user",
+  "message": {
+    "role": "user",
+    "content": "Build it in the background"
+  }
+}
+<< {
+  "type": "assistant",
+  "message": {
+    "id": "[UUID]",
+    "model": "claude-sonnet-4-5",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "toolu_background",
+        "name": "Bash",
+        "input": {
+          "command": "until [ -e go ]; do sleep 0.05; done; echo built",
+          "background": true
+        }
+      }
+    ],
+    "stop_reason": null,
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "user",
+  "message": {
+    "role": "user",
+    "content": [
+      {
+        "type": "tool_result",
+        "tool_use_id": "toolu_background",
+        "content": "Running in the background. No output yet.\nFull output: [HOME]/.local/state/maki/sessions/data/[SESSION_ID]/bash/toolu_background.log\n\nStarted in the background as asked (task toolu_background). Its result arrives as a message in a later turn, so ending your turn does not lose it. Do not poll or sleep for it: continue other work or end your turn. Stop it with task_stop if no longer needed."
+      }
+    ]
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "assistant",
+  "message": {
+    "id": "[UUID]",
+    "model": "claude-sonnet-4-5",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "text",
+        "text": "The build runs."
+      }
+    ],
+    "stop_reason": null,
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": "[duration_ms]",
+  "duration_api_ms": "[duration_api_ms]",
+  "num_turns": 2,
+  "result": "The build runs.",
+  "total_cost_usd": 0.00162,
+  "usage": {
+    "input_tokens": 240,
+    "output_tokens": 60,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "system",
+  "subtype": "notice",
+  "text": "Background bash finished",
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "assistant",
+  "message": {
+    "id": "[UUID]",
+    "model": "claude-sonnet-4-5",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "text",
+        "text": "The build is done."
+      }
+    ],
+    "stop_reason": null,
+    "usage": {
+      "input_tokens": 120,
+      "output_tokens": 30,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    }
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+<< {
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": "[duration_ms]",
+  "duration_api_ms": "[duration_api_ms]",
+  "num_turns": 1,
+  "result": "The build is done.",
+  "total_cost_usd": 0.00081,
+  "usage": {
+    "input_tokens": 120,
+    "output_tokens": 30,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0
+  },
+  "session_id": "[SESSION_ID]",
+  "uuid": "[UUID]"
+}
+
+--- stderr ---
+
+--- provider requests ---
+#1 {
+  "max_tokens": 32768,
+  "system": "[digest 7b1b008f40ebe350]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Build it in the background",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": {
+    "names": [
+      "index",
+      "webfetch",
+      "websearch",
+      "bash",
+      "batch",
+      "grep",
+      "glob",
+      "skill",
+      "todo_write",
+      "read",
+      "write",
+      "edit",
+      "multiedit",
+      "edit_lines",
+      "memory",
+      "task_stop",
+      "task_message",
+      "task",
+      "code_execution",
+      "view_image",
+      "list"
+    ],
+    "schemas": "[digest 9a2671e8e60b201c]"
+  },
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+#2 {
+  "max_tokens": 32768,
+  "system": "[same as the previous request]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Build it in the background"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_background",
+          "name": "bash",
+          "input": {
+            "command": "until [ -e go ]; do sleep 0.05; done; echo built",
+            "background": true
+          },
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_background",
+          "content": "Running in the background. No output yet.\nFull output: [HOME]/.local/state/maki/sessions/data/[SESSION_ID]/bash/toolu_background.log\n\nStarted in the background as asked (task toolu_background). Its result arrives as a message in a later turn, so ending your turn does not lose it. Do not poll or sleep for it: continue other work or end your turn. Stop it with task_stop if no longer needed.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": "[same as the previous request]",
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+#3 {
+  "max_tokens": 32768,
+  "system": "[same as the previous request]",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Build it in the background"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_background",
+          "name": "bash",
+          "input": {
+            "command": "until [ -e go ]; do sleep 0.05; done; echo built",
+            "background": true
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_background",
+          "content": "Running in the background. No output yet.\nFull output: [HOME]/.local/state/maki/sessions/data/[SESSION_ID]/bash/toolu_background.log\n\nStarted in the background as asked (task toolu_background). Its result arrives as a message in a later turn, so ending your turn does not lose it. Do not poll or sleep for it: continue other work or end your turn. Stop it with task_stop if no longer needed."
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "The build runs.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Background bash toolu_background finished:\n\nbuilt\nFull output: [HOME]/.local/state/maki/sessions/data/[SESSION_ID]/bash/toolu_background.log",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ]
+    }
+  ],
+  "tools": "[same as the previous request]",
+  "model": "claude-sonnet-4-5",
+  "stream": true
+}
+
+--- session ---
+{
+  "header": {
+    "t": "header",
+    "v": 3,
+    "id": "[SESSION_ID]",
+    "model": "anthropic/claude-sonnet-4-5",
+    "cwd": "[CWD]",
+    "created_at": "[created_at]"
+  },
+  "frame": {
+    "t": "frame",
+    "d": {
+      "system": "[digest fd7a2d039b7c8029]",
+      "fingerprint": "[fingerprint]",
+      "facts": {
+        "date": "[date]",
+        "cwd": "[CWD]",
+        "model": "anthropic/claude-sonnet-4-5",
+        "hints": {
+          "bash/tool_usage": "- Read, list, search, and edit files with dedicated tools, even outside cwd. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).",
+          "grep/tool_usage": "- Use the **grep** tool when searching for specific content across files.",
+          "index/efficient_tools": "index",
+          "index/tool_usage": "- Use the **index** tool first on individual files to get their skeleton, then use the **read** tool with offset/limit for the specific section you need.",
+          "list/tool_usage": "- Use the **list** tool to see what a directory contains.",
+          "memory/tool_usage": "- Proactively save non-obvious project gotchas and architecture decisions to **memory**.",
+          "read/tool_usage": "- When using the **read** tool, only read the sections you actually need.",
+          "todo_write/tool_usage": "- Use todo_write for multi-step tasks (3+ steps); update **after EACH step** (done + next in_progress), never batched at the end."
+        }
+      }
+    }
+  },
+  "messages": [
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Build it in the background"
+          }
+        ],
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_1]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "tool_use",
+            "id": "toolu_background",
+            "name": "bash",
+            "input": {
+              "command": "until [ -e go ]; do sleep 0.05; done; echo built",
+              "background": true
+            }
+          }
+        ],
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_2]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "tool_use_id": "toolu_background",
+            "content": "Running in the background. No output yet.\nFull output: [HOME]/.local/state/maki/sessions/data/[SESSION_ID]/bash/toolu_background.log\n\nStarted in the background as asked (task toolu_background). Its result arrives as a message in a later turn, so ending your turn does not lose it. Do not poll or sleep for it: continue other work or end your turn. Stop it with task_stop if no longer needed."
+          }
+        ],
+        "receipts": [
+          "toolu_background"
+        ],
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_3]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "The build runs."
+          }
+        ],
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_4]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "Background bash toolu_background finished:\n\nbuilt\nFull output: [HOME]/.local/state/maki/sessions/data/[SESSION_ID]/bash/toolu_background.log"
+          }
+        ],
+        "display_text": "Background bash finished",
+        "kind": "observation",
+        "settles": {
+          "task": "toolu_background",
+          "end": "finished"
+        },
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_5]"
+      }
+    },
+    {
+      "t": "msg",
+      "d": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "The build is done."
+          }
+        ],
+        "created_at": "[created_at]",
+        "message_id": "[MESSAGE_ID_6]"
+      }
+    }
+  ],
+  "subagent_messages": [],
+  "tool_outputs": {
+    "toolu_background": {
+      "t": "out",
+      "id": "toolu_background",
+      "d": {
+        "Plain": {
+          "text": "Running in the background. No output yet.\nFull output: [HOME]/.local/state/maki/sessions/data/[SESSION_ID]/bash/toolu_background.log\n\nStarted in the background as asked (task toolu_background). Its result arrives as a message in a later turn, so ending your turn does not lose it. Do not poll or sleep for it: continue other work or end your turn. Stop it with task_stop if no longer needed."
+        }
+      }
+    }
+  },
+  "meta": {
+    "t": "meta",
+    "title": "Build it in the background",
+    "token_usage": {
+      "input_tokens": 360,
+      "output_tokens": 90,
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0
+    },
+    "updated_at": "[updated_at]",
+    "usage_by_spec": {
+      "anthropic/claude-sonnet-4-5": {
+        "input": 360,
+        "output": 90,
+        "cache_creation": 0,
+        "cache_read": 0,
+        "cost": 0.00243
+      }
+    },
+    "mode": "build",
+    "plan_path": null,
+    "plan_written": false,
+    "session_rules": [],
+    "context_size": 120,
+    "thinking": {
+      "kind": "off"
+    }
+  },
+  "other": []
+}

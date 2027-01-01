@@ -2,6 +2,8 @@
 //! `can_use_tool` round trip, then bypass and a model switch for the next turn,
 //! and an interrupt mid-stream that the next turn carries on from.
 
+use std::fs;
+
 use serde_json::{Value, json};
 
 use crate::harness::{BASH_TOOL, MODEL, Peer, Sandbox, Schemas, UNWRITTEN};
@@ -23,6 +25,12 @@ const STALL_PROMPT: &str = "Think it over slowly";
 const STALLED_TEXT: &str = "Thinking it over";
 const RESUMED_PROMPT: &str = "Go on";
 const RESUMED_ANSWER: &str = "Picked up where I stopped.";
+const BACKGROUND_PROMPT: &str = "Build it in the background";
+const GO_FILE: &str = "go";
+const WAITING_COMMAND: &str = "until [ -e go ]; do sleep 0.05; done; echo built";
+const STARTED_ANSWER: &str = "The build runs.";
+const FINISHED_ANSWER: &str = "The build is done.";
+const BACKGROUND_TIMEOUT_FLAG: &str = "--background-timeout";
 const STREAM_EVENT: &str = "stream_event";
 const TEXT_DELTA: &str = "text_delta";
 const PARTIAL_MESSAGES_FLAG: &str = "--include-partial-messages";
@@ -167,6 +175,36 @@ fn sdk_interrupt() {
     let run = sdk.finish();
     insta::assert_snapshot!(
         "sdk_interrupt",
+        sandbox.golden(&provider, run, Schemas::Digest)
+    );
+}
+
+/// The input is over by the time the result comes, and the session stays up for it.
+#[test]
+fn sdk_background_result() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![
+        Turn::tool(
+            "toolu_background",
+            BASH_TOOL,
+            json!({"command": WAITING_COMMAND, "background": true}),
+        ),
+        Turn::Text(STARTED_ANSWER),
+        Turn::Text(FINISHED_ANSWER),
+    ]);
+    let mut sdk = spawn(
+        &sandbox,
+        &provider,
+        &["--yolo", BACKGROUND_TIMEOUT_FLAG, "60"],
+    );
+
+    sdk.send(user(BACKGROUND_PROMPT));
+    sdk.expect("the result of the turn that started it", is_result);
+    fs::write(sandbox.cwd().join(GO_FILE), "").unwrap();
+
+    let run = sdk.finish();
+    insta::assert_snapshot!(
+        "sdk_background_result",
         sandbox.golden(&provider, run, Schemas::Digest)
     );
 }
