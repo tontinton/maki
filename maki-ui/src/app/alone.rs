@@ -26,7 +26,7 @@ use maki_storage::sessions::{SessionClaim, StoredThinking, StoredWriters};
 
 use super::{App, FLASH_NO_PLAN, MAIN_CHAT, Mode as TabMode, PlanState};
 use crate::AppSession;
-use crate::agent::{Resync, Told};
+use crate::agent::Resync;
 use crate::chat::Chat;
 use crate::components::Action;
 use crate::components::host_forms::HostForms;
@@ -47,6 +47,10 @@ pub(crate) struct Alone {
     pub(crate) is_hosted: bool,
     /// What the user did about the plan.
     pub(super) plan_acts: Vec<PlanAct>,
+    /// The newest run of the agent, as it counts them.
+    pub(super) run: u64,
+    /// What the agent says now is of a run that the user cut.
+    pub(super) is_cut: bool,
 }
 
 impl Alone {
@@ -110,7 +114,6 @@ impl App {
         view.commands.clone_from(&self.view.commands);
         self.resync(Resync {
             view: Box::new(view),
-            run: None,
             attached: false,
             missed_end: false,
             rewind_taken: None,
@@ -158,7 +161,7 @@ impl App {
         self.reset_ui_chrome_keeping(Chat::is_live_plugin_task);
         self.close_all_overlays();
         self.host_forms = HostForms::default();
-        self.queue.clear();
+        self.queue.cancel(None, Vec::new(), false);
         self.sent_lines.clear();
     }
 
@@ -265,7 +268,7 @@ impl App {
                 by: None,
                 event,
             };
-            self.follow(Told { event, run: None }, |_| {});
+            self.follow(event, |_| {});
         }
     }
 
@@ -276,7 +279,7 @@ impl App {
             by: None,
             event,
         };
-        self.follow(Told { event, run: None }, |_| {});
+        self.follow(event, |_| {});
     }
 
     /// The file a host names as the tab goes to plan mode.
@@ -399,11 +402,10 @@ impl App {
             keep_through: kept,
             context_size,
         };
-        let run_id = self.run_id;
         let envelope = Envelope {
             event,
             subagent: None,
-            run_id,
+            run_id: self.alone.run,
         };
         self.hear(envelope, |_| {});
         self.alone.saved.delete_emptied();

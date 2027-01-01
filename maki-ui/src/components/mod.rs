@@ -319,9 +319,8 @@ pub enum Action {
         command: String,
         visible: bool,
     },
-    CancelAgent {
-        run_id: u64,
-    },
+    /// Esc. The app stopped all there is by then, and nobody is notified of its end.
+    CancelAgent,
     CancelSubagent {
         tool_use_id: String,
     },
@@ -420,7 +419,7 @@ impl Action {
             | Self::Suspend => Needs::Nothing,
             Self::SendMessage(_)
             | Self::ShellCommand { .. }
-            | Self::CancelAgent { .. }
+            | Self::CancelAgent
             | Self::CancelSubagent { .. }
             | Self::StopTask(_)
             | Self::Rewind(_)

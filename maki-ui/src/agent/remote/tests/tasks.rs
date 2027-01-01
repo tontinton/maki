@@ -15,8 +15,8 @@ use super::{
     BASH, CALL, LINE, PROMPT, Phony, REASON, There, draws, finished_call, running_call, said,
     type_text,
 };
+use crate::agent::Resync;
 use crate::agent::host::{End, HostUpdate, TabHost};
-use crate::agent::{Resync, Told};
 use crate::app::{App, Msg};
 use crate::components::{Action, key};
 
@@ -70,7 +70,7 @@ fn tell_child(there: &mut There, event: SessionEvent) {
         by: None,
         event,
     };
-    there.app.follow(Told { event, run: None }, |_| {});
+    there.app.follow(event, |_| {});
 }
 
 /// The user typed [`LINE`] in the tab of a subagent at work.
@@ -327,7 +327,6 @@ fn a_fold_tells_what_waits_after_a_gap(is_answered: bool, waits: bool) {
     let view = there.app.told().clone();
     there.app.resync(Resync {
         view: Box::new(view),
-        run: None,
         attached: false,
         missed_end: false,
         rewind_taken: None,

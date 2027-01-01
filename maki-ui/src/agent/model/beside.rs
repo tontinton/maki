@@ -258,7 +258,7 @@ impl Seat {
         for action in actions {
             match action {
                 Action::SendMessage(message) => self.app.send_started(message),
-                Action::CancelAgent { run_id } => self.tab.queue.cancel_through(run_id),
+                Action::CancelAgent => {}
                 Action::CancelSubagent { tool_use_id } => {
                     self.tab.queue.cancel_subagent(tool_use_id);
                 }

@@ -370,8 +370,6 @@ impl App {
         let Some(cursor) = self.cursor_before(entry.turn_index) else {
             return vec![];
         };
-        let through = self.queue_run();
-        self.least_run = through + 1;
         let messages = messages_of(&self.view.root.transcript);
         let mut cut = cut_calls(messages, entry.turn_index);
         if entry.turn_index == 0 {
@@ -383,7 +381,7 @@ impl App {
             cursor: cursor.clone(),
             key: None,
             resynced: false,
-            through,
+            on_screen: self.queue.on_screen(),
         });
         vec![Action::Rewind(cursor)]
     }
@@ -426,7 +424,7 @@ impl App {
     pub(crate) fn rewound(&mut self, context_size: u32) -> Vec<Action> {
         let Some(PendingRewind {
             entry,
-            through,
+            on_screen,
             cut,
             ..
         }) = self.pending_rewind.take()
@@ -451,8 +449,8 @@ impl App {
             chat.task_id().is_some_and(|id| !dropped.contains(id))
                 && (chat.plugin.is_some() || chat.is_finished())
         };
-        self.leave_run(through);
-        self.queue.leave(through);
+        self.root_cut = true;
+        self.queue.rewound(&on_screen);
 
         self.reset_ui_chrome_keeping(stays);
         // The cut can come long after the user asked for it. What opened meanwhile and

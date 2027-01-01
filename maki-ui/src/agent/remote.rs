@@ -580,7 +580,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::{oneshot, watch};
 
-    use super::super::host::{Resync, Told};
+    use super::super::host::Resync;
     use super::super::port::Acked;
     use super::super::shared_queue::{Posted, QueueFeed};
     use super::*;
@@ -801,7 +801,6 @@ mod tests {
             app.queue.set_shared(there.queue.clone());
             app.resync(Resync {
                 view: Box::new(view),
-                run: None,
                 attached: true,
                 missed_end: false,
                 rewind_taken: None,
@@ -877,7 +876,7 @@ mod tests {
                 by: None,
                 event,
             };
-            self.app.follow(Told { event, run: None }, |_| {});
+            self.app.follow(event, |_| {});
         }
 
         fn tell_shell(&mut self, id: &ShellId, update: ShellUpdate) {
@@ -937,7 +936,7 @@ mod tests {
             | Action::SendMessage(_)
             | Action::ShellCommand { .. }
             | Action::ManualExit
-            | Action::CancelAgent { .. }
+            | Action::CancelAgent
             | Action::CancelSubagent { .. }
             | Action::StopTask(_)
             | Action::Rewind(_)
@@ -1146,7 +1145,7 @@ mod tests {
                 error: None,
             }),
         };
-        there.app.follow(Told { event, run: None }, |_| {});
+        there.app.follow(event, |_| {});
         let screen = there.screen();
         assert!(screen.contains(PROMPT), "{screen}");
         for _ in 0..2 {
@@ -1799,7 +1798,6 @@ mod tests {
             there = there.in_this_process(view.clone());
             there.app.resync(Resync {
                 view: Box::new(view),
-                run: None,
                 attached: false,
                 missed_end: false,
                 rewind_taken: None,
@@ -1918,7 +1916,7 @@ mod tests {
                 command: name(),
                 visible: true,
             },
-            Action::CancelAgent { run_id: 0 },
+            Action::CancelAgent,
             Action::CancelSubagent {
                 tool_use_id: name(),
             },
@@ -2519,7 +2517,7 @@ mod tests {
         there.app.update(Msg::Key(aside));
         there.app.update(Msg::Key(key(KeyCode::Esc)));
         let actions = there.app.update(Msg::Key(key(KeyCode::Esc)));
-        assert!(matches!(&actions[..], [Action::CancelAgent { .. }]));
+        assert!(matches!(&actions[..], [Action::CancelAgent]));
         assert!(there.app.awaiting_input());
     }
 

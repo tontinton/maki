@@ -5,7 +5,7 @@ use super::session::{FORK_EMPTY_MSG, turn_writers};
 use super::view::NO_INPUT_TAB_HINT;
 use super::*;
 use crate::AppSession;
-use crate::agent::{Resync, Told, shared_queue};
+use crate::agent::{Resync, shared_queue};
 use crate::app::tasks::{TaskParent, TaskStatus};
 use crate::chat::{
     CANCELLED_TEXT, DONE_TEXT, ERROR_BUBBLE_MAX_CHARS, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT,
@@ -102,6 +102,9 @@ mod hosted;
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const NATIVE_OUTPUT_CAP: u32 = 8192;
 const ALL_LANDED: &str = "a drain that wrote everything reports nothing unsaved";
+/// The agent counts its runs.
+const FIRST_RUN: u64 = 1;
+const NEXT_RUN: u64 = 2;
 const TASK_ID: &str = "task1";
 /// The child session the host runs for the subagent of [`TASK_ID`].
 const HELD_INPUT: &str = "hi";
@@ -312,7 +315,6 @@ fn tmp_state() -> StateDir {
 fn app_without_splash() -> App {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.update(agent_msg(AgentEvent::TextDelta { text: "hi".into() }));
     app.update(done_event());
     app
@@ -325,7 +327,7 @@ fn tell_models(app: &mut App, models: ModelList) {
         by: None,
         event: SessionEvent::Models(models),
     };
-    app.follow(Told { event, run: None }, |_| {});
+    app.follow(event, |_| {});
 }
 
 fn tempdir_app() -> (TempDir, StateDir, Arc<StorageWriter>, App) {
@@ -346,10 +348,10 @@ fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Msg {
 }
 
 pub(crate) fn agent_msg(event: AgentEvent) -> Msg {
-    agent_msg_with_run_id(event, 1)
+    agent_msg_of_run(event, FIRST_RUN)
 }
 
-fn agent_msg_with_run_id(event: AgentEvent, run_id: u64) -> Msg {
+fn agent_msg_of_run(event: AgentEvent, run_id: u64) -> Msg {
     Msg::Agent(Box::new(Envelope {
         event,
         subagent: None,
@@ -406,19 +408,10 @@ pub(crate) fn subagent_info(parent_id: &str, name: &str) -> SubagentInfo {
 }
 
 fn subagent_msg(event: AgentEvent, parent_id: &str, name: Option<&str>) -> Msg {
-    subagent_msg_with_run_id(event, parent_id, name, 1)
-}
-
-fn subagent_msg_with_run_id(
-    event: AgentEvent,
-    parent_id: &str,
-    name: Option<&str>,
-    run_id: u64,
-) -> Msg {
     Msg::Agent(Box::new(Envelope {
         event,
         subagent: Some(subagent_info(parent_id, name.unwrap_or("Agent"))),
-        run_id,
+        run_id: FIRST_RUN,
     }))
 }
 
@@ -528,15 +521,12 @@ fn a_notice_line_appears_when_the_loop_accepts_it() {
         "the line waits for the loop to accept the notice"
     );
 
-    app.update(agent_msg_with_run_id(
-        AgentEvent::ObservationLine {
-            text: NOTICE_LINE.into(),
-            detail: None,
-            markdown: false,
-            end: None,
-        },
-        app.run_id,
-    ));
+    app.update(agent_msg(AgentEvent::ObservationLine {
+        text: NOTICE_LINE.into(),
+        detail: None,
+        markdown: false,
+        end: None,
+    }));
 
     assert_eq!(
         app.main_chat().last_message_role(),
@@ -623,7 +613,7 @@ fn a_notice_line_keeps_its_history_position(live: &[LiveStep], saved: &[SavedSte
             },
             LiveStep::Done => done(),
         };
-        app.update(agent_msg_with_run_id(event, app.run_id));
+        app.update(agent_msg(event));
     }
     let history: Vec<Message> = saved
         .iter()
@@ -712,7 +702,6 @@ fn ctrl_c_in_the_chat_input(setup: fn(&mut App), status: Status) -> CtrlC {
     app.clipboard = ClipboardState::terminal_only();
     setup(&mut app);
     app.status = status;
-    app.run_id = 1;
     press_ctrl_c(&mut app)
 }
 
@@ -722,7 +711,7 @@ fn press_ctrl_c(app: &mut App) -> CtrlC {
         left: app.input_box.buffer.value().to_owned(),
         empty: app.input_box.is_empty(),
         copied: app.status_bar.flash_text() == Some(FLASH_COPIED),
-        cancelled: matches!(actions.as_slice(), [Action::CancelAgent { .. }])
+        cancelled: matches!(actions.as_slice(), [Action::CancelAgent])
             && app.status == Status::Idle,
         quit: app.exit_request == ExitRequest::Success
             && matches!(actions.as_slice(), [Action::ManualExit]),
@@ -760,7 +749,6 @@ fn exit_on_done_flag_triggers_exit(event: AgentEvent, expected: ExitRequest) {
     let mut app = test_app();
     app.exit_when_done(None);
     app.status = Status::Streaming;
-    app.run_id = 1;
     let actions = app.update(agent_msg(event));
     assert_eq!(app.exit_request, expected);
     assert!(actions.is_empty());
@@ -794,7 +782,6 @@ fn toggle_mode_state_machine() {
 
     app.state.mode = Mode::Build;
     app.status = Status::Streaming;
-    app.run_id = 1;
     tab(&mut app);
     assert_eq!(app.state.mode, Mode::Plan);
     assert_eq!(app.state.plan.path().unwrap(), first_path);
@@ -920,13 +907,10 @@ fn queue_item_consumed_pushes_deferred_user_message() {
         "queueing while streaming must not render the bubble yet",
     );
 
-    app.update(agent_msg_with_run_id(
-        AgentEvent::QueueItemConsumed {
-            text: "queued".into(),
-            images: Vec::new(),
-        },
-        app.run_id,
-    ));
+    app.update(agent_msg(AgentEvent::QueueItemConsumed {
+        text: "queued".into(),
+        images: Vec::new(),
+    }));
 
     assert_eq!(app.main_chat().message_count(), 2);
     assert_eq!(app.main_chat().last_message_text(), "queued");
@@ -944,13 +928,10 @@ fn queue_item_consumed_marks_agent_streaming() {
     let mut app = test_app();
     assert_eq!(app.status, Status::Idle);
 
-    app.update(agent_msg_with_run_id(
-        AgentEvent::QueueItemConsumed {
-            text: "restored".into(),
-            images: Vec::new(),
-        },
-        app.run_id,
-    ));
+    app.update(agent_msg(AgentEvent::QueueItemConsumed {
+        text: "restored".into(),
+        images: Vec::new(),
+    }));
 
     assert_eq!(app.status, Status::Streaming);
 }
@@ -963,7 +944,6 @@ fn queue_item_consumed_marks_agent_streaming() {
 )]
 fn agent_error_lands_in_chat(message: String, expected: String) {
     let mut app = test_app();
-    app.run_id = 1;
     app.update(agent_msg(agent_error(message)));
     assert_eq!(app.chats[0].last_message_role(), Some(&DisplayRole::Error));
     assert_eq!(app.chats[0].last_message_text(), expected);
@@ -1028,7 +1008,6 @@ fn queued_msg(text: &str) -> QueuedMessage {
 fn app_with_queued_message() -> App {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.queue_and_notify(queued_msg("queued"));
     app
 }
@@ -1130,7 +1109,6 @@ fn a_plan_is_shown_once_per_revision_when_the_agent_is_done() {
     let mut app = test_app();
     let _dir = draft_plan(&mut app, PLAN_V1);
     app.status = Status::Streaming;
-    app.run_id = 1;
 
     end_turn(&mut app);
     assert!(!app.plan_form.is_visible(), "more work may be queued");
@@ -1612,7 +1590,6 @@ fn tab_in_palette_completes_command() {
 fn chat_navigation_actions() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.update(subagent_msg(
         AgentEvent::TextDelta { text: "sub".into() },
         TASK_ID,
@@ -1638,7 +1615,6 @@ fn chat_navigation_actions() {
 fn subagents_get_descriptive_names() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.update(subagent_msg(
         AgentEvent::TextDelta { text: "a".into() },
         TASK_ID,
@@ -1658,7 +1634,6 @@ fn subagents_get_descriptive_names() {
 fn subagent_prompt_shown_once_and_not_duplicated() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.update(subagent_msg_with_prompt(
         AgentEvent::TextDelta { text: "a".into() },
         TASK_ID,
@@ -1813,7 +1788,6 @@ fn resumed_session_keeps_adding_to_the_restored_bill() {
     assert_eq!(app.chats[0].cost, Some(RESTORED_COST));
 
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.update(main_turn());
 
     assert_eq!(app.spent().cost, Some(RESTORED_COST + MAIN_COST.unwrap()));
@@ -1977,9 +1951,6 @@ pub(crate) const MONITOR_ID: &str = "session-01";
 const MONITOR_NAME: &str = "ci-monitor";
 const MONITOR_PROMPT: &str = "Check CI now.";
 const SECOND_PROMPT: &str = "Check again.";
-
-/// The run whose agent the calls that move in these tests belong to.
-const MOVED_RUN: u64 = 1;
 
 /// What work off the turn says on the session's stream: stamped with the
 /// plugin behind it, under a run that may be over.
@@ -2267,7 +2238,7 @@ fn cancel_resets_all_chats_and_indices() {
     ));
 
     let actions = app.handle_cancel();
-    assert!(matches!(actions.as_slice(), [Action::CancelAgent { .. }]));
+    assert!(matches!(actions.as_slice(), [Action::CancelAgent]));
     assert_eq!(app.chats[0].in_progress_count(), 0);
     assert_eq!(app.chats[1].in_progress_count(), 0);
     assert!(app.chats[1].is_finished());
@@ -2406,7 +2377,6 @@ fn batch_subagent_done_marker(is_error: bool, expected_text: &str, expected_role
 pub(crate) fn streaming_app() -> App {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     app
 }
 
@@ -2480,7 +2450,6 @@ fn open_search(app: &mut App) {
 
 fn focus_queue(app: &mut App) {
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.queue_and_notify(queued_msg("q"));
     app.queue.set_focus_at(0, &app.view);
 }
@@ -2564,7 +2533,6 @@ fn compact_command_sets_streaming(cmdline: &str, expected: Option<&str>) {
 fn compact_during_streaming_queues_item(cmdline: &str) {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
 
     let actions = app.execute_command(cmd(cmdline));
     assert!(actions.is_empty());
@@ -2794,7 +2762,6 @@ fn a_press_after_a_lost_scrollbar_release_selects_text() {
 fn double_esc_cancels_flushes_and_fails_tools() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.update(agent_msg(AgentEvent::TextDelta {
         text: "partial".into(),
     }));
@@ -2805,7 +2772,7 @@ fn double_esc_cancels_flushes_and_fails_tools() {
 
     app.last_esc = Some(Instant::now());
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(matches!(&actions[0], Action::CancelAgent { .. }));
+    assert!(matches!(&actions[0], Action::CancelAgent));
     assert_eq!(app.status, Status::Idle);
     assert_eq!(app.chats[0].in_progress_count(), 0);
 }
@@ -2815,7 +2782,6 @@ fn double_esc_idle_opens_rewind_picker() {
     let mut app = test_app();
     type_and_submit(&mut app, "hello");
     app.status = Status::Idle;
-    app.run_id = 1;
     app.state
         .session_mut()
         .push_message(Message::user("hello".into()));
@@ -2884,7 +2850,6 @@ fn model_list_arriving_in_the_background_owes_a_frame() {
 #[test]
 fn tick_drains_live_bufs_of_background_chats() {
     let mut app = test_app();
-    app.run_id = 1;
     app.update(agent_msg(tool_start(TASK_ID, "task")));
     app.update(subagent_msg(tool_start(SUB_TOOL_ID, "bash"), TASK_ID, None));
     let buf = Arc::new(maki_agent::SharedBuf::new());
@@ -4261,45 +4226,31 @@ fn clears_queue_focus_on_terminate(terminate: fn(&mut App)) {
 }
 
 #[test]
-fn stale_events_ignored_after_run_id_increment() {
-    let mut app = test_app();
-    app.status = Status::Streaming;
-    app.run_id = 1;
+fn what_a_cut_run_still_says_is_ignored() {
+    let mut app = streaming_app();
 
     cancel_app(&mut app);
-    let current_run = app.run_id;
     let actions = type_and_submit(&mut app, "new prompt");
     assert!(matches!(&actions[0], Action::SendMessage(i) if i.text == "new prompt"));
-    let active_run = app.run_id;
 
-    app.update(agent_msg_with_run_id(
-        AgentEvent::TextDelta {
-            text: "stale text".into(),
-        },
-        current_run,
-    ));
+    let says = |text: &str| AgentEvent::TextDelta { text: text.into() };
+    app.update(agent_msg(says("stale text")));
+    app.chats[0].flush();
     assert_eq!(app.chats[0].last_message_text(), "new prompt");
 
-    app.update(agent_msg_with_run_id(
-        AgentEvent::TextDelta {
-            text: "new text".into(),
-        },
-        active_run,
-    ));
+    app.update(agent_msg_of_run(says("new text"), NEXT_RUN));
     app.chats[0].flush();
     assert_eq!(app.chats[0].last_message_text(), "new text");
 }
 
 #[test]
 fn stale_done_does_not_drain_queue() {
-    let mut app = test_app();
-    app.status = Status::Streaming;
-    app.run_id = 1;
+    let mut app = streaming_app();
 
     cancel_app(&mut app);
     app.queue_and_notify(queued_msg("next"));
 
-    app.update(agent_msg_with_run_id(done(), 1));
+    app.update(done_event());
     assert_eq!(app.queue.len(), 1);
     assert_eq!(app.status, Status::Idle);
 }
@@ -4321,7 +4272,6 @@ fn mouse_down_in_input_creates_input_zone_selection() {
 fn a_subagents_chat_gets_its_opts() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     let opts = RequestOptions {
         thinking: ThinkingConfig::Effort(Effort::High),
         fast: true,
@@ -4345,7 +4295,6 @@ fn a_task_row_and_its_tab_name_the_model() {
     let mut app = test_app();
     let model = app.state.model.spec();
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.update(agent_msg(tool_start(TASK_ID, "task")));
 
     app.update(subagent_msg_with_model(
@@ -4623,7 +4572,6 @@ fn run_nested_task(app: &mut App, finished: bool) {
         }))
     };
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.update(nested(tool_start(NESTED_TOOL, "read")));
     app.state.session_mut().insert_tool_output(
         NESTED_TOOL.into(),
@@ -4821,7 +4769,6 @@ fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
     app.pending_rewind.as_mut().unwrap().key = Some(key.clone());
     let call = named(CUT_TURN_ID, tool_use_msg(CUT_TURN_ID));
     tell(&mut app, SessionEvent::MessageCommitted(call));
-    app.run_id = 1;
     for event in [tool_start(CUT_TURN_ID, SLOW_TOOL), moved_done(CUT_TURN_ID)] {
         app.update(agent_msg(event));
     }
@@ -4833,11 +4780,10 @@ fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
         }
         CutHeard::InAGap => {
             let mut view = Box::<SessionView>::default();
-            let left = told_alone(reset(&kept[..1], None)).event;
+            let left = told_alone(reset(&kept[..1], None));
             view.apply(&left);
             app.resync(Resync {
                 view,
-                run: None,
                 attached: false,
                 missed_end: false,
                 rewind_taken: Some(key),
@@ -4918,14 +4864,13 @@ fn end_woken_run(app: &mut App) {
     end_hosts_run(app, ran_well());
 }
 
-fn told_alone(event: SessionEvent) -> Told {
-    let event = Sequenced {
+fn told_alone(event: SessionEvent) -> Sequenced {
+    Sequenced {
         seq: Seq(0),
         origin: None,
         by: None,
         event,
-    };
-    Told { event, run: None }
+    }
 }
 
 fn entry_at(turn_index: usize) -> RewindEntry {
@@ -5246,7 +5191,7 @@ fn the_run_a_result_is_about_to_start_stops(typed: fn(&mut App), stop: KeyEvent)
     app.last_esc = Some(Instant::now());
     let actions = app.update(Msg::Key(stop));
 
-    assert!(matches!(&actions[..], [Action::CancelAgent { .. }]));
+    assert!(matches!(&actions[..], [Action::CancelAgent]));
     assert!(!app.is_working());
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
     assert!(matches!(&actions[..], [Action::ManualExit]));
@@ -5310,12 +5255,9 @@ fn the_meta_keeps_lost_notices_until_drained() {
     };
     app.checkpoint();
     assert_eq!(app.state.session.meta.pending_background, [LOST_ID]);
-    app.update(agent_msg_with_run_id(
-        AgentEvent::HistoryAppended {
-            message: Box::new(notice),
-        },
-        app.run_id,
-    ));
+    app.update(agent_msg(AgentEvent::HistoryAppended {
+        message: Box::new(notice),
+    }));
     app.checkpoint();
     assert!(app.state.session.meta.pending_background.is_empty());
 }
@@ -5717,7 +5659,6 @@ fn rewind_to_prompt(text: &str) -> RewindEntry {
 fn rewind_to_middle_truncates_and_populates_input() {
     let mut app = build_rewind_app();
     app.state.context_size = MEASURED_CONTEXT;
-    let old_run_id = app.run_id;
     let expected = cursor_before(&app, 2);
 
     let actions = app.rewind_to(rewind_to_second_turn());
@@ -5727,7 +5668,7 @@ fn rewind_to_middle_truncates_and_populates_input() {
         5,
         "{CUT_BEFORE_THE_HOST}"
     );
-    assert_eq!(app.run_id, old_run_id, "{CUT_BEFORE_THE_HOST}");
+    assert!(!app.root_cut, "{CUT_BEFORE_THE_HOST}");
 
     app.host_cuts(SMALL_HISTORY);
     app.rewound(SMALL_HISTORY);
@@ -5735,7 +5676,7 @@ fn rewind_to_middle_truncates_and_populates_input() {
     assert_eq!(app.state.session.messages().len(), 2);
     assert!(app.state.session.tool_outputs().contains_key("tool-1"));
     assert_eq!(app.input_box.buffer.value(), "second prompt");
-    assert_eq!(app.run_id, old_run_id + 1, "{RUN_LEFT_SHOWING}");
+    assert!(app.root_cut, "{RUN_LEFT_SHOWING}");
     assert_eq!(app.state.context_size, SMALL_HISTORY);
     assert_eq!(app.chats[0].context_size, SMALL_HISTORY);
 }
@@ -5806,7 +5747,6 @@ fn the_host_says_what_a_rewind_left() {
 fn a_skipped_rewind_leaves_the_tab_as_it_was() {
     let mut app = build_rewind_app();
     app.state.context_size = MEASURED_CONTEXT;
-    let old_run_id = app.run_id;
 
     app.rewind_to(rewind_to_second_turn());
     app.rewind_skipped(SKIPPED_REWIND.into());
@@ -5817,7 +5757,7 @@ fn a_skipped_rewind_leaves_the_tab_as_it_was() {
         app.input_box.buffer.value().is_empty(),
         "{LATE_CUT_APPLIED}"
     );
-    assert_eq!(app.run_id, old_run_id, "{LATE_CUT_APPLIED}");
+    assert!(!app.root_cut, "{LATE_CUT_APPLIED}");
     assert_eq!(
         app.state.context_size, MEASURED_CONTEXT,
         "{LATE_CUT_APPLIED}"
@@ -5836,7 +5776,6 @@ fn a_skipped_rewind_leaves_the_tab_as_it_was() {
 fn compaction_feedback_stays_out_of_history_and_updates_context(automatic: bool) {
     const AFTER: u32 = SMALL_HISTORY;
     let mut app = test_app();
-    app.run_id = 1;
     app.state.context_size = MEASURED_CONTEXT;
     app.chats[0].context_size = MEASURED_CONTEXT;
     let history = attach_live_history(&mut app, vec![Message::user(LIVE_AGENT_TEXT.into())]);
@@ -5908,7 +5847,6 @@ fn tick_error_expiry(age: Duration, expect_error: bool) {
 fn retry_clears_in_progress_tools() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.update(agent_msg(AgentEvent::ToolPending {
         id: "t1".into(),
         name: "bash".into(),
@@ -5928,7 +5866,6 @@ fn retry_clears_in_progress_tools() {
 fn retry_clears_subagent_in_progress_tools() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.update(subagent_msg(
         AgentEvent::ToolPending {
             id: "st1".into(),
@@ -5964,7 +5901,7 @@ fn login_lapses(app: &mut App, task: Option<&str>) -> AskId {
     };
     let mut told = told_alone(asked);
     let mut subagents = app.view.subagents.values().map(|it| &it.origin);
-    told.event.origin = task.map(|task| {
+    told.origin = task.map(|task| {
         let origin = subagents.find(|it| it.parent_tool_call.0 == *task);
         origin.unwrap().clone()
     });
@@ -6058,7 +5995,6 @@ fn assert_allowed(actions: &[Action], ask: &str) {
 fn concurrent_subagent_permission_requests_are_each_answered() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     host_asks(&mut app, FIRST_ASK, ASKED_TOOL, Some("sub-a"));
     host_asks(&mut app, SECOND_ASK, ASKED_TOOL, Some("sub-b"));
 
@@ -6078,7 +6014,6 @@ fn concurrent_subagent_permission_requests_are_each_answered() {
 fn only_the_hosts_ask_opens_the_prompt() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     ask_permission(&mut app);
     assert!(!app.permission_prompt.is_open());
 
@@ -6203,7 +6138,6 @@ fn search_reaches_output_that_lands_in_an_existing_segment() {
     const LATE_TEXT: &str = "zzarrived";
 
     let mut app = test_app();
-    app.run_id = 1;
     app.update(agent_msg(tool_start("tool-1", "bash")));
     rendered(&mut app);
     app.update(Msg::Key(kb::SEARCH.to_key_event()));
@@ -6416,7 +6350,6 @@ fn overlay_zone_click_gating() {
 fn streaming_app_with_history() -> App {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     let history = vec![
         Message::user("hello".into()),
         Message {
@@ -6441,12 +6374,10 @@ fn streaming_app_with_history() -> App {
 )]
 fn checkpoint_after_cancel_persists_the_cancelled_turn(event: AgentEvent) {
     let mut app = streaming_app_with_history();
-    let old_run_id = app.run_id;
     cancel_app(&mut app);
-    assert_ne!(app.run_id, old_run_id);
     assert!(app.state.session.messages().is_empty());
 
-    app.update(agent_msg_with_run_id(event, old_run_id));
+    app.update(agent_msg(event));
     app.checkpoint();
     assert_eq!(app.state.session.messages().len(), 2);
 }
@@ -6687,7 +6618,7 @@ fn main_shell_exclusion_does_not_protect_same_id_in_child_chat() {
 }
 
 #[test]
-fn error_event_matching_run_id_saves_session_and_queued_messages() {
+fn an_error_saves_the_session_and_what_waits() {
     let mut app = streaming_app_with_history();
     app.queue_and_notify(queued_msg("next"));
 
@@ -6743,7 +6674,6 @@ fn restored_plan(path: impl Into<PathBuf>) -> PlanState {
 /// The main turn ends and nothing is queued behind it.
 fn drain_turn(app: &mut App) {
     app.status = Status::Streaming;
-    app.run_id = 1;
     end_turn(app);
     app.read_plan_alone();
 }
@@ -7263,7 +7193,7 @@ fn assert_unsent(app: &App, actions: &[Action], left: &str) {
 /// opens its run late, and that forgets a result told before.
 fn start_turn(app: &mut App) {
     let origin = RunOrigin::Prompt {
-        input: app.run_id,
+        input: FIRST_RUN,
         text: HELD_INPUT.into(),
     };
     app.update(agent_msg(AgentEvent::RunStarted { origin }));
@@ -7491,7 +7421,7 @@ fn a_streaming_esc_waits_its_turn_then_cancels() {
     assert!(
         actions
             .iter()
-            .any(|action| matches!(action, Action::CancelAgent { .. }))
+            .any(|action| matches!(action, Action::CancelAgent))
     );
 }
 
@@ -9648,13 +9578,12 @@ fn plan_toggle_beats_override_when_open_and_after_dismiss() {
 fn streaming_cancel_wins_over_quit_override() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     let probe = install_override(&mut app, kb::QUIT.code, kb::QUIT.modifiers);
 
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
 
     assert!(
-        matches!(&actions[0], Action::CancelAgent { .. }),
+        matches!(&actions[0], Action::CancelAgent),
         "built-in cancel must win while streaming even when Ctrl+C is overridden"
     );
     assert_eq!(app.status, Status::Idle);
@@ -9859,7 +9788,6 @@ fn dead_host_override_falls_back_to_builtin() {
 fn streaming_cancel_wins_over_esc_override() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.status_bar.flash_duration = Duration::from_secs(3600);
     app.last_esc = Some(Instant::now());
     let probe = install_override(&mut app, KeyCode::Esc, KeyModifiers::NONE);
@@ -9867,7 +9795,7 @@ fn streaming_cancel_wins_over_esc_override() {
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
 
     assert!(
-        matches!(&actions[0], Action::CancelAgent { .. }),
+        matches!(&actions[0], Action::CancelAgent),
         "built-in cancel must win while streaming even when Esc is overridden"
     );
     assert_eq!(app.status, Status::Idle);
@@ -9887,7 +9815,6 @@ fn streaming_cancel_wins_over_esc_override() {
 fn a_popup_claiming_esc_closes_before_the_streaming_cancel_is_armed() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     let win = open_claiming_popup(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
@@ -9915,7 +9842,6 @@ fn a_popup_claiming_esc_closes_before_the_streaming_cancel_is_armed() {
 fn the_first_esc_arms_the_streaming_cancel_with_no_popup_up() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
 
     app.update(Msg::Key(key(KeyCode::Esc)));
 
@@ -10097,7 +10023,7 @@ fn the_close_of_a_workflow_session_finishes_its_chat() {
         app.update(Msg::Agent(Box::new(Envelope {
             event,
             subagent: Some(info),
-            run_id: app.run_id,
+            run_id: FIRST_RUN,
         })));
         assert_eq!(app.chats.len(), 2);
     }
@@ -10567,7 +10493,6 @@ fn esc_with_a_selection(status: Status, expected_flash: Option<&str>) {
     type_keys(&mut app, "ab");
     app.update(Msg::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)));
     app.status = status;
-    app.run_id = 1;
 
     app.update(Msg::Key(key(KeyCode::Esc)));
 
@@ -10605,7 +10530,6 @@ fn update_model_to_ineligible_resets_fast() {
 fn agent_error_creates_synthetic_tool_done_with_message() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
 
     app.update(agent_msg(tool_start("t1", "bash")));
     assert_eq!(app.main_chat().in_progress_count(), 1);
@@ -10706,7 +10630,6 @@ fn attention_float_marks_app_as_awaiting_input_until_close() {
 fn split_question_keeps_transcript_selectable_and_keyboard_focus(dir: Split) {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.update(agent_msg(AgentEvent::TextDelta {
         text: PREVIOUS_ANSWER.into(),
     }));
@@ -10913,7 +10836,7 @@ fn esc_in_main_chat_with_active_subagent_no_cancel() {
     app.last_esc = Some(Instant::now());
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
     assert_eq!(actions.len(), 1);
-    assert!(matches!(&actions[0], Action::CancelAgent { .. }));
+    assert!(matches!(&actions[0], Action::CancelAgent));
     assert!(!matches!(&actions[0], Action::CancelSubagent { .. }));
 }
 
@@ -11156,7 +11079,7 @@ fn ctrl_c_in_subagent_chat_discards_draft_before_cancelling() {
     assert!(app.input_box.is_empty());
 
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
-    assert!(matches!(&actions[0], Action::CancelAgent { .. }));
+    assert!(matches!(&actions[0], Action::CancelAgent));
 }
 
 // -- What a host stores of a tab --
@@ -11288,7 +11211,6 @@ fn attention_classifies_auth_and_ready_plan() {
 fn plan_form_on_a_subtask_leaves_keys_alone_but_still_wants_attention() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     app.update(subagent_msg(
         AgentEvent::TextDelta { text: "sub".into() },
         TASK_ID,
@@ -11596,7 +11518,6 @@ fn two_tool_results_checkpointed_separately_both_reach_disk() {
         .session_mut()
         .push_message(Message::user("prompt".into()));
     app.status = Status::Streaming;
-    app.run_id = 1;
 
     for tool_id in TOOL_IDS {
         app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
@@ -11631,7 +11552,6 @@ fn two_tool_results_checkpointed_separately_both_reach_disk() {
 fn turn_end_keeps_every_subagent_tab_in_the_meta() {
     let mut app = test_app();
     app.status = Status::Streaming;
-    app.run_id = 1;
     for (task_id, name) in [
         (FINISHED_TASK_ID, "finished child"),
         (UNFINISHED_TASK_ID, "open child"),
@@ -12061,15 +11981,12 @@ fn a_notice_keeps_its_detail_live_and_on_restore(markdown: bool) {
     };
     let mut app = test_app();
     wake(&mut app);
-    app.update(agent_msg_with_run_id(
-        AgentEvent::ObservationLine {
-            text: NOTICE_LINE.into(),
-            detail: Some(NOTICE_BODY.into()),
-            markdown,
-            end: None,
-        },
-        app.run_id,
-    ));
+    app.update(agent_msg(AgentEvent::ObservationLine {
+        text: NOTICE_LINE.into(),
+        detail: Some(NOTICE_BODY.into()),
+        markdown,
+        end: None,
+    }));
     let chat = app.main_chat();
     let live = chat
         .message_at(chat.message_count() - 1)
@@ -12106,7 +12023,6 @@ fn rewind_stops_the_tasks_whose_receipt_it_drops(turn_index: usize, stops: bool)
     let mut app = build_rewind_app();
     let mailbox = SessionMailbox::register(app.state.id);
     app.status = Status::Streaming;
-    app.run_id = 1;
     move_call(&mut app, RECEIPT_TURN_ID, &Arc::new(SharedBuf::new()));
     mailbox.track(RECEIPT_TURN_ID);
     end_turn(&mut app);
@@ -12136,7 +12052,6 @@ fn rewind_stops_the_tasks_whose_receipt_it_drops(turn_index: usize, stops: bool)
 
 fn move_receipt_turn_call(app: &mut App, subagent: bool) {
     app.status = Status::Streaming;
-    app.run_id = 1;
     if subagent {
         app.update(agent_msg(tool_start(RECEIPT_TURN_ID, SLOW_TOOL)));
         start_subagent(app, RECEIPT_TURN_ID, RESEARCH_NAME);
@@ -12421,7 +12336,7 @@ const NEXT_RUN_PROMPT: &str = "meanwhile";
 /// call left.
 pub(crate) fn moved_subagent_event(app: &mut App, id: &str, event: AgentEvent) {
     let info = subagent_info(id, RESEARCH_NAME);
-    task_event(app, info, SLOW_TOOL, event, MOVED_RUN);
+    task_event(app, info, SLOW_TOOL, event, FIRST_RUN);
 }
 
 /// A running call of the turn whose subagent already spoke the run's way.
@@ -12474,16 +12389,15 @@ fn an_adopted_subagents_events_outlive_its_run() {
     let mut app = app_with_subagent_call(TASK_ID);
     receive_receipt(&mut app);
     end_turn(&mut app);
-    let moved_run = app.run_id;
     type_and_submit(&mut app, NEXT_RUN_PROMPT);
-    assert_ne!(app.run_id, moved_run);
+    let text = HELD_INPUT.into();
+    app.update(agent_msg_of_run(AgentEvent::TextDelta { text }, NEXT_RUN));
 
     moved_subagent_event(&mut app, TASK_ID, tool_start(SUB_TOOL_ID, SLOW_TOOL));
-    app.update(subagent_msg_with_run_id(
+    app.update(subagent_msg(
         tool_start(LATE_SUB_TOOL_ID, SLOW_TOOL),
         TASK_ID,
         Some(RESEARCH_NAME),
-        moved_run,
     ));
 
     assert_eq!(app.chats.len(), 2);
@@ -12580,7 +12494,7 @@ pub(crate) fn nested_event(app: &mut App, event: AgentEvent) {
         parent_call: Some(MOVED_ID.into()),
         ..subagent_info(NESTED_ID, RESEARCH_NAME)
     };
-    task_event(app, info, SLOW_TOOL, event, MOVED_RUN);
+    task_event(app, info, SLOW_TOOL, event, FIRST_RUN);
 }
 
 const NESTED_TASK_ID: &str = "toolu_nested_task";
@@ -12612,7 +12526,7 @@ const MOVED_OPTS: RequestOptions = RequestOptions {
 
 fn speak_after_the_move(app: &mut App, info: SubagentInfo) {
     let event = AgentEvent::TextDelta { text: "x".into() };
-    task_event(app, info, SLOW_TOOL, event, MOVED_RUN);
+    task_event(app, info, SLOW_TOOL, event, FIRST_RUN);
 }
 
 /// A `task` call that moved before its subagent spoke got a tab copied from
@@ -12671,7 +12585,7 @@ fn running_subagent_call(app: &mut App) -> Option<Arc<SharedBuf>> {
 /// call left.
 pub(crate) fn end_moved_call(app: &mut App, id: &str, end: TaskEnd, output: Option<&str>) {
     let ended = moved_call_ended(id, end, output);
-    app.update(agent_msg_with_run_id(ended, MOVED_RUN));
+    app.update(agent_msg(ended));
 }
 
 pub(crate) fn moved_call_ended(id: &str, end: TaskEnd, output: Option<&str>) -> AgentEvent {

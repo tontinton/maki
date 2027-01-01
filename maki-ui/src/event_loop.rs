@@ -530,13 +530,6 @@ impl Tab {
         self.app.send_started(message);
     }
 
-    /// Esc: stops {run_id} and everything queued under it or before it. The
-    /// session lives on and takes the next run.
-    fn cancel(&mut self, run_id: u64) {
-        self.notifications.reset();
-        self.end.queue.cancel_through(run_id);
-    }
-
     /// Pushes a compaction to the queue, so a mid-run request lands at the
     /// run's next boundary instead of racing its history.
     fn queue_compact(&mut self, instructions: Option<String>) {
@@ -634,10 +627,10 @@ pub(crate) fn follow_host(
             app.resync(resync);
         }
         // Also after a run Esc cut: an end the user saw may wait for this.
-        HostUpdate::Drained { .. } => notifications.on_drain(),
+        HostUpdate::Drained => notifications.on_drain(),
         HostUpdate::CutElsewhere => app.redraw(),
         HostUpdate::ItemGone { item, note } => {
-            app.queue.settled(slice::from_ref(&item));
+            app.queue.settled(slice::from_ref(&item), &app.view);
             app.settle_status();
             if let Some(note) = note {
                 app.flash(note);
@@ -2081,7 +2074,7 @@ impl<'t> EventLoop<'t> {
         }
         match action {
             Action::SendMessage(message) => self.sessions[idx].send(message),
-            Action::CancelAgent { run_id } => self.sessions[idx].cancel(run_id),
+            Action::CancelAgent => self.sessions[idx].notifications.reset(),
             Action::CancelSubagent { tool_use_id } => {
                 let queue = &self.sessions[idx].end.queue;
                 queue.cancel_subagent(tool_use_id);
@@ -2536,7 +2529,6 @@ fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {
 mod tests {
     use super::*;
     use crate::AppSession;
-    use crate::agent::Told;
     use crate::app::next::HOST_ENDED_MSG;
     use crate::app::tests::{
         MOVED_ID, answer_permission, app_with_moved_call, ask_tool_permission, end_moved_call,
@@ -3563,7 +3555,7 @@ mod tests {
             by: None,
             event: SessionEvent::MessageCommitted(committed),
         };
-        app.follow(Told { event, run: None }, |_| {});
+        app.follow(event, |_| {});
     }
 
     #[test_case(|_| {}, [true, true] ; "a_blank_one_makes_way")]

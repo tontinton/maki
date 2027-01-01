@@ -24,8 +24,6 @@ const STOP_TOOL: &str = "task_stop";
 const PARK_ID: &str = "toolu_park";
 const NOOP_ID: &str = "toolu_noop";
 const STOP_ID: &str = "toolu_stop";
-const FIRST_RUN: u64 = 1;
-const SECOND_RUN: u64 = 2;
 const BUILD_PROMPT: &str = "run the build";
 const NEXT_PROMPT: &str = "what happened to the build?";
 const WAITING_TEXT: &str = "the build runs in the background";
@@ -142,7 +140,7 @@ fn moved(steps: Vec<Step>) -> (World, SeenRequest) {
     );
     let steps = iter::once(Step::new(park)).chain(steps).collect();
     let mut world = World::start(PLUGIN, PLUGIN_SRC, steps);
-    world.prompt(FIRST_RUN, BUILD_PROMPT);
+    world.prompt(BUILD_PROMPT);
     world.wait_movable(PARK_ID);
     let outcome = world
         .host
@@ -297,7 +295,7 @@ fn a_task_stopped_by_the_user_is_a_quiet_notice_that_waits_for_the_next_prompt()
     assert_eq!(world.task_done().output.as_text(), PARTIAL_OUTPUT);
     world.assert_no_wake_left();
 
-    world.prompt(SECOND_RUN, NEXT_PROMPT);
+    world.prompt(NEXT_PROMPT);
     let next = world.next_request();
     world.wait_idle();
 
@@ -335,7 +333,7 @@ fn a_task_stop_by_the_model_returns_the_partial_output_and_sends_no_notice() {
 fn esc_leaves_moved_work_running() {
     let (mut world, _) = moved(vec![Step::stuck()]);
     world.handles.tab.queue.sync_hold(true);
-    world.cancel(FIRST_RUN);
+    world.cancel();
     world.wait_idle();
     world.assert_row_moved();
     assert_eq!(world.done_reasons(), [DoneReason::Cancelled]);

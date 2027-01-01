@@ -28,7 +28,6 @@ use super::typeahead::{Hold, Holder, Pressed, Sight};
 use super::{Action, App, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED};
 use crate::agent::NotTaken;
 #[cfg(test)]
-use crate::agent::Told;
 use crate::components::Overlay;
 use crate::components::keybindings::key;
 use crate::components::lua_float::{Claim, FloatEvent, FloatManager};
@@ -739,7 +738,7 @@ impl App {
             by: None,
             event: SessionEvent::Ui(event),
         };
-        self.follow(Told { event, run: None }, |_| {});
+        self.follow(event, |_| {});
     }
 
     /// The plugin reads what is on its way to its window.

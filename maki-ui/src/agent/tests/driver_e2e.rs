@@ -3,9 +3,9 @@
 //! holds for whatever drives the agent.
 
 use maki_agent::{AgentEvent, DoneReason};
+use maki_protocol::{CancelTarget, Command};
 use maki_providers::{Role, StreamResponse};
 use serde_json::json;
-use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::harness::{GATE_CLOSED, SeenRequest, Step, World, answer, assert_append_only, call};
@@ -13,13 +13,6 @@ use super::harness::{GATE_CLOSED, SeenRequest, Step, World, answer, assert_appen
 const PLUGIN: &str = "driver_e2e";
 const HANG_TOOL: &str = "drv_hang";
 const HANG_ID: &str = "toolu_hang";
-/// What the tab is on before it starts a run of its own.
-const EARLIEST_RUN: u64 = 0;
-const FIRST_RUN: u64 = 1;
-/// A run the tab started while the loop was still on the first one.
-const NEWER_RUN: u64 = 2;
-/// Esc moves the tab past the run it left, and the next prompt starts one more.
-const AFTER_ESC: u64 = FIRST_RUN + 2;
 const FIRST_PROMPT: &str = "run the build";
 const FIRST_ANSWER: &str = "the build started";
 const PARTIAL_REPLY: &str = "the build is half";
@@ -75,7 +68,7 @@ fn start(steps: Vec<Step>) -> World {
 #[track_caller]
 fn serve_after_esc(world: &mut World, cancelled: &SeenRequest) -> SeenRequest {
     world.wait_idle();
-    world.prompt(AFTER_ESC, NEXT_PROMPT);
+    world.prompt(NEXT_PROMPT);
     let next = world.next_request();
     world.wait_idle();
 
@@ -95,11 +88,11 @@ fn esc_while_streaming_keeps_the_partial_reply_and_the_next_prompt_runs() {
         Step::stuck().streaming(PARTIAL_REPLY),
         Step::new(answer(NEXT_ANSWER)),
     ]);
-    world.prompt(FIRST_RUN, FIRST_PROMPT);
+    world.prompt(FIRST_PROMPT);
     let cancelled = world.next_request();
     world
         .wait_for(|event| matches!(event, AgentEvent::TextDelta { text } if text == PARTIAL_REPLY));
-    world.cancel(FIRST_RUN);
+    world.cancel();
 
     let next = serve_after_esc(&mut world, &cancelled);
     assert_eq!(next.prompts(), [FIRST_PROMPT, NEXT_PROMPT]);
@@ -118,29 +111,50 @@ fn esc_while_streaming_keeps_the_partial_reply_and_the_next_prompt_runs() {
 #[test]
 fn esc_during_a_tool_call_answers_the_call_and_the_next_prompt_runs() {
     let mut world = start(vec![Step::new(hang_call()), Step::new(answer(NEXT_ANSWER))]);
-    world.prompt(FIRST_RUN, FIRST_PROMPT);
+    world.prompt(FIRST_PROMPT);
     let cancelled = world.next_request();
     world.wait_movable(HANG_ID);
-    world.cancel(FIRST_RUN);
+    world.cancel();
 
     let next = serve_after_esc(&mut world, &cancelled);
     assert!(next.tool_result(HANG_ID).is_some(), "{CALL_UNANSWERED}");
     world.quit().assert_saved(&next, NEXT_ANSWER);
 }
 
-/// Esc drops what was queued under the cancelled run, so the loop never runs
-/// it and a resume does not bring it back. Newer work stays, and what waited
-/// behind the cancelled run goes out as one run and one request.
+/// Esc drops what waits behind the run too, so the loop never runs it and a resume does not
+/// bring it back.
 #[test]
-fn esc_drops_work_queued_under_its_run_and_batches_newer_work() {
+fn esc_drops_what_waits_behind_its_run() {
     let mut world = start(vec![Step::stuck(), Step::new(answer(NEXT_ANSWER))]);
-    world.prompt(FIRST_RUN, FIRST_PROMPT);
+    world.prompt(FIRST_PROMPT);
     let cancelled = world.next_request();
-    world.prompt(FIRST_RUN, STALE_TYPED);
+    world.prompt(STALE_TYPED);
+    world.cancel();
+
+    let next = serve_after_esc(&mut world, &cancelled);
+    assert_eq!(next.prompts(), [FIRST_PROMPT, NEXT_PROMPT]);
+    assert_eq!(world.started_with(), [FIRST_PROMPT, NEXT_PROMPT]);
+    let quit = world.quit();
+    quit.assert_saved(&next, NEXT_ANSWER);
+    assert!(
+        quit.saved.meta.queued_messages.is_empty(),
+        "{QUEUE_REVIVED}"
+    );
+}
+
+/// Another client cuts the run alone. What waited behind it goes out as one run and one
+/// request.
+#[test]
+fn what_waits_behind_a_run_that_was_cut_goes_out_as_one() {
+    let mut world = start(vec![Step::stuck(), Step::new(answer(NEXT_ANSWER))]);
+    world.prompt(FIRST_PROMPT);
+    let cancelled = world.next_request();
+    let (item, _) = world.handles.tab.queue.unsettled().remove(0);
     for text in BURST {
-        world.prompt(NEWER_RUN, text);
+        world.prompt(text);
     }
-    world.cancel(FIRST_RUN);
+    let target = CancelTarget::Item { item };
+    world.handles.tab.queue.stop(Command::Cancel { target });
     let batch = world.next_request();
     world.wait_idle();
 
@@ -155,63 +169,7 @@ fn esc_drops_work_queued_under_its_run_and_batches_newer_work() {
         [DoneReason::Cancelled, DoneReason::EndTurn]
     );
     world.assert_settled();
-    let quit = world.quit();
-    quit.assert_saved(&batch, NEXT_ANSWER);
-    assert!(
-        quit.saved.meta.queued_messages.is_empty(),
-        "{QUEUE_REVIVED}"
-    );
-}
-
-/// Esc can beat the loop to a prompt the tab already queued, and Esc is a
-/// watermark: one arriving late for an older run never lets the beaten prompt
-/// back in. The loop never starts it, so the model never reads it.
-#[test_case(&[FIRST_RUN], FIRST_RUN ; "esc_on_its_run")]
-#[test_case(&[NEWER_RUN, FIRST_RUN], NEWER_RUN ; "a_late_esc_on_an_older_run_lets_nothing_back_in")]
-fn a_prompt_esc_beat_to_the_loop_never_runs(escs: &[u64], beaten_run: u64) {
-    let mut world = start(vec![Step::new(answer(NEXT_ANSWER))]);
-    for &run_id in escs {
-        world.cancel(run_id);
-    }
-    world.prompt(beaten_run, FIRST_PROMPT);
-    world.prompt(AFTER_ESC, NEXT_PROMPT);
-    let only = world.next_request();
-    world.wait_idle();
-
-    assert_eq!(only.prompts(), [NEXT_PROMPT]);
-    assert_eq!(world.started_with(), [NEXT_PROMPT]);
-    assert_eq!(world.done_reasons(), [DoneReason::EndTurn]);
-    world.assert_settled();
-    world.quit().assert_saved(&only, NEXT_ANSWER);
-}
-
-/// An Esc can reach the loop after the run it was pressed on ended and the
-/// next one started. It must not touch the run the user is watching now.
-#[test_case(FIRST_RUN ; "esc_on_the_run_that_just_ended")]
-#[test_case(EARLIEST_RUN ; "esc_on_a_run_before_it")]
-fn a_late_esc_leaves_the_live_run_alone(late_esc: u64) {
-    let (release_model, model_gate) = unbounded_channel::<()>();
-    let mut world = start(vec![
-        Step::new(answer(FIRST_ANSWER)),
-        Step::new(answer(NEXT_ANSWER)).held(model_gate),
-    ]);
-    world.prompt(FIRST_RUN, FIRST_PROMPT);
-    let first = world.next_request();
-    world.wait_idle();
-    world.prompt(NEWER_RUN, NEXT_PROMPT);
-    let live = world.next_request();
-    world.cancel(late_esc);
-    release_model.send(()).expect(GATE_CLOSED);
-    world.wait_idle();
-
-    assert_append_only(&first, &live);
-    assert_eq!(live.prompts(), [FIRST_PROMPT, NEXT_PROMPT]);
-    assert_eq!(
-        world.done_reasons(),
-        [DoneReason::EndTurn, DoneReason::EndTurn]
-    );
-    world.assert_settled();
-    world.quit().assert_saved(&live, NEXT_ANSWER);
+    world.quit().assert_saved(&batch, NEXT_ANSWER);
 }
 
 /// What the user types while the model works lands at the next turn boundary
@@ -225,10 +183,10 @@ fn messages_typed_mid_run_steer_it_in_one_request() {
         Step::new(answer(FIRST_ANSWER)).held(model_gate),
         Step::new(answer(NEXT_ANSWER)),
     ]);
-    world.prompt(FIRST_RUN, FIRST_PROMPT);
+    world.prompt(FIRST_PROMPT);
     let first = world.next_request();
     for text in BURST {
-        world.prompt(FIRST_RUN, text);
+        world.prompt(text);
     }
     world.type_draft(DRAFT);
     release_model.send(()).expect(GATE_CLOSED);
@@ -262,10 +220,10 @@ fn messages_typed_mid_run_steer_it_in_one_request() {
 #[test]
 fn a_session_that_ends_starts_nothing_else() {
     let mut world = start(vec![Step::new(hang_call())]);
-    world.prompt(FIRST_RUN, FIRST_PROMPT);
+    world.prompt(FIRST_PROMPT);
     let _ = world.next_request();
     world.wait_movable(HANG_ID);
-    world.prompt(NEWER_RUN, NEXT_PROMPT);
+    world.prompt(NEXT_PROMPT);
 
     assert_eq!(world.quit().untaken_requests, 0, "{RAN_AFTER_TEARDOWN}");
 }

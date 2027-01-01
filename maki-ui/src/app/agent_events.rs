@@ -17,8 +17,6 @@ use maki_server::projection::{Child, Input, Projected, Projection};
 use maki_storage::id::MakiId;
 
 use super::{App, MAIN_CHAT};
-#[cfg(test)]
-use crate::agent::Told;
 use crate::components::permission_prompt::Asker;
 use crate::components::{DisplayMessage, DisplayRole};
 #[cfg(test)]
@@ -38,23 +36,20 @@ pub(super) fn projection() -> TabProjection {
 
 /// No log numbers these events, and nothing reads their number.
 #[cfg(test)]
-fn unnumbered(Projected { origin, event }: Projected, run: Option<u64>) -> Told {
-    let event = Sequenced {
+fn unnumbered(Projected { origin, event }: Projected) -> Sequenced {
+    Sequenced {
         seq: Seq(0),
         origin,
         by: None,
         event,
-    };
-    Told { event, run }
+    }
 }
 
-/// What a host tells of `envelope`, whose run goes by the same id there.
+/// What a host tells of `envelope`.
 #[cfg(test)]
-pub(super) fn project(projection: &mut TabProjection, envelope: Envelope) -> Vec<Told> {
+pub(super) fn project(projection: &mut TabProjection, envelope: Envelope) -> Vec<Sequenced> {
     let Envelope {
-        event,
-        subagent,
-        run_id,
+        event, subagent, ..
     } = envelope;
     let child = subagent.as_ref().map(|info| Child {
         info,
@@ -66,9 +61,7 @@ pub(super) fn project(projection: &mut TabProjection, envelope: Envelope) -> Vec
         at: now_ms(),
     };
     let projected = projection.project(input).into_iter();
-    projected
-        .map(|event| unnumbered(event, Some(run_id)))
-        .collect()
+    projected.map(unnumbered).collect()
 }
 
 /// What the host tells of a prompt a run read, which the agent says without
@@ -124,21 +117,24 @@ impl App {
         if let Some(info) = &mut envelope.subagent {
             info.control = self.alone.inbox_of(info);
         }
-        // Nothing here reorders runs, so all before the tab's own are left.
-        self.first_live = self.first_live.max(self.run_id);
         self.store_alone(&envelope.event, envelope.subagent.as_ref());
         // The host tells a missed rewind to the client that asked alone.
         if matches!(envelope.event, AgentEvent::RewindMissed) {
             return;
         }
-        let run_id = envelope.run_id;
-        self.root_cut = run_id < self.first_live;
+        // The agent names no prompt of a run, but it counts them, from one.
+        if envelope.run_id > self.alone.run.max(1) {
+            self.alone.run = envelope.run_id;
+            self.root_cut = false;
+        }
+        self.alone.is_cut = self.root_cut;
         if matches!(envelope.event, AgentEvent::RunStarted { .. }) {
-            self.queue.start_drawn();
+            // It is taken to have what is on screen.
+            self.queue.started(&self.queue.on_screen());
         }
         let read = match &envelope.event {
             AgentEvent::QueueItemConsumed { text, images } if envelope.subagent.is_none() => {
-                let item = self.queue.waiting(text);
+                let item = self.queue.undrawn(text);
                 let item = item.unwrap_or_else(|| QueueItemId(MakiId::generate().to_string()));
                 let input = PromptInput {
                     text: text.clone(),
@@ -154,11 +150,12 @@ impl App {
                 origin: None,
                 event,
             };
-            told.push(unnumbered(event, Some(run_id)));
+            told.push(unnumbered(event));
         }
         for told in told {
             self.follow(told, &mut heard);
         }
+        self.alone.is_cut = false;
         self.store_subagents();
         self.refresh();
         self.tell_spend_alone();
@@ -170,7 +167,7 @@ impl App {
         let sampled = self.projection.sample();
         let dirty = Dirty::from(!sampled.is_empty());
         for event in sampled {
-            self.follow(unnumbered(event, None), |_| {});
+            self.follow(unnumbered(event), |_| {});
         }
         dirty
     }

@@ -489,16 +489,15 @@ impl World {
         self.handles.tab.session()
     }
 
-    /// A prompt the tab sends as its run {run_id}, which the host has by the time this
-    /// returns. Behind a run in flight it waits.
-    pub(super) fn prompt(&mut self, run_id: u64, text: &str) {
+    /// A prompt of the tab, which the host has by the time this returns. Behind a run in
+    /// flight it waits.
+    pub(super) fn prompt(&mut self, text: &str) {
         self.handles.tab.queue.push(QueuedInput {
             work: Work::Prompt(QueuedMessage {
                 text: text.to_owned(),
                 images: Vec::new(),
             }),
-            run_id,
-            displayed: true,
+            drawn: true,
         });
         self.handles.until_heard();
     }
@@ -512,9 +511,9 @@ impl World {
         app.sync_host_now();
     }
 
-    /// Esc on {run_id}. It lands before this returns, like the event loop does it.
-    pub(super) fn cancel(&self, run_id: u64) {
-        self.handles.tab.queue.cancel_through(run_id);
+    /// Esc. It lands before this returns.
+    pub(super) fn cancel(&self) {
+        self.handles.tab.queue.cancel(None, Vec::new());
         self.handles.until_heard();
     }
 
@@ -543,7 +542,7 @@ impl World {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let update = wait_next(&mut self.handles.tab.host_rx, left).expect(HOST_SILENT);
-            if matches!(update, HostUpdate::Drained { .. }) {
+            if matches!(update, HostUpdate::Drained) {
                 break;
             }
         }

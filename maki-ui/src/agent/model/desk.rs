@@ -576,10 +576,9 @@ impl Desk {
                     self.notifications = RunNotificationState::default();
                     self.app.send_started(message);
                 }
-                Action::CancelAgent { run_id } => {
+                Action::CancelAgent => {
                     self.note_cancel();
                     self.notifications = RunNotificationState::default();
-                    self.queue.cancel_through(run_id);
                 }
                 Action::CancelSubagent { tool_use_id } => {
                     self.queue.cancel_subagent(tool_use_id);
@@ -874,16 +873,16 @@ impl Desk {
     /// Ahead of the tab.
     fn read(&mut self, update: &HostUpdate) -> News {
         let mut news = News {
-            drains: matches!(update, HostUpdate::Drained { .. }),
+            drains: matches!(update, HostUpdate::Drained),
             ..News::default()
         };
         match update {
             HostUpdate::Session(told) => {
-                if let Some(why) = queue_fault(self.app.told(), &told.event) {
+                if let Some(why) = queue_fault(self.app.told(), told) {
                     self.fail(why.into());
                 }
-                if told.event.origin.is_none() {
-                    self.read_event(&told.event.event, &mut news);
+                if told.origin.is_none() {
+                    self.read_event(&told.event, &mut news);
                 }
             }
             HostUpdate::Resync(resync) => {
@@ -1053,20 +1052,20 @@ impl Desk {
                 prompt.fate = Some(Fate::Censored);
             }
         }
-        for (item, text, is_own) in self.app.queue.in_flight() {
+        for (item, text, is_own) in self.app.queue.unsettled() {
             if !is_own || !self.known.insert(item.clone()) {
                 continue;
             }
             let mut others = self.prompts.iter().filter(|prompt| !prompt.by_tab);
-            if others.any(|prompt| prompt.items.contains(item)) {
+            if others.any(|prompt| prompt.items.contains(&item)) {
                 self.failed.get_or_insert(TAKEN_FOR_ITS_OWN.into());
             }
             self.waiting.insert(item.clone());
             let mut prompts = self.prompts.iter_mut();
-            if let Some(prompt) = prompts.find(|it| it.by_tab && Some(it.text.as_str()) == text) {
+            if let Some(prompt) = prompts.find(|it| it.by_tab && Some(&it.text) == text.as_ref()) {
                 // One that goes out again does so behind what was typed since.
                 self.is_reordered |= !prompt.items.is_empty();
-                prompt.items.push(item.clone());
+                prompt.items.push(item);
                 prompt.awaits_cut = false;
                 if prompt.fate == Some(Fate::Censored) && !self.is_far {
                     // The run was cut that had it, so the tab takes it for lost.
@@ -1122,7 +1121,7 @@ impl Desk {
 
     /// Whether nothing the tab sent is on its way.
     pub(super) fn is_at_rest(&self) -> bool {
-        self.waiting.is_empty() && self.app.queue.in_flight().next().is_none()
+        self.waiting.is_empty() && self.app.queue.unsettled().is_empty()
     }
 
     /// The prompts behind `items`.
@@ -1142,10 +1141,10 @@ impl Desk {
     pub(super) fn check_let_go(&self) -> Checked {
         let left = self.queue.tracked();
         ensure(left.is_empty(), || format!("{STILL_TRACKED} {left:?}"))?;
-        let in_flight = self.app.queue.in_flight();
-        let in_flight: Vec<_> = in_flight.map(|(item, ..)| item).collect();
-        ensure(in_flight.is_empty(), || {
-            format!("{STILL_IN_FLIGHT}: {}", self.named(in_flight))
+        let unsettled = self.app.queue.unsettled();
+        ensure(unsettled.is_empty(), || {
+            let items = unsettled.iter().map(|(item, ..)| item);
+            format!("{STILL_IN_FLIGHT}: {}", self.named(items))
         })
     }
 

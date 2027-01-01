@@ -25,7 +25,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until};
 
 use super::port::{Acked, SessionPort};
-use super::shared_queue::{Asked, Drain, Posted, QueueFeed};
+use super::shared_queue::{Asked, Posted, QueueFeed};
 use crate::animation::SPINNER_FRAME;
 
 pub(super) const DROPPED: &str = "Not sent";
@@ -54,19 +54,9 @@ const WORKFLOW: &str = "workflow";
 const CONTEXT: &str = "context";
 const SETTINGS_SEPARATOR: &str = ", ";
 
-/// An event of the session, as the host published it.
-pub(crate) struct Told {
-    pub(crate) event: Sequenced,
-    /// The tab's own id of the root run that starts here. `None` for one the
-    /// host started, and on any other event.
-    pub(crate) run: Option<u64>,
-}
-
 /// A session as its host's fold has it, in place of the events that led there.
 pub(crate) struct Resync {
     pub(crate) view: Box<SessionView>,
-    /// The tab's own id of the last root run, as in [`Told::run`].
-    pub(crate) run: Option<u64>,
     /// The tab just attached, so it drew all this from the session file.
     pub(crate) attached: bool,
     /// Nothing runs any more, and the end of the last run comes right behind
@@ -88,17 +78,12 @@ pub(crate) struct NotTaken {
 
 /// What the host says, in the order it says it.
 pub(crate) enum HostUpdate {
-    /// One event of the session.
-    Session(Box<Told>),
+    /// One event of the session, as the host published it.
+    Session(Box<Sequenced>),
     /// A catch-up the host rebuilt from its fold.
     Resync(Resync),
-    /// The run the tab knows as `run_id` ended and nothing is left to run.
-    /// `None` for one another client or the host started.
-    Drained {
-        /// Only tests tell the runs apart.
-        #[cfg_attr(not(test), allow(dead_code))]
-        run_id: Option<u64>,
-    },
+    /// A run ended, whoever sent it, and nothing is left to run.
+    Drained,
     /// The settings the tab shows may have moved: the host announced new
     /// ones, or answered a change the tab made. `note` says why when the
     /// user should hear it: another client changed them, or the host
@@ -555,8 +540,8 @@ impl TabHost {
         }
         self.tell_bodies();
         let gone = self.dropped_elsewhere(&told);
-        let (run, update) = self.note(&told);
-        self.tell_event(told, run);
+        let update = self.note(&told);
+        self.tell_event(told);
         for update in gone.into_iter().chain(update) {
             self.tell(update);
         }
@@ -591,14 +576,14 @@ impl TabHost {
         })
     }
 
-    fn tell_event(&self, event: Sequenced, run: Option<u64>) {
-        self.tell(HostUpdate::Session(Box::new(Told { event, run })));
+    fn tell_event(&self, event: Sequenced) {
+        self.tell(HostUpdate::Session(Box::new(event)));
     }
 
     /// Whatever the tab hears next comes after what the bodies held before it.
     fn tell_bodies(&mut self) {
         for body in self.bodies.take() {
-            self.tell_event(body, None);
+            self.tell_event(body);
         }
     }
 
@@ -623,7 +608,6 @@ impl TabHost {
             .map(|record| record.run.clone())
             .collect();
         let last = runs.last();
-        let run = last.and_then(|record| self.queue.run_of(record));
         // The run the tab is in need not be the last, others may have come and
         // gone since.
         let missed_end = last
@@ -636,7 +620,6 @@ impl TabHost {
 
         self.tell(HostUpdate::Resync(Resync {
             view,
-            run,
             attached,
             missed_end: missed_end.is_some(),
             rewind_taken: self.rewind_taken.clone(),
@@ -653,7 +636,7 @@ impl TabHost {
                 by: None,
                 event,
             };
-            self.tell_event(event, None);
+            self.tell_event(event);
         }
         self.replaying = true;
         for told in &catch_up.told {
@@ -667,10 +650,10 @@ impl TabHost {
                 continue;
             }
             match self.note(told) {
-                (_, Some(update @ HostUpdate::Drained { .. })) => drain = Some(update),
-                (_, Some(update)) => self.tell(update),
-                (_, None) if is_root_start(told) => drain = None,
-                (_, None) => {}
+                Some(update @ HostUpdate::Drained) => drain = Some(update),
+                Some(update) => self.tell(update),
+                None if is_root_start(told) => drain = None,
+                None => {}
             }
         }
         if let Some(drain) = drain {
@@ -702,11 +685,10 @@ impl TabHost {
     }
 
     /// Keeps the tab's queue, settings and clients in step with an event.
-    /// Returns the tab's id of the run it starts, see [`Told::run`], and what
-    /// the tab has to do about it.
-    fn note(&mut self, told: &Sequenced) -> (Option<u64>, Option<HostUpdate>) {
+    /// Returns what the tab has to do about it.
+    fn note(&mut self, told: &Sequenced) -> Option<HostUpdate> {
         let by = told.by.as_ref();
-        let update = match &told.event {
+        match &told.event {
             SessionEvent::Subagent { origin, ended, .. } => {
                 let child = ended.is_none().then(|| origin.child.clone());
                 self.queue
@@ -741,7 +723,8 @@ impl TabHost {
             }
             _ if told.origin.is_some() => None,
             SessionEvent::RunStarted { run, cause } => {
-                return (self.queue.run_started(run.clone(), cause.clone()), None);
+                self.queue.run_started(run.clone(), cause.clone());
+                None
             }
             SessionEvent::RunEnded { run, .. } => drained(self.queue.run_ended(run)),
             SessionEvent::Queue { items } => {
@@ -784,8 +767,7 @@ impl TabHost {
                 })
             }
             _ => None,
-        };
-        (None, update)
+        }
     }
 
     /// Who else changed the settings to `config`, and what. One that
@@ -955,8 +937,8 @@ fn is_root_start(told: &Sequenced) -> bool {
     told.origin.is_none() && matches!(told.event, SessionEvent::RunStarted { .. })
 }
 
-fn drained(drain: Option<Drain>) -> Option<HostUpdate> {
-    drain.map(|Drain { run_id }| HostUpdate::Drained { run_id })
+fn drained(is_drained: bool) -> Option<HostUpdate> {
+    is_drained.then_some(HostUpdate::Drained)
 }
 
 /// The catch-up after a subscribe. One the host rebuilt from its fold tells
@@ -1116,9 +1098,9 @@ mod tests {
     use futures::stream;
     use maki_agent::SnapshotLine;
     use maki_protocol::{
-        Command, CommandAck, CommittedMessage, DoneReason, DropReason, EndReason, LogEpoch,
-        MessageId, ProjectAnswers, PromptInput, QueueItem, QueuedWork, RunCause, RunId, RunOutcome,
-        SessionId, SessionTotals, ToolCallId,
+        ChunkKind, Command, CommandAck, CommittedMessage, DoneReason, DropReason, EndReason,
+        LogEpoch, MessageId, ProjectAnswers, PromptInput, QueueItem, QueuedWork, RunCause, RunId,
+        RunOutcome, SessionId, SessionTotals, ToolCallId,
     };
     use maki_providers::Message;
     use maki_server::testing::{LiveBody, body_edit, body_runner};
@@ -1134,6 +1116,7 @@ mod tests {
     use crate::agent::shared_queue::{self, TabQueue};
     use crate::app::tests::{cancel_app, test_app};
     use crate::app::{App, QueuedMessage, SubmitOutcome};
+    use crate::components::rewind_picker::RewindEntry;
     use crate::components::{Action, Status};
     use crate::event_loop::{RunNotificationState, follow_host};
 
@@ -1489,27 +1472,40 @@ mod tests {
             host.catch_up = None;
             let mut app = test_app();
             app.queue.set_shared(queue.clone());
-            for _ in 0..2 {
-                let typed = QueuedMessage {
-                    text: PROMPT.into(),
-                    images: Vec::new(),
-                };
-                let SubmitOutcome::Started(actions) = app.submit_prompt(typed) else {
-                    continue;
-                };
-                for action in actions {
-                    if let Action::SendMessage(message) = action {
-                        app.send_started(message);
-                    }
-                }
-            }
-            Self {
+            let mut told = Self {
                 host,
                 updates,
                 app,
-                sent: queue.items(),
+                sent: Vec::new(),
                 queue,
                 notifications: RunNotificationState::default(),
+            };
+            told.types();
+            told.types();
+            told.sent = told.queue.items();
+            told
+        }
+
+        fn types(&mut self) {
+            let typed = QueuedMessage {
+                text: PROMPT.into(),
+                images: Vec::new(),
+            };
+            let SubmitOutcome::Started(actions) = self.app.submit_prompt(typed) else {
+                return;
+            };
+            for action in actions {
+                if let Action::SendMessage(message) = action {
+                    self.app.send_started(message);
+                }
+            }
+        }
+
+        /// Another client emptied the queue.
+        fn drops_all(&mut self) {
+            for item in self.sent.clone() {
+                let reason = DropReason::Cancelled;
+                self.hear(RESUMED_AT, SessionEvent::ItemDropped { item, reason });
             }
         }
 
@@ -1544,6 +1540,21 @@ mod tests {
 
         fn bubbles(&mut self) -> usize {
             self.app.main_chat().message_count()
+        }
+
+        fn rows(&mut self) -> Vec<String> {
+            let chat = self.app.main_chat();
+            chat.flush();
+            let rows = (0..chat.message_count()).filter_map(|at| chat.message_at(at));
+            rows.map(|row| row.text.clone()).collect()
+        }
+    }
+
+    fn says(text: &str) -> SessionEvent {
+        SessionEvent::MessageChunk {
+            message: MessageId(KEPT.into()),
+            kind: ChunkKind::Text,
+            delta: text.into(),
         }
     }
 
@@ -1676,8 +1687,8 @@ mod tests {
         told.hear(RESUMED_AT, queue_of(&told.sent.clone()));
         told.rebuild(Vec::new());
 
-        let in_flight: Vec<_> = told.app.queue.in_flight().map(|(item, ..)| item).collect();
-        assert!(in_flight.is_empty(), "{in_flight:?}");
+        let unsettled = told.app.queue.unsettled();
+        assert!(unsettled.is_empty(), "{unsettled:?}");
         let tracked = told.queue.tracked();
         assert!(tracked.is_empty(), "{tracked:?}");
         assert!(!told.app.is_working());
@@ -1723,10 +1734,7 @@ mod tests {
     #[test_case(true, 1 ; "in_a_catch_up_from_the_fold")]
     fn another_clients_prompt_shows_ahead_of_its_message(missed: bool, bubbles: usize) {
         let mut told = Hosted::new();
-        for item in told.sent.clone() {
-            let reason = DropReason::Cancelled;
-            told.hear(RESUMED_AT, SessionEvent::ItemDropped { item, reason });
-        }
+        told.drops_all();
         assert_eq!(told.bubbles(), 1);
         let item = QueueItemId(ELSEWHERE.into());
         let events = vec![queue_of(slice::from_ref(&item)), started(RUN, &item)];
@@ -1752,9 +1760,7 @@ mod tests {
         told.hear(RESUMED_AT, queue_of(&told.sent.clone()));
         told.hear(RESUMED_AT, queue_of(slice::from_ref(&second)));
         told.hear(RESUMED_AT, started(RUN, &first));
-        let run_id = told.app.run_id;
         cancel_app(&mut told.app);
-        told.queue.cancel_through(run_id);
 
         told.hear(RESUMED_AT, queue_of(&[]));
         assert!(!told.app.is_working());
@@ -1777,6 +1783,111 @@ mod tests {
 
         told.hear(RESUMED_AT, started(NEXT_RUN, &second));
         assert_eq!(told.bubbles(), 2, "{DRAWN_ONCE}");
+    }
+
+    /// The user hits Esc after the tab's host heard of the run and before the screen did.
+    #[test]
+    fn esc_between_the_start_and_its_drawing_cuts_the_run() {
+        let mut told = Hosted::new();
+        let first = told.sent[0].clone();
+        told.host.hear(at(RESUMED_AT, started(RUN, &first)));
+        cancel_app(&mut told.app);
+        let left = told.rows();
+
+        told.take();
+        told.hear(RESUMED_AT, says(LINE));
+
+        assert_eq!(told.app.status, Status::Idle);
+        assert!(!told.app.is_working());
+        assert_eq!(told.rows(), left);
+    }
+
+    fn woken(run: &str) -> Vec<SessionEvent> {
+        vec![SessionEvent::RunStarted {
+            run: RunId(run.into()),
+            cause: RunCause::Wake,
+        }]
+    }
+
+    fn sent_from_a_phone(run: &str) -> Vec<SessionEvent> {
+        let item = QueueItemId(format!("{ELSEWHERE}-{run}"));
+        vec![queue_of(slice::from_ref(&item)), started(run, &item)]
+    }
+
+    /// No prompt of the tab is in such a run, so Esc goes by the one on screen.
+    #[test_case(woken ; "a_wake")]
+    #[test_case(sent_from_a_phone ; "of_another_client")]
+    fn a_run_nobody_sent_here_is_cut_and_the_next_one_shows(starts: fn(&str) -> Vec<SessionEvent>) {
+        let mut told = Hosted::new();
+        told.drops_all();
+        let hear = |told: &mut Hosted, run| {
+            for event in starts(run).into_iter().chain([says(LINE)]) {
+                told.hear(RESUMED_AT, event);
+            }
+        };
+        hear(&mut told, RUN);
+        assert_eq!(told.app.status, Status::Streaming);
+        cancel_app(&mut told.app);
+        let left = told.rows();
+
+        told.hear(RESUMED_AT, says(NEXT_LINE));
+        told.hear(RESUMED_AT, ended(RUN));
+        assert_eq!(told.rows(), left);
+        assert_eq!(told.app.status, Status::Idle);
+
+        hear(&mut told, NEXT_RUN);
+        assert_eq!(told.app.status, Status::Streaming);
+        assert_eq!(told.rows().last().map(String::as_str), Some(LINE));
+    }
+
+    /// Typed with a run going on it waits in the panel, and else it is on screen at once. One
+    /// that waited as the user asked runs behind the cut as well.
+    #[test_case(true, 2 ; "in_a_run")]
+    #[test_case(false, 1 ; "while_idle")]
+    fn a_prompt_typed_behind_a_rewind_is_not_cut(in_run: bool, drawn: usize) {
+        let mut told = Hosted::new();
+        let [first, second] = <[_; 2]>::try_from(told.sent.clone()).unwrap();
+        told.hear(RESUMED_AT, started(RUN, &first));
+        let prompt = CommittedMessage {
+            id: MessageId(first.0),
+            message: Message::user(PROMPT.into()).into(),
+        };
+        told.hear(RESUMED_AT, SessionEvent::MessageCommitted(prompt));
+        if !in_run {
+            let reason = DropReason::Cancelled;
+            let item = second;
+            told.hear(RESUMED_AT, SessionEvent::ItemDropped { item, reason });
+            told.hear(RESUMED_AT, ended(RUN));
+        }
+
+        let entry = RewindEntry {
+            turn_index: 0,
+            prompt_preview: String::new(),
+            prompt_text: String::new(),
+        };
+        for action in told.app.rewind_to(entry) {
+            if let Action::Rewind(to) = action {
+                told.app.send_rewind(to);
+            }
+        }
+        told.types();
+        if in_run {
+            told.hear(RESUMED_AT, ended(RUN));
+        }
+        told.host.hear(Sequenced {
+            by: Some(SubscriptionId(OWN.into())),
+            ..at(RESUMED_AT, cut(None))
+        });
+        told.take();
+        let waiting = told.queue.items();
+        assert_eq!(waiting.len(), drawn);
+
+        let cause = RunCause::Prompt { items: waiting };
+        let run = RunId(NEXT_RUN.into());
+        told.hear(RESUMED_AT, SessionEvent::RunStarted { run, cause });
+
+        assert_eq!(told.app.status, Status::Streaming);
+        assert_eq!(told.rows(), vec![PROMPT; drawn]);
     }
 
     /// Tells the tab one stream after the other, then that the session is over.
@@ -1862,7 +1973,7 @@ mod tests {
         assert_eq!(resumed, [0, 2, 3].map(|heard| RESUMED_AT + heard));
         let updates = iter::from_fn(|| told.updates.try_recv().ok());
         let heard = updates.filter_map(|update| match update {
-            HostUpdate::Session(told) => Some(told.event.seq.0 - RESUMED_AT),
+            HostUpdate::Session(told) => Some(told.seq.0 - RESUMED_AT),
             _ => None,
         });
         assert_eq!(heard.collect::<Vec<_>>(), [1, 2, 3], "{TOLD_TWICE}");
@@ -1893,7 +2004,7 @@ mod tests {
         let updates = iter::from_fn(|| told.updates.try_recv().ok());
         let ends = updates.filter(|update| {
             matches!(update, HostUpdate::Session(told)
-                if matches!(told.event.event, SessionEvent::SessionEnded { .. }))
+                if matches!(told.event, SessionEvent::SessionEnded { .. }))
         });
         assert_eq!(ends.count(), 1);
     }

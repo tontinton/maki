@@ -157,10 +157,7 @@ fn esc_stops_what_a_plugin_has_waiting_and_nothing_of_another_client() {
 
     there.app.update(Msg::Key(key(KeyCode::Esc)));
     let actions = there.app.update(Msg::Key(key(KeyCode::Esc)));
-    let [Action::CancelAgent { run_id }] = actions[..] else {
-        panic!("{} actions", actions.len());
-    };
-    there.queue.cancel_through(run_id);
+    assert!(matches!(actions[..], [Action::CancelAgent]));
 
     let run = RunId(TAKEN.into());
     let item = QueueItemId(LAST.into());

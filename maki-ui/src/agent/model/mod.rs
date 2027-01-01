@@ -373,14 +373,13 @@ impl Feed {
 /// What the tab is told, short of what fills a screen.
 fn outline(update: &HostUpdate) -> String {
     match update {
-        HostUpdate::Session(told) => format!("{:?} {:?}", told.run, told.event.event),
+        HostUpdate::Session(told) => format!("{:?}", told.event),
         HostUpdate::Resync(resync) => format!(
-            "resync: run {:?} of {:?}, queued {:?}",
-            resync.run,
+            "resync: {:?}, queued {:?}",
             resync.view.root.runs.last(),
             resync.view.queue
         ),
-        HostUpdate::Drained { run_id } => format!("drained {run_id:?}"),
+        HostUpdate::Drained => "drained".into(),
         HostUpdate::ItemGone { item, note } => format!("gone {item:?} {note:?}"),
         HostUpdate::Rewound => "rewound".into(),
         HostUpdate::CutElsewhere => "cut elsewhere".into(),
@@ -547,11 +546,11 @@ fn a_tab_stays_in_step_in_any_order() {
 
 /// What the test above found, shrunk.
 #[test_case(Feed::Kept, &[Type, Wait, Tap, Cancel] ; "plugins_hear_the_end_of_a_turn_esc_cut")]
-#[test_case(Feed::Kept, &[Type, Type, Wait, PhoneCancelRun] ; "a_cancel_spares_what_is_queued_under_the_same_run_id")]
+#[test_case(Feed::Kept, &[Type, Type, Wait, PhoneCancelRun] ; "a_cancel_of_a_run_spares_what_waits_behind_it")]
 #[test_case(Feed::Kept, &[PhonePrompt, Wait, Type] ; "a_prompt_typed_behind_an_unheard_run_shows_below_it")]
 #[test_case(Feed::Kept, &[Type, Type, Type, PhoneCancelAll, Type] ; "the_user_hears_that_a_client_dropped_a_prompt")]
 #[test_case(Feed::Kept, &[PhonePrompt, Wait, New] ; "a_new_session_hears_no_unheard_run_of_the_old")]
-#[test_case(Feed::Kept, &[PhonePrompt, Run(4), HearAll, RunAll, Finish, Type, RunAll, New] ; "run_ids_never_go_down")]
+#[test_case(Feed::Kept, &[PhonePrompt, Run(4), HearAll, RunAll, Finish, Type, RunAll, New] ; "a_prompt_behind_the_run_of_another_client_shows")]
 #[test_case(Feed::Kept, &[Type, HearAll, New, PhonePrompt] ; "a_client_can_prompt_a_new_session_first")]
 #[test_case(Feed::Kept, &[Type, Wait, TypeInPlanMode, TypeCompact, Type, Wait, HearAll, Fail] ; "a_failed_run_drops_nothing_queued")]
 #[test_case(Feed::Kept, &[Type, Cancel, PhoneCancelAll, Type, Wait] ; "a_prompt_esc_cut_is_not_taken_for_another_clients")]

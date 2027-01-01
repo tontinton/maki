@@ -2,7 +2,7 @@
 //! inbox a message typed in a subagent's chat goes to instead.
 
 use std::borrow::Cow;
-use std::mem;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -37,70 +37,26 @@ pub(crate) enum SubmitOutcome {
     Rejected(&'static str),
 }
 
-/// A prompt or compaction from the moment it is sent, or another client's
-/// prompt from the start of its run, until that run ends or it drops. It keeps what
-/// the host's `RunStarted` leaves out, so each bubble is drawn once.
-struct InFlight {
-    item: QueueItemId,
-    /// The run the tab sent it under, `None` for another client's.
-    sent_under: Option<u64>,
-    /// `None` for a compaction, which has none.
-    bubble: Option<QueuedMessage>,
-    /// Drawn as it was typed, or since a run took it.
-    drawn: bool,
-    /// What the tab sent, to send it again behind a rewind if it still waits in
-    /// the panel by then. The tab's host may know of its run already, and has it no more.
-    /// `None` once the user took it back.
-    resend: Option<QueuedInput>,
-    /// Its run has yet to start, and the tab waits for that. The user can take it back while
-    /// it is on its way to one, and then it is here and waits no more.
-    awaited: bool,
-}
-
-impl InFlight {
-    fn of(item: QueueItemId, queued: QueuedInput) -> Self {
-        Self {
-            item,
-            sent_under: Some(queued.run_id),
-            bubble: queued.message().cloned(),
-            drawn: queued.displayed,
-            resend: Some(QueuedInput {
-                displayed: false,
-                ..queued
-            }),
-            awaited: true,
-        }
-    }
-
-    /// Drawn as it was typed, before the tab heard of its run.
-    fn is_drawn_ahead(&self) -> bool {
-        self.drawn && self.awaited && self.sent_under.is_some()
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct MessageQueue {
     shared: Option<TabQueue>,
     /// The item the keyboard is on, since the rows above it move without the user.
     focus: Option<QueueItemId>,
-    in_flight: Vec<InFlight>,
+    /// The prompts of other clients that are drawn ahead of their message. Until that is told
+    /// the queue of the fold has what they say.
+    drawn_ahead: HashSet<QueueItemId>,
 }
 
 impl MessageQueue {
     pub(crate) fn set_shared(&mut self, shared: TabQueue) {
         self.shared = Some(shared);
-        self.in_flight.clear();
+        self.drawn_ahead.clear();
     }
 
     /// `false` when there is no shared queue, so the prompt went nowhere.
-    pub(crate) fn send(&mut self, queued: QueuedInput) -> bool {
-        let Some(shared) = &self.shared else {
-            return false;
-        };
-        if let Some(item) = shared.push(queued.clone()) {
-            self.in_flight.push(InFlight::of(item, queued));
-        }
-        true
+    pub(crate) fn send(&self, queued: QueuedInput) -> bool {
+        let sent = self.shared.as_ref().map(|shared| shared.push(queued));
+        sent.is_some()
     }
 
     /// Whether the tab sent `queued`.
@@ -109,235 +65,156 @@ impl MessageQueue {
         shared.is_some_and(|shared| shared.is_own(queued.by.as_ref()))
     }
 
-    /// A run takes `queued`. What the tab sent itself it knows already, or let go of.
-    pub(super) fn handed(&mut self, queued: &HostItem) {
-        if self.is_own(queued) {
-            return;
-        }
-        let input = match &queued.work {
-            QueuedWork::Prompt { input, .. } => Some(input),
-            QueuedWork::Compact { .. } => None,
-        };
-        self.taken(&queued.id, input);
+    /// See [`TabQueue::has_sent`].
+    fn has_sent(&self, item: &QueueItemId) -> bool {
+        let shared = self.shared.as_ref();
+        shared.is_some_and(|shared| shared.has_sent(item))
     }
 
-    /// A run takes `item`, one the tab let go of too, so it still shows.
-    pub(super) fn taken(&mut self, item: &QueueItemId, input: Option<&PromptInput>) {
-        if self.in_flight.iter().any(|known| known.item == *item) {
-            return;
-        }
-        let bubble = input.map(|input| QueuedMessage {
-            text: input.text.clone(),
-            images: input
-                .images
-                .iter()
-                .cloned()
-                .map(ImageSource::from)
-                .collect(),
-        });
-        self.in_flight.push(InFlight {
-            item: item.clone(),
-            sent_under: None,
-            bubble,
-            drawn: false,
-            resend: None,
-            awaited: false,
-        });
+    /// Whether a run of `items` has something of this tab.
+    pub(super) fn has_any(&self, items: &[QueueItemId]) -> bool {
+        items.iter().any(|item| self.has_sent(item))
+    }
+
+    /// See [`TabQueue::is_cut`].
+    pub(super) fn is_cut(&self, items: &[QueueItemId]) -> bool {
+        let shared = self.shared.as_ref();
+        shared.is_some_and(|shared| shared.is_cut(items))
     }
 
     /// The bubble a run brings with `item`, unless it is on screen already.
-    pub(super) fn draw(&mut self, item: &QueueItemId) -> Option<QueuedMessage> {
-        let taken = self
-            .in_flight
-            .iter_mut()
-            .find(|sent| sent.item == *item && !sent.drawn && sent.bubble.is_some())?;
-        taken.drawn = true;
-        taken.bubble.clone()
-    }
-
-    /// A run started without the prompts the tab drew as it sent them, or with
-    /// others ahead of them. They wait in the panel until their turn, or their
-    /// bubbles would sit above what comes first. Returns those bubbles.
-    pub(super) fn hold_back(&mut self, running: &[QueueItemId]) -> Vec<QueuedMessage> {
-        let Some(shared) = &self.shared else {
-            return Vec::new();
-        };
-        // In the run's own order, up to the first whose bubble is still to come.
-        let drawn: Vec<QueueItemId> = running
-            .iter()
-            .take_while(|item| {
-                let mut in_flight = self.in_flight.iter();
-                in_flight.any(|sent| sent.item == **item && sent.drawn)
-            })
-            .cloned()
-            .collect();
-        let sent = self.in_flight.iter_mut();
-        sent.filter(|sent| sent.is_drawn_ahead() && !drawn.contains(&sent.item))
-            .filter_map(|sent| {
-                let bubble = sent.bubble.clone()?;
-                sent.drawn = false;
-                shared.show(&sent.item);
-                Some(bubble)
-            })
-            .collect()
-    }
-
-    /// The prompts on screen that may have no message in the transcript yet.
-    pub(super) fn drawn(&self) -> impl Iterator<Item = (&QueueItemId, &QueuedMessage)> {
-        self.in_flight
-            .iter()
-            .filter(|sent| sent.drawn)
-            .filter_map(|sent| Some((&sent.item, sent.bubble.as_ref()?)))
-    }
-
-    /// Their run started.
-    pub(super) fn stop_awaiting(&mut self, items: &[QueueItemId]) {
-        for sent in &mut self.in_flight {
-            sent.awaited &= !items.contains(&sent.item);
+    pub(super) fn draw(&mut self, item: &QueueItemId, told: &SessionView) -> Option<QueuedMessage> {
+        if self.has_sent(item) {
+            return self.shared.as_ref()?.draw(item);
         }
+        let message = said_elsewhere(item, told)?;
+        let is_news = self.drawn_ahead.insert(item.clone());
+        is_news.then_some(message)
     }
 
-    /// The user took out what `is_meant` picks, so it never goes out again. One a run took
-    /// first still shows, so it stays until the host said how it ended.
-    fn give_up(&mut self, is_meant: impl Fn(&QueueItemId) -> bool) {
-        for sent in &mut self.in_flight {
-            if is_meant(&sent.item) {
-                sent.awaited = false;
-                sent.resend = None;
-            }
-        }
-    }
-
-    /// After a rebuilt catch-up, in which the open run has `running`. What another client
-    /// sent goes with its run. What the tab sent waits until its own host says that it is gone.
-    pub(super) fn resync(
-        &mut self,
-        running: &[QueueItemId],
-        is_over: impl Fn(&QueueItemId) -> bool,
-    ) {
-        self.in_flight.retain_mut(|sent| {
-            if running.contains(&sent.item) {
-                return true;
-            }
-            sent.awaited = sent.resend.is_some();
-            sent.sent_under.is_some() && !is_over(&sent.item)
-        });
-    }
-
-    /// A run started with `items`. What another client queued can have gone to
-    /// it unheard, and then the message it commits has what it says.
-    pub(super) fn expect_commits(&mut self, items: &[QueueItemId]) {
-        for item in items {
-            self.taken(item, None);
-        }
-        self.stop_awaiting(items);
-    }
-
-    /// Whether `item` is a prompt of another client the tab never heard the text
-    /// of.
-    pub(super) fn is_unheard(&self, item: &QueueItemId) -> bool {
-        let mut in_flight = self.in_flight.iter();
-        in_flight.any(|sent| {
-            sent.item == *item && !sent.drawn && sent.sent_under.is_none() && sent.bubble.is_none()
-        })
-    }
-
-    /// The transcript shows `item`.
-    pub(super) fn is_told(&mut self, item: &QueueItemId) {
-        for sent in self.in_flight.iter_mut().filter(|sent| sent.item == *item) {
-            sent.drawn = true;
-        }
-    }
-
-    /// The bubble of `item` that its commit finds not drawn yet. `text` is what
-    /// the message says.
+    /// The bubble of a prompt whose message a run commits, unless it is on screen. `text` is
+    /// what the message says, and its images come with it.
     pub(super) fn draw_committed(
         &mut self,
         item: &QueueItemId,
         text: &str,
     ) -> Option<QueuedMessage> {
-        if self.is_unheard(item) {
-            let mut in_flight = self.in_flight.iter_mut();
-            in_flight.find(|sent| sent.item == *item)?.bubble = Some(QueuedMessage {
-                text: text.to_owned(),
-                // They come with the commit.
-                images: Vec::new(),
-            });
+        if self.has_sent(item) {
+            return self.shared.as_ref()?.draw(item);
         }
-        self.draw(item)
-    }
-
-    pub(crate) fn settled(&mut self, items: &[QueueItemId]) {
-        self.in_flight.retain(|sent| !items.contains(&sent.item));
-    }
-
-    /// Whether something waits for its run. Work started then would take a newer
-    /// run id and hide that run.
-    pub(super) fn awaits_run(&self) -> bool {
-        self.in_flight.iter().any(|sent| sent.awaited)
-    }
-
-    /// The tab stops following all it sent through run `through`. What it did
-    /// not draw yet, it never will.
-    pub(super) fn leave(&mut self, through: u64) {
-        if let Some(shared) = &self.shared {
-            let removed = shared.clear_through(through);
-            self.settled(&removed);
-        }
-        self.focus = None;
-        self.in_flight
-            .retain(|sent| sent.drawn || sent.sent_under.is_none_or(|sent| sent > through));
-    }
-
-    /// Esc: nothing in flight is waited for. The run another client's prompt
-    /// went to is cut too, but still shows, like any run of that client. `open` is
-    /// the run on screen, `of_plugins` what of theirs waits behind it, and `stops_wake` if a
-    /// result is about to start one instead.
-    pub(super) fn cancel(
-        &mut self,
-        open: Option<RunId>,
-        of_plugins: Vec<QueueItemId>,
-        stops_wake: bool,
-    ) {
-        if let Some(shared) = &self.shared {
-            shared.shows(open, of_plugins);
-            if stops_wake {
-                shared.stop_wake();
-            }
-        }
-        self.leave(u64::MAX);
-        self.give_up(|_| true);
-    }
-
-    /// The agent's own events name no item of a run, so what is on screen is
-    /// taken to be in it.
-    #[cfg(test)]
-    pub(super) fn start_drawn(&mut self) {
-        for sent in self.in_flight.iter_mut().filter(|sent| sent.drawn) {
-            sent.awaited = false;
-        }
-    }
-
-    /// Every item in flight, and what the bubble of one the tab sent says.
-    #[cfg(test)]
-    pub(crate) fn in_flight(&self) -> impl Iterator<Item = (&QueueItemId, Option<&str>, bool)> {
-        self.in_flight.iter().map(|sent| {
-            let text = sent.bubble.as_ref().map(|bubble| bubble.text.as_str());
-            (&sent.item, text, sent.sent_under.is_some())
+        let is_news = !self.drawn_ahead.remove(item);
+        is_news.then(|| QueuedMessage {
+            text: text.to_owned(),
+            images: Vec::new(),
         })
     }
 
-    /// The item of the waiting prompt that says `text`, which the agent's own
-    /// events do not name.
+    /// Whether only its message says what the prompt `item` of another client is.
+    pub(super) fn is_unheard(&self, item: &QueueItemId, told: &SessionView) -> bool {
+        !self.has_sent(item) && said_elsewhere(item, told).is_none()
+    }
+
+    /// A run started without the prompts the tab drew as it sent them, or with
+    /// others ahead of them. They wait in the panel until their turn, or their
+    /// bubbles would sit above what comes first. Returns those bubbles.
+    pub(super) fn hold_back(&self, running: &[QueueItemId]) -> Vec<QueuedMessage> {
+        let shared = self.shared.as_ref();
+        let held = shared.map(|shared| shared.hold_back(running, &self.drawn_ahead));
+        held.unwrap_or_default()
+    }
+
+    /// The prompts on screen that may have no message in the transcript yet.
+    pub(super) fn drawn(&self, told: &SessionView) -> Vec<(QueueItemId, QueuedMessage)> {
+        let others = self.drawn_ahead.iter();
+        let others = others.filter_map(|item| Some((item.clone(), said_elsewhere(item, told)?)));
+        others.chain(self.own_drawn()).collect()
+    }
+
+    fn own_drawn(&self) -> Vec<(QueueItemId, QueuedMessage)> {
+        let shared = self.shared.as_ref();
+        shared.map(TabQueue::drawn).unwrap_or_default()
+    }
+
+    /// The prompts of the tab that a rewind asked for now takes along.
+    pub(super) fn on_screen(&self) -> Vec<QueueItemId> {
+        let drawn = self.own_drawn().into_iter();
+        drawn.map(|(item, _)| item).collect()
+    }
+
+    /// See [`TabQueue::started`].
+    pub(super) fn started(&self, items: &[QueueItemId]) {
+        if let Some(shared) = &self.shared {
+            shared.started(items);
+        }
+    }
+
+    /// After a rebuilt catch-up, see [`TabQueue::resync`]. What another client sent goes with
+    /// its run.
+    pub(super) fn resync(
+        &mut self,
+        running: &[QueueItemId],
+        is_over: impl Fn(&QueueItemId) -> bool,
+    ) {
+        self.drawn_ahead.clear();
+        if let Some(shared) = &self.shared {
+            shared.resync(running, is_over);
+        }
+    }
+
+    /// See [`TabQueue::settled`].
+    pub(crate) fn settled(&mut self, items: &[QueueItemId], told: &SessionView) {
+        self.drawn_ahead.retain(|item| !items.contains(item));
+        if let Some(shared) = &self.shared {
+            shared.settled(items, told);
+        }
+    }
+
+    /// Whether something waits for its run. Work started then would be drawn above it.
+    pub(super) fn awaits_run(&self) -> bool {
+        self.shared.as_ref().is_some_and(TabQueue::awaits_run)
+    }
+
+    /// The host cut the session, and `items` went with that.
+    pub(super) fn rewound(&mut self, items: &[QueueItemId]) {
+        self.focus = None;
+        if let Some(shared) = &self.shared {
+            shared.rewound(items);
+        }
+    }
+
+    /// Esc, see [`TabQueue::cancel`]. What is on screen stays there until the host said how it
+    /// ended. `stops_wake` if a result is about to start a run.
+    pub(super) fn cancel(
+        &mut self,
+        shown: Option<&RunId>,
+        of_plugins: Vec<QueueItemId>,
+        stops_wake: bool,
+    ) {
+        self.focus = None;
+        if let Some(shared) = &self.shared {
+            if stops_wake {
+                shared.stop_wake();
+            }
+            shared.cancel(shown, of_plugins);
+        }
+    }
+
+    /// Every item whose end the screen has yet to hear, what the bubble of one the tab sent
+    /// says, and whether it did.
     #[cfg(test)]
-    pub(super) fn waiting(&self, text: &str) -> Option<QueueItemId> {
-        self.in_flight
-            .iter()
-            .find(|sent| {
-                let bubble = sent.bubble.as_ref().filter(|_| !sent.drawn);
-                bubble.is_some_and(|bubble| bubble.text == text)
-            })
-            .map(|sent| sent.item.clone())
+    pub(crate) fn unsettled(&self) -> Vec<(QueueItemId, Option<String>, bool)> {
+        let own = self.shared.as_ref().map(TabQueue::unsettled);
+        let own = own.unwrap_or_default().into_iter();
+        let own = own.map(|(item, text)| (item, text, true));
+        let others = self.drawn_ahead.iter();
+        own.chain(others.map(|item| (item.clone(), None, false)))
+            .collect()
+    }
+
+    /// See [`TabQueue::undrawn`].
+    #[cfg(test)]
+    pub(super) fn undrawn(&self, text: &str) -> Option<QueueItemId> {
+        self.shared.as_ref()?.undrawn(text)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -350,10 +227,9 @@ impl MessageQueue {
     }
 
     /// The user takes `item` back, his own or that of another client.
-    pub(crate) fn remove(&mut self, item: &QueueItemId) {
+    pub(crate) fn remove(&self, item: &QueueItemId) {
         if let Some(shared) = &self.shared {
             shared.remove(item);
-            self.give_up(|sent| sent == item);
         }
     }
 
@@ -372,45 +248,9 @@ impl MessageQueue {
 
     /// See [`TabQueue::recover`].
     pub(super) fn recover(&mut self) -> Vec<Waiting> {
-        self.give_up(|_| true);
         self.focus = None;
         let shared = self.shared.as_ref();
         shared.map(TabQueue::recover).unwrap_or_default()
-    }
-
-    /// See [`TabQueue::take_back`].
-    fn take_back(&self, prompts: Vec<Waiting>) {
-        if let Some(shared) = &self.shared {
-            shared.take_back(prompts.into_iter().map(|(item, _)| item));
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn clear(&mut self) {
-        let cleared = |shared: &TabQueue| shared.clear_through(u64::MAX);
-        let removed = self.shared.as_ref().map(cleared).unwrap_or_default();
-        self.give_up(|sent| removed.contains(sent));
-        self.focus = None;
-    }
-
-    /// All that waits undrawn runs as `run` from here on, so no cut of an older
-    /// run covers it. Returns it as it would go out again.
-    fn renumber_waiting(&mut self, run: u64) -> Vec<(QueueItemId, QueuedInput)> {
-        let Some(shared) = &self.shared else {
-            return Vec::new();
-        };
-        let waits = |sent: &&mut InFlight| !sent.drawn && sent.awaited;
-        self.in_flight
-            .iter_mut()
-            .filter(waits)
-            .filter_map(|sent| {
-                let mut queued = sent.resend.clone()?;
-                queued.run_id = run;
-                sent.sent_under = Some(run);
-                shared.renumber(&sent.item, run);
-                Some((sent.item.clone(), queued))
-            })
-            .collect()
     }
 
     /// See [`TabQueue::take_resend`].
@@ -577,6 +417,19 @@ impl MessageQueue {
     }
 }
 
+/// What the prompt `item` says, which the queue of the fold has until its message is told.
+fn said_elsewhere(item: &QueueItemId, told: &SessionView) -> Option<QueuedMessage> {
+    let queued = told.queue.iter().find(|queued| queued.id == *item)?;
+    let QueuedWork::Prompt { input, .. } = &queued.work else {
+        return None;
+    };
+    let images = input.images.iter().cloned();
+    Some(QueuedMessage {
+        text: input.text.clone(),
+        images: images.map(ImageSource::from).collect(),
+    })
+}
+
 /// Whether `name` reads like a command the host expands: a prompt of an MCP server,
 /// `/server:prompt`, or one from a file, `/project:name`. A path is none.
 fn is_command(name: &str) -> bool {
@@ -584,6 +437,13 @@ fn is_command(name: &str) -> bool {
     named.is_some_and(|(scope, command)| {
         !scope.is_empty() && !scope.contains('/') && !command.is_empty()
     })
+}
+
+fn waiting_prompt(message: QueuedMessage) -> QueuedInput {
+    QueuedInput {
+        work: Work::Prompt(message),
+        drawn: false,
+    }
 }
 
 impl App {
@@ -705,8 +565,7 @@ impl App {
     /// takes it, which draws it, see [`Self::run_takes`]. Returns
     /// false when there is no shared queue, meaning the message was dropped.
     pub(super) fn queue_and_notify(&mut self, msg: QueuedMessage) -> bool {
-        let queued = self.waiting_prompt(msg);
-        self.send_prompt(queued)
+        self.send_prompt(waiting_prompt(msg))
     }
 
     /// The box it was typed in goes right behind. The other way around, a crash in between
@@ -721,17 +580,8 @@ impl App {
     pub(crate) fn send_started(&mut self, message: QueuedMessage) {
         self.send_prompt(QueuedInput {
             work: Work::Prompt(message),
-            run_id: self.run_id,
-            displayed: true,
+            drawn: true,
         });
-    }
-
-    fn waiting_prompt(&self, message: QueuedMessage) -> QueuedInput {
-        QueuedInput {
-            work: Work::Prompt(message),
-            run_id: self.queue_run(),
-            displayed: false,
-        }
     }
 
     /// Tells the host what of the session it does not know yet, but for the settings, see
@@ -800,7 +650,7 @@ impl App {
         let name = text.split(char::is_whitespace).next().unwrap_or_default();
         let is_there = !is_command(name) || self.command_palette.is_expanded(name);
         is_there.then(|| {
-            self.waiting_prompt(QueuedMessage {
+            waiting_prompt(QueuedMessage {
                 text: text.to_owned(),
                 images: Vec::new(),
             })
@@ -825,31 +675,18 @@ impl App {
 
     pub(crate) fn queue_compact(&mut self, instructions: Option<String>) {
         self.sync_host();
-        let run_id = self.queue_run();
         self.queue.send(QueuedInput {
             work: Work::Compact(instructions),
-            run_id,
-            displayed: false,
+            drawn: false,
         });
     }
 
-    /// The run id of what is queued now.
-    pub(crate) fn queue_run(&self) -> u64 {
-        self.run_id.max(self.least_run)
-    }
-
-    /// What waits in the queue stays there and runs after the cut, under a run id
-    /// the cut does not cover. A prompt on screen goes with the cut, also when it
-    /// still waits behind a run the tab has yet to hear of.
+    /// See [`TabQueue::rewind`].
     pub(crate) fn send_rewind(&mut self, to: Cursor) {
-        let waiting = self.queue.renumber_waiting(self.queue_run());
         let Some(shared) = &self.queue.shared else {
             return;
         };
-        for sent in self.queue.in_flight.iter().filter(|it| it.is_drawn_ahead()) {
-            shared.withdraw(sent.item.clone());
-        }
-        let key = shared.rewind(to, waiting);
+        let key = shared.rewind(to);
         if let Some(pending) = &mut self.pending_rewind {
             pending.key = Some(key);
         }
@@ -858,9 +695,8 @@ impl App {
     /// Sends what the tab had waiting as it asked for the cut and a run took
     /// just before, so it went with that run.
     pub(super) fn resend_cut(&mut self) {
-        for (item, mut queued) in self.queue.take_resend() {
+        for (item, queued) in self.queue.take_resend() {
             if self.was_cut(&item) {
-                queued.run_id = self.queue_run();
                 self.queue.send(queued);
             }
         }
@@ -898,11 +734,11 @@ impl App {
     /// A run took `items`: time to draw the bubbles of those that waited.
     pub(super) fn run_takes(&mut self, items: &[QueueItemId]) {
         for item in items {
-            if self.queue.is_unheard(item) {
+            if self.queue.is_unheard(item, &self.view) {
                 // Drawn as it commits, and those behind it too.
                 return;
             }
-            if let Some(QueuedMessage { text, images }) = self.queue.draw(item) {
+            if let Some(QueuedMessage { text, images }) = self.queue.draw(item, &self.view) {
                 self.yield_plan_to_run();
                 self.run_began();
                 self.main_chat().show_user_message(text, images);
@@ -910,12 +746,14 @@ impl App {
         }
     }
 
-    /// The session is in the run the tab knows as `run`, `None` for one it did
-    /// not send. What went out behind a rewind runs under a newer id than the
-    /// tab is at.
-    pub(super) fn enter_run(&mut self, run: Option<u64>) {
-        self.root_cut = run.is_some_and(|run| run < self.first_live);
-        self.run_id = self.run_id.max(run.unwrap_or_default());
+    /// The session is in a run of `items`, which draws nothing if the user cut it ahead of
+    /// its start. Of one that he saw he cut the run itself, whoever sent it.
+    pub(super) fn enter_run(&mut self, items: &[QueueItemId]) {
+        self.root_cut = self.queue.is_cut(items);
+        #[cfg(test)]
+        {
+            self.root_cut |= self.alone.is_cut;
+        }
     }
 
     /// Whether the session runs a turn or is about to.
@@ -960,17 +798,11 @@ impl App {
 
     /// Immediate path: kick off the agent and draw the bubble in the same
     /// frame, so the user sees their message land where it will stay.
-    ///
-    /// The one place a fresh run starts: every path that emits
-    /// `Action::SendMessage` must go through here so `run_id` bumps exactly
-    /// once per run.
     pub(super) fn start_run(&mut self, message: QueuedMessage) -> Vec<Action> {
         self.yield_plan_to_run();
-        self.run_id = self.queue_run() + 1;
         self.clear_exit_request();
         // New work supersedes text held for recovery after an agent error.
-        let superseded = mem::take(&mut self.recoverable_queue);
-        self.queue.take_back(superseded);
+        self.recoverable_queue.clear();
         self.status = Status::Streaming;
         let QueuedMessage { text, images } = message.clone();
         self.main_chat().show_user_message(text, images);

@@ -229,7 +229,6 @@ impl There {
     fn resync(&mut self, view: SessionView) {
         self.app.resync(Resync {
             view: Box::new(view),
-            run: None,
             attached: false,
             missed_end: false,
             rewind_taken: None,

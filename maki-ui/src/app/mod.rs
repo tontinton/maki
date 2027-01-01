@@ -1,8 +1,5 @@
 //! Elm-style `update(Msg) -> Vec<Action>`; side effects are dispatched by the caller.
 //! Double-esc: first esc flashes a hint, second within `flash_duration` cancels/rewinds.
-//! `run_id` invalidates in-flight agent events. It bumps in exactly three
-//! places, one per transition: `start_run`, `handle_cancel` and `rewound`.
-//! `enter_run` catches up with a run sent behind a rewind. Everything else only reads it.
 
 mod agent_events;
 #[cfg(test)]
@@ -86,8 +83,8 @@ use maki_lua::{
     is_reserved,
 };
 use maki_protocol::{
-    AskAnswer, AskId, BtwId, CommandKey, ConfigChange, Cursor, PlanAct, SessionId, SessionView,
-    ShellId, ToolCallId,
+    AskAnswer, AskId, BtwId, CommandKey, ConfigChange, Cursor, PlanAct, QueueItemId, SessionId,
+    SessionView, ShellId, ToolCallId,
 };
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model};
 use maki_storage::StateDir;
@@ -577,8 +574,9 @@ pub(super) struct PendingRewind {
     /// A rebuilt catch-up came since, which may have swallowed the host's word of
     /// the cut.
     resynced: bool,
-    /// The newest run id the cut covers.
-    through: u64,
+    /// What the tab had sent that was on screen as the user asked. It goes with the cut, and
+    /// what waits in the panel runs after it.
+    on_screen: Vec<QueueItemId>,
 }
 
 /// `--exit-on-done`: the end of a turn exits the app.
@@ -614,9 +612,6 @@ pub struct App {
     /// The rewind the host has yet to confirm or refuse, see
     /// [`Self::rewind_to`].
     pub(super) pending_rewind: Option<PendingRewind>,
-    /// What the tab sends goes under no lower run id, as a rewind asked for cuts
-    /// those before it. See [`Self::queue_run`].
-    least_run: u64,
     pub(super) alert_modal: AlertModal,
     pub(super) help_modal: HelpModal,
     pub(super) usage_modal: UsageModal,
@@ -651,7 +646,6 @@ pub struct App {
     /// The plugin windows that need input count their own, see
     /// [`Self::prompts`].
     prompts_opened: u64,
-    pub(crate) run_id: u64,
     pub(super) retry_info: Option<RetryInfo>,
     pub(super) zones: ZoneRegistry,
     pub(super) selection_state: Option<SelectionState>,
@@ -673,9 +667,6 @@ pub struct App {
     root_cut: bool,
     /// Somebody deleted the session.
     is_deleted: bool,
-    /// The line Esc and a rewind move: the tab follows no run of its own under
-    /// it. Not the newest run, since another client can reorder the queue.
-    first_live: u64,
     #[cfg(test)]
     pub(super) projection: TabProjection,
     #[cfg(test)]
@@ -761,7 +752,6 @@ impl App {
             mcp_picker: McpPicker::new(),
             rewind_picker: RewindPicker::new(),
             pending_rewind: None,
-            least_run: 0,
             alert_modal: AlertModal::new(),
             help_modal: HelpModal::new(),
             usage_modal: UsageModal::new(),
@@ -787,7 +777,6 @@ impl App {
             queue: MessageQueue::default(),
             recoverable_queue: Vec::new(),
             prompts_opened: 0,
-            run_id: 0,
             retry_info: None,
             zones: ZoneRegistry::new(),
             selection_state: None,
@@ -802,7 +791,6 @@ impl App {
             view: SessionView::default(),
             root_cut: false,
             is_deleted: false,
-            first_live: 0,
             #[cfg(test)]
             alone: alone::Alone::default(),
             #[cfg(test)]
@@ -2628,8 +2616,8 @@ impl App {
 
     fn handle_cancel(&mut self) -> Vec<Action> {
         let stops_wake = self.awaits_wake();
-        let cancelled_run = self.queue_run();
-        self.leave_run(cancelled_run);
+        // What the run still says draws nothing, see [`Self::follow`].
+        self.root_cut = true;
         self.retry_info = None;
         self.close_all_overlays();
         self.finish_subagents(TaskOutcome::Cancelled, CANCELLED_TEXT);
@@ -2647,23 +2635,13 @@ impl App {
             .iter()
             .filter(|queued| is_of_a_plugin(queued));
         let of_plugins = of_plugins.map(|queued| queued.id.clone()).collect();
-        self.queue.cancel(open, of_plugins, stops_wake);
+        self.queue.cancel(open.as_ref(), of_plugins, stops_wake);
         // Nothing is due for the user any more, so the next key meets an idle tab. If the
         // host could not stop it, its run still shows.
         self.view.wakes &= !stops_wake;
         self.recoverable_queue.clear();
         self.status = Status::Idle;
-        vec![Action::CancelAgent {
-            run_id: cancelled_run,
-        }]
-    }
-
-    /// The tab stops following every run through `through`: what they still
-    /// say draws nothing, see [`Self::follow`].
-    fn leave_run(&mut self, through: u64) {
-        self.run_id = self.run_id.max(through + 1);
-        self.first_live = self.first_live.max(through + 1);
-        self.root_cut = true;
+        vec![Action::CancelAgent]
     }
 
     fn handle_subagent_cancel(&mut self) -> Vec<Action> {

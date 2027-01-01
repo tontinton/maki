@@ -978,8 +978,7 @@ fn a_command_goes_out_as_it_was_typed() {
                 text: typed,
                 images: Vec::new(),
             }),
-            run_id: 1,
-            displayed: false,
+            drawn: false,
         });
         wire.take(Rest).await?;
         let said = wire.said().await;
