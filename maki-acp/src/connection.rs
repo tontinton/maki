@@ -227,7 +227,7 @@ struct Inner {
     name: String,
     /// Unbounded, so a handler or a lock holder never waits on a slow peer.
     /// The host bounds it by dropping a subscriber that falls too far behind
-    /// (`maki-protocol/DECISIONS.md`), once a frontend stops reading its
+    /// (decision 21), once a frontend stops reading its
     /// streams at [`Connection::below`].
     out: UnboundedSender<String>,
     backlog: Arc<Backlog>,
