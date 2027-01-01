@@ -3,7 +3,6 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use maki_agent::UiWaker;
 use maki_agent::float::{Anchor, Border, FloatConfigPatch, Split, TitlePos};
 use maki_agent::pick::{PickDid, PickList, RowId};
 use maki_lua_macro::{lua_class, lua_fn};
@@ -18,41 +17,13 @@ use crate::api::util::command::{WinCommand, WinEvent};
 use crate::api::util::convert::TableExt;
 use crate::docs::{FnDoc, ParamDoc};
 
-/// A window's command channel that also wakes the UI. The UI drains these on a
-/// tick, so without the wake a popup redrawn on every keystroke would lag the
-/// typing by up to a whole poll.
-#[derive(Clone)]
-pub(crate) struct WinSender {
-    tx: UnboundedSender<WinCommand>,
-    waker: Option<UiWaker>,
-}
-
-impl WinSender {
-    pub fn new(tx: UnboundedSender<WinCommand>, waker: Option<UiWaker>) -> Self {
-        Self { tx, waker }
-    }
-
-    /// False once the UI side has gone.
-    pub fn send(&self, cmd: WinCommand) -> bool {
-        let sent = self.tx.send(cmd).is_ok();
-        if let Some(waker) = &self.waker {
-            waker.wake();
-        }
-        sent
-    }
-
-    pub fn is_disconnected(&self) -> bool {
-        self.tx.is_closed()
-    }
-}
-
 /// All mutable state is atomic so every Lua method takes a shared
 /// borrow and `recv` never needs to re-borrow mutably after waking.
 /// mlua's userdata lock is exclusive even for shared borrows, so `recv`
 /// additionally must not hold any borrow across its await; see below.
 pub(crate) struct WinHandle {
     event_rx: Arc<AsyncMutex<UnboundedReceiver<WinEvent>>>,
-    cmd_tx: WinSender,
+    cmd_tx: UnboundedSender<WinCommand>,
     closed: AtomicBool,
     visible: AtomicBool,
     init_width: u16,
@@ -64,7 +35,7 @@ pub(crate) struct WinHandle {
 impl WinHandle {
     pub fn new(
         event_rx: UnboundedReceiver<WinEvent>,
-        cmd_tx: WinSender,
+        cmd_tx: UnboundedSender<WinCommand>,
         init_width: u16,
         init_height: u16,
         visible: bool,
@@ -83,7 +54,7 @@ impl WinHandle {
     /// The handle to a list, which has no size here and is always visible.
     pub fn of_list(
         event_rx: UnboundedReceiver<WinEvent>,
-        cmd_tx: WinSender,
+        cmd_tx: UnboundedSender<WinCommand>,
         list: PickList,
     ) -> Self {
         let mut handle = Self::new(event_rx, cmd_tx, 0, 0, true);
@@ -95,11 +66,11 @@ impl WinHandle {
         if self.closed.swap(true, Relaxed) {
             return;
         }
-        self.cmd_tx.send(WinCommand::Close);
+        let _ = self.cmd_tx.send(WinCommand::Close);
     }
 
     fn send(&self, cmd: WinCommand) {
-        if !self.cmd_tx.send(cmd) {
+        if self.cmd_tx.send(cmd).is_err() {
             self.closed.store(true, Relaxed);
         }
     }
@@ -383,7 +354,7 @@ fn close(_lua: &Lua, this: &WinHandle) -> LuaResult<()> {
 /// end
 #[lua_fn]
 fn is_open(_lua: &Lua, this: &WinHandle) -> LuaResult<bool> {
-    if !this.closed.load(Relaxed) && this.cmd_tx.is_disconnected() {
+    if !this.closed.load(Relaxed) && this.cmd_tx.is_closed() {
         this.closed.store(true, Relaxed);
     }
     Ok(!this.closed.load(Relaxed))
@@ -430,7 +401,7 @@ fn hide(_lua: &Lua, this: &WinHandle) -> LuaResult<()> {
 /// @return (boolean) true if visible.
 #[lua_fn]
 fn is_visible(_lua: &Lua, this: &WinHandle) -> LuaResult<bool> {
-    if !this.closed.load(Relaxed) && this.cmd_tx.is_disconnected() {
+    if !this.closed.load(Relaxed) && this.cmd_tx.is_closed() {
         this.closed.store(true, Relaxed);
     }
     Ok(this.visible.load(Relaxed) && !this.closed.load(Relaxed))
@@ -474,8 +445,6 @@ mod tests {
     use super::*;
     use crate::key::Key;
 
-    const NOT_WOKEN: &str = "a command the UI only reads on a tick has to wake it";
-
     fn make_channels() -> (
         UnboundedSender<WinEvent>,
         UnboundedReceiver<WinCommand>,
@@ -483,7 +452,7 @@ mod tests {
     ) {
         let (event_tx, event_rx) = unbounded_channel::<WinEvent>();
         let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-        let handle = WinHandle::new(event_rx, WinSender::new(cmd_tx, None), 80, 24, true);
+        let handle = WinHandle::new(event_rx, cmd_tx, 80, 24, true);
         (event_tx, cmd_rx, handle)
     }
 
@@ -509,34 +478,11 @@ mod tests {
     fn close_does_not_panic_when_receiver_dropped() {
         let (event_tx, event_rx) = unbounded_channel::<WinEvent>();
         let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-        let handle = WinHandle::new(event_rx, WinSender::new(cmd_tx, None), 80, 24, true);
+        let handle = WinHandle::new(event_rx, cmd_tx, 80, 24, true);
         drop(cmd_rx);
         handle.close();
         assert!(handle.closed.load(Relaxed));
         drop(event_tx);
-    }
-
-    #[test]
-    fn every_command_wakes_the_ui_once_until_it_looks() {
-        let (_event_tx, event_rx) = unbounded_channel::<WinEvent>();
-        let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-        let waker = UiWaker::default();
-        let handle = WinHandle::new(
-            event_rx,
-            WinSender::new(cmd_tx, Some(waker.clone())),
-            80,
-            24,
-            true,
-        );
-
-        handle.send(WinCommand::SetVisible(false));
-        handle.send(WinCommand::SetVisible(true));
-        assert!(waker.take_wake(), "{NOT_WOKEN}");
-        assert!(!waker.take_wake(), "two commands are one frame");
-        assert_eq!(cmd_rx.len(), 2);
-
-        handle.close();
-        assert!(waker.take_wake(), "{NOT_WOKEN}");
     }
 
     #[test]

@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use crossterm::terminal;
 use maki_agent::float::{Border, Dimension, FloatConfig};
+use maki_agent::syntax_style_name;
 use maki_agent::tools::compact_duration;
-use maki_agent::{UiWaker, syntax_style_name};
 use maki_highlight::{DEFAULT_COLOR_NAME, SegmentColor, StyledSegment};
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_markdown::render::{self as markdown_render, Line as MarkdownLine};
@@ -50,7 +50,7 @@ const CHAT_ITEM_DEFAULT_LABEL: &str = "item";
 const STATUS_SEGMENT_ID_ERR: &str = "status_segment: id must be a non-blank string";
 const STATUS_SEGMENT_TEXT_ERR: &str = "status_segment: 'text' is required unless removing";
 const STATUS_SEGMENT_DEFAULT_STYLE: &str = "status_dim";
-use win::{WinHandle, WinSender, parse_config_patch};
+use win::{WinHandle, parse_config_patch};
 
 /// `fg`, `bg` and six modifiers.
 const UI_STYLE_FIELDS: usize = 8;
@@ -220,15 +220,20 @@ pub(crate) struct WinStore {
 
 struct OpenWindow {
     session: Option<MakiId>,
-    cmd_tx: WinSender,
+    cmd_tx: UnboundedSender<WinCommand>,
 }
 
 impl WinStore {
     /// Drops the windows that have already gone on the way in, so a plugin
     /// opening and closing one per keystroke does not grow this for the run.
-    fn track(&mut self, plugin: Arc<str>, session: Option<MakiId>, cmd_tx: WinSender) {
+    fn track(
+        &mut self,
+        plugin: Arc<str>,
+        session: Option<MakiId>,
+        cmd_tx: UnboundedSender<WinCommand>,
+    ) {
         let windows = self.open.entry(plugin).or_default();
-        windows.retain(|window| !window.cmd_tx.is_disconnected());
+        windows.retain(|window| !window.cmd_tx.is_closed());
         windows.push(OpenWindow { session, cmd_tx });
     }
 
@@ -237,7 +242,7 @@ impl WinStore {
     /// loop still hears the close it is waiting on.
     pub fn close_plugin(&mut self, plugin: &str) {
         for window in self.open.remove(plugin).unwrap_or_default() {
-            window.cmd_tx.send(WinCommand::Close);
+            let _ = window.cmd_tx.send(WinCommand::Close);
         }
     }
 
@@ -245,7 +250,7 @@ impl WinStore {
         let of_session = |window: &mut OpenWindow| window.session == Some(session);
         for windows in self.open.values_mut() {
             for window in windows.extract_if(.., of_session) {
-                window.cmd_tx.send(WinCommand::Close);
+                let _ = window.cmd_tx.send(WinCommand::Close);
             }
         }
     }
@@ -1477,9 +1482,6 @@ fn open_win(
         .resolve(term_rows)
         .saturating_sub(border_chrome);
 
-    if let Some(waker) = lua.app_data_ref::<UiWaker>() {
-        buf_handle.buf.wake_on_change(&waker);
-    }
     let buf = buf_handle.buf.clone();
     let open = |event_tx, cmd_rx| UiAction::OpenWin {
         session,
@@ -1516,15 +1518,13 @@ fn send_window(
     plugin: Arc<str>,
     session: Option<MakiId>,
     open: impl FnOnce(UnboundedSender<WinEvent>, UnboundedReceiver<WinCommand>) -> UiAction,
-) -> (UnboundedReceiver<WinEvent>, WinSender) {
+) -> (UnboundedReceiver<WinEvent>, UnboundedSender<WinCommand>) {
     // Unbounded on both sides: a full channel would silently drop keys or,
     // worse, a Close command, leaving a zombie modal. Producers are human- or
     // plugin-rate and both ends are drained every tick, so growth is bounded
     // in practice.
     let (event_tx, event_rx) = unbounded_channel::<WinEvent>();
     let (cmd_tx, cmd_rx) = unbounded_channel::<WinCommand>();
-    let waker = lua.app_data_ref::<UiWaker>().map(|waker| waker.clone());
-    let cmd_tx = WinSender::new(cmd_tx, waker);
     let _ = ui_send(tx.as_ref(), open(event_tx, cmd_rx));
 
     // Stamped with the plugin that opened it so unloading that plugin closes
@@ -2993,12 +2993,8 @@ mod tests {
         let mut store = WinStore::default();
         let (mine, mut mine_rx) = unbounded_channel::<WinCommand>();
         let (theirs, mut theirs_rx) = unbounded_channel::<WinCommand>();
-        store.track(Arc::from(WIN_PLUGIN), None, WinSender::new(mine, None));
-        store.track(
-            Arc::from(OTHER_WIN_PLUGIN),
-            None,
-            WinSender::new(theirs, None),
-        );
+        store.track(Arc::from(WIN_PLUGIN), None, mine);
+        store.track(Arc::from(OTHER_WIN_PLUGIN), None, theirs);
 
         store.close_plugin(WIN_PLUGIN);
 
@@ -3015,11 +3011,11 @@ mod tests {
     fn a_window_already_gone_is_forgotten_on_the_next_open() {
         let mut store = WinStore::default();
         let (gone, gone_rx) = unbounded_channel::<WinCommand>();
-        store.track(Arc::from(WIN_PLUGIN), None, WinSender::new(gone, None));
+        store.track(Arc::from(WIN_PLUGIN), None, gone);
         drop(gone_rx);
 
         let (live, _live_rx) = unbounded_channel::<WinCommand>();
-        store.track(Arc::from(WIN_PLUGIN), None, WinSender::new(live, None));
+        store.track(Arc::from(WIN_PLUGIN), None, live);
 
         assert_eq!(store.open[WIN_PLUGIN].len(), 1);
     }

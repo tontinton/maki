@@ -6913,7 +6913,7 @@ mod tests {
     use crate::api::card::test_support::busy_painter;
     use crate::api::tool::ToolCallReply;
     use crate::api::ui::buf::{click_fn, default_click};
-    use crate::api::ui::win::{WinHandle, WinSender};
+    use crate::api::ui::win::WinHandle;
     use crate::api::util::command::{WinCommand, WinEvent};
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
     use crate::background::tests::{entry, live};
@@ -7234,9 +7234,8 @@ mod tests {
             LuaOwned::WinHandle => {
                 let (_events, event_rx) = unbounded_channel();
                 let (cmd_tx, mut commands) = unbounded_channel();
-                let sender = WinSender::new(cmd_tx, None);
 
-                drop_in_collector(&lua, WinHandle::new(event_rx, sender, 0, 0, true));
+                drop_in_collector(&lua, WinHandle::new(event_rx, cmd_tx, 0, 0, true));
 
                 assert!(
                     matches!(commands.try_recv(), Ok(WinCommand::Close)),
@@ -7249,9 +7248,8 @@ mod tests {
                 let (taken, mut receipt) = unbounded_channel();
                 let event = Box::new(WinEvent::Close);
                 events.send(WinEvent::Typed { event, taken }).unwrap();
-                let sender = WinSender::new(cmd_tx, None);
 
-                drop_in_collector(&lua, WinHandle::new(event_rx, sender, 0, 0, true));
+                drop_in_collector(&lua, WinHandle::new(event_rx, cmd_tx, 0, 0, true));
 
                 assert_eq!(
                     receipt.recv().now_or_never(),
