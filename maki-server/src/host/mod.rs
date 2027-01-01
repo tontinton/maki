@@ -204,7 +204,8 @@ pub struct HostSettings {
     /// (decision 21).
     pub feed_capacity: usize,
     /// The log keeps its newest events within both of these. A resume from
-    /// before them gets the prefix instead (decision 21).
+    /// before them gets the prefix instead (decision 21). With no events to keep
+    /// it does not measure them either.
     pub retained_events: usize,
     pub retained_bytes: usize,
     /// What a session told of the calls and subagents of its earlier turns may take as

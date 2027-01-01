@@ -199,7 +199,8 @@ impl EventLog {
 
     /// Drops the oldest events past either budget.
     fn retain(&mut self, event: Arc<Sequenced>) {
-        if self.is_opening {
+        // To measure an event is to serialize all of it.
+        if self.is_opening || self.retained_events == 0 {
             return;
         }
         let bytes = wire_bytes(&*event);
@@ -1073,6 +1074,26 @@ mod tests {
         let seqs = catch_up(&mut subscription).await;
         assert!(!seqs.is_empty());
         assert!(seqs.iter().all(|seq| *seq == Seq(TITLES)), "{seqs:?}");
+    }
+
+    /// As on the own host of a TUI.
+    #[test_case(TITLES, true ; "one_that_missed_nothing_goes_on")]
+    #[test_case(TITLES - 1, false ; "one_that_fell_behind_gets_the_prefix")]
+    fn a_log_that_keeps_nothing_takes_a_client_back(after: u64, goes_on: bool) {
+        let settings = HostSettings {
+            retained_events: 0,
+            ..settings()
+        };
+        let mut log = EventLog::new(&settings, unbounded_channel().0);
+        titled(&mut log, TITLES);
+        let resume = ResumePoint {
+            epoch: log.epoch.clone(),
+            seq: Seq(after),
+        };
+
+        let subscription = log.attach(subscriber(), Some(resume), None);
+
+        assert_eq!(subscription.resumed, goes_on);
     }
 
     /// A rebind takes the subscription over, and the drop of the stream it

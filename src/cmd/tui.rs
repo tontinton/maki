@@ -254,6 +254,8 @@ async fn run_rounds(
             writer: Some(Arc::clone(&storage_writer)),
             settings: HostSettings {
                 ends_left: true,
+                // A tab that falls behind draws from the fold, and no link here drops.
+                retained_events: 0,
                 custom_commands: !launch.cli.no_commands,
                 ..HostSettings::default()
             },

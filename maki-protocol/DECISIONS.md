@@ -688,7 +688,8 @@ or a stale `CancelTarget::Run` would silently hit the wrong log or run.
   15), or else ends with a reason. An editor does not
   subscribe again. Its prompt fails as its stream ends, and it loads the session again.
 - The log keeps only its newest events, within a host budget of events and bytes. A
-  resume from before them gets the prefix.
+  resume from before them gets the prefix. The own host of a TUI keeps none, since no link
+  drops there and its tabs read all the time.
 - The prefix tells each transcript in pieces of about 1 MiB: a `HistoryReset` that keeps
   none, then each one with the last id of the piece before as its `keep_through`. So a
   transcript of any length fits the lines of a wire (decision 26). A client still holds
