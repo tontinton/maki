@@ -2173,6 +2173,7 @@ fn what_the_user_unfolded_stays_so_in_rows_drawn_anew() {
     panel.thinking_delta(THOUGHT);
     panel.live_thinking_expanded = true;
     panel.flush();
+    panel.push(noticed());
     panel.push(DisplayMessage {
         detail_expanded: true,
         ..noticed()
@@ -2180,11 +2181,12 @@ fn what_the_user_unfolded_stays_so_in_rows_drawn_anew() {
 
     let thought = DisplayMessage::new(DisplayRole::Thinking, format!("{THOUGHT} and more"));
     let another = DisplayMessage::new(DisplayRole::Thinking, NEW_COMMAND.into());
-    panel.redraw(vec![thought, noticed(), another]);
+    panel.redraw(vec![thought, noticed(), noticed(), another]);
 
     assert!(panel.expanded_tools["t1"].output);
-    assert!(panel.messages[1].detail_expanded);
-    let thoughts = [0, 2].map(|at| panel.messages[at].thinking_expanded);
+    let notices = [1, 2].map(|at| panel.messages[at].detail_expanded);
+    assert_eq!(notices, [false, true]);
+    let thoughts = [0, 3].map(|at| panel.messages[at].thinking_expanded);
     assert_eq!(thoughts, [true, false]);
 }
 

@@ -288,16 +288,19 @@ impl MessagesPanel {
     /// Replaces all rows, what still streams too. What the user unfolded stays so.
     pub fn redraw(&mut self, mut msgs: Vec<DisplayMessage>) {
         self.flush();
-        let unfolded = self.messages.iter();
-        let unfolded = unfolded.filter(|msg| msg.thinking_expanded || msg.detail_expanded);
-        for old in unfolded {
-            let mut news = msgs.iter_mut();
+        // Two rows can say the same, so each old one has the next that is left.
+        let mut left = &mut msgs[..];
+        let unfolds =
+            |msg: &&DisplayMessage| matches!(msg.role, DisplayRole::Thinking | DisplayRole::Notice);
+        for old in self.messages.iter().filter(unfolds) {
             // It may have gone on since.
             let is_same =
-                |msg: &&mut DisplayMessage| msg.role == old.role && msg.text.starts_with(&old.text);
-            if let Some(msg) = news.find(is_same) {
-                msg.thinking_expanded = old.thinking_expanded;
-                msg.detail_expanded = old.detail_expanded;
+                |msg: &DisplayMessage| msg.role == old.role && msg.text.starts_with(&old.text);
+            if let Some(at) = left.iter().position(is_same) {
+                let (found, rest) = mem::take(&mut left).split_at_mut(at + 1);
+                found[at].thinking_expanded = old.thinking_expanded;
+                found[at].detail_expanded = old.detail_expanded;
+                left = rest;
             }
         }
         let expanded_tools = mem::take(&mut self.expanded_tools);
