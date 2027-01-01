@@ -443,10 +443,18 @@ impl Chat {
     /// One row per streak: a wedged model can spend twenty nudges, and twenty
     /// identical rows bury the conversation they are about.
     fn notice(&mut self, text: String) {
+        self.say_once(DisplayRole::Notice, text);
+    }
+
+    pub(crate) fn show_error(&mut self, message: &str) {
+        self.say_once(DisplayRole::Error, cap_error_text(message));
+    }
+
+    /// Unless the last row says it already.
+    fn say_once(&mut self, role: DisplayRole, text: String) {
         self.messages_panel.flush();
         if self.messages_panel.last_message_text() != text {
-            self.messages_panel
-                .push(DisplayMessage::new(DisplayRole::Notice, text));
+            self.messages_panel.push(DisplayMessage::new(role, text));
         }
     }
 

@@ -446,7 +446,7 @@ fn ensure_alike(
 #[test_case(false, &[Type, Rest, Finish, Rest, Type, Rest, Finish, Rest, Rewind(0), Rest] ; "a_rewind")]
 #[test_case(false, &[Type, Rest, PhonePrompt, Rest, Finish, Rest, Finish, Rest] ; "a_prompt_of_another_client")]
 #[test_case(false, &[Type, Rest, Say, Overload, Rest, Say] ; "a_retry")]
-#[test_case(true, &[Type, Rest, Say, Fail, Rest] ; "a_run_that_fails")]
+#[test_case(false, &[Type, Rest, Fail, Rest] ; "a_run_that_fails")]
 fn a_remote_tab_draws_what_a_local_one_does(leaves_rows: bool, steps: &[Step]) {
     let checked = play_until(Feed::Kept, 0, &[], async |mut world| {
         let mut there = Seat::beside(&world).await;

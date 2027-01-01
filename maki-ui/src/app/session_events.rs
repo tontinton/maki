@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use maki_protocol::{
     CallBody, CallState, CommittedMessage, CompactionStage, EndReason, ModelProvider, Origin,
-    ProviderState, QueueItemId, RunEnd, RunRecord, Seq, Sequenced, SessionEvent, SessionId,
-    SessionTotals, SessionView, Subagent, SubagentEnd, SubscriptionId, ThreadView, ToolBodyPatch,
-    ToolCall, ToolCallId, ToolStatus,
+    ProviderState, QueueItemId, RunEnd, RunOutcome, RunRecord, Seq, Sequenced, SessionEvent,
+    SessionId, SessionTotals, SessionView, Subagent, SubagentEnd, SubscriptionId, ThreadView,
+    ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
 };
 use maki_providers::{ContentBlock, TokenUsage};
 
@@ -24,9 +24,7 @@ use super::tasks::{TaskOutcome, TaskParent, tool_owner};
 use super::{App, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION, PendingRewind};
 use crate::agent::QueuedMessage;
 use crate::agent::shared_queue::is_told;
-use crate::chat::{
-    Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT, cap_error_text, history_to_display,
-};
+use crate::chat::{Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT, history_to_display};
 use crate::components::messages::CallRow;
 use crate::components::question_form::one_line;
 use crate::components::usage_modal::billed;
@@ -114,6 +112,15 @@ fn left_its_receipt(thread: &ThreadView, call: &ToolCall) -> bool {
                 if *tool_use_id == call.id.0 && *content == output
         )
     })
+}
+
+/// Why the last run of `thread` failed, if it did.
+fn last_failure(thread: &ThreadView) -> Option<&str> {
+    let end = thread.runs.last()?.ended.as_ref()?;
+    match &end.outcome {
+        RunOutcome::Error(failure) => Some(&failure.message),
+        RunOutcome::Done { .. } => None,
+    }
 }
 
 fn whole(body: &CallBody) -> ToolBodyPatch {
@@ -1169,6 +1176,22 @@ impl App {
         for shell in shells {
             show_again(chat, shell);
         }
+        // A subagent of the turn has its failure from its call.
+        let has_failures = child.is_none() || chat.plugin.is_some();
+        let failure = last_failure(thread).filter(|_| has_failures);
+        if let Some(message) = failure.map(str::to_owned) {
+            self.show_failure(idx, message);
+        }
+    }
+
+    /// The row of a run that failed, which no message is about. The end of one that the tab
+    /// missed comes behind the fold that has it.
+    fn show_failure(&mut self, idx: usize, message: String) {
+        let message = match idx {
+            MAIN_CHAT => self.name_login_host(message),
+            _ => message,
+        };
+        self.chats[idx].show_error(&message);
     }
 
     /// Either way the prompt has returned, and the session waits for the next
@@ -1183,10 +1206,7 @@ impl App {
                 // Esc in the tab already wrote the task's ending, and the
                 // error its cut short run sends after that would say it twice.
                 if !chat.is_finished() {
-                    chat.push(DisplayMessage::new(
-                        DisplayRole::Error,
-                        cap_error_text(&message),
-                    ));
+                    self.show_failure(chat_idx, message);
                 }
             }
             ChatEventResult::Continue => {}
@@ -1211,14 +1231,11 @@ impl App {
                 }
             }
             ChatEventResult::Error(message) => {
-                let message = self.name_login_host(message);
-                self.status = Status::error(message.clone());
+                let named = self.name_login_host(message.clone());
+                self.status = Status::error(named.clone());
                 self.status_bar.clear_flash();
-                self.main_chat().push(DisplayMessage::new(
-                    DisplayRole::Error,
-                    cap_error_text(&message),
-                ));
-                self.terminalize_turn(&message);
+                self.show_failure(MAIN_CHAT, message);
+                self.terminalize_turn(&named);
                 if is_over {
                     self.recoverable_queue = self.queue.recover(&self.view);
                 }
@@ -2531,6 +2548,17 @@ mod tests {
         }
     }
 
+    fn a_plugins_session_fails() -> Vec<Envelope> {
+        let mut told = a_plugins_session_works();
+        told.push(of_plugin(committed(Role::Assistant, vec![said(REPLY)])));
+        told.push(of_plugin(failed()));
+        told
+    }
+
+    fn the_run_fails() -> Vec<Envelope> {
+        vec![of_run(failed())]
+    }
+
     /// Has the run that `told` begins with answer `item`, whose message comes right behind.
     fn answers(told: &mut [Sequenced], item: QueueItemId) {
         for event in told.iter_mut().map(|told| &mut told.event).take(2) {
@@ -2555,6 +2583,8 @@ mod tests {
     #[test_case(a_call_is_retried ; "a_call_of_a_failed_attempt")]
     #[test_case(a_plugins_session_works ; "a_session_of_a_plugin_at_work")]
     #[test_case(a_plugins_session_waits ; "a_session_of_a_plugin_that_waits")]
+    #[test_case(a_plugins_session_fails ; "a_session_of_a_plugin_that_failed")]
+    #[test_case(the_run_fails ; "a_run_that_failed")]
     fn a_resync_draws_what_was_missed(script: fn() -> Vec<Envelope>) {
         let mut projection = projection();
         let start = AgentEvent::RunStarted {
