@@ -12,6 +12,7 @@ use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use maki_agent::session::StoredSession;
 use maki_agent::tools::is_timeout_annotation;
 use maki_agent::types::append_annotation;
 use maki_agent::{
@@ -24,10 +25,10 @@ use maki_lua::changed_lines;
 use maki_protocol::{
     ChunkKind, CommittedMessage, CompactionStage, DoneReason, EndReason, Failure, FailureKind,
     MessageId, Origin, QueueItemId, RunCause, RunId, RunOutcome, SessionEvent, SessionId,
-    SessionTotals, SteerKind, Subagent, SubagentEnd, SubagentOptions, SubagentStatus,
+    SessionTotals, SpentOn, SteerKind, Subagent, SubagentEnd, SubagentOptions, SubagentStatus,
     ToolBodyPatch, ToolCall, ToolCallId, ToolPart, ToolStatus,
 };
-use maki_providers::{Message, RequestOptions, Role};
+use maki_providers::{Message, RequestOptions, Role, TokenUsage};
 
 /// Events of a nested subagent come up stamped with the top-level subagent
 /// above it, so every child the projection sees is one of the root's.
@@ -1534,6 +1535,23 @@ pub(crate) fn spent(totals: RunTotals) -> SessionTotals {
         cost: totals.cost,
         list_cost: totals.list_cost,
     }
+}
+
+/// What the session was billed on each model, by name, for [`SessionEvent::Spend`].
+pub fn spent_by_model(stored: &StoredSession) -> Vec<SpentOn> {
+    let rows = stored.usage_by_spec().iter();
+    let mut models: Vec<SpentOn> = rows
+        .map(|(model, row)| SpentOn {
+            model: model.clone(),
+            spent: SessionTotals {
+                usage: TokenUsage::from(*row).into(),
+                cost: row.cost,
+                list_cost: row.subsidised_list_cost.or(row.cost),
+            },
+        })
+        .collect();
+    models.sort_unstable_by(|a, b| a.model.cmp(&b.model));
+    models
 }
 
 /// `model` is a bare id, so the provider that served the turn names it.

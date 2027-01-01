@@ -12,6 +12,7 @@ use crate::components::command::PROMPT_NEEDS;
 use crate::components::host_forms::HostForms;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
 use crate::components::rewind_picker::{RewindEntry, RunningTask, drops_receipt};
+use crate::components::usage_modal::total;
 use crate::text_buffer::Writers;
 use maki_agent::session::tool_use_ids;
 use maki_agent::{SessionMailbox, cut_size, owe_cut_answers};
@@ -22,7 +23,7 @@ use maki_providers::{Message, Model};
 use maki_server::persist::{Draft, Recorder, hold_queued_prompts, unnamed_tasks};
 use maki_server::{last_cut, stored_message_id};
 use maki_storage::id::MakiId;
-use maki_storage::sessions::{SessionClaim, SessionMeta, StoredWriters};
+use maki_storage::sessions::{SessionClaim, SessionMeta, StoredTokenUsage, StoredWriters};
 
 use crate::{AppSession, Claimed, OpenSession};
 
@@ -134,8 +135,7 @@ impl App {
             && self.has_idle_shells()
     }
 
-    /// The host has the session from here on, and `saved` is how it stores it. It
-    /// settled what no build had priced yet.
+    /// The host has the session from here on, and `saved` is how it stores it.
     pub(crate) fn show_saved(&mut self, saved: Recorder) {
         self.saved = saved;
         #[cfg(test)]
@@ -143,7 +143,11 @@ impl App {
             self.alone.is_hosted = true;
         }
         self.refresh();
-        self.show_spend();
+    }
+
+    /// What the session spent, subagents included, as its host told last.
+    pub(crate) fn spent(&self) -> StoredTokenUsage {
+        total(&self.view.spend)
     }
 
     /// Takes over what the host stored since. It stores what an event says before it
@@ -418,7 +422,6 @@ impl App {
         let (session, claimed) = self.blank_session().split();
         self.take_permissions(&session.meta);
         self.state.session = Arc::new(session);
-        self.show_spend();
         self.reset_ui_chrome();
         maki_otel::emit::session_started(
             maki_otel::emit::START_FRESH,
@@ -611,7 +614,6 @@ impl App {
         self.leave_run(through);
         self.queue.leave(through);
 
-        let cost = self.main_chat().cost;
         self.reset_ui_chrome_keeping(stays);
         // The cut can come long after the user asked for it. What opened meanwhile and
         // waits for an answer is not about it, and nobody would ask again.
@@ -625,7 +627,7 @@ impl App {
         }
         self.refresh();
         self.set_context_size(MAIN_CHAT, context_size);
-        self.main_chat().cost = cost;
+        self.show_spend();
         self.redraw();
         for badge in badges {
             let id = badge.id.clone();

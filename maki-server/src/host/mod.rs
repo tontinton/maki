@@ -1801,6 +1801,7 @@ mod tests {
     use super::*;
     use crate::asks::DISK_LIMIT;
     use crate::asks::tests::{hang_the_disk, with_one_disk_thread};
+    use crate::projection::spent_by_model;
     use crate::testing::{
         Case, EXCLUDED_MODEL, ScriptedProvider, ScriptedStack, Turn, guarded_call, local_host,
     };
@@ -4238,6 +4239,50 @@ maki.api.register_tool({
         assert_eq!(row.input, RESTORED_INPUT, "{ONE_PRICE}");
         assert!(row.cost.is_some_and(|cost| cost > 0.0), "{ONE_PRICE}");
         assert_eq!(told, row.cost, "{ONE_PRICE}");
+    }
+
+    /// A model that ran in an earlier process has its row from the first event on, with the
+    /// list price of what a subscription paid.
+    #[tokio::test]
+    async fn a_client_hears_what_each_model_cost() {
+        let state = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let mut stored = StoredSession::new(OTHER_MODEL, &cwd.path().to_string_lossy());
+        stored.push_message(Message::user(REPLY.into()));
+        stored.token_usage.input = RESTORED_INPUT;
+        let row = StoredTokenUsage {
+            input: RESTORED_INPUT,
+            cost: Some(0.0),
+            subsidised_list_cost: Some(RESTORED_COST),
+            ..StoredTokenUsage::default()
+        };
+        stored.usage_by_spec_mut().insert(OTHER_MODEL.into(), row);
+        let claim = SessionClaim::acquire(stored.id, &storage).unwrap();
+        stored.save(&claim, &storage).unwrap();
+        drop(claim);
+        let provider = ScriptedProvider::new(vec![Turn::Text(REPLY)]);
+        let stack = ScriptedStack::new(provider).refusing(OTHER_MODEL);
+        let host = LocalHost::new(HostParams::new(Arc::new(stack), storage));
+
+        let session = resume(&host, &stored).await;
+        let mut subscription = attach(&host, &session, interactive()).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        send(&host, &subscription, SECOND, Command::EndInput).await;
+        let mut told = Vec::new();
+        while let Some(event) = subscription.events.next().await {
+            if let SessionEvent::Spend { models } = event.event {
+                told.push(models);
+            }
+        }
+
+        assert_eq!(told[0], spent_by_model(&stored), "{ONE_PRICE}");
+        let list_cost = told[0][0].spent.list_cost;
+        assert_eq!(list_cost, Some(RESTORED_COST), "{ONE_PRICE}");
+        let last = told.pop().unwrap();
+        assert_eq!(last.len(), 2, "{ONE_PRICE}");
+        let stored = load(&state, &session).unwrap();
+        assert_eq!(last, spent_by_model(&stored), "{ONE_PRICE}");
     }
 
     /// Nothing of it is on disk yet, but the user saw it.

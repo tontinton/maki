@@ -210,7 +210,7 @@ fn a_print_session_resumes_with_all_it_did() {
     let billed = main.input + helper.input;
     assert_eq!(session.token_usage.input, billed);
     let paid = main.cost.unwrap_or_default() + HELPER_COST;
-    assert_eq!(app.state.cost, Some(paid));
+    assert_eq!(app.spent().cost, Some(paid));
 
     let shown = rendered(&mut app);
     for text in [PROMPT, OUTPUT, REPLY] {

@@ -131,7 +131,7 @@ A session never asks about trust once it runs, and neither does a reconnect. Whe
 
 `@` at the start of a word and `Ctrl+S` search the files of the folder on the host, without those `.gitignore` leaves out. The host sends the 100 best matches for what you typed so far, so a large repository is no slower on a thin link. The todo list of the agent shows above the input until a turn finishes with nothing left to do on it, and `Ctrl+T` hides it. After the host restarted, it shows again once the agent writes the list anew.
 
-`/usage` shows the tokens and the cost of the session, and what is left of your plans. The host asks the providers for that with its own login. Providers go by the names that the `providers.toml` of the host [gives them](/docs/providers/).
+`/usage` shows the tokens and the cost of the session by model, and what is left of your plans. The host asks the providers for that with its own login. Providers go by the names that the `providers.toml` of the host [gives them](/docs/providers/).
 
 When the agent finished a plan, every terminal on the session shows it and asks what to do. The first answer counts for all of them. `Ctrl+O` opens the plan in the editor of this machine, as a copy. Maki writes it back only if the file on the host is still the one you opened. A plan over 256 kB is not offered.
 
@@ -164,7 +164,6 @@ Maki says so when you try something that does not work on a remote session yet:
 | Delete in `/tasks`, and the jobs, times and costs it lists on this machine | Run Maki on the host |
 | `Ctrl+Q` on a message to a subagent | The message shows above the input until the subagent reads it. Only what you sent from this terminal shows |
 | Tiers in `/model`, `/context model` | Run Maki on the host |
-| The spend by model in `/usage` | `/usage` has the tokens and the cost of the whole session |
 
 The host's plugins run there with their tools and hooks. Their windows, keymaps, hint lines, commands and `@` sources never show in a remote TUI.
 

@@ -27,7 +27,7 @@ use maki_providers::model::FastSupport;
 use maki_providers::models_cache::ModelList;
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
-    FactSources, Message, Model, ModelFamily, ModelPricing, ModelTier, ThinkingSupport, add_cost,
+    FactSources, Message, Model, ModelFamily, ModelPricing, ModelTier, ThinkingSupport,
 };
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
@@ -38,7 +38,6 @@ use tokio::sync::watch;
 use super::host_lists::provider_names;
 use super::plan_form::Implement;
 use super::session::{FORK_EMPTY_MSG, turn_writers};
-use super::session_events::{counters, subsidised};
 use super::{AUTH_EXPIRED_MSG, App, MAIN_CHAT, Msg, Status, session_has_content};
 use crate::AppSession;
 use crate::agent::{Resync, Unanswered};
@@ -356,7 +355,7 @@ impl App {
     }
 
     /// The session as the fold has it by now. What of it the host does not tell stays
-    /// blank: the outputs of earlier processes, the spend by model, the frame.
+    /// blank: the outputs of earlier processes, the frame.
     pub(super) fn retell(&mut self) {
         let Some(elsewhere) = self.elsewhere.as_mut().filter(|it| it.is_stale) else {
             return;
@@ -616,17 +615,6 @@ impl App {
         // Whatever comes behind the Enter was not meant to go with it.
         next.submits = key.code == KeyCode::Enter && key.modifiers.is_empty();
         next.submits
-    }
-
-    /// The host counts what subagents spend only with the next turn of the session itself,
-    /// so the tab adds a `turn` of theirs until then.
-    pub(super) fn show_child_spend(&mut self, turn: &SessionTotals) {
-        if self.elsewhere.is_none() {
-            return self.show_spend();
-        }
-        self.state.token_usage += counters(turn);
-        add_cost(&mut self.state.cost, turn.cost);
-        add_cost(&mut self.state.subsidised_list_cost, subsidised(turn));
     }
 
     /// The window the host measures against, which goes by its catalog and its settings.

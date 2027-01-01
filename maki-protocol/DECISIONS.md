@@ -260,6 +260,9 @@ Mutable host state kept beside the log drifts from what clients see.
   `SessionTotals` of the session its origin names. The root's totals include every
   descendant's, summed by the host, and start from what a stored session spent. A fold
   keeps the last value per session and never adds. `SessionEnded` carries the final ones.
+- `Spend` has what the session spent on each model, as its file has it. It follows each turn,
+  one of a subagent too, so a client shows a cost as it is spent. The root's `Usage` counts
+  that turn only with the root's next one.
 - A stored session's spend shows from its first event. At open the host publishes a
   `Usage` whose turn spent nothing and whose totals carry it, so the prefix has it too.
   `RunEnded::spent` is what that run spent, itself and what it spawned, never a
@@ -2087,8 +2090,8 @@ no subagent at all. The TUI reads those from the file, which no remote client ca
 - **Ids.** A subagent gets a new `child` in each process, since the file keeps none. Its
   `parent_tool_call` is the same.
 - **Spend.** The root's `Usage` at open has the totals of the session, with the list price of what a
-  subscription paid, and that of a subagent has its cost. The file has no tokens of one. No event has
-  the split by model, which `/usage` shows.
+  subscription paid, and that of a subagent has its cost. The file has no tokens of one. `Spend` has
+  the rows of the file, by model, for `/usage`.
 - **Who does not.** `-p` and the SDK print what happens from there on, and a TUI draws its tab from
   the file. Both tell none of it.
 

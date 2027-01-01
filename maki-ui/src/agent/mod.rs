@@ -1241,7 +1241,7 @@ maki.api.register_tool({
         take(&mut app, &handles, said);
         let probe = PROBE_TEXT.to_owned();
         assert!(!texts(&mut app).contains(&probe), "{OLD_SESSION_HEARD}");
-        assert_eq!(app.state.cost, None, "{OLD_SESSION_HEARD}");
+        assert_eq!(app.spent().cost, None, "{OLD_SESSION_HEARD}");
 
         // The host of the session bills it.
         let told = SessionView::default();
@@ -1256,7 +1256,7 @@ maki.api.register_tool({
         }
         app.main_chat().flush();
         assert_eq!(app.main_chat().last_message_text(), PROBE_TEXT);
-        assert_eq!(app.state.cost, Some(TURN_COST));
+        assert_eq!(app.spent().cost, Some(TURN_COST));
     }
 
     /// Lua keeps senders of a session until it collects them. The session ends all the
@@ -1590,8 +1590,7 @@ maki.api.register_tool({
         assert_eq!(helper.1, TaskStatus::Done);
         assert!(helper.2.iter().any(|row| row.text == HELPER_ANSWER));
         assert_eq!(hosted.status, Status::Idle);
-        assert_eq!(hosted.state.token_usage, shimmed.state.token_usage);
-        assert_eq!(hosted.state.cost, shimmed.state.cost);
+        assert_eq!(hosted.spent(), shimmed.spent());
         assert_eq!(
             hosted.state.session.tool_outputs().len(),
             shimmed.state.session.tool_outputs().len()
@@ -3050,7 +3049,7 @@ maki.api.register_tool({
         ];
         assert_eq!(texts(&mut app), expected);
         assert_eq!(
-            app.state.token_usage.input,
+            app.spent().input,
             STORED_INPUT + Replies::INPUT,
             "{SPEND_LOST}"
         );
@@ -3090,7 +3089,7 @@ maki.api.register_tool({
         app.main_chat().flush();
         let expected = [FIRST_PROMPT, FIRST_ANSWER, SECOND_PROMPT, LAST_ANSWER];
         assert_eq!(texts(&mut app), expected);
-        assert_eq!(app.state.token_usage.input, 2 * Replies::INPUT);
+        assert_eq!(app.spent().input, 2 * Replies::INPUT);
     }
 
     /// The tab shows what is left. It takes back no prompt it did not ask to

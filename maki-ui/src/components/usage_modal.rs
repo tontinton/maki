@@ -1,12 +1,12 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use maki_config::ClockFormat;
-use maki_protocol::{ModelSpend, ProviderQuota, QuotaState};
-use maki_providers::{Model, TokenUsage, format_tokens, model_cost};
+use maki_protocol::{ModelSpend, ProviderQuota, QuotaState, SessionTotals, SpentOn};
+use maki_providers::{Model, format_tokens};
 use maki_storage::sessions::StoredTokenUsage;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -46,19 +46,38 @@ const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * DAY;
 
 pub struct UsageModalContext<'a> {
-    pub total: &'a TokenUsage,
-    /// What the session billed, from [`maki_providers::session_cost`]. `None`
-    /// means nothing here is priced, so the modal shows tokens only.
-    pub total_cost: Option<f64>,
-    /// What the session would have billed at the provider's published list
-    /// price, shown next to `total_cost` only when `model` is subsidised.
-    pub total_list_cost: Option<f64>,
-    pub by_model: &'a HashMap<String, StoredTokenUsage>,
+    /// What the host billed on each model.
+    pub spend: &'a [SpentOn],
     /// What the host told last, one for each provider it asked.
     pub quotas: &'a [ProviderQuota],
     pub model: &'a Model,
-    pub fast: bool,
     pub clock_format: ClockFormat,
+}
+
+/// As a session file has it, with a list price only where that was not the bill.
+pub(crate) fn billed(spent: &SessionTotals) -> StoredTokenUsage {
+    let SessionTotals {
+        usage,
+        cost,
+        list_cost,
+    } = spent;
+    StoredTokenUsage {
+        input: usage.input,
+        output: usage.output,
+        cache_creation: usage.cache_creation,
+        cache_read: usage.cache_read,
+        cost: *cost,
+        subsidised_list_cost: list_cost.filter(|_| list_cost != cost),
+    }
+}
+
+/// What the session spent on all models. No cost if none of them has a price.
+pub(crate) fn total(spend: &[SpentOn]) -> StoredTokenUsage {
+    let mut total = StoredTokenUsage::default();
+    for row in spend {
+        total += billed(&row.spent);
+    }
+    total
 }
 
 pub struct UsageModal {
@@ -189,9 +208,7 @@ fn build_lines(ctx: &UsageModalContext, theme: &crate::theme::Theme) -> Vec<Line
     )));
 
     lines.push(Line::from(totals_row(
-        ctx.total,
-        ctx.total_cost,
-        ctx.total_list_cost,
+        &total(ctx.spend),
         ctx.model.subsidy_source(),
         theme,
     )));
@@ -203,10 +220,11 @@ fn build_lines(ctx: &UsageModalContext, theme: &crate::theme::Theme) -> Vec<Line
     // comes from the `provider/id` row key; only a provider-less
     // `add_model_usage` (never a real turn) can leave a slash-less key, which
     // reads as the current provider's.
-    let mut groups: BTreeMap<&str, Vec<(&String, &StoredTokenUsage)>> = BTreeMap::new();
-    for (id, usage) in ctx.by_model {
-        let provider = id.split_once('/').map_or(current, |(p, _)| p);
-        groups.entry(provider).or_default().push((id, usage));
+    let mut groups: BTreeMap<&str, Vec<(String, StoredTokenUsage)>> = BTreeMap::new();
+    for SpentOn { model, spent } in ctx.spend {
+        let provider = model.split_once('/').map_or(current, |(p, _)| p);
+        let row = (one_line(model_display(model)), billed(spent));
+        groups.entry(provider).or_default().push(row);
     }
 
     let quotas: Vec<ProviderQuota> = ctx.quotas.iter().map(cleaned).collect();
@@ -217,7 +235,7 @@ fn build_lines(ctx: &UsageModalContext, theme: &crate::theme::Theme) -> Vec<Line
     }
     for provider in groups.keys().copied() {
         if !order.iter().any(|(known, _)| *known == provider) {
-            order.push((provider, provider_display(provider)));
+            order.push((provider, one_line(&provider_display(provider))));
         }
     }
     order.sort_by(|a, b| a.1.cmp(&b.1));
@@ -252,20 +270,13 @@ fn build_lines(ctx: &UsageModalContext, theme: &crate::theme::Theme) -> Vec<Line
 
         let Some(rows) = rows else { continue };
         rows.sort_by_key(|(_, usage)| Reverse(usage.total()));
-        let model_w = model_col_width(rows.iter().map(|(id, _)| model_display(id)));
+        let model_w = model_col_width(rows.iter().map(|(name, _)| name));
         lines.push(Line::default());
         lines.push(sublabel(SESSION_LABEL, theme));
         lines.push(Line::from(header_row(model_w, theme)));
-        for (id, usage) in rows.iter() {
-            let cost = model_cost(id, usage, ctx.model, ctx.fast);
-            lines.push(Line::from(model_row(
-                model_display(id),
-                usage,
-                cost,
-                model_w,
-                fg,
-                theme.status_dim,
-            )));
+        for (name, usage) in rows.iter() {
+            let row = model_row(name, usage, model_w, fg, theme.status_dim);
+            lines.push(Line::from(row));
         }
     }
 
@@ -302,9 +313,7 @@ fn sublabel(name: &str, theme: &crate::theme::Theme) -> Line<'static> {
 }
 
 fn totals_row(
-    total: &TokenUsage,
-    cost: Option<f64>,
-    list_cost: Option<f64>,
+    total: &StoredTokenUsage,
     subsidy_source: Option<&str>,
     theme: &crate::theme::Theme,
 ) -> Vec<Span<'static>> {
@@ -317,7 +326,7 @@ fn totals_row(
                 format_tokens(total.output),
                 format_tokens(total.cache_read),
                 format_tokens(total.cache_creation),
-                format_tokens(total.context_tokens()),
+                format_tokens(total.total()),
             ),
             Style::new().fg(theme.foreground),
         ),
@@ -333,7 +342,7 @@ fn totals_row(
             theme.status_dim,
         )),
     }
-    match (cost, list_cost, subsidy_source) {
+    match (total.cost, total.subsidised_list_cost, subsidy_source) {
         (Some(c), Some(list), Some(source)) if list > 0.0 => {
             spans.push(Span::styled(
                 format!("  ${c:.3} (~${list:.3} {source})"),
@@ -447,7 +456,6 @@ fn provider_by_model_row(row: &ModelSpend, model_w: usize, fg: Style) -> Vec<Spa
 fn model_row(
     id: &str,
     usage: &StoredTokenUsage,
-    cost: Option<f64>,
     model_w: usize,
     fg: Style,
     dim: Style,
@@ -471,7 +479,7 @@ fn model_row(
         gap(),
         num(usage.total()),
         gap(),
-        match cost {
+        match usage.cost {
             Some(c) => Span::styled(format!("{c:>6.3}"), fg),
             None => Span::styled(format!("{:>6}", "-"), dim),
         },
@@ -607,11 +615,13 @@ fn relative(seconds: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use crate::components::{buffer_text, test_model};
     use crossterm::event::KeyModifiers;
     use maki_config::providers::{ProviderDef, ProvidersConfig};
-    use maki_protocol::QuotaLimit;
+    use maki_protocol::{QuotaLimit, TokenUsage as SpentTokens};
     use maki_providers::test_support::{isolated_home, register_bundled};
     use serde_json::json;
     use test_case::test_case;
@@ -894,28 +904,25 @@ mod tests {
         assert!(err[0].spans.iter().any(|s| s.content.contains("nope")));
     }
 
-    fn stored(cost: Option<f64>) -> StoredTokenUsage {
-        StoredTokenUsage {
-            input: ONE_MILLION,
-            cost,
-            ..Default::default()
+    fn spent_on(model: &str, input: u64, cost: Option<f64>) -> SpentOn {
+        SpentOn {
+            model: model.into(),
+            spent: SessionTotals {
+                usage: SpentTokens {
+                    input,
+                    ..SpentTokens::default()
+                },
+                cost,
+                list_cost: cost,
+            },
         }
     }
 
-    fn modal_rows(
-        total: &TokenUsage,
-        total_cost: Option<f64>,
-        by_model: &HashMap<String, StoredTokenUsage>,
-        model: &Model,
-    ) -> Vec<String> {
+    fn modal_rows(spend: &[SpentOn], model: &Model) -> Vec<String> {
         let ctx = UsageModalContext {
-            total,
-            total_cost,
-            total_list_cost: None,
-            by_model,
+            spend,
             quotas: &[],
             model,
-            fast: false,
             clock_format: ClockFormat::Hour24,
         };
         line_texts(&build_lines(&ctx, &crate::theme::current()))
@@ -928,16 +935,12 @@ mod tests {
     #[test]
     fn model_rows_show_what_was_recorded_and_never_todays_price() {
         let model = test_model();
-        let total = TokenUsage {
-            input: 2 * ONE_MILLION,
-            ..Default::default()
-        };
-        let by_model = HashMap::from([
-            (model.id.clone(), stored(Some(RECORDED_COST))),
-            (UNKNOWN_MODEL.to_string(), stored(None)),
-        ]);
+        let spend = [
+            spent_on(&model.id, ONE_MILLION, Some(RECORDED_COST)),
+            spent_on(UNKNOWN_MODEL, ONE_MILLION, None),
+        ];
 
-        let rows = modal_rows(&total, Some(RECORDED_COST), &by_model, &model);
+        let rows = modal_rows(&spend, &model);
         let row = |id: &str| {
             rows.iter()
                 .find(|t| t.contains(id))
@@ -963,13 +966,9 @@ mod tests {
     fn totals_row_never_re_prices_the_counters(total_cost: Option<f64>) -> Option<String> {
         let model = test_model();
         assert!(!model.pricing.is_zero(), "the fallback must be tempting");
-        let total = TokenUsage {
-            input: ONE_MILLION,
-            ..Default::default()
-        };
 
-        let rows = modal_rows(&total, total_cost, &HashMap::new(), &model);
-        // With no breakdown, the totals row is the only one carrying counters.
+        let rows = modal_rows(&[spent_on(&model.id, ONE_MILLION, total_cost)], &model);
+        // It comes first.
         let totals = rows
             .iter()
             .find(|t| t.contains(ONE_MILLION_TEXT))
@@ -995,18 +994,9 @@ mod tests {
     #[test]
     fn hit_rate_shows_per_model_and_in_the_session_total() {
         let model = test_model();
-        let cached = TokenUsage {
-            input: CACHED_INPUT,
-            cache_read: CACHED_READ,
-            ..Default::default()
-        };
-        let usage = StoredTokenUsage {
-            input: CACHED_INPUT,
-            cache_read: CACHED_READ,
-            ..Default::default()
-        };
-        let by_model = HashMap::from([(model.id.clone(), usage)]);
-        let rows = modal_rows(&cached, None, &by_model, &model);
+        let mut cached = spent_on(&model.id, CACHED_INPUT, None);
+        cached.spent.usage.cache_read = CACHED_READ;
+        let rows = modal_rows(&[cached], &model);
 
         let totals = rows
             .iter()
@@ -1031,29 +1021,14 @@ mod tests {
     #[test]
     fn models_group_under_the_provider_that_billed_them() {
         let model = test_model(); // provider: "anthropic"
-        let by_model = HashMap::from([
-            (
-                "anthropic/current-model".to_string(),
-                stored(Some(RECORDED_COST)),
-            ),
-            (
-                "provider-a/m_alpha".to_string(),
-                stored(Some(RECORDED_COST)),
-            ),
-            ("provider-b/m_beta".to_string(), stored(Some(RECORDED_COST))),
-            ("legacy-model".to_string(), stored(Some(RECORDED_COST))),
-        ]);
-        let ctx = UsageModalContext {
-            total: &TokenUsage::default(),
-            total_cost: None,
-            total_list_cost: None,
-            by_model: &by_model,
-            quotas: &[],
-            model: &model,
-            fast: false,
-            clock_format: ClockFormat::Hour24,
-        };
-        let rows = line_texts(&build_lines(&ctx, &crate::theme::current()));
+        let spend = [
+            "anthropic/current-model",
+            "provider-a/m_alpha",
+            "provider-b/m_beta",
+            "legacy-model",
+        ]
+        .map(|model| spent_on(model, ONE_MILLION, Some(RECORDED_COST)));
+        let rows = modal_rows(&spend, &model);
 
         let header = |p: &str| {
             format!(
@@ -1135,14 +1110,11 @@ mod tests {
         config.save().expect("write providers.toml");
 
         let model = test_model();
-        let by_model = HashMap::from([(
-            format!("{GATEWAY_SLUG}/{GATEWAY_MODEL}"),
-            stored(Some(RECORDED_COST)),
-        )]);
+        let spec = format!("{GATEWAY_SLUG}/{GATEWAY_MODEL}");
         let expected = if labelled { GATEWAY_NAME } else { GATEWAY_SLUG };
         let header = format!("{PREFIX}{expected}");
 
-        let rows = modal_rows(&TokenUsage::default(), None, &by_model, &model);
+        let rows = modal_rows(&[spent_on(&spec, ONE_MILLION, None)], &model);
         assert!(
             rows.contains(&header),
             "section headed by {expected:?}: {rows:?}"
@@ -1165,28 +1137,21 @@ mod tests {
         );
 
         let model = test_model();
-        let by_model = HashMap::from([(
-            format!("{GATEWAY_SLUG}/{GATEWAY_MODEL}"),
-            stored(Some(RECORDED_COST)),
-        )]);
+        let spec = format!("{GATEWAY_SLUG}/{GATEWAY_MODEL}");
         let header = format!("{PREFIX}{GATEWAY_NAME}");
 
-        let rows = modal_rows(&TokenUsage::default(), None, &by_model, &model);
+        let rows = modal_rows(&[spent_on(&spec, ONE_MILLION, None)], &model);
         assert!(rows.contains(&header), "plugin section: {rows:?}");
     }
 
-    fn render_rows(modal: &mut UsageModal, by_model: &HashMap<String, StoredTokenUsage>) -> String {
+    fn render_rows(modal: &mut UsageModal, spend: &[SpentOn]) -> String {
         let backend = ratatui::backend::TestBackend::new(120, 30);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         let model = test_model();
         let ctx = UsageModalContext {
-            total: &TokenUsage::default(),
-            total_cost: None,
-            total_list_cost: None,
-            by_model,
+            spend,
             quotas: &[],
             model: &model,
-            fast: false,
             clock_format: ClockFormat::Hour24,
         };
         terminal
@@ -1205,10 +1170,11 @@ mod tests {
         let mut modal = UsageModal::new();
         modal.toggle();
         let model = test_model();
-        let by_model = HashMap::from([(model.id.clone(), stored(Some(RECORDED_COST)))]);
+        let spend = [spent_on(&model.id, ONE_MILLION, Some(RECORDED_COST))];
 
-        let text = render_rows(&mut modal, &by_model);
-        assert!(text.contains(RECORDED_TEXT), "cost column clipped: {text}");
+        let text = render_rows(&mut modal, &spend);
+        let shown = text.matches(RECORDED_TEXT).count();
+        assert_eq!(shown, 2, "the total and the cost column: {text}");
     }
 
     #[test]

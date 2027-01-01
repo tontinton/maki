@@ -14,7 +14,7 @@ use crate::command::{DraftWriters, Mode};
 use crate::event::{
     AttachedClient, BackgroundTask, ChunkKind, CommandInfo, CommittedMessage, CompactionStage,
     Location, McpServer, ModelInfo, Origin, PermissionRules, PlanOffer, ProviderQuota, QueueItem,
-    RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate,
+    RunCause, RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SpentOn,
     SubagentEnd, SubagentOptions, ToolBodyPatch, ToolCall, ToolInfo, ToolStatus, splice_lines,
 };
 use crate::ids::{
@@ -35,7 +35,7 @@ pub trait Encoder {
 /// the view staying connected gives.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionView {
-    /// Its `totals` are the session's spend, subagents included.
+    /// Its `totals` are the session's spend, subagents included as of its own last turn.
     pub root: ThreadView,
     /// Each descendant's own content, keyed by `Origin::child`, so none of
     /// it lands in the root transcript.
@@ -45,6 +45,8 @@ pub struct SessionView {
     /// names the subagent that asked in `PendingAsk::origin`.
     pub asks: Vec<PendingAsk>,
     pub context: Option<ContextFill>,
+    /// By model, see `SessionEvent::Spend`.
+    pub spend: Vec<SpentOn>,
     /// What clients sent that has no message in the transcript yet. A prompt that runs
     /// stays in here until it is told, so the open run may name some of these.
     pub queue: Vec<QueueItem>,
@@ -547,6 +549,7 @@ impl SessionView {
                 keep_through,
                 messages,
             } => self.prune_shells(keep_through.as_ref(), messages),
+            SessionEvent::Spend { models } => self.spend.clone_from(models),
             SessionEvent::Quota { providers } => self.quota.clone_from(providers),
             SessionEvent::PermissionRules(rules) => self.permission_rules = Some(rules.clone()),
             SessionEvent::Clients { clients } => self.clients.clone_from(clients),

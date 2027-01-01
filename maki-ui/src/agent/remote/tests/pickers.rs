@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_protocol::{
     Command, FoundFiles, LinkState, ModelInfo, ProviderQuota, QuotaLimit, QuotaState, SessionEvent,
-    SessionView,
+    SessionTotals, SessionView, SpentOn,
 };
 use test_case::test_case;
 
@@ -24,6 +24,8 @@ const PATIENCE: Duration = Duration::from_secs(5);
 const GATEWAY: &str = "hosts-plugin";
 const GATEWAY_NAME: &str = "Work Gateway";
 const SLOW: &str = "slow-gateway";
+const HELPER: &str = "helper-1";
+const HELPER_SPEC: &str = "hosts-plugin/helper-1";
 const HERE: &str = "Anthropic";
 const NOT_ASKED: &str = "the tab asks its host";
 const NEVER_SHOWN: &str = "the picker never got there";
@@ -244,6 +246,33 @@ fn the_host_is_asked_for_its_quota() {
 
     assert!(there.press(ctrl('r')).is_empty());
     assert_eq!(there.posts(), [Command::ReadQuota]);
+}
+
+/// A turn of a subagent counts at once, wherever the host is.
+#[test_case(There::open ; "of_another_host")]
+#[test_case(There::here ; "of_this_process")]
+fn usage_lists_each_model_of_a_remote_session(open: fn(SessionView) -> There) {
+    let spent_on = |model: &str, cost: f64| SpentOn {
+        model: model.into(),
+        spent: SessionTotals {
+            cost: Some(cost),
+            list_cost: Some(cost),
+            ..SessionTotals::default()
+        },
+    };
+    let mut there = open(view_with(config()));
+    there.tell(SessionEvent::Spend {
+        models: vec![spent_on(KNOWN_MODEL, 1.0), spent_on(HELPER_SPEC, 0.25)],
+    });
+    assert_eq!(there.app.main_chat().cost, Some(1.25));
+
+    there.run("/usage", "");
+
+    let screen = there.screen();
+    let (_, known) = KNOWN_MODEL.split_once('/').unwrap();
+    for shown in ["$1.250", known, "1.000", GATEWAY, HELPER, "0.250"] {
+        assert!(screen.contains(shown), "{shown}: {screen}");
+    }
 }
 
 /// Or it would keep a user who quits waiting for the link.

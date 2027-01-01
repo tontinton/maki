@@ -548,6 +548,7 @@ impl Driver {
         // A result can wait from before, as over a reload. The first catch-up says so, or
         // a client would take the session for idle until the next event.
         driver.tell_wakes();
+        tell_spend(&driver.recorder, &mut driver.log);
         if let Some(ui) = &driver.ui {
             ui.tell_lists(&mut driver.log);
             // As it opens the session is no news for plugins.
@@ -714,6 +715,7 @@ impl Driver {
     fn save_last(&mut self) -> Finish {
         let recorder = mem::take(&mut self.recorder);
         recorder.finish(&self.log.view, self.root_running());
+        tell_spend(&recorder, &mut self.log);
         let id = recorder.session().map(|session| session.id);
         let writer = self.writer.take();
         let flushed = writer.is_none().then(|| recorder.flush()).flatten();
@@ -780,6 +782,7 @@ impl Driver {
             _ => None,
         };
         let has_lapsed = matches!(event, AgentEvent::AuthRequired);
+        let has_spent = matches!(event, AgentEvent::TurnComplete(_));
         if let (AgentEvent::Notice { text }, None, Some(held)) =
             (&event, &subagent, &mut self.notices)
         {
@@ -834,6 +837,9 @@ impl Driver {
             at: now_ms(),
         });
         self.publish_projected(projected, by.as_ref());
+        if has_spent {
+            tell_spend(&self.recorder, &mut self.log);
+        }
         if let Some((emptied, context_size)) = cut {
             self.rewound(emptied, context_size);
         }
@@ -1165,6 +1171,7 @@ impl Driver {
             stop_reason: None,
         };
         self.log.publish(None, None, usage);
+        tell_spend(&self.recorder, &mut self.log);
     }
 
     /// Every client heard of the cut by now. The context it left rides a
@@ -2599,6 +2606,17 @@ fn source(log: &EventLog, by: Option<&SubscriptionId>) -> InputSource {
         Some(ClientKind::Tui) => InputSource::Tui,
         Some(ClientKind::Acp) => InputSource::Acp,
         Some(ClientKind::Print | ClientKind::Sdk) | None => InputSource::Headless,
+    }
+}
+
+/// By the rows of the session file, which have a turn by the time the log tells of it.
+fn tell_spend(recorder: &Recorder, log: &mut EventLog) {
+    let Some(stored) = recorder.session() else {
+        return;
+    };
+    let models = projection::spent_by_model(&stored);
+    if models != log.view.spend {
+        log.publish(None, None, SessionEvent::Spend { models });
     }
 }
 

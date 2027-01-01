@@ -16,7 +16,7 @@ use maki_protocol::{
     Subagent, SubagentEnd, SubagentStatus, SubscriptionId, ThreadView, ToolBodyPatch, ToolCall,
     ToolCallId, ToolStatus,
 };
-use maki_providers::{ContentBlock, IMAGE_PLACEHOLDER, Role, TokenUsage, add_cost};
+use maki_providers::{ContentBlock, IMAGE_PLACEHOLDER, Role, TokenUsage};
 
 use super::session::cut_calls;
 use super::shell::{show_again, with_shells};
@@ -27,6 +27,7 @@ use crate::chat::{
     Chat, ChatEventResult, DONE_TEXT, ERROR_TEXT, cap_error_text, history_to_display,
 };
 use crate::components::messages::{CallFacts, CallRow};
+use crate::components::usage_modal::billed;
 use crate::components::{
     BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, RetryInfo, Status,
 };
@@ -60,24 +61,7 @@ impl EndOutput {
     }
 }
 
-pub(super) fn counters(spent: &SessionTotals) -> TokenUsage {
-    TokenUsage {
-        input: spent.usage.input,
-        output: spent.usage.output,
-        cache_creation: spent.usage.cache_creation,
-        cache_read: spent.usage.cache_read,
-        cost: None,
-    }
-}
-
-/// What a turn would have cost at the list price, when it was billed at
-/// another one.
-pub(super) fn subsidised(turn: &SessionTotals) -> Option<f64> {
-    turn.list_cost.filter(|_| turn.list_cost != turn.cost)
-}
-
-/// What the main chat spent of the session's `total`, given what each subagent did. Another
-/// host counts what they spent last only with the session's next turn.
+/// What the main chat spent of the session's `total`, given what each subagent did.
 fn own_cost(total: Option<f64>, theirs: impl Iterator<Item = Option<f64>>) -> Option<f64> {
     let theirs: f64 = theirs.flatten().sum();
     total.map(|total| (total - theirs).max(0.0))
@@ -308,28 +292,19 @@ impl App {
         }
     }
 
-    /// As the document has it. The totals the host tells lack what subagents spent since
-    /// the last turn of the session itself. Those of another host are all there is.
+    /// The main chat shows what is left of the total, since each subagent has a chat that
+    /// shows its own.
     pub(super) fn show_spend(&mut self) {
-        if self.elsewhere.is_some() {
-            let total = &self.view.root.totals;
-            self.state.token_usage = counters(total);
-            self.state.cost = total.cost;
-            self.state.subsidised_list_cost = subsidised(total);
-            return;
-        }
-        let rows = self.state.session.usage_by_spec().values();
-        self.state.token_usage = TokenUsage::default();
-        self.state.cost = None;
-        self.state.subsidised_list_cost = None;
-        for row in rows {
-            self.state.token_usage += (*row).into();
-            add_cost(&mut self.state.cost, row.cost);
-            add_cost(
-                &mut self.state.subsidised_list_cost,
-                row.subsidised_list_cost,
-            );
-        }
+        let spent = self.spent();
+        let children = self.view.children.values();
+        let theirs: Vec<_> = children.map(|child| billed(&child.totals)).collect();
+        let costs = theirs.iter().map(|theirs| theirs.cost);
+        let cost = own_cost(spent.cost, costs.chain(self.untold_costs()));
+        let listed = theirs.iter().map(|theirs| theirs.subsidised_list_cost);
+        let list_cost = own_cost(spent.subsidised_list_cost, listed);
+        let main = self.main_chat();
+        main.cost = cost;
+        main.list_cost = list_cost;
     }
 
     fn follow_root(
@@ -346,8 +321,6 @@ impl App {
             SessionEvent::Usage {
                 turn, context_size, ..
             } => {
-                self.show_spend();
-                self.bill_chat(MAIN_CHAT, &turn);
                 // One that spent nothing is the host's word on what a rewind left, and the
                 // tab left its run for that rewind.
                 let is_left = context_size.is_some() && turn == SessionTotals::default();
@@ -377,6 +350,7 @@ impl App {
                     self.follow_call(MAIN_CHAT, None, &call, left);
                 }
             }
+            SessionEvent::Spend { .. } => self.show_spend(),
             SessionEvent::Mcp { .. } => self.mcp_picker.show(&self.view),
             SessionEvent::Commands { .. } => self.offer_commands(),
             SessionEvent::PermissionRules(rules) => self.permissions_picker.show(&rules),
@@ -427,9 +401,6 @@ impl App {
     /// Never `cut`: a subagent goes with its turn, which took its chat off
     /// [`App::chat_index`], or is off the turn and has a run of its own.
     fn follow_child(&mut self, origin: &Origin, event: SessionEvent, left: Option<EndOutput>) {
-        if let SessionEvent::Usage { turn, .. } = &event {
-            self.show_child_spend(turn);
-        }
         let Some(idx) = self.chat_of_subagent(origin) else {
             return;
         };
@@ -447,11 +418,14 @@ impl App {
         }
         match &event {
             SessionEvent::Usage {
-                turn, context_size, ..
+                turn,
+                totals,
+                context_size,
+                ..
             } => {
-                self.bill_chat(idx, turn);
+                self.bill_chat(idx, totals);
                 self.measure_turn(idx, turn, *context_size);
-                let so_far = counters(turn).format_total_cost(self.chats[idx].cost);
+                let so_far = TokenUsage::from(billed(turn)).format_total_cost(totals.cost);
                 self.chats[MAIN_CHAT].set_tool_turn_usage(&origin.parent_tool_call.0, so_far);
             }
             SessionEvent::PartBody { call, part, body } => {
@@ -486,10 +460,12 @@ impl App {
                 .is_some_and(|id| self.chat_index.get(&**id) == Some(&idx))
     }
 
-    fn bill_chat(&mut self, idx: usize, turn: &SessionTotals) {
+    /// The subagent of chat `idx` spent `totals` so far.
+    fn bill_chat(&mut self, idx: usize, totals: &SessionTotals) {
+        let spent = billed(totals);
         let chat = &mut self.chats[idx];
-        add_cost(&mut chat.cost, turn.cost);
-        add_cost(&mut chat.list_cost, subsidised(turn));
+        chat.cost = spent.cost;
+        chat.list_cost = spent.subsidised_list_cost;
     }
 
     /// A cut tells what it left with a turn that spent nothing, which no row
@@ -499,7 +475,7 @@ impl App {
         if let Some(size) = context_size.filter(|_| !is_turn) {
             return self.set_context_size(idx, size);
         }
-        let usage = counters(turn);
+        let usage = TokenUsage::from(billed(turn));
         let size = context_size
             .unwrap_or_else(|| u32::try_from(usage.context_tokens()).unwrap_or(u32::MAX));
         self.set_context_size(idx, size);
@@ -807,12 +783,14 @@ impl App {
         self.mcp_picker.show(&self.view);
         self.offer_commands();
         if attached {
+            self.show_spend();
             self.follow_plan_file();
             self.follow_plan_offer();
             return self.remake_host_windows();
         }
         self.note_resync();
         self.refresh();
+        self.show_spend();
         if let Some(asked) = &self.pending_rewind {
             // The word of its cut may be in the gap, and what it took is in the fold
             // from before.
@@ -843,7 +821,6 @@ impl App {
                 let _ = self.queue.draw(item);
             }
         }
-        self.show_spend();
         let context = self.view.context.as_ref();
         let size = context.and_then(|context| context.size);
         if let Some(asked) = &mut self.pending_rewind {
@@ -868,10 +845,6 @@ impl App {
         self.redraw();
         self.resync_subagents(&before);
         self.resync_moved_calls(None, &before);
-        // The total counts the subagents too, whose chats show their own.
-        let children = self.view.children.values();
-        let theirs = children.map(|child| child.totals.cost);
-        self.chats[MAIN_CHAT].cost = own_cost(self.state.cost, theirs.chain(self.untold_costs()));
         let calls: Vec<ToolCall> = self
             .view
             .root
@@ -1004,8 +977,9 @@ impl App {
             // for once the chat is seen, as when a session loads.
             self.chats[idx].defer_restores();
             self.resync_moved_calls(Some(&child), before);
-            let cost = self.view.children.get(&child).and_then(|it| it.totals.cost);
-            self.chats[idx].cost = cost;
+            let told = self.view.children.get(&child);
+            let totals = told.map(|it| it.totals.clone()).unwrap_or_default();
+            self.bill_chat(idx, &totals);
             let ended = self.view.subagents.get(&child);
             let ended = ended.and_then(|subagent| subagent.ended.clone());
             self.end_subagent(idx, ended.as_ref());
@@ -1279,7 +1253,7 @@ mod tests {
         AgentEvent, BufferSnapshot, DoneReason, Envelope, PartStatus, SharedBuf, SnapshotLine,
         SubagentInfo, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput, ToolPart, TurnCompleteEvent,
     };
-    use maki_protocol::{AskId, CommittedMessage, MessageId, Seq};
+    use maki_protocol::{AskId, CommittedMessage, MessageId, Seq, SpentOn};
     use maki_providers::{ImageMediaType, ImageSource, Message};
     use maki_server::testing::{LiveBody, body_edit, body_runner};
     use proptest::collection::vec;
@@ -1490,8 +1464,7 @@ mod tests {
         cancel_app(&mut app);
         from_run(&mut app, cut, turn());
 
-        assert_eq!(app.state.token_usage, TURN);
-        assert_eq!(app.state.cost, Some(TURN_COST));
+        assert_eq!(app.spent(), TURN.billed(Some(TURN_COST)));
         assert_eq!(app.state.session.usage_by_spec()[MODEL].input, TURN.input);
         assert_eq!(app.state.context_size, 0);
     }
@@ -1508,34 +1481,43 @@ mod tests {
         from_run(&mut app, 1, tool_start(CALL, SLOW_TOOL));
 
         from_subagent(&mut app, CALL, turn());
-        assert_eq!(app.state.cost, Some(STORED_COST + TURN_COST));
+        assert_eq!(app.spent().cost, Some(STORED_COST + TURN_COST));
         from_run(&mut app, 1, turn());
 
-        assert_eq!(app.state.cost, Some(STORED_COST + 2.0 * TURN_COST));
-        assert_eq!(app.state.token_usage.input, STORED.input + 2 * TURN.input);
-        assert_eq!(
-            app.state.token_usage.output,
-            STORED.output + 2 * TURN.output
-        );
+        let spent = app.spent();
+        assert_eq!(spent.cost, Some(STORED_COST + 2.0 * TURN_COST));
+        assert_eq!(spent.input, STORED.input + 2 * TURN.input);
+        assert_eq!(spent.output, STORED.output + 2 * TURN.output);
     }
 
     #[test]
     fn a_tab_that_missed_turns_shows_all_they_cost() {
         let mut app = streaming_app();
         let missed = TURN.billed_with_subsidised_list_cost(Some(TURN_COST), Some(LIST_COST));
-        app.state.session_mut().add_model_usage(MODEL, "", missed);
+        let spent = SessionTotals {
+            usage: TURN.into(),
+            cost: missed.cost,
+            list_cost: missed.subsidised_list_cost,
+        };
+        let view = SessionView {
+            spend: vec![SpentOn {
+                model: MODEL.into(),
+                spent,
+            }],
+            ..SessionView::default()
+        };
 
         app.resync(Resync {
-            view: Box::default(),
+            view: Box::new(view),
             run: None,
             attached: false,
             missed_end: false,
             rewind_taken: None,
         });
 
-        assert_eq!(app.state.token_usage, TURN);
-        assert_eq!(app.state.cost, Some(TURN_COST));
-        assert_eq!(app.state.subsidised_list_cost, Some(LIST_COST));
+        assert_eq!(app.spent(), missed);
+        assert_eq!(app.chats[MAIN_CHAT].cost, Some(TURN_COST));
+        assert_eq!(app.chats[MAIN_CHAT].list_cost, Some(LIST_COST));
     }
 
     fn row_of(app: &App, idx: usize, call: &str) -> CallRow {

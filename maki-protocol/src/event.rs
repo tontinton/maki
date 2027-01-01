@@ -195,6 +195,12 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<StopReason>,
     },
+    /// What the session spent on each model since it began, subagents included, replacing
+    /// the last list. Its rows add up to all of it, also right after a turn of a subagent,
+    /// which the root's `Usage` counts only with its own next one. It follows each turn.
+    Spend {
+        models: Vec<SpentOn>,
+    },
     /// Something the host did that the transcript won't show.
     Notice {
         text: String,
@@ -652,6 +658,13 @@ pub struct SessionConfig {
     pub workflow: bool,
     /// The session's cap on the model's context window, `None` for none.
     pub context_window: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpentOn {
+    /// `provider/model`.
+    pub model: String,
+    pub spent: SessionTotals,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

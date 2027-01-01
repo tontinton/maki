@@ -35,7 +35,7 @@ pub use event::{
     CompactionStage, DoneReason, DropReason, EndReason, Failure, FailureKind, Location, McpServer,
     McpStatus, ModelInfo, ModelSpend, Origin, PermissionRule, PermissionRules, PlanOffer,
     ProviderQuota, QueueItem, QueuedWork, QuotaLimit, QuotaState, RuleEffect, RuleLayer, RunCause,
-    RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SteerKind,
+    RunOutcome, Sequenced, SessionConfig, SessionEvent, ShellEnd, ShellUpdate, SpentOn, SteerKind,
     StopReason, SubagentEnd, SubagentOptions, SubagentStatus, TaskEnd, ToolBodyPatch, ToolCall,
     ToolInfo, ToolPart, ToolStatus, splice_lines,
 };
@@ -598,6 +598,13 @@ mod tests {
             },
             cost: Some(0.25),
             list_cost: Some(0.5),
+        }
+    }
+
+    fn spent_on() -> SpentOn {
+        SpentOn {
+            model: MODEL.into(),
+            spent: totals(),
         }
     }
 
@@ -1191,6 +1198,7 @@ mod tests {
                     context_window: 200_000,
                     stop_reason: Some(StopReason::ToolUse),
                 },
+                SessionEvent::Spend { models: vec![spent_on()] },
                 SessionEvent::Notice { text: TEXT.into() },
                 plan_file(),
                 SessionEvent::PlanFile { path: None, shown: false },
@@ -1461,6 +1469,7 @@ mod tests {
                 session_config(),
                 SessionConfig { thinking: None, context_window: None, ..session_config() },
             ],
+            SpentOn => [spent_on()],
             AttachedClient => [attached_client()],
             ModelInfo => [
                 model_info(),

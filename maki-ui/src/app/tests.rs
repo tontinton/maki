@@ -64,7 +64,7 @@ use maki_protocol::{
     Cursor, CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, MessageId,
     Mode as SessionMode, PermissionAsk, PlanAct, PlanOffer, ProjectAnswers, Question, QueueItemId,
     RunCause, RunId, RunOutcome, Seq, Sequenced, SessionEvent, SessionTotals, SessionView,
-    ShellEnd, ShellUpdate, SubagentEnd, SubagentStatus, TaskOwner, ToolCallId,
+    ShellEnd, ShellUpdate, SpentOn, SubagentEnd, SubagentStatus, TaskOwner, ToolCallId,
     ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
 };
 use maki_providers::provider::ProviderStatus;
@@ -1165,8 +1165,13 @@ fn session_reset_names_the_session_that_ended() {
 #[test]
 fn reset_session_clears_plan() {
     let mut app = test_app();
-    app.state.token_usage.input = 500;
-    app.state.subsidised_list_cost = Some(STORED_COST);
+    app.view.spend = vec![SpentOn {
+        model: TEST_MODEL_SPEC.into(),
+        spent: SessionTotals {
+            list_cost: Some(STORED_COST),
+            ..SessionTotals::default()
+        },
+    }];
     app.chats[0].context_size = 1000;
     app.state.mode = Mode::Build;
     app.state.plan = restored_plan("plan.md");
@@ -1178,8 +1183,7 @@ fn reset_session_clears_plan() {
     let actions = app.reset_session();
     assert!(matches!(&actions[0], Action::NewSession(_)));
     assert_eq!(app.status, Status::Idle);
-    assert_eq!(app.state.token_usage.input, 0);
-    assert_eq!(app.state.subsidised_list_cost, None);
+    assert_eq!(app.spent(), StoredTokenUsage::default());
     assert_eq!(app.chats[0].context_size, 0);
     assert_eq!(app.state.mode, Mode::Build);
     assert_eq!(app.state.plan, PlanState::None);
@@ -1984,8 +1988,8 @@ fn turn_complete_tracks_usage_and_context_per_chat() {
         None,
     ));
 
-    assert_eq!(app.state.token_usage.input, 300);
-    assert_eq!(app.state.token_usage.output, 125);
+    assert_eq!(app.spent().input, 300);
+    assert_eq!(app.spent().output, 125);
     assert_eq!(
         app.chats[0].context_size,
         main_usage.context_tokens() as u32
@@ -2040,7 +2044,7 @@ fn session_cost_sums_what_each_model_recorded() {
     app.update(sub_turn_complete());
 
     let expected = MAIN_COST.unwrap() + SUB_COST.unwrap();
-    assert_eq!(app.state.cost, Some(expected));
+    assert_eq!(app.spent().cost, Some(expected));
     let stored: f64 = app
         .state
         .session
@@ -2072,11 +2076,11 @@ const COST_WAS_NOT_BILLED: &str = "the turn must bill something for the reset to
 fn reset_session_clears_the_bill_and_the_model_breakdown() {
     let mut app = streaming_app();
     app.update(main_turn());
-    assert_eq!(app.state.cost, MAIN_COST, "{COST_WAS_NOT_BILLED}");
+    assert_eq!(app.spent().cost, MAIN_COST, "{COST_WAS_NOT_BILLED}");
 
     app.reset_session();
 
-    assert_eq!(app.state.cost, None);
+    assert_eq!(app.spent().cost, None);
     assert!(app.state.session.usage_by_spec().is_empty());
 }
 
@@ -2086,13 +2090,11 @@ fn reset_session_clears_the_bill_and_the_model_breakdown() {
 #[test_case(MAIN_COST, MAIN_COST ; "priced_turn_after_an_unpriced_one")]
 fn session_cost_counts_only_priced_turns(second: Option<f64>, expected: Option<f64>) {
     let mut app = streaming_app();
-    // How an unpriced session opens; `session_state` covers the seeding.
-    app.state.cost = None;
     app.update(agent_msg(turn_complete(MAIN_TOKENS, MAIN_MODEL, None)));
 
     app.update(agent_msg(turn_complete(MAIN_TOKENS, MAIN_MODEL, second)));
 
-    assert_eq!(app.state.cost, expected);
+    assert_eq!(app.spent().cost, expected);
 }
 
 /// The restored bill is a running total later turns add to, so a resumed
@@ -2110,14 +2112,14 @@ fn resumed_session_keeps_adding_to_the_restored_bill() {
     );
 
     app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model());
-    assert_eq!(app.state.cost, Some(RESTORED_COST));
+    assert_eq!(app.spent().cost, Some(RESTORED_COST));
     assert_eq!(app.chats[0].cost, Some(RESTORED_COST));
 
     app.status = Status::Streaming;
     app.run_id = 1;
     app.update(main_turn());
 
-    assert_eq!(app.state.cost, Some(RESTORED_COST + MAIN_COST.unwrap()));
+    assert_eq!(app.spent().cost, Some(RESTORED_COST + MAIN_COST.unwrap()));
 }
 
 /// The stored bill counts the subagents too, whose chats show their own. A rewind
@@ -2137,7 +2139,7 @@ fn a_restored_main_chat_shows_only_what_it_spent_itself() {
     app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model());
 
     let own = Some(RESTORED_COST - RESTORED_TASK_COST);
-    assert_eq!(app.state.cost, Some(RESTORED_COST));
+    assert_eq!(app.spent().cost, Some(RESTORED_COST));
     assert_eq!(app.chats[0].cost, own);
 
     rewind_confirmed(&mut app, rewind_to_second_turn());
@@ -2152,7 +2154,7 @@ fn status_bar_sigma_draws_the_session_cost() {
     app.update(main_turn());
     app.update(sub_turn_complete());
 
-    let total = app.state.cost.expect("both turns were priced");
+    let total = app.spent().cost.expect("both turns were priced");
     let sigma = format!("\u{03a3}${total:.3}");
     assert!(
         rendered(&mut app).contains(&sigma),
@@ -2459,7 +2461,7 @@ fn plugin_task_restores_with_its_owner_and_cost() {
     let mut app = app_with_plugin_task();
     plugin_event(&mut app, monitor_turn());
     assert_eq!(app.chats[1].cost, MONITOR_TURN.cost);
-    assert_eq!(app.state.cost, MONITOR_TURN.cost);
+    assert_eq!(app.spent().cost, MONITOR_TURN.cost);
     plugin_event(&mut app, monitor_history(vec![]));
     plugin_event(&mut app, AgentEvent::StreamClosed);
 
@@ -6368,8 +6370,14 @@ fn compaction_feedback_stays_out_of_history_and_updates_context(automatic: bool)
 #[test]
 fn rewind_to_first_turn_clears_everything() {
     let mut app = build_rewind_app();
-    app.state.token_usage.input = 500;
-    app.state.token_usage.output = 200;
+    let spent = StoredTokenUsage {
+        input: 500,
+        output: 200,
+        cost: Some(STORED_COST),
+        ..StoredTokenUsage::default()
+    };
+    let session = app.state.session_mut();
+    session.add_model_usage(TEST_MODEL_SPEC, "", spent);
     let entry = RewindEntry {
         turn_index: 0,
         prompt_preview: "1: first".into(),
@@ -6380,8 +6388,7 @@ fn rewind_to_first_turn_clears_everything() {
 
     assert!(app.state.session.messages().is_empty());
     assert!(!app.state.session.tool_outputs().contains_key("tool-1"));
-    assert_eq!(app.state.token_usage.input, 500);
-    assert_eq!(app.state.token_usage.output, 200);
+    assert_eq!(app.spent(), spent);
     assert_eq!(*rewind_cursor(&actions), expected);
 }
 
@@ -12363,14 +12370,13 @@ fn a_loaded_session_goes_on_from_its_stored_spend() {
     app.update(agent_msg_with_run_id(turn(), app.run_id));
 
     load_session(&mut app, stored.id, &test_model());
-    assert_eq!(app.state.token_usage, STORED_SPEND);
-    assert_eq!(app.state.cost, Some(STORED_COST));
+    assert_eq!(app.spent(), STORED_SPEND.billed(Some(STORED_COST)));
 
     app.update(agent_msg_with_run_id(turn(), app.run_id));
     let mut spent = STORED_SPEND;
     spent += NEXT_TURN;
-    assert_eq!(app.state.token_usage, spent);
-    assert_eq!(app.state.cost, Some(STORED_COST + NEXT_TURN_COST));
+    let cost = Some(STORED_COST + NEXT_TURN_COST);
+    assert_eq!(app.spent(), spent.billed(cost));
 }
 
 /// `drop_live_history` has to drop the mirror handle, or the old agent's messages land

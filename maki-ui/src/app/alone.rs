@@ -13,10 +13,12 @@ use maki_agent::{
 };
 use maki_protocol::{
     CommittedMessage, ConfigChange, DraftWriters, MessageId, Mode, PlanAct, PlanOffer, PromptInput,
-    QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent, SessionView, ToolCallId,
+    QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent, SessionView, SpentOn,
+    ToolCallId,
 };
 use maki_providers::{Message, ThinkingConfig};
 use maki_server::persist::{Keep, Recorder, Recording};
+use maki_server::projection::spent_by_model;
 use maki_server::stored_message_id;
 use maki_server::testing::stored_view;
 use maki_storage::sessions::{SessionClaim, StoredThinking, StoredWriters};
@@ -81,6 +83,7 @@ impl App {
         let queued_end = |call: &str| mailbox.as_ref()?.queued_end(call);
         let mut view = stored_view(&self.state.session, queued_end);
         view.plan_file = self.kept().plan;
+        view.spend = self.spend_saved();
         self.show_opened(Resync {
             view: Box::new(view),
             run: None,
@@ -98,9 +101,6 @@ impl App {
 
     fn record_alone(&mut self) {
         let session = &mut self.state.session;
-        if session.token_usage != self.state.token_usage {
-            Arc::make_mut(session).token_usage = self.state.token_usage;
-        }
         let id = session.id;
         name_messages(session);
         let had = self.saved.session().filter(|had| had.id == id);
@@ -203,6 +203,19 @@ impl App {
         }
         if !self.alone.is_hosted {
             self.saved.record(event, subagent, &self.view);
+        }
+    }
+
+    fn spend_saved(&self) -> Vec<SpentOn> {
+        let saved = self.saved.session();
+        spent_by_model(saved.as_ref().unwrap_or(&self.state.session))
+    }
+
+    /// What the host tells once it stored a turn.
+    pub(super) fn tell_spend_alone(&mut self) {
+        let models = self.spend_saved();
+        if models != self.view.spend {
+            self.tell_alone(SessionEvent::Spend { models });
         }
     }
 

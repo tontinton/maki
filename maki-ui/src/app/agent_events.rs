@@ -162,6 +162,7 @@ impl App {
         }
         self.store_subagents();
         self.refresh();
+        self.tell_spend_alone();
     }
 
     /// What the live tool bufs gained since the last look.

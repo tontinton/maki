@@ -9,6 +9,7 @@ use maki_protocol::{
     DoneReason, MessageId, PlanFile, QueueItemId, QueuedWork, RunCause, RunOutcome, RunRecord,
     SessionView, ToolCallId,
 };
+use maki_providers::TokenUsage;
 use maki_server::persist::{Draft, GAP};
 use maki_server::testing::sessions::{Checked, Held, end_work, hosts_go_on, is_working, trace};
 use maki_storage::sessions::SessionMeta;
@@ -341,10 +342,10 @@ impl World {
             app.state.session.revision() == stored.revision(),
             "{OLD_COPY}"
         );
+        let spent = TokenUsage::from(app.spent());
         check!(
-            app.state.token_usage == stored.token_usage,
-            "{SHORT_TOTAL}: {:?}, not {:?}",
-            app.state.token_usage,
+            spent == stored.token_usage,
+            "{SHORT_TOTAL}: {spent:?}, not {:?}",
             stored.token_usage
         );
         let told = message_ids(app.told());

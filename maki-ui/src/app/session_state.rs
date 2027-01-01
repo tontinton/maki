@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use maki_config::Effect;
-use maki_providers::{Model, RequestOptions, ThinkingConfig, TokenUsage, settle_session};
+use maki_providers::{Model, RequestOptions, ThinkingConfig};
 use maki_storage::StateDir;
 use maki_storage::sessions::{StoredEffect, StoredMode, StoredRule, StoredThinking};
 
@@ -23,16 +23,6 @@ pub(crate) struct SessionState {
     /// Before a host has it, as it was opened.
     pub session: Arc<AppSession>,
     pub model: Model,
-    pub token_usage: TokenUsage,
-    /// What the session has billed so far: the restored total plus every turn
-    /// since. Kept running, because re-deriving it from the counters would
-    /// re-price history at today's rates. `None` while nothing was priced.
-    pub cost: Option<f64>,
-    /// Sum of what subsidised turns in this session would have cost at the
-    /// provider's published list price: the total restored from the session
-    /// file plus every subsidised turn since. `None` until a subsidised turn
-    /// lands; unaffected by ordinary, per-token-billed turns.
-    pub subsidised_list_cost: Option<f64>,
     pub context_size: u32,
     /// This session's context window cap. `None` means the model's own
     /// window applies.
@@ -122,26 +112,13 @@ impl SessionState {
         session.meta.plan_written = plan.is_ready();
 
         // Saved model may differ from the live one (updated, removed, etc), so
-        // reconcile before anyone reads the toggles or prices history with them.
+        // reconcile before anyone reads the toggles.
         let asked = Asked {
             model: model.spec(),
             thinking: session.meta.thinking.map(|level| level.to_string()),
             fast: session.meta.fast && model.may_have_fast(),
         };
         let RequestOptions { thinking, fast, .. } = asked.on(&model);
-        let token_usage = session.token_usage;
-        // The host settles the rows it stores.
-        let mut rows = session.usage_by_spec().clone();
-        let cost = settle_session(&token_usage, &mut rows, &model, fast);
-        // Unlike `cost` there is nothing to settle: the list price was
-        // recorded per turn and never moves, so resuming just adds the rows
-        // back up. Without it a resumed subsidised session reads `$0.000`
-        // with no reference figure until the next turn lands.
-        let subsidised_list_cost = session
-            .usage_by_spec()
-            .values()
-            .filter_map(|usage| usage.subsidised_list_cost)
-            .reduce(|total, cost| total + cost);
         let context_size = session.meta.context_size;
 
         Self {
@@ -154,9 +131,6 @@ impl SessionState {
             model,
             context_window,
             catalog_model,
-            token_usage,
-            cost,
-            subsidised_list_cost,
             context_size,
             mode,
             plan,
@@ -308,43 +282,19 @@ mod tests {
     use super::*;
     use crate::components::{TEST_CONTEXT_WINDOW, test_model, test_pricing};
     use maki_providers::model::FastSupport;
-    use maki_providers::{FastPricing, ModelPricing, ThinkingSupport};
+    use maki_providers::{FastPricing, ThinkingSupport};
     use maki_storage::sessions::Effort;
     use test_case::test_case;
 
-    const RECORDED_COST: f64 = 0.42;
-    /// What a subsidised turn would have billed; the turn itself billed `$0`.
-    const RECORDED_LIST_COST: f64 = 1.75;
-    /// A round million, so a per-million rate reads straight off the bill.
-    const MILLION_INPUT: TokenUsage = TokenUsage {
-        input: 1_000_000,
-        output: 0,
-        cache_creation: 0,
-        cache_read: 0,
-        cost: None,
-    };
-    /// [`MILLION_INPUT`] at `test_pricing`'s standard input rate.
-    const LIST_PRICE: f64 = 3.0;
-    /// Twice the standard rate, so a resume that ignores `fast` bills half.
     const FAST_INPUT_RATE: f64 = 6.0;
     const UNRESOLVABLE_MODEL: &str = "a-model-no-table-has-ever-heard-of";
-    const FAST_FLAG_LOST: &str = "the model has fast pricing, so the flag must survive as stored";
     const THINKING_NOT_LIFTED: &str =
         "a model that requires thinking must not show, or send, thinking off";
-    const USAGE_REATTRIBUTED: &str =
-        "usage earned under another model must stay keyed to it, not move onto the adopted one";
 
     fn resumed(session: AppSession, model: &Model) -> SessionState {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         SessionState::from_session(session, model, &storage)
-    }
-
-    /// An old session: counters, no per-model breakdown.
-    fn session_with_counters() -> AppSession {
-        let mut session = AppSession::new("test-model", "/tmp");
-        session.token_usage = MILLION_INPUT;
-        session
     }
 
     fn make_plan_session(mode: Option<StoredMode>, plan_path: Option<String>) -> AppSession {
@@ -354,81 +304,11 @@ mod tests {
         session
     }
 
-    /// A resumed session opens on the bill it ran up, not on its counters
-    /// re-priced with whatever model is selected now. The model that recorded
-    /// this one prices to nothing, so only the recorded cost can answer.
-    #[test]
-    fn resumed_session_opens_on_the_cost_its_turns_recorded() {
-        let mut session = session_with_counters();
-        session.add_model_usage(
-            UNRESOLVABLE_MODEL,
-            "anthropic",
-            session.token_usage.billed(Some(RECORDED_COST)),
-        );
-        let state = resumed(session, &test_model());
-        assert_eq!(state.cost, Some(RECORDED_COST));
-    }
-
-    /// The list price is written per model and never re-derived, so a resumed
-    /// subsidised session has to add the stored rows back up. Dropping it left
-    /// the status bar on a bare `$0.000` until the next turn landed.
-    #[test]
-    fn resumed_session_restores_the_recorded_list_price() {
-        let mut session = session_with_counters();
-        session.add_model_usage(
-            UNRESOLVABLE_MODEL,
-            "anthropic",
-            session
-                .token_usage
-                .billed_with_subsidised_list_cost(Some(0.0), Some(RECORDED_LIST_COST)),
-        );
-        let state = resumed(session, &test_model());
-        assert_eq!(state.subsidised_list_cost, Some(RECORDED_LIST_COST));
-    }
-
-    /// Nothing subsidised ever ran, so there is no reference figure to show
-    /// and the status bar must not invent one.
-    #[test]
-    fn resumed_metered_session_has_no_list_price() {
-        let mut session = session_with_counters();
-        session.add_model_usage(
-            UNRESOLVABLE_MODEL,
-            "anthropic",
-            session.token_usage.billed(Some(RECORDED_COST)),
-        );
-        assert_eq!(resumed(session, &test_model()).subsidised_list_cost, None);
-    }
-
-    /// Older sessions kept counters only, and those are priced with the
-    /// session's own clamped `fast` flag. A hardcoded `false` would open a
-    /// resumed fast session on half its bill.
-    #[test_case(false => Some(LIST_PRICE)     ; "standard_rates")]
-    #[test_case(true  => Some(FAST_INPUT_RATE) ; "fast_rates")]
-    fn resume_without_a_breakdown_prices_the_counters(fast: bool) -> Option<f64> {
-        let mut session = session_with_counters();
-        session.meta.fast = fast;
-        let model = Model {
-            pricing: ModelPricing {
-                fast: Some(FastPricing {
-                    input: FAST_INPUT_RATE,
-                    output: test_pricing().output,
-                }),
-                ..test_pricing()
-            },
-            ..test_model()
-        };
-
-        let state = resumed(session, &model);
-
-        assert_eq!(state.fast, fast, "{FAST_FLAG_LOST}");
-        state.cost
-    }
-
     #[test_case(FastSupport::Pending, false, true ; "pending_preserves_saved_intent")]
     #[test_case(FastSupport::Supported, true, false ; "supported_restores_fast")]
     #[test_case(FastSupport::Unsupported, false, false ; "unsupported_clears_saved_intent")]
     fn resume_fast_support(support: FastSupport, fast: bool, pending: bool) {
-        let mut session = session_with_counters();
+        let mut session = AppSession::new("test-model", "/tmp");
         session.meta.fast = true;
         let mut model = test_model();
         model.supports_fast_override = Some(support);
@@ -438,10 +318,6 @@ mod tests {
         });
         let state = resumed(session, &model);
         assert_eq!((state.fast, state.pending_fast()), (fast, pending));
-        assert_eq!(
-            state.cost,
-            Some(if fast { FAST_INPUT_RATE } else { LIST_PRICE })
-        );
     }
 
     #[test_case(FastSupport::Supported, false, true, false ; "discovery_enables_fast")]
@@ -449,7 +325,7 @@ mod tests {
     #[test_case(FastSupport::Pending, false, false, true ; "still_pending_keeps_intent")]
     #[test_case(FastSupport::Supported, true, true, false ; "switch_keeps_pending_intent")]
     fn pending_fast_model_update(support: FastSupport, switch: bool, fast: bool, pending: bool) {
-        let mut session = session_with_counters();
+        let mut session = AppSession::new("test-model", "/tmp");
         session.meta.fast = true;
         let mut model = test_model();
         model.supports_fast_override = Some(FastSupport::Pending);
@@ -611,27 +487,5 @@ mod tests {
         state.update_model(&model);
 
         assert_eq!(state.thinking, ThinkingConfig::from(stored));
-    }
-
-    /// The host overwrites `session.model`, so the per-model breakdown is the
-    /// only record left of who earned what. Resuming onto a different model
-    /// leaves that history where it stands instead of re-keying it.
-    #[test]
-    fn adopting_a_model_leaves_recorded_usage_with_the_model_that_earned_it() {
-        let mut session = session_with_counters();
-        session.add_model_usage(
-            UNRESOLVABLE_MODEL,
-            "anthropic",
-            session.token_usage.billed(Some(RECORDED_COST)),
-        );
-
-        let state = resumed(session, &test_model());
-
-        let by_model = state.session.usage_by_spec();
-        assert!(
-            by_model.len() == 1
-                && by_model.contains_key(&format!("anthropic/{UNRESOLVABLE_MODEL}")),
-            "{USAGE_REATTRIBUTED}"
-        );
     }
 }

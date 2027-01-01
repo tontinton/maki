@@ -560,6 +560,7 @@ fn prefix_in(piece_bytes: usize, view: &SessionView, seq: Seq) -> Vec<Sequenced>
             },
         );
     }
+    prefix.replace(&view.spend, |models| SessionEvent::Spend { models });
     prefix.replace(&view.quota, |providers| SessionEvent::Quota { providers });
     if let Some(rules) = &view.permission_rules {
         prefix.push(None, SessionEvent::PermissionRules(rules.clone()));
@@ -847,8 +848,8 @@ mod tests {
     use maki_protocol::{
         AskKinds, ClientInfo, ClientKind, CommittedMessage, DraftWriters, Location, McpServer,
         McpStatus, MessageId, PermissionRules, ProviderQuota, QueueItemId, QuotaState, RunCause,
-        RunId, SessionId, ShellEnd, ShellId, SteerKind, ToolCall, ToolCallId, ToolPart, ToolStatus,
-        UiAsk, UiCallId, WinId,
+        RunId, SessionId, ShellEnd, ShellId, SpentOn, SteerKind, ToolCall, ToolCallId, ToolPart,
+        ToolStatus, UiAsk, UiCallId, WinId,
     };
     use maki_providers::{ContentBlock, Message, Role};
     use proptest::collection::vec;
@@ -1255,6 +1256,7 @@ mod tests {
     #[test_case(SessionEvent::PlanOffer { offer: PlanOffer::Open { text: TITLE.into() } } ; "plan_offer")]
     #[test_case(SessionEvent::Mcp { servers: vec![mcp_server()], error: None } ; "mcp_servers")]
     #[test_case(SessionEvent::Mcp { servers: Vec::new(), error: Some(TITLE.into()) } ; "mcp_error_alone")]
+    #[test_case(SessionEvent::Spend { models: vec![SpentOn { model: TITLE.into(), spent: SessionTotals::default() }] } ; "spend")]
     #[test_case(SessionEvent::Quota { providers: vec![ProviderQuota { provider: TITLE.into(), provider_name: None, state: QuotaState::Loading }] } ; "quota")]
     #[test_case(SessionEvent::PermissionRules(PermissionRules { rules: Vec::new(), project_read_only: false, error: None }) ; "no_permission_rules")]
     #[test_case(task_forgotten(None) ; "forgotten_task")]
