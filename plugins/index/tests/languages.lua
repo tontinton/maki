@@ -1,4 +1,5 @@
 local th = require("@maki/test_helpers")
+local helpers = require("tests.helpers")
 local indexer = require("indexer")
 local case = th.case
 local eq = th.eq
@@ -59,6 +60,23 @@ fi
 if [ -d "$HOME/.local/bin" ] ; then
     PATH="$HOME/.local/bin:$PATH"
 fi
+]==]
+
+local BUTANE_SOURCE = [==[
+variant: fcos
+version: 1.4.0
+storage:
+  files:
+    - path: /etc/hostname
+]==]
+
+local IGNITION_SOURCE = [==[
+{
+  "ignition": { "version": "3.0.0" },
+  "passwd": { "users": [] },
+  "storage": {},
+  "systemd": {}
+}
 ]==]
 
 local languages = maki.api.declare_slot(SLOT, indexer.default_languages, { capability = { "fs_read" } })
@@ -232,6 +250,20 @@ case("unsupported_type_names_it", function()
     eq(specs, nil, path)
     eq(err, indexer.UNSUPPORTED_FMT:format(shown), path)
   end
+end)
+
+case("butane_bu_files_index_as_yaml", function()
+  eq(indexer.EXT_TO_LANG.bu, "yaml")
+  local out, err = index_path("config.bu", BUTANE_SOURCE)
+  assert(out, err)
+  helpers.has(out, { "consts:", "variant", "version", "storage" })
+end)
+
+case("ignition_ign_files_index_as_json", function()
+  eq(indexer.EXT_TO_LANG.ign, "json")
+  local out, err = index_path("config.ign", IGNITION_SOURCE)
+  assert(out, err)
+  helpers.has(out, { "consts:", "ignition", "passwd", "storage", "systemd" })
 end)
 
 case("highlight_ext_by_extension_then_filename", function()

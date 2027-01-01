@@ -62,7 +62,9 @@ local EXT_TO_LANG = {
   toml = "toml",
   yaml = "yaml",
   yml = "yaml",
+  bu = "yaml",
   json = "json",
+  ign = "json",
 }
 
 local FILENAME_TO_LANG = {

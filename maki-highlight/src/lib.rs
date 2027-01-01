@@ -19,6 +19,8 @@ const TOKEN_ALIASES: &[(&str, &str)] = &[
     ("jsx", "js"),
     ("Containerfile", "dockerfile"),
     ("BUILD", "bzl"),
+    ("bu", "yaml"),
+    ("ign", "json"),
 ];
 pub const TAB_SPACES: &str = "  ";
 const BLOCK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -1138,6 +1140,8 @@ mod tests {
     #[test_case("Dockerfile", "dockerfile"; "dockerfile_name")]
     #[test_case("Containerfile", "dockerfile"; "containerfile_name")]
     #[test_case("BUILD", "bzl"; "bazel_build_name")]
+    #[test_case("bu", "yaml"; "butane_yaml")]
+    #[test_case("ign", "json"; "ignition_json")]
     fn token_alias_resolves(alias: &str, canonical: &str) {
         warmup();
         let aliased = syntax_for_token(alias);
