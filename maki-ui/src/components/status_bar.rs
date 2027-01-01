@@ -207,11 +207,14 @@ impl StatusBar {
             .as_ref()
             .map(|(msg, _)| Span::styled(format!(" {msg} "), theme::current().status_notice));
 
+        // Ahead of the name of the host. A flash brings its own.
+        let gap = usize::from(self.host.is_some() && flash_span.is_none());
+
         // Another machine words it, so it leaves half of the bar to the rest, and gives
         // way to a flash for as long as that is up.
         if let Some(trouble) = &ctx.motion.trouble {
             let flash = flash_span.as_ref().map_or(0, Span::width);
-            let room = usize::from(area.width / 2).saturating_sub(flash);
+            let room = usize::from(area.width / 2).saturating_sub(flash + gap);
             let trouble = truncate_label(&format!(" {trouble}"), room);
             left_spans.push(Span::styled(trouble, theme::current().status_retry_error));
         }
@@ -303,7 +306,7 @@ impl StatusBar {
                     .map(Span::width)
                     .sum::<usize>()
                     + CWD_MODEL_SEPARATOR.width();
-                let available = (area.width as usize).saturating_sub(reserved);
+                let available = (area.width as usize).saturating_sub(reserved + gap);
                 // The model says more than the place, which keeps the names of its host and folder.
                 let host = self.host.as_deref().map_or(0, |host| ahead(host).width());
                 let least = host + TRUNCATE_PREFIX.width() + name_of(ctx.folder).width();
@@ -595,11 +598,12 @@ mod tests {
         bar.name_host(&"box".into());
         let folder = LONG_FOLDER.repeat(3);
         let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.auto_scroll = false;
         (ctx.folder, ctx.branch) = (folder.as_str(), Some(LONG_BRANCH));
 
         let text = draw_bar(&bar, &ctx);
 
-        assert!(text.contains("box:.."), "{text}");
+        assert!(text.contains(" auto-scroll paused box:.."), "{text}");
         assert!(text.contains("repository:feature/branch "), "{text}");
     }
 
