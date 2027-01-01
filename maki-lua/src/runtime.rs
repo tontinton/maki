@@ -72,8 +72,9 @@ use crate::api::plan::{
 };
 use crate::api::session::SessionHost;
 use crate::api::slot::{
-    ChainPolicy, LayerCost, LayeredTools, Observer, PERMISSION_PROMPT_SLOT, PLAN_FORM_ACTIONS_SLOT,
-    PLAN_FORM_SLOT, SlotLayer, SlotStore, layer_plugins, run_host_chain, run_host_chain_with,
+    COMPLETION_ANSWER_SLOT, ChainPolicy, LayerCost, LayeredTools, Observer, PERMISSION_PROMPT_SLOT,
+    PLAN_FORM_ACTIONS_SLOT, PLAN_FORM_SLOT, SlotLayer, SlotStore, declared_slot, layer_plugins,
+    run_host_chain, run_host_chain_with,
 };
 use crate::api::tool::{
     DeclaredReach, LuaTool, PendingRules, PendingTool, PendingTools, ToolCallReply,
@@ -92,7 +93,7 @@ use crate::api::util::command::{
     InputRequest, LuaCommandReader, LuaCommandWriter, PlanActionOutcome, PlanFormRow, PlanMenu,
     UiAction, as_plugin_load, ui_roundtrip, ui_send,
 };
-use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json_within};
+use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json, lua_to_json_within};
 use crate::api::util::ctx::{DeadlineExpire, LuaCtx, RestoreCtx};
 use crate::api::util::pair::{Pair, err_pair};
 use crate::api::util::setup::ConfigStore;
@@ -602,6 +603,12 @@ pub enum Request {
     CollectPromptSlots {
         session: Option<String>,
         reply: oneshot::Sender<ResolvedPrompts>,
+    },
+    /// See [`EventHandle::complete`].
+    Complete {
+        session: Option<MakiId>,
+        search: Value,
+        reply: oneshot::Sender<Option<Value>>,
     },
     CollectPluginOptions {
         reply: SyncSender<PluginOptionSpecs>,
@@ -6010,6 +6017,26 @@ async fn run_prompt(
     }
 }
 
+/// Asks the completion plugin, whose own default the slot runs. `None` without that plugin.
+async fn complete(lua: &Lua, session: Option<MakiId>, search: &Value) -> Option<Value> {
+    let answer = declared_slot(lua, COMPLETION_ANSWER_SLOT)?;
+    let run = async {
+        let answer: LuaValue = answer.call_async(json_to_lua(lua, search)?).await?;
+        lua_to_json(lua, &answer)
+    };
+    // Typing in the box is not an act of the user that a source may go by.
+    let lineage = Lineage {
+        command_depth: 1,
+        session,
+        client: None,
+    };
+    run_command_under(lua, lineage, run)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "completion failed"))
+        .ok()
+        .filter(|answer| !answer.is_null())
+}
+
 /// Reads a `permission.prompt` answer, `{ decision, guidance? }`. The prompt's
 /// own answers like `allow_session` are refused, see [`LayerVerdict`] for why.
 fn prompt_answer(table: &Table) -> mlua::Result<LayerVerdict> {
@@ -6722,6 +6749,16 @@ pub fn spawn(
                                 let session = session.as_deref();
                                 let slots = LuaRuntime::collect_prompt_slots(&lua, session).await;
                                 let _ = reply.send(slots);
+                            });
+                        }
+                        Request::Complete {
+                            session,
+                            search,
+                            reply,
+                        } => {
+                            let lua = rt.lua.clone();
+                            spawn_local(async move {
+                                let _ = reply.send(complete(&lua, session, &search).await);
                             });
                         }
                         Request::CollectPluginOptions { reply } => {

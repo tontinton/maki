@@ -509,6 +509,8 @@ pub enum BuiltinAction {
     HistoryPrev,
     HistoryNext,
     Newline,
+    /// Inserts the highlighted row of the popup at the caret.
+    CompletionAccept,
     /// Moves the main chat's movable running calls to the background.
     Background,
 }
@@ -543,9 +545,12 @@ impl BuiltinAction {
             | Self::ModelPicker
             | Self::InputRaw => &[],
             Self::PopQueue => &[Permission::SessionWrite],
-            Self::Undo | Self::Redo | Self::HistoryPrev | Self::HistoryNext | Self::Newline => {
-                EDITS_TEXT
-            }
+            Self::Undo
+            | Self::Redo
+            | Self::HistoryPrev
+            | Self::HistoryNext
+            | Self::Newline
+            | Self::CompletionAccept => EDITS_TEXT,
             // Each moved call's result wakes the chat and costs a turn, the
             // price of `notify{ wake = true }`.
             Self::Background => &[Permission::Agent],

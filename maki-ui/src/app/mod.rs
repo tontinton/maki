@@ -9,6 +9,7 @@ pub(crate) mod host;
 pub(crate) mod host_lists;
 mod host_windows;
 mod image_paste;
+mod mention;
 pub(crate) mod mode;
 mod mouse;
 pub(crate) mod next;
@@ -970,6 +971,7 @@ impl App {
         if idx == self.active_chat {
             return;
         }
+        self.close_popup();
         let draft = mem::take(&mut self.chats[idx].draft);
         self.chats[self.active_chat].draft = self.input_box.swap_draft(draft);
         self.active_chat = idx;
@@ -1248,6 +1250,7 @@ impl App {
             cursor_only,
         });
         self.announced_input = now;
+        self.follow_word(cursor_only);
     }
 
     pub(crate) fn flash(&mut self, msg: String) {
@@ -1608,19 +1611,17 @@ impl App {
                 }
                 Some(vec![])
             }
-            KeyboardOwner::FilePicker if self.ends_mention(key) => Some(vec![]),
             KeyboardOwner::FilePicker => Some(match self.file_picker.handle_key(key) {
                 FilePickerModalAction::Consumed => vec![],
                 FilePickerModalAction::Select(path) => {
                     self.file_picker.close();
-                    let path = self.picked(path);
                     if let InputAction::Changed = self.input_box.handle_paste_with_spaces(&path) {
                         self.input_changed(InputWriter::Anyone);
                     }
                     vec![]
                 }
                 FilePickerModalAction::Close => {
-                    self.leave_files();
+                    self.file_picker.close();
                     vec![]
                 }
             }),
@@ -1708,10 +1709,7 @@ impl App {
                 Some(vec![])
             }
             KeyboardOwner::Chat => {
-                if self.host_forms.comes_back(key)
-                    || self.holds_for_next(key)
-                    || self.starts_mention(key)
-                {
+                if self.host_forms.comes_back(key) || self.holds_for_next(key) {
                     return Some(vec![]);
                 }
                 if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
@@ -1723,7 +1721,7 @@ impl App {
                 // a plugin holding `<Tab>` or `<CR>` must not take them from the `/`
                 // command the user is typing into.
                 match self.dispatch_command_palette(key, sight, None) {
-                    PaletteKey::Passthrough => None,
+                    PaletteKey::Passthrough => self.popup_key(key).then(Vec::new),
                     PaletteKey::Swallowed => Some(vec![]),
                     PaletteKey::Handled(actions) => Some(actions),
                     PaletteKey::Refused(refusal) => {
@@ -1870,6 +1868,7 @@ impl App {
     fn run_builtin_action(&mut self, action: BuiltinAction) -> (bool, Vec<Action>) {
         let handled = match action {
             BuiltinAction::FilePicker => self.open_files(),
+            BuiltinAction::CompletionAccept => self.accept_completion(),
             BuiltinAction::Search => {
                 let chat = &self.chats[self.active_chat];
                 self.search_modal
@@ -2806,7 +2805,6 @@ impl App {
         #[cfg(not(test))]
         let projected = Dirty::NO;
         projected
-            | self.tick_files()
             | self.float_mgr.tick()
             | self.tick_typeahead()
             | self.tick_host_windows()
@@ -2820,8 +2818,9 @@ impl App {
             | self.poll_input_rules()
             | Dirty::from(self.input_box.poll_decor())
             | self.tick_plan()
-            | self.file_picker.tick()
             | self.tick_input_changed()
+            | self.tick_files()
+            | self.file_picker.tick()
             | self.tick_background_moves()
             | Dirty::any(self.chats.iter_mut().map(Chat::tick))
     }
@@ -2892,6 +2891,7 @@ impl App {
             self.chats[self.active_chat].cadence(),
             // A Ctrl+B reply wakes nothing, so the loop polls until it is in.
             Cadence::when(!self.background_moves.pending.is_empty(), Cadence::PENDING),
+            Cadence::when(self.lists.is_pending(), Cadence::PENDING),
         ])
     }
 

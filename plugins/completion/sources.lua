@@ -7,7 +7,7 @@
 -- the loaded plugins say right now, so an unloaded plugin's source leaves with
 -- its layer and nothing can go stale.
 --
--- The chain only gathers the list. The menu then asks every source side by
+-- The chain only gathers the list. `answer.lua` then asks every source side by
 -- side, since sources add rows and never rewrite each other's.
 
 local Sources = {}
@@ -27,7 +27,6 @@ local MAX_TEXT = 120
 -- A `label` is drawn dim after the text, cut to this many characters.
 local MAX_LABEL = 60
 local ELLIPSIS = "…"
-local LABEL_GAP = "  "
 -- Code points that draw as nothing or turn the text around them: the C1
 -- controls, the Unicode format characters that hide or reorder text, the
 -- Hangul fillers and the combining grapheme joiner. Other combining marks
@@ -116,14 +115,6 @@ function Sources.collect()
   return out
 end
 
-function Sources.triggers(sources)
-  local out = {}
-  for i, source in ipairs(sources) do
-    out[i] = source.trigger
-  end
-  return table.concat(out)
-end
-
 function Sources.for_trigger(sources, trigger)
   local out = {}
   for _, source in ipairs(sources) do
@@ -170,10 +161,10 @@ local function shows_whole(text: string)
   return text ~= "" and #text <= MAX_TEXT and not text:find("%c") and utf8.len(text) ~= nil and not has_hidden(text)
 end
 
--- {label} as one dim line after the row's text: controls become spaces, the
+-- {label} as one line after the row's text: controls become spaces, the
 -- characters in {HIDDEN} go, and the rest is cut to {MAX_LABEL}. Nil when
 -- nothing is left to show.
-local function detail_of(label)
+local function label_of(label)
   if type(label) ~= "string" or not utf8.len(label) then
     return nil
   end
@@ -191,8 +182,8 @@ local function detail_of(label)
       count = count + 1
     end
   end
-  local detail = table.concat(out):match("^%s*(.-)%s*$")
-  return detail ~= "" and LABEL_GAP .. detail or nil
+  local shown = table.concat(out):match("^%s*(.-)%s*$")
+  return shown ~= "" and shown or nil
 end
 
 -- An item without `text` has nothing to insert, so it is skipped rather than
@@ -205,21 +196,11 @@ local function rows_of(items)
   for _, item in ipairs(items) do
     if type(item) == "table" and type(item.text) == "string" and shows_whole(item.text) then
       rows[#rows + 1] = {
-        label = item.text,
-        detail = detail_of(item.label),
-        insert = item.text,
+        text = item.text,
+        label = label_of(item.label),
         score = score_of(item),
-        highlights = {},
       }
     end
-  end
-  return rows
-end
-
-function Sources.file_rows(items)
-  local rows = {}
-  for i, item in ipairs(items) do
-    rows[i] = { label = item.path, insert = item.path, score = FILE_SCORE, highlights = item.highlights }
   end
   return rows
 end
@@ -238,20 +219,14 @@ function Sources.ask(source, query, ctx, on_rows)
   end)
 end
 
--- Highest score first. Ties keep the order rows came in: files first, then
--- the sources in the order the slot listed them. `table.sort` is not stable,
--- hence the explicit rank.
-function Sources.merge(files, answers, order, limit)
+-- The {limit} best rows of {answers}, highest score first. Ties keep the order
+-- the slot listed the sources in. `table.sort` is not stable, hence the
+-- explicit rank. The client puts the files in between, at {FILE_SCORE}.
+function Sources.merge(answers, order, waiting, limit)
   local all = {}
-  local function add(row)
-    all[#all + 1] = { row = row, rank = #all + 1 }
-  end
-  for _, row in ipairs(files) do
-    add(row)
-  end
   for _, name in ipairs(order) do
     for _, row in ipairs(answers[name] or {}) do
-      add(row)
+      all[#all + 1] = { row = row, rank = #all + 1, stale = waiting[name] == true }
     end
   end
   table.sort(all, function(a, b)
@@ -262,7 +237,13 @@ function Sources.merge(files, answers, order, limit)
   end)
   local out = {}
   for i = 1, math.min(limit, #all) do
-    out[i] = all[i].row
+    local row = all[i].row
+    out[i] = {
+      text = row.text,
+      label = row.label,
+      above_files = row.score > FILE_SCORE,
+      stale = all[i].stale,
+    }
   end
   return out
 end

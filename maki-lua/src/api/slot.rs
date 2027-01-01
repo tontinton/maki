@@ -33,6 +33,9 @@ pub(crate) const ANY_TOOL: &str = "*";
 /// Fired where the permission prompt would show. The default is the prompt
 /// itself, so a layer either answers for the user or passes the call on.
 pub(crate) const PERMISSION_PROMPT_SLOT: &str = "permission.prompt";
+/// How the bundled completion plugin answers the host. Not for other plugins, which layer
+/// `completion.sources`.
+pub(crate) const COMPLETION_ANSWER_SLOT: &str = "completion.answer";
 
 /// Fired when the agent finishes writing a plan. The default opens the
 /// built-in plan form, so a layer that answers `false` owns the surface for
@@ -621,6 +624,12 @@ pub(crate) fn layer_plugins(lua: &Lua, name: &str) -> String {
         .map(|l| l.plugin.as_ref())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The slot {name} as its owner can call it. `None` while no plugin declares it.
+pub(crate) fn declared_slot(lua: &Lua, name: &str) -> Option<Function> {
+    let (_, default, ..) = snapshot(lua, name)?;
+    default.and_then(|_| make_callable(lua, name.to_owned()).ok())
 }
 
 /// The callable closes over `name` only and reads the store on every call,

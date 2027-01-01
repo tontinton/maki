@@ -51,10 +51,10 @@ pub use outbox::{HostLink, LinkState, Outbox, SameProcess, is_for_a_plugin, is_u
 pub use plain::{plain_line, plain_text};
 pub use session::{
     ApiError, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream, ExcludedTools,
-    FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig,
-    NOT_SUPPORTED_BY_HOST, NameValue, OpenSession, Policy, QuestionMode, RejectCode, ResumePoint,
-    SessionApi, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
-    Subscriber, Subscription, TokenUsage, TrustGrant, feature,
+    FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig, Mention,
+    NOT_SUPPORTED_BY_HOST, NameValue, Offer, Offers, OpenSession, Policy, QuestionMode, RejectCode,
+    ResumePoint, SessionApi, SessionInfo, SessionSummary, SessionTotals, StartConfig,
+    SubscribeRequest, Subscriber, Subscription, TokenUsage, TrustGrant, feature,
 };
 pub use tasks::{Task, TaskOwner, TaskStatus, is_wrapper, moves_tasks, part_task_id};
 pub use terminal::{
@@ -903,6 +903,33 @@ mod tests {
         }
     }
 
+    fn mention() -> Mention {
+        Mention {
+            session: SessionId(SESSION.into()),
+            client: TEXT.into(),
+            nth: 1,
+            trigger: '@',
+            start: 4,
+        }
+    }
+
+    fn offers() -> Offers {
+        Offers {
+            max_items: 10,
+            rows: vec![offer()],
+            complete: true,
+        }
+    }
+
+    fn offer() -> Offer {
+        Offer {
+            text: TEXT.into(),
+            label: Some(TEXT.into()),
+            above_files: true,
+            stale: true,
+        }
+    }
+
     fn mcp_server() -> McpServer {
         McpServer {
             name: PLUGIN.into(),
@@ -1621,8 +1648,17 @@ mod tests {
                 session_summary(),
                 SessionSummary { title: None, updated_at: None, state: None, ..session_summary() },
             ],
-            FileSearch => [FileSearch { cwd: CWD.into(), query: TEXT.into() }],
-            FoundFiles => [FoundFiles { paths: vec![PATH.into()], complete: true }],
+            FileSearch => [
+                FileSearch { cwd: CWD.into(), query: TEXT.into(), mention: Some(mention()) },
+                FileSearch { cwd: CWD.into(), query: TEXT.into(), mention: None },
+            ],
+            Mention => [mention()],
+            FoundFiles => [
+                FoundFiles { paths: vec![PATH.into()], complete: true, offers: Some(offers()) },
+                FoundFiles { paths: vec![PATH.into()], complete: true, offers: None },
+            ],
+            Offers => [offers()],
+            Offer => [offer(), Offer { label: None, ..offer() }],
             OpenTerminal => [OpenTerminal {
                 program: TerminalProgram::Shell,
                 term: TERM.into(),

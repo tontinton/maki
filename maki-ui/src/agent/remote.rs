@@ -1609,6 +1609,7 @@ mod tests {
                 search: FileSearch {
                     cwd: CWD.into(),
                     query: name(),
+                    mention: None,
                 },
                 reply: oneshot::channel().0,
             },

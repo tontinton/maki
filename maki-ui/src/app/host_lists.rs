@@ -1,22 +1,20 @@
-//! The files behind Ctrl+S and an `@`, and what only the host of a session can ask its
+//! The files behind Ctrl+S and for the popup of [`super::mention`], and what only the host of a session can ask its
 //! providers: their models, and what is left of the quota.
 
+use std::mem;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::FileIndex;
-use maki_protocol::{FileSearch, FoundFiles};
+use maki_protocol::{FileSearch, FoundFiles, Mention, SessionId};
+use maki_storage::id::MakiId;
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 
-use super::{App, InputWriter};
-use crate::components::input::InputAction;
+use super::App;
+use super::mention::Popup;
 use crate::components::{Action, Overlay, Reply};
 use crate::repaint::Dirty;
 
-const MENTION: char = '@';
-/// It ends a mention, as in the popup of a local tab.
-const MENTION_END: char = ' ';
 const NO_ANSWER: &str = "the host gave no answer";
 /// Not "empty": a directory full of ignored files walks up just as short.
 pub(crate) const NOTHING_TO_PICK_MSG: &str = "Nothing to pick in the current directory";
@@ -53,16 +51,18 @@ impl<T> Asked<T> {
 }
 
 pub(super) struct HostLists {
-    /// What the host found last, for the open file picker. That narrows it at once as the
-    /// user types, and the answer of the host takes its place.
-    files: FileIndex,
+    /// What the host found last, for the open file picker or the popup. Both narrow it at once
+    /// as the user types, and the answer of the host takes its place.
+    pub files: FileIndex,
     found: Asked<FoundFiles>,
     /// What `found` or the last answer is for.
-    searched: Option<String>,
-    /// The host still read its folder, so the same query finds more then.
+    searched: Option<FileSearch>,
+    /// The host has more by then, so the same question is worth asking again.
     again_at: Option<Instant>,
-    /// An `@` opened the file picker, and is still in the box.
-    is_mention: bool,
+    pub popup: Option<Popup>,
+    /// See [`Mention::client`] and [`Mention::nth`].
+    client: String,
+    pub nth: u32,
 }
 
 impl Default for HostLists {
@@ -72,8 +72,33 @@ impl Default for HostLists {
             found: Asked::default(),
             searched: None,
             again_at: None,
-            is_mention: false,
+            popup: None,
+            client: MakiId::generate().to_string(),
+            nth: 0,
         }
+    }
+}
+
+impl HostLists {
+    /// The next question is about something else.
+    pub(super) fn forget(&mut self) {
+        self.files = FileIndex::detached("");
+        self.found = Asked::default();
+        self.searched = None;
+        self.again_at = None;
+    }
+
+    fn take_in(&mut self, found: &mut FoundFiles) {
+        let is_complete = found.complete && found.offers.as_ref().is_none_or(|it| it.complete);
+        self.again_at = (!is_complete).then(|| Instant::now() + ASKS_AGAIN_AFTER);
+        self.files
+            .publish(mem::take(&mut found.paths), found.complete);
+    }
+
+    /// A tick has something to do for the popup soon.
+    pub(super) fn is_pending(&self) -> bool {
+        let popup = self.popup.as_ref();
+        popup.is_some_and(|it| it.narrows_at.is_some() || self.again_at.is_some())
     }
 }
 
@@ -84,75 +109,14 @@ impl App {
             self.flash(why.into());
             return false;
         }
-        self.lists = HostLists::default();
+        self.close_popup();
+        self.lists.forget();
         self.file_picker.open(&self.lists.files);
         true
     }
 
-    /// Whether `key` is an `@` that starts a word, which goes into the box and opens the
-    /// file picker over it. A plugin in the process of its host reaches the box and completes
-    /// it there.
-    pub(super) fn starts_mention(&mut self, key: KeyEvent) -> bool {
-        if self.own_host.is_some() {
-            return false;
-        }
-        let is_typed = key.code == KeyCode::Char(MENTION)
-            && !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        if !is_typed || !self.input_focused() || self.out_of_reach().is_some() {
-            return false;
-        }
-        let buffer = &self.input_box.buffer;
-        let before = &buffer.value()[..buffer.cursor_byte()];
-        if !before.is_empty() && !before.ends_with(char::is_whitespace) {
-            return false;
-        }
-        self.type_in(&MENTION.to_string());
-        self.open_files();
-        self.lists.is_mention = true;
-        true
-    }
-
-    fn type_in(&mut self, text: &str) {
-        if let InputAction::Changed = self.input_box.handle_paste(text) {
-            self.input_changed(InputWriter::Anyone);
-        }
-    }
-
-    pub(super) fn ends_mention(&mut self, key: KeyEvent) -> bool {
-        let ends = key.code == KeyCode::Char(MENTION_END) && self.lists.is_mention;
-        if ends {
-            self.leave_files();
-            self.type_in(&MENTION_END.to_string());
-        }
-        ends
-    }
-
-    /// Closes the file picker without a pick. What was typed in it goes behind the `@`, as
-    /// it may have been no file at all.
-    pub(super) fn leave_files(&mut self) {
-        let typed = self.file_picker.query().map(str::to_owned);
-        self.file_picker.close();
-        if let Some(typed) = typed.filter(|_| self.lists.is_mention) {
-            self.type_in(&typed);
-        }
-    }
-
-    /// What a pick of `path` puts in the box. For a mention it takes the place of the `@`.
-    pub(super) fn picked(&mut self, path: String) -> String {
-        if !self.lists.is_mention {
-            return path;
-        }
-        let buffer = &mut self.input_box.buffer;
-        if buffer.value()[..buffer.cursor_byte()].ends_with(MENTION) {
-            buffer.remove_char();
-        }
-        format!("{path}{MENTION_END}")
-    }
-
     /// Why the host can look nothing up now. A question it never gets would hold up a quit.
-    fn cannot_ask(&self) -> Option<&'static str> {
+    pub(super) fn cannot_ask(&self) -> Option<&'static str> {
         let over = self.is_over().then(|| self.why_over());
         over.or_else(|| self.out_of_reach())
     }
@@ -173,55 +137,90 @@ impl App {
         }
     }
 
-    /// Takes in what the host found and asks for what the file picker needs next, ahead of
-    /// its tick. It draws what `files` has, so nothing here owes a frame but a refusal.
-    pub(super) fn tick_files(&mut self) -> Dirty {
-        let lists = &mut self.lists;
-        let Some(query) = self.file_picker.query().map(str::to_owned) else {
-            lists.found = Asked::default();
-            return Dirty::NO;
+    /// What the open file picker or the popup shows.
+    fn wanted(&self) -> Option<FileSearch> {
+        let (query, mention) = match (self.file_picker.query(), &self.lists.popup) {
+            (Some(query), _) => (query, None),
+            (None, Some(popup)) if !popup.is_off => {
+                let mention = Mention {
+                    session: SessionId(self.state.id.to_string()),
+                    client: self.lists.client.clone(),
+                    nth: popup.nth,
+                    trigger: popup.word.trigger,
+                    start: popup.word.start,
+                };
+                (popup.word.query.as_str(), Some(mention))
+            }
+            _ => return None,
         };
+        Some(FileSearch {
+            cwd: self.state.cwd.clone(),
+            query: query.to_owned(),
+            mention,
+        })
+    }
+
+    /// Takes in what the host found and asks for what is needed next, ahead of the tick of the
+    /// file picker. That one draws what `files` has, so nothing here owes it a frame but a
+    /// refusal.
+    pub(super) fn tick_files(&mut self) -> Dirty {
+        let drawn = self.tick_popup();
+        let Some(search) = self.wanted() else {
+            self.lists.found = Asked::default();
+            return drawn;
+        };
+        let is_popup = search.mention.is_some();
+        let lists = &mut self.lists;
         // An answer to what was typed before would put its best match on top.
-        let is_new = lists.searched.as_ref() != Some(&query);
+        let is_new = lists.searched.as_ref() != Some(&search);
         let answer = match is_new {
             true => None,
             false => lists.found.answer(),
         };
+        let mut dirty = drawn;
         let refusal = match answer {
             None => None,
-            Some(Ok(found)) if found.complete && found.paths.is_empty() && query.is_empty() => {
+            // A word that completes nothing may be just that.
+            Some(Err(_)) if is_popup => {
+                self.close_popup();
+                return Dirty::YES;
+            }
+            Some(Ok(mut found)) if is_popup => {
+                lists.take_in(&mut found);
+                self.popup_answered(found);
+                dirty = Dirty::YES;
+                None
+            }
+            Some(Ok(found))
+                if found.complete && found.paths.is_empty() && search.query.is_empty() =>
+            {
                 Some(NOTHING_TO_PICK_MSG.to_owned())
             }
-            Some(Ok(FoundFiles { paths, complete })) => {
-                lists.again_at = (!complete).then(|| Instant::now() + ASKS_AGAIN_AFTER);
-                lists.files.publish(paths, complete);
+            Some(Ok(mut found)) => {
+                lists.take_in(&mut found);
                 self.file_picker.answered();
                 None
             }
             Some(Err(why)) => Some(why),
         };
         if let Some(why) = refusal {
-            self.leave_files();
+            self.file_picker.close();
             self.flash(why);
             return Dirty::YES;
         }
         let lists = &mut self.lists;
         let is_due = lists.again_at.is_some_and(|at| at <= Instant::now());
         if !is_new && !is_due {
-            return Dirty::NO;
+            return dirty;
         }
         if is_new {
             self.file_picker.asked();
         }
         lists.again_at = None;
-        lists.searched = Some(query.clone());
-        let search = FileSearch {
-            cwd: self.state.cwd.clone(),
-            query,
-        };
+        lists.searched = Some(search.clone());
         let reply = lists.found.ask();
         self.pending_actions
             .push(Action::ListFiles { search, reply });
-        Dirty::NO
+        dirty
     }
 }

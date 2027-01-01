@@ -16,6 +16,7 @@ use maki_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use maki_agent::tools::ToolRegistry;
 use maki_config::{GatedFile, PluginsConfig, ProjectConfig, RawConfig};
 use maki_providers::plugin::{DeclAuthority, keep_granted};
+use serde_json::Value;
 use tokio::runtime::{Builder, EnterGuard, Handle, Runtime, RuntimeFlavor};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -1274,6 +1275,18 @@ impl EventHandle {
             reply: tx,
         });
         rx.await.unwrap_or_default()
+    }
+
+    /// What the completion plugin answers to {search}, which is a `FileSearch` of the protocol
+    /// with a mention. `None` if nothing completes there.
+    pub async fn complete(&self, session: Option<MakiId>, search: Value) -> Option<Value> {
+        let (reply, answer) = oneshot::channel();
+        let _ = self.prio_tx.send(Request::Complete {
+            session,
+            search,
+            reply,
+        });
+        answer.await.ok().flatten()
     }
 
     pub fn request_restore(&self, item: RestoreItem, event_tx: maki_agent::EventSender) {

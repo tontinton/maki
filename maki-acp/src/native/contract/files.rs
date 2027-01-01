@@ -21,6 +21,7 @@ async fn the_files_of_the_host_cross_the_wire() {
     let search = FileSearch {
         cwd: cwd.path().to_path_buf(),
         query: FILE.into(),
+        mention: None,
     };
     let found = loop {
         let found = remote.files(search.clone()).await.unwrap();

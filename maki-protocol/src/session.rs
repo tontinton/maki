@@ -320,6 +320,24 @@ pub struct FileSearch {
     pub cwd: PathBuf,
     /// What the user typed. Empty lists any.
     pub query: String,
+    /// Set for the popup at the caret of the input box, whose rows the plugins of the host add
+    /// to. Only an `@` finds files then.
+    pub mention: Option<Mention>,
+}
+
+/// The word at the caret that opens the popup. The same one again gets what its sources said
+/// since, and a new `nth` asks them anew.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mention {
+    pub session: SessionId,
+    /// The input box it is typed in.
+    pub client: String,
+    pub nth: u32,
+    /// What opens it, like `@` or the `#` of a plugin.
+    pub trigger: char,
+    /// The byte of the trigger in the text. Typing on at the same one keeps the rows of a
+    /// source until it answers again.
+    pub start: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -328,6 +346,31 @@ pub struct FoundFiles {
     pub paths: Vec<String>,
     /// `false` while the host still reads the folder, so the same search finds more later.
     pub complete: bool,
+    /// For a [`Mention`]. `None` if nothing opens a popup there.
+    pub offers: Option<Offers>,
+}
+
+/// What the plugins of the host add to the files of a popup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offers {
+    /// How many rows the popup shows, files included.
+    pub max_items: usize,
+    /// Best first.
+    #[serde(default)]
+    pub rows: Vec<Offer>,
+    /// `false` while a source has not answered.
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offer {
+    /// Shown, and what a pick inserts.
+    pub text: String,
+    pub label: Option<String>,
+    /// The rest goes below the files.
+    pub above_files: bool,
+    /// From the query before, as its source has not answered this one.
+    pub stale: bool,
 }
 
 /// What [`SessionApi::trust`] did.

@@ -57,17 +57,18 @@ use maki_lua::{
     Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, InputRequest,
     InputSubmit, KeybindTicket, LuaCommandInfo, LuaCommandReader, Missing, PASTE, PackCommand,
     PackPlan, PackPreparation, PackReport, Permission, PlanActionOutcome, PluginHost,
-    PluginPermissions, Split, TextEdit, UiAction, WinCommand,
+    PluginPermissions, Split, TextEdit, UiAction,
 };
 use maki_protocol::{
     Ask, AskAnswer, AskId, AskKinds, AskResolver, AttachedClient, BackgroundTask, ClientInfo,
     ClientKind, CommandInfo, CommandKey, CommittedMessage, Cursor, CursorSide,
-    DoneReason as WireDoneReason, Failure, FailureKind, HostLink, MessageId, Mode as SessionMode,
-    ModelInfo, ModelList, ModelProvider, OpenPick, OpenSession as HostedSession, OpenWindow,
-    Origin, PermissionAnswer, PermissionAsk, PlanAct, PlanFile, PlanOffer, ProjectAnswers,
-    ProviderState, Question, QueueItemId, RunCause, RunId, RunOutcome, SameProcess, Seq, Sequenced,
-    SessionEvent, SessionId, SessionTotals, SessionView, ShellEnd, ShellUpdate, Subscriber,
-    SubscriptionId, TaskOwner, ToolCallId, ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
+    DoneReason as WireDoneReason, Failure, FailureKind, FoundFiles, HostLink, MessageId,
+    Mode as SessionMode, ModelInfo, ModelList, ModelProvider, Offer, Offers, OpenPick,
+    OpenSession as HostedSession, OpenWindow, Origin, PermissionAnswer, PermissionAsk, PlanAct,
+    PlanFile, PlanOffer, ProjectAnswers, ProviderState, Question, QueueItemId, RunCause, RunId,
+    RunOutcome, SameProcess, Seq, Sequenced, SessionEvent, SessionId, SessionTotals, SessionView,
+    ShellEnd, ShellUpdate, Subscriber, SubscriptionId, TaskOwner, ToolCallId,
+    ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
 };
 use maki_providers::{
     ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, TaskAnswer,
@@ -9425,18 +9426,6 @@ fn an_action_writes_the_input_with_its_price_alone() {
     );
 }
 
-/// A source for `$` that answers at once, so the real completion popup opens
-/// without walking a tree.
-const SKILL_SOURCE_PLUGIN: &str = r#"
-maki.api.set_slot("completion.sources", function(prev, list)
-  table.insert(list, {
-    name = "skills",
-    trigger = "$",
-    complete = function() return { { text = "$review" } } end,
-  })
-  return prev(list)
-end)
-"#;
 const USER_CONFIG: &str = "global/init.lua";
 /// The `<Tab>` a user composes in `init.lua`. `ghost.accept` belongs to a
 /// plugin that is not loaded.
@@ -9447,25 +9436,32 @@ maki.keymap.set("i", "<Tab>", function(ev)
   ev.fallback()
 end)
 "#;
-const POPUP_NEVER_SHOWN: &str = "the completion popup never came up";
+const POPUP_ROW: &str = "$review";
 
-/// Plays the event loop until the completion popup is on screen with its
-/// rows, which it shows only after painting them.
-fn serve_until_popup(ui: &mut UnboundedReceiver<UiAction>) -> UnboundedReceiver<WinCommand> {
-    loop {
-        match wait_next(ui, HANDLER_TIMEOUT).expect(POPUP_NEVER_SHOWN) {
-            UiAction::Session { reply_tx, .. } => {
-                let _ = reply_tx.send(Ok(serde_json::json!({ "cwd": "/" })));
-            }
-            UiAction::OpenWin { mut cmd_rx, .. } => loop {
-                let cmd = wait_next(&mut cmd_rx, HANDLER_TIMEOUT).expect(POPUP_NEVER_SHOWN);
-                if matches!(cmd, WinCommand::SetVisible(true)) {
-                    return cmd_rx;
-                }
-            },
-            _ => {}
-        }
-    }
+/// What the host answers as the user types `$re`, for a source that offers one row.
+fn answer_popup(app: &mut App) {
+    let _ = app.tick();
+    let Some(Action::ListFiles { search, reply }) = app.pending_actions.pop() else {
+        panic!("the tab asks its host");
+    };
+    assert_eq!(search.mention.unwrap().trigger, '$');
+    let row = Offer {
+        text: POPUP_ROW.into(),
+        label: None,
+        above_files: false,
+        stale: false,
+    };
+    let offers = Offers {
+        max_items: 1,
+        rows: vec![row],
+        complete: true,
+    };
+    let _ = reply.send(Ok(FoundFiles {
+        paths: Vec::new(),
+        complete: true,
+        offers: Some(offers),
+    }));
+    let _ = app.tick();
 }
 
 /// `completion.accept` asks its callers for all it uses, sending what it
@@ -9485,7 +9481,6 @@ fn tab_composed_in_init_lua_accepts_a_completion_or_falls_back(
         ..PluginsConfig::default()
     })
     .unwrap();
-    host.load_source("skills", SKILL_SOURCE_PLUGIN).unwrap();
     host.load_source_with_permissions(
         USER_CONFIG,
         TAB_COMPOSITION,
@@ -9495,16 +9490,15 @@ fn tab_composed_in_init_lua_accepts_a_completion_or_falls_back(
     let (mut app, mut ui) = hosted_app(&mut host);
 
     type_keys(&mut app, "$re");
-    let _ = app.tick();
-    let _popup = serve_until_popup(&mut ui);
+    answer_popup(&mut app);
     let mode = app.state.mode();
     app.update(Msg::Key(key(KeyCode::Tab)));
     let asked = serve_handler(&mut app, &mut ui).0;
 
     match missing {
         None => {
-            assert_eq!(asked, [ASKED_EDIT]);
-            assert_eq!(app.input_box.buffer.value(), "$review ");
+            assert!(asked.is_empty(), "{asked:?}");
+            assert_eq!(app.input_box.buffer.value(), format!("{POPUP_ROW} "));
             app.update(Msg::Key(key(KeyCode::Tab)));
             assert_eq!(serve_handler(&mut app, &mut ui).0, [ASKED_FALLBACK]);
             press_enter(&mut app).unwrap();

@@ -16,11 +16,12 @@ use maki_lua::agent_autocmd::{self, HostEvent};
 use maki_lua::{
     CommandCaller, EventHandle, KeybindTicket, LuaCommandInfo, MoveOutcome, RestoreItem, UiAction,
 };
-use maki_protocol::{Ask, AskId, SessionId, SubscriptionId, ToolCallId};
+use maki_protocol::{Ask, AskId, FileSearch, Offers, SessionId, SubscriptionId, ToolCallId};
 use maki_providers::provider::BoxFuture;
 use maki_storage::id::{MakiId, SessionRef};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
+use tracing::warn;
 
 /// Hops of `maki.api.run_command` behind what the user typed.
 const TYPED: u8 = 0;
@@ -134,6 +135,17 @@ impl LuaHost {
     /// `false` when the plugins are gone, and nobody runs the handler.
     pub(crate) fn press(&self, ticket: KeybindTicket) -> bool {
         self.handle.run_keybind_callback(ticket)
+    }
+
+    /// What the sources of plugins say to a [`FileSearch::mention`]. `None` if nothing
+    /// completes there.
+    pub(crate) async fn offers(&self, search: &FileSearch) -> Option<Offers> {
+        let session = search.mention.as_ref()?.session.0.parse().ok();
+        let search = serde_json::to_value(search).ok()?;
+        let answer = self.handle.complete(session, search).await?;
+        serde_json::from_value(answer)
+            .inspect_err(|error| warn!(%error, "completion answered off contract"))
+            .ok()
     }
 
     /// A queued request, so its handlers may run after those of a key pressed later.

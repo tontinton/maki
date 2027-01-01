@@ -1,12 +1,13 @@
-//! The files behind an `@`, the quota, and how the providers are in a tab on another host.
+//! The files of the picker and of the popup at the caret, the quota, and how the providers are in a tab on another host.
 
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_protocol::{
-    Command, FoundFiles, LinkState, ModelInfo, ModelList, ModelProvider, ProviderQuota,
-    ProviderState, QuotaLimit, QuotaState, SessionEvent, SessionTotals, SessionView, SpentOn,
+    Command, FileSearch, FoundFiles, LinkState, ModelInfo, ModelList, ModelProvider, Offer, Offers,
+    ProviderQuota, ProviderState, QuotaLimit, QuotaState, SessionEvent, SessionTotals, SessionView,
+    SpentOn,
 };
 use test_case::test_case;
 
@@ -58,16 +59,29 @@ impl There {
     /// The search the file picker asked for last, and where the answer goes. It waits a moment
     /// ahead of the same one again.
     fn searched(&mut self) -> (String, Reply<FoundFiles>) {
+        let (search, reply) = self.asked();
+        (search.query, reply)
+    }
+
+    fn asked(&mut self) -> (FileSearch, Reply<FoundFiles>) {
         let gives_up = Instant::now() + PATIENCE;
         loop {
             let _ = self.app.tick();
             if let Some(Action::ListFiles { search, reply }) = self.app.pending_actions.pop() {
                 assert_eq!(search.cwd, self.app.state.cwd);
-                return (search.query, reply);
+                return (search, reply);
             }
             assert!(Instant::now() < gives_up, "{NOT_ASKED}");
             thread::yield_now();
         }
+    }
+
+    /// What the host knows goes up as the answer to the word at the caret.
+    fn offers(&mut self, found: Result<FoundFiles, String>) {
+        let (search, reply) = self.asked();
+        assert!(search.mention.is_some());
+        reply.send(found).unwrap();
+        let _ = self.app.tick();
     }
 
     /// The matcher answers on a thread of its own.
@@ -114,44 +128,200 @@ fn found(paths: &[&str]) -> Result<FoundFiles, String> {
     Ok(FoundFiles {
         paths: paths.iter().map(|path| (*path).to_owned()).collect(),
         complete: true,
+        offers: None,
     })
 }
 
-#[test]
-fn a_mention_becomes_a_path_of_the_host() {
-    let mut there = There::open(view_with(config()));
+/// For the popup at the caret, in which plugins offer `rows`.
+fn completed(paths: &[&str], rows: Vec<Offer>) -> Result<FoundFiles, String> {
+    Ok(FoundFiles {
+        offers: Some(Offers {
+            max_items: 3,
+            rows,
+            complete: true,
+        }),
+        ..found(paths)?
+    })
+}
+
+fn offer(text: &str, above_files: bool) -> Offer {
+    Offer {
+        text: text.into(),
+        label: None,
+        above_files,
+        stale: false,
+    }
+}
+
+const FOOTER: &str = "↑/↓ move Enter insert Esc close";
+const ISSUE: &str = "#12";
+const LABEL: &str = "crash on start";
+const SCANNING: &str = "scanning…";
+const NO_MATCHES: &str = "no matches";
+
+#[test_case(There::open ; "on_another_host")]
+#[test_case(There::here ; "in_this_process")]
+fn a_mention_becomes_a_path_of_the_host(open: fn(SessionView) -> There) {
+    let mut there = open(view_with(config()));
     type_text(&mut there.app, "read @");
-    let (query, reply) = there.searched();
-    assert_eq!(query, "");
-    reply.send(found(&[NOTES, MAIN])).unwrap();
-    there.until(|screen| screen.contains(NOTES));
+    assert_eq!(there.input(), "read @");
+    assert!(!there.screen().contains(FOOTER));
+    there.offers(completed(&[NOTES, MAIN], Vec::new()));
+    let screen = there.screen();
+    assert!(
+        screen.contains(FOOTER) && screen.contains(NOTES),
+        "{screen}"
+    );
 
     type_text(&mut there.app, "main");
-    let (query, reply) = there.searched();
-    assert_eq!(query, "main");
-    reply.send(found(&[MAIN])).unwrap();
+    assert_eq!(there.input(), "read @main");
     there.until(|screen| screen.contains(MAIN) && !screen.contains(NOTES));
-    there.press(key(KeyCode::Enter));
+    assert!(there.press(key(KeyCode::Enter)).is_empty());
     assert_eq!(there.input(), format!("read {MAIN} "));
-    assert_eq!(there.files(), 0);
+    let _ = there.app.tick();
+    assert!(!there.screen().contains(FOOTER));
+}
+
+/// The row that was on top for less of the word is not what he typed.
+#[test]
+fn an_enter_right_behind_a_letter_takes_what_matches_all_of_it() {
+    let mut there = There::open(view_with(config()));
+    type_text(&mut there.app, "@");
+    there.offers(completed(&[NOTES, MAIN], Vec::new()));
+    type_text(&mut there.app, "main");
+    there.press(key(KeyCode::Enter));
+    assert_eq!(there.input(), format!("{MAIN} "));
+}
+
+#[test]
+fn a_mention_in_the_text_leaves_what_is_around_it() {
+    let mut there = There::open(view_with(config()));
+    type_text(&mut there.app, "see @no here");
+    let _ = there.app.tick();
+    for _ in " here".chars() {
+        there.press(key(KeyCode::Left));
+    }
+    let _ = there.app.tick();
+    assert!(
+        there.app.pending_actions.is_empty(),
+        "the caret opens nothing"
+    );
+    type_text(&mut there.app, "t");
+    there.offers(completed(&[NOTES], Vec::new()));
+    there.press(key(KeyCode::Enter));
+    assert_eq!(there.input(), format!("see {NOTES}  here"));
+}
+
+#[test]
+fn plugins_offer_rows_on_both_sides_of_the_files() {
+    let mut there = There::open(view_with(config()));
+    type_text(&mut there.app, "@");
+    let low = Offer {
+        label: Some(LABEL.into()),
+        ..offer("@low", false)
+    };
+    let rows = vec![offer("@high", true), low];
+    there.offers(completed(&[MAIN], rows.clone()));
+    let screen = there.screen();
+    let at = |text: &str| screen.find(text).expect(text);
+    assert!(at("@high") < at(MAIN) && at(MAIN) < at("@low"), "{screen}");
+    assert!(screen.contains(&format!("@low  {LABEL}")), "{screen}");
+
+    // The last row, by way of the first.
+    there.press(key(KeyCode::Up));
+    there.press(key(KeyCode::Enter));
+    assert_eq!(there.input(), "@low ");
+
+    type_text(&mut there.app, "@");
+    there.offers(completed(&[MAIN, NOTES], rows));
+    let screen = there.screen();
+    assert!(!screen.contains(LABEL), "three rows at most: {screen}");
+}
+
+#[test]
+fn a_row_for_less_of_the_word_waits_for_its_source() {
+    let mut there = There::open(view_with(config()));
+    type_text(&mut there.app, "#1");
+    there.offers(completed(&[], vec![offer(ISSUE, false)]));
+    type_text(&mut there.app, "3");
+    there.press(key(KeyCode::Enter));
+    assert_eq!(there.input(), "#13");
+    assert!(there.screen().contains(ISSUE));
+
+    there.offers(completed(&[], vec![offer("#13", false)]));
+    there.press(key(KeyCode::Enter));
+    assert_eq!(there.input(), "#13 ");
+}
+
+#[test]
+fn a_word_that_completes_nothing_is_asked_about_once() {
+    let mut there = There::open(view_with(config()));
+    type_text(&mut there.app, "(");
+    there.offers(found(&[]));
+    type_text(&mut there.app, "so");
+    let _ = there.app.tick();
+    assert!(there.app.pending_actions.is_empty());
+    assert!(!there.screen().contains(FOOTER));
 }
 
 #[test_case("me@", "me@" ; "inside_a_word")]
 #[test_case("@ali now", "@ali now" ; "up_to_a_space")]
+#[test_case("!cat @a", "!cat @a" ; "in_a_shell_line")]
 fn an_at_that_names_no_file_stays_as_typed(typed: &str, left: &str) {
     let mut there = There::open(view_with(config()));
     type_text(&mut there.app, typed);
-    assert!(!there.app.file_picker.is_open());
+    let _ = there.app.tick();
+    assert!(there.app.pending_actions.is_empty());
     assert_eq!(there.input(), left);
 }
 
 #[test]
-fn a_mention_left_with_esc_keeps_what_was_typed() {
+fn esc_leaves_a_mention_as_typed_until_more_is() {
     let mut there = There::open(view_with(config()));
-    type_text(&mut there.app, "@ali");
+    type_text(&mut there.app, "@ma");
+    there.offers(completed(&[MAIN], Vec::new()));
     there.press(key(KeyCode::Esc));
-    assert!(!there.app.file_picker.is_open());
-    assert_eq!(there.input(), "@ali");
+    assert!(!there.screen().contains(FOOTER));
+    there.press(key(KeyCode::Left));
+    let _ = there.app.tick();
+    assert!(there.app.pending_actions.is_empty());
+    assert_eq!(there.input(), "@ma");
+
+    type_text(&mut there.app, "x");
+    there.offers(completed(&[MAIN], Vec::new()));
+    assert!(there.screen().contains(FOOTER));
+}
+
+#[test]
+fn enter_waits_for_a_host_that_still_looks_and_sends_what_matches_nothing() {
+    let mut there = There::open(view_with(config()));
+    type_text(&mut there.app, "@x");
+    let none = completed(&[], Vec::new()).unwrap();
+    there.offers(Ok(FoundFiles {
+        complete: false,
+        ..none.clone()
+    }));
+    assert!(there.screen().contains(SCANNING));
+    there.press(key(KeyCode::Enter));
+    assert!(there.screen().contains(SCANNING));
+
+    there.offers(Ok(none));
+    assert!(there.screen().contains(NO_MATCHES));
+    assert!(there.press(key(KeyCode::Enter)).is_empty());
+    assert!(!there.screen().contains(FOOTER));
+    assert_eq!(there.input(), "@x");
+    there.press(key(KeyCode::Enter));
+    assert_eq!(there.input(), "");
+}
+
+#[test]
+fn a_window_over_the_box_takes_the_popup_away() {
+    let mut there = There::open(view_with(config()));
+    type_text(&mut there.app, "@");
+    there.offers(completed(&[MAIN], Vec::new()));
+    there.press(ctrl('s'));
+    assert!(there.app.file_picker.is_open());
+    assert!(!there.screen().contains(FOOTER));
 }
 
 #[test_case(There::open ; "on_another_host")]
@@ -163,6 +333,7 @@ fn a_host_that_still_reads_its_folder_is_asked_again(open: fn(SessionView) -> Th
     let half = FoundFiles {
         paths: vec![NOTES.into()],
         complete: false,
+        offers: None,
     };
     reply.send(Ok(half)).unwrap();
     let (query, reply) = there.searched();
