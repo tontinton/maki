@@ -27,7 +27,6 @@ use super::queue::MessageQueue;
 use super::typeahead::{Hold, Holder, Pressed, Sight};
 use super::{Action, App, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED};
 use crate::agent::NotTaken;
-#[cfg(test)]
 use crate::components::Overlay;
 use crate::components::keybindings::key;
 use crate::components::lua_float::{Claim, FloatEvent, FloatManager};

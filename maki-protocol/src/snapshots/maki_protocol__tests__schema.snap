@@ -266,18 +266,6 @@ expression: catalog()
       "type": "queue_remove"
     },
     {
-      "input": {
-        "images": [
-          {
-            "data": "iVBORw0KGgo=",
-            "media_type": "image/png"
-          }
-        ],
-        "text": "hello"
-      },
-      "type": "steer"
-    },
-    {
       "type": "end_input"
     },
     {
@@ -1538,7 +1526,6 @@ expression: catalog()
     {
       "by": "s-1",
       "id": "q-1",
-      "steer": true,
       "work": {
         "input": {
           "images": [
@@ -2042,7 +2029,6 @@ expression: catalog()
         {
           "by": "s-1",
           "id": "q-1",
-          "steer": true,
           "work": {
             "input": {
               "images": [

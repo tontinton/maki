@@ -1,6 +1,6 @@
-//! The host of `maki acp --attach`. An editor keeps its agent for days, and its
-//! [`RemoteHost`] is gone with the one connection it has, which only ends as the host does.
-//! So the next open dials anew.
+//! The host of `maki acp --attach`. An editor keeps its agent for days, and cannot ask a
+//! [`RemoteHost`] that gave its host up to dial again, as the user of a TUI can. So the next
+//! open dials anew, like once a config is mended that kept the host from starting.
 
 use std::sync::{Arc, Mutex};
 
@@ -23,7 +23,7 @@ pub(crate) struct FreshHost {
 
 impl FreshHost {
     pub(crate) async fn connect(dialer: Arc<dyn Dialer>) -> Result<Self, ApiError> {
-        let host = RemoteHost::connect(Arc::clone(&dialer)).await?;
+        let host = RemoteHost::connect_to_stay(Arc::clone(&dialer)).await?;
         Ok(Self {
             dialer,
             host: Mutex::new(Arc::new(host)),
@@ -35,11 +35,12 @@ impl FreshHost {
         Arc::clone(&lock(&self.host))
     }
 
-    /// The host in reach, for a call that needs nothing of the last connection.
+    /// The host in reach or on its way back, for a call that needs nothing of one that was
+    /// given up on.
     async fn fresh(&self) -> Result<Arc<RemoteHost>, ApiError> {
         let _one_at_a_time = self.dialing.lock().await;
         if self.host().is_gone() {
-            let fresh = RemoteHost::connect(Arc::clone(&self.dialer)).await?;
+            let fresh = RemoteHost::connect_to_stay(Arc::clone(&self.dialer)).await?;
             *lock(&self.host) = Arc::new(fresh);
         }
         Ok(self.host())

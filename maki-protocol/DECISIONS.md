@@ -919,8 +919,8 @@ the wire at once. `ListFilter` defaults every field, so `{}` lists all.
     The connection serves the others. If it was a subscribe, the tab ends with that text.
   - An event or the end of a stream that the client cannot read gives up the link: every stream
     ends, `LinkState::Gone` says why, and nobody dials again. Skipping it would hide a gap, and a
-    resume would bring the same event for ever. The session goes on on the host. A client that does
-    not stay, like `maki acp --attach`, dials anew at the next open.
+    resume would bring the same event for ever. The session goes on on the host. `maki acp
+    --attach` dials anew at the next open.
 - **Order.** One writer per connection writes all the host side owes. Before it answers
   a call, it writes the events already on the streams the call touched: the
   subscription's for `send` and `detach`, the session's for `close` and `delete`. So a
@@ -956,10 +956,11 @@ the wire at once. `ListFilter` defaults every field, so `{}` lists all.
   in flight fail with `ApiError::Transport`. There is one way back: the caller subscribes again
   from its resume point, with `rebind`, and sends again under the same keys. A short outage
   costs it a replay and nothing on screen.
-- **Who dials again.** A client that stays, the TUI, dials with backoff until it is dropped,
-  and its calls wait for that. For an editor on `acp --attach` the connection is a local
-  socket, which breaks only as its host goes. So the host is gone with it, and the next open
-  dials anew.
+- **Who dials again.** Every client dials with backoff until it is dropped, and its calls wait
+  for that. The dial of an editor on `acp --attach` starts the host of its folder again, as that
+  of a local TUI does, so one that `maki serve stop` ends comes back while either is open. The
+  editor still has to load its threads again. A host that was given up on is dialed anew once the
+  user of a TUI asks for it, and at the next open of an editor, which has no way to ask.
 - **Open is idempotent.** `RemoteHost` sends every `OpenSession::New` under an id it
   proposes, so an open lost with its connection can go again as it was. If the host
   answers `SessionExists`, the first one made the session, and a `Resume` of that id
@@ -1074,8 +1075,7 @@ listener in front of the same bridge.
   `StartConfig`. Flags only a local stack reads are refused rather than dropped. A session that is
   live already ignores the `StartConfig` (decision 6). If yolo is off there, the TUI says that
   `--yolo` did nothing. The host does not turn it on, since other clients may be on the session.
-- **A dropped link** leaves the run in the host. The TUI dials again, and an editor with its next
-  open (decision 26).
+- **A dropped link** leaves the run in the host, and its client dials again (decision 26).
 - **A host that does not come up** is given up on after five starts in a row.
 - **The trust question.** The bridge has no terminal, since its stdio is the wire. So the
   first dial of a `--remote` whose user has one names the folder of the session and `--ask`:

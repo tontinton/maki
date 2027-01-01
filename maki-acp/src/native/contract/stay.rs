@@ -168,25 +168,17 @@ async fn a_client_that_stays_gives_up_on_an_incompatible_host() {
     assert!(message.contains(V1_OFFERED), "{message}");
 }
 
-/// A client that does not stay has one connection, and never dials another.
-#[test_case(true, 2 ; "a_client_that_stays")]
-#[test_case(false, 1 ; "a_client_that_does_not")]
 #[tokio::test(start_paused = true)]
-async fn a_host_that_does_not_let_the_client_in_is_given_up_on(stays: bool, dials: usize) {
+async fn a_host_that_does_not_let_the_client_in_is_given_up_on() {
     let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
     let pipes = Pipes::new(host, NO_LATENCY);
-    let remote = match stays {
-        true => stay(pipes.clone()).await,
-        false => RemoteHost::connect(pipes.clone())
-            .await
-            .expect(CONNECT_FAILED),
-    };
+    let remote = stay(pipes.clone()).await;
     let mut link = remote.link();
 
     pipes.unplug(io::ErrorKind::PermissionDenied);
 
     guarded(until(&mut link, is_gone)).await;
-    assert_eq!(pipes.dials(), dials, "{NOT_GONE}");
+    assert_eq!(pipes.dials(), 2, "{NOT_GONE}");
 }
 
 /// Neither a host that is away nor one that takes each dial and hangs up is

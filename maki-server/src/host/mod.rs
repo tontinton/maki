@@ -84,9 +84,9 @@ use self::ui::{Readers, Windows};
 use crate::lua::LuaHost;
 use crate::persist::{Draft, StorageWriter, Unpriced, WeakRecorder, remove_calls, unnamed_tasks};
 use crate::runtime::Passing;
+use crate::services::mcp;
 use crate::services::models::Models;
 use crate::services::rules::SavedRules;
-use crate::services::{mcp, trust};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MS_PER_SECOND: u64 = 1000;

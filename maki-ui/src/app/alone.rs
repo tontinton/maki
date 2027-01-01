@@ -149,7 +149,7 @@ impl App {
             mailbox: SessionMailbox::register(id),
             permissions: Arc::clone(&self.permissions),
             spend: SessionSpend::default(),
-            writer: Arc::downgrade(&self.storage_writer),
+            writer: Arc::clone(&self.storage_writer),
         });
         // The box of the tab has them.
         saved.let_go_of_held();

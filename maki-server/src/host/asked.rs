@@ -35,7 +35,9 @@ use tokio::sync::oneshot;
 use tokio::task;
 
 use super::driver::Driver;
-use super::{Hosted, Hosting, LocalHost, Request, answered, blocking, mint, stored_title};
+use super::{
+    Hosted, Hosting, LocalHost, Request, answered, blocking, mint, session_ref, stored_title,
+};
 use crate::persist::retitle_unopened;
 use crate::services::quota;
 

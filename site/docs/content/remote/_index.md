@@ -290,7 +290,7 @@ An editor is never asked whether to trust a folder. In a folder with a `.maki` c
 
 Several clients can share one session. When another client answers a permission prompt first, the editor gets `$/cancel_request` for the request it was sent.
 
-After `maki serve stop` or a crash the editor says that the thread is lost. Open the thread again, which starts a new host.
+After `maki serve stop` or a crash Maki starts a new host while the editor is open, but the editor says that the thread is lost. Open the thread again to go on.
 
 ## List sessions
 

@@ -67,8 +67,7 @@ pub type DialedReader = Box<dyn AsyncRead + Send + Unpin>;
 pub type DialedWriter = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// Opens a byte stream to a host that serves the native wire, like a socket
-/// or the pipes of an ssh: once to connect, and for a client that stays again
-/// after each lost connection.
+/// or the pipes of an ssh: once to connect, and again after each lost connection.
 #[async_trait]
 pub trait Dialer: Send + Sync + 'static {
     /// [`io::ErrorKind::PermissionDenied`] says that no later dial gets in
@@ -348,28 +347,20 @@ impl Shared {
     }
 }
 
-/// Ends the streams once `conn` is lost. A client that `stays` then dials again each time, until
-/// the host refuses the native wire or says what nobody can read. For any other the host is gone.
-async fn keep_link(
-    shared: Arc<Shared>,
-    dialer: Arc<dyn Dialer>,
-    stays: bool,
-    mut conn: Connection,
-) {
+/// Ends the streams once `conn` is lost, and dials again each time, until the host refuses the
+/// native wire or says what nobody can read.
+async fn keep_link(shared: Arc<Shared>, dialer: Arc<dyn Dialer>, mut conn: Connection) {
     let mut backoff = Backoff::default();
     loop {
         let connected = Instant::now();
         watch(&conn, dialer.probe_interval()).await;
-        let was_up = shared.set_link(match stays {
-            true => Link::Down,
-            false => Link::Gone(transport(HOST_GONE)),
-        });
+        let was_up = shared.set_link(Link::Down);
         shared.end_streams();
-        if !stays || !was_up {
+        if !was_up {
             return;
         }
         // A host that lets each link go at once would else be dialed without
-        // a pause, for as long as this one stays.
+        // a pause, for as long as this client is there.
         if connected.elapsed() >= RECONNECT_MAX {
             backoff = Backoff::default();
         }
@@ -465,26 +456,16 @@ async fn introduce(conn: &Connection, dialer: &dyn Dialer) -> Result<HostInfo, U
 }
 
 impl RemoteHost {
-    /// This is one connection. Once it is lost every stream ends and every
-    /// call fails.
-    pub async fn connect(dialer: Arc<dyn Dialer>) -> Result<Self, ApiError> {
-        Self::dial(dialer, false).await
-    }
-
-    /// Like [`RemoteHost::connect`], for a client that goes on without its
-    /// host: a lost one is dialed until this is dropped. The streams end all
-    /// the same, and a call, like the next subscribe, waits until the host is
-    /// back. Only a `send` does not, as what it belongs to is lost by then.
-    /// Only a host that refuses this client is given up on.
+    /// For a client that goes on without its host: a lost one is dialed until
+    /// this is dropped. Every stream ends with its connection, and a call,
+    /// like the next subscribe, waits until the host is back. Only a `send`
+    /// does not, as what it belongs to is lost by then. Only a host that
+    /// refuses this client is given up on.
     pub async fn connect_to_stay(dialer: Arc<dyn Dialer>) -> Result<Self, ApiError> {
-        Self::dial(dialer, true).await
-    }
-
-    async fn dial(dialer: Arc<dyn Dialer>, stays: bool) -> Result<Self, ApiError> {
         let shared = Shared::new();
         let conn = shared.handshake(&*dialer).await?;
         shared.set_link(Link::Up(conn.clone()));
-        let link = tokio::spawn(keep_link(Arc::clone(&shared), dialer, stays, conn));
+        let link = tokio::spawn(keep_link(Arc::clone(&shared), dialer, conn));
         Ok(Self {
             shared,
             _link: AbortOnDropHandle::new(link),

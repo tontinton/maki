@@ -323,7 +323,7 @@ mod tests {
 
     use super::*;
     use crate::host::asked::Asker;
-    use crate::host::{HostParams, HostSettings, LocalHost, PluginUi, mint};
+    use crate::host::{HostParams, LocalHost, PluginUi, mint};
     use crate::lua::LuaHost;
     use crate::testing::{ScriptedProvider, ScriptedStack, Turn, Watch};
 
@@ -397,11 +397,7 @@ maki.api.register_tool({
             let storage = StateDir::from_path(state.path().to_path_buf());
             let host = LocalHost::new(HostParams {
                 lua: Some(LuaHost::shared(plugins.event_handle())),
-                ui: PluginUi::of(&mut plugins, None),
-                settings: HostSettings {
-                    has_plugin_ui: has_ui,
-                    ..HostSettings::default()
-                },
+                ui: has_ui.then(|| PluginUi::of(&mut plugins, None)).flatten(),
                 ..HostParams::new(Arc::new(stack), storage)
             });
             Self {

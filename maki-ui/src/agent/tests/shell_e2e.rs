@@ -81,7 +81,7 @@ fn esc_stops_a_shell_line_beside_a_run() {
     run_line(&mut app, &world.handles, ENDLESS);
     hear_until(&mut app, &mut world.handles, prints);
 
-    esc(&mut app, &world.handles);
+    cancel_app(&mut app);
     hear_until(&mut app, &mut world.handles, ends);
     let ended = app.told().shells[0].ended.as_ref();
     assert_eq!(ended.map(|end| &end.status), Some(&ToolStatus::Cancelled));

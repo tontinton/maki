@@ -1273,9 +1273,26 @@ mod tests {
         agent.finish().await;
     }
 
-    /// The laptop slept, or somebody stopped the host. The agent of the editor goes on.
+    /// As `maki serve stop` ends it under an open editor. The dial starts the next one.
     #[tokio::test(start_paused = true)]
-    async fn a_load_dials_a_host_anew_that_was_away_for_long() {
+    async fn a_host_that_went_is_dialed_ahead_of_the_next_open() {
+        let hosting = scripted(Vec::new());
+        let pipes = Pipes::new(hosting.0.clone(), NO_LATENCY);
+        let agent = Agent::attached_over(pipes.clone(), hosting).await;
+
+        pipes.cut();
+        sleep(HostSettings::default().rebind_grace).await;
+
+        assert_eq!(pipes.dials(), 2);
+        agent.finish().await;
+    }
+
+    /// The laptop slept, or somebody stopped the host. The agent of the editor goes on, also
+    /// when a host that did not come up was given up on.
+    #[test_case(ErrorKind::ConnectionRefused ; "away")]
+    #[test_case(ErrorKind::PermissionDenied ; "given_up_on")]
+    #[tokio::test(start_paused = true)]
+    async fn a_load_reaches_a_host_that_was_away_for_long(why: ErrorKind) {
         let hosting = scripted(vec![Turn::Text(REPLY), Turn::Text(REPLY)]);
         let pipes = Pipes::new(hosting.0.clone(), NO_LATENCY);
         let mut agent = Agent::attached_over(pipes.clone(), hosting).await;
@@ -1283,7 +1300,7 @@ mod tests {
         agent.send_prompt(PROMPT_ID, &session).await;
         agent.through_answer(PROMPT_ID).await;
 
-        pipes.unplug(ErrorKind::ConnectionRefused);
+        pipes.unplug(why);
         sleep(HostSettings::default().rebind_grace * 2).await;
         pipes.plug_in();
 
@@ -1304,7 +1321,7 @@ mod tests {
         let (host, _cwd, _state) = scripted(Vec::new());
         let dialer = Arc::new(PlainAcp(host));
 
-        let refused = RemoteHost::connect(dialer).await;
+        let refused = RemoteHost::connect_to_stay(dialer).await;
 
         let Some(ApiError::Incompatible { message }) = refused.err() else {
             panic!("{SERVED_ANYWAY}");

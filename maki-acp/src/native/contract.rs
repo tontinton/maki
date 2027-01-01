@@ -576,7 +576,7 @@ async fn a_host_names_its_own_wire(asked: u64) {
 #[tokio::test(start_paused = true)]
 async fn a_host_that_never_answers_times_out() {
     let (dialer, [mut silent]) = scripted::<1>();
-    let connect = RemoteHost::connect(dialer);
+    let connect = RemoteHost::connect_to_stay(dialer);
     let (connected, _) = guarded(join(connect, expect(&mut silent, INITIALIZE))).await;
     let Err(ApiError::Transport { message }) = connected else {
         panic!("{ANSWERED}");
