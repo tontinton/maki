@@ -5677,9 +5677,9 @@ at once. These functions list, create, focus, rename, and delete them.
 Without a UI, most functions return `nil, "no interactive UI attached"`.
 `current`, `read`, `export`, `messages`, `windows`, `subagents`,
 `notify` and `new` without `prompt` or `focus` still work. ACP has no
-focused session, so there `current` fails and the read functions need
-`session`, except `read` inside a tool call or event handler. Hook and
-event payloads carry the session id as `session_id`.
+focused session, so there `current` fails outside a tool call or event
+handler, and the read functions need `session`. Hook and event payloads
+carry the session id as `session_id`.
 
 ---
 
@@ -5733,8 +5733,9 @@ local live, err = maki.session.live()
 maki.session.current()
 ```
 
-Returns the id of the focused session. Under `maki -p` and the sdk,
-that is the one session they run.
+Returns the id of the session your code runs for, in a tool call or an event
+handler. Elsewhere it is the focused session, or the one session `maki -p`
+and SDK mode run.
 
 **Returns:** (`string|nil`, `string|nil`) Session id, or nil and an error.
 
@@ -5758,7 +5759,9 @@ status.
 `session` names any session, live or stored. Without it, a tool call or
 event handler reads the session it runs for, and other code reads the
 focused tab, or the one session `maki -p` and SDK mode run. ACP has no
-focused tab, so there other code must name the session.
+focused tab, so there other code must name the session. The answer is the
+same wherever the session runs: in the TUI, under `maki -p`, in SDK mode or
+under ACP.
 
 Metadata only, so it needs no permission. Not to be confused with the
 `session_read` permission, which guards transcript content
@@ -5768,22 +5771,28 @@ The returned table:
 ```text
 {
   id, cwd, model, mode = "build" | "plan",
-  thinking, fast,    -- nil under headless drivers
+  thinking, fast,
   status = "idle" | "working" | "needs_input" | "stored",
   focused, updated_at,
   usage = { input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens },
   context_size,
   context_window,    -- nil for a stored session
   cost,              -- nil for a stored session
-  queue = { count }, -- nil under headless drivers and for a stored session
+  queue = { count }, -- nil for a stored session
   title,
 }
 ```
 
 `status` is `"stored"` for a session nothing here runs. Its `model` is the
-one it was saved with, resolved only when it opens.
+one it was saved with, resolved only when it opens. A session stays
+`"working"` while its background work runs, as in `maki.session.live`.
 
-`usage` and `cost` include subagent spend. `context_size` is the main
+`model`, `thinking`, `fast` and `mode` are what the next turn runs with, so
+they change as soon as the user switches. `queue.count` is the number of
+prompts that wait for their turn.
+
+`usage` and `cost` cover the whole session, also what it spent before it was
+opened again, and include subagent spend. `context_size` is the main
 session's own, since a subagent runs its own window. There is no
 `list_cost` here: the un-subsidised total for a run arrives on the
 `TurnEnd` autocmd, and `maki.model.info` carries the rates behind it.
