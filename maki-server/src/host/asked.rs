@@ -204,12 +204,12 @@ impl LocalHost {
 
     /// One of a session that is not live is dropped, and a window then reads as closed.
     fn show(&self, asker: &Asker, action: UiAction) {
-        if let Ok((_, hosted)) = self.live_of(asker) {
+        if let Ok(hosted) = self.live_of(asker) {
             let _ = hosted.requests.send(Request::Shown(Box::new(action)));
         }
     }
 
-    fn live_of(&self, asker: &Asker) -> Result<(SessionId, Hosted), String> {
+    fn live_of(&self, asker: &Asker) -> Result<Hosted, String> {
         let id = asker.session.ok_or(NOBODY_LOOKS)?;
         self.registry.find(id).ok_or_else(|| NOT_LIVE.into())
     }
@@ -220,23 +220,24 @@ impl LocalHost {
         asker: &Asker,
         look: impl FnOnce(&Driver) -> T + Send + 'static,
     ) -> Result<T, String> {
-        let (session, hosted) = self.live_of(asker)?;
-        hosted.look(&session, look).await.map_err(said)
+        let hosted = self.live_of(asker)?;
+        hosted.look(&hosted.name, look).await.map_err(said)
     }
 
     /// A change, as a client sends it.
     async fn act(&self, asker: &Asker, command: Command) -> UiReply {
         let on_its_way = self.commands.acquire().await;
-        let (session, hosted) = self.live_of(asker)?;
+        let hosted = self.live_of(asker)?;
+        let session = &hosted.name;
         // The client is one of the session it asked from, and the plugin can name another.
         let client = asker.client.as_deref().map(|id| SubscriptionId(id.into()));
-        let is_its = |client: &SubscriptionId| self.subscription(client).as_ref() == Ok(&session);
+        let is_its = |client: &SubscriptionId| self.subscription(client).as_ref() == Ok(session);
         let by = client.filter(is_its);
         let by = by.unwrap_or_else(SubscriptionId::plugins);
-        let acked = hosted.take(&session, by, CommandKey(mint()), command).await;
+        let acked = hosted.take(session, by, CommandKey(mint()), command).await;
         let acked = acked.map_err(said)?;
         drop(on_its_way);
-        let acked = answered(&hosted.requests, acked, &session).await.flatten();
+        let acked = answered(&hosted.requests, acked, session).await.flatten();
         acked.map(|_| json!(true)).map_err(said)
     }
 
@@ -249,7 +250,7 @@ impl LocalHost {
         asker: &Asker,
         ask: UiAsk,
     ) -> Result<oneshot::Receiver<(UiCallId, UiAnswer)>, String> {
-        let (_, hosted) = self.live_of(asker)?;
+        let hosted = self.live_of(asker)?;
         let to = asker.client.as_deref().map(|id| SubscriptionId(id.into()));
         let (reply, answer) = oneshot::channel();
         let _ = hosted.requests.send(Request::Ask { to, ask, reply });
@@ -505,7 +506,7 @@ impl LocalHost {
     }
 
     async fn edit_for(self, asker: Asker, path: PathBuf) -> i32 {
-        let Ok((_, hosted)) = self.live_of(&asker) else {
+        let Ok(hosted) = self.live_of(&asker) else {
             return NOT_EDITED;
         };
         let (requests, is_here) = (hosted.requests.downgrade(), self.is_here());

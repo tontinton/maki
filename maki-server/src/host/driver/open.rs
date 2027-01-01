@@ -274,6 +274,7 @@ impl LocalHost {
             requests: requests.downgrade(),
         };
         let hosted = Hosted {
+            name: session.clone(),
             cwd: cwd.clone(),
             history_cwd,
             requests,
@@ -286,7 +287,7 @@ impl LocalHost {
         let info = self.session_info(session.clone(), &hosted);
         // Before the driver runs, so even one that ends at once finds its
         // entry to remove.
-        self.registry.sessions().insert(session.clone(), hosted);
+        self.registry.sessions().insert(chat, hosted);
         let mut driver = Driver {
             session,
             cwd,

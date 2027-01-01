@@ -11,7 +11,7 @@ impl LocalHost {
     /// See [`maki_protocol::SessionApi::trust`].
     pub(super) async fn grant_trust(&self, id: &SessionId) -> Result<TrustGrant, ApiError> {
         let live = self.registry.find(session_ref(id)?.id());
-        let (_, hosted) = live.ok_or_else(|| not_found(id))?;
+        let hosted = live.ok_or_else(|| not_found(id))?;
         let Some(question) = hosted.trust.grantable().cloned() else {
             return Ok(match *hosted.trust {
                 TrustState::Trusted => TrustGrant::AlreadyTrusted,

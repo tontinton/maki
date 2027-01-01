@@ -13,7 +13,7 @@ use maki_storage::sessions::SAVE_FAILED;
 use tokio::time::timeout;
 use tracing::warn;
 
-use super::{LocalHost, Request, WRITER_DRAIN, request, session_ref};
+use super::{LocalHost, Request, WRITER_DRAIN, request};
 use crate::persist::{Draft, Recorder};
 
 /// Room for a run to stop and then for the last write. `maki serve stop` and the relay
@@ -58,20 +58,14 @@ impl LocalHost {
     /// One that still hangs after `limit` is written as it is by then and let go of.
     /// Whatever it says from there on is stored nowhere, so the next host can open it.
     pub async fn shutdown(&self, plugins: SessionEndReason, limit: Duration) -> Shutdown {
-        let sessions: Vec<_> = {
-            let sessions = self.registry.sessions();
-            let live = sessions.iter();
-            live.map(|(id, hosted)| (id.clone(), hosted.clone()))
-                .collect()
-        };
-        let ids = sessions.iter().filter_map(|(id, _)| session_ref(id).ok());
-        let mailboxes = ids.filter_map(|session| SessionMailbox::open(session.id()).ok());
-        let mailboxes = mailboxes.collect();
-        let recorders = sessions.iter();
-        let recorders = recorders.filter_map(|(_, hosted)| hosted.recorder.upgrade());
+        let sessions = self.registry.sessions().clone();
+        let mailboxes = sessions.keys().map(|id| SessionMailbox::open(*id));
+        let mailboxes = mailboxes.filter_map(Result::ok).collect();
+        let recorders = sessions.values();
+        let recorders = recorders.filter_map(|hosted| hosted.recorder.upgrade());
         let recorders: Vec<Recorder> = recorders.collect();
-        let ends = sessions.iter().map(|(id, hosted)| {
-            request(&hosted.requests, id, |reply| Request::Close {
+        let ends = sessions.values().map(|hosted| {
+            request(&hosted.requests, &hosted.name, |reply| Request::Close {
                 plugins,
                 reason: EndReason::Shutdown,
                 reply,
@@ -114,7 +108,7 @@ mod tests {
     use tokio::time::{Instant, pause};
 
     use super::*;
-    use crate::host::{HostParams, HostSettings, mint};
+    use crate::host::{HostParams, HostSettings, mint, session_ref};
     use crate::lua::LuaHost;
     use crate::persist::{SAVE_FAILED_PREFIX, SAVE_RECOVERED, StorageWriter};
     use crate::testing::sessions::{block, hosts_fall_behind, hosts_go_on, log_in, unblock};

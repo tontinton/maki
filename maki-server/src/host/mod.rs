@@ -275,7 +275,7 @@ pub struct Hosting {
 /// own entries, so `sessions` and `subscriptions` hold only what is live.
 #[derive(Default)]
 struct Registry {
-    sessions: Mutex<HashMap<SessionId, Hosted>>,
+    sessions: Mutex<HashMap<MakiId, Hosted>>,
     subscriptions: Mutex<HashMap<SubscriptionId, SessionId>>,
     rules: Arc<SavedRules>,
     /// The session a client looked at last. A plugin that names none means this one.
@@ -286,7 +286,7 @@ struct Registry {
 }
 
 impl Registry {
-    fn sessions(&self) -> MutexGuard<'_, HashMap<SessionId, Hosted>> {
+    fn sessions(&self) -> MutexGuard<'_, HashMap<MakiId, Hosted>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -297,21 +297,15 @@ impl Registry {
     }
 
     fn live(&self) -> Vec<MakiId> {
-        let sessions = self.sessions();
-        let ids = sessions.keys().filter_map(|session| session.0.parse().ok());
-        ids.collect()
+        self.sessions().keys().copied().collect()
     }
 
-    /// The live session of this id, under the name its clients know it by.
-    fn find(&self, id: MakiId) -> Option<(SessionId, Hosted)> {
-        let sessions = self.sessions();
-        let is_it = |session: &SessionId| session_ref(session).is_ok_and(|it| it.id() == id);
-        let (session, hosted) = sessions.iter().find(|(session, _)| is_it(session))?;
-        Some((session.clone(), hosted.clone()))
+    fn find(&self, id: MakiId) -> Option<Hosted> {
+        self.sessions().get(&id).cloned()
     }
 
     fn name_of(&self, id: MakiId) -> SessionId {
-        let live = self.find(id).map(|(session, _)| session);
+        let live = self.find(id).map(|hosted| hosted.name);
         live.unwrap_or_else(|| SessionId(id.to_string()))
     }
 
@@ -361,11 +355,7 @@ impl Registration {
 
     /// The session and its subscriptions leave before the log tells the end,
     /// so a client told it ended never finds it live.
-    fn ended<'a>(
-        &self,
-        session: &SessionId,
-        subscriptions: impl IntoIterator<Item = &'a SubscriptionId>,
-    ) {
+    fn ended<'a>(&self, subscriptions: impl IntoIterator<Item = &'a SubscriptionId>) {
         let Some(registry) = self.registry.upgrade() else {
             return;
         };
@@ -377,18 +367,16 @@ impl Registration {
         }
         if let Some(own) = self.requests.upgrade() {
             let mut sessions = registry.sessions();
-            if sessions
-                .get(session)
-                .is_some_and(|hosted| hosted.requests.same_channel(&own))
-            {
-                sessions.remove(session);
-            }
+            sessions.retain(|_, hosted| !hosted.requests.same_channel(&own));
         }
     }
 }
 
 #[derive(Clone)]
 struct Hosted {
+    /// The id as whoever opened the session spelled it, a uuid too, which its clients know it
+    /// by.
+    name: SessionId,
     cwd: PathBuf,
     history_cwd: Option<PathBuf>,
     requests: UnboundedSender<Request>,
@@ -613,11 +601,8 @@ impl LocalHost {
     }
 
     fn live(&self, id: &SessionId) -> Option<Hosted> {
-        self.registry
-            .sessions()
-            .get(id)
-            .filter(|hosted| hosted.live())
-            .cloned()
+        let hosted = self.registry.find(session_ref(id).ok()?.id())?;
+        hosted.live().then_some(hosted)
     }
 
     /// [`Self::live`], or why not: a session in storage has ended, and any
@@ -810,8 +795,7 @@ impl LocalHost {
                 }
                 let reference = session_ref(&id)?;
                 let stored = reference.id();
-                let still_open = self.registry.find(stored);
-                if still_open.is_some_and(|(_, hosted)| hosted.live()) {
+                if self.live(&id).is_some() {
                     return Err(ApiError::AlreadyOpen { session: id });
                 }
                 let unsaved = self.writer.unsaved(stored);
@@ -883,16 +867,11 @@ impl SessionApi for LocalHost {
             let last = self.last_opened(filter.cwd).await?;
             return Ok(last.into_iter().collect());
         }
-        let live: Vec<(SessionId, Hosted)> = self
-            .registry
-            .sessions()
-            .iter()
-            .filter(|(_, hosted)| hosted.live())
-            .map(|(id, hosted)| (id.clone(), hosted.clone()))
-            .collect();
+        let mut live = self.registry.sessions().clone();
+        live.retain(|_, hosted| hosted.live());
         let mut summaries = Vec::new();
-        for (id, hosted) in &live {
-            let summary = hosted.look(id, Driver::summary).await.ok();
+        for hosted in live.values() {
+            let summary = hosted.look(&hosted.name, Driver::summary).await.ok();
             let is_listed =
                 |it: &SessionSummary| filter.cwd.as_ref().is_none_or(|cwd| *cwd == it.cwd);
             summaries.extend(summary.filter(is_listed));
@@ -911,6 +890,7 @@ impl SessionApi for LocalHost {
         summaries.extend(
             stored
                 .into_iter()
+                .filter(|stored| !live.contains_key(&stored.id))
                 .map(|stored| SessionSummary {
                     id: SessionId(stored.id.to_string()),
                     cwd: PathBuf::from(stored.cwd),
@@ -918,8 +898,7 @@ impl SessionApi for LocalHost {
                     updated_at: Some(stored.updated_at.saturating_mul(MS_PER_SECOND)),
                     state: None,
                     needs_input: false,
-                })
-                .filter(|summary| live.iter().all(|(id, _)| *id != summary.id)),
+                }),
         );
         Ok(summaries)
     }
@@ -3902,6 +3881,34 @@ maki.api.register_tool({{
             .collect()
     }
 
+    /// As `maki -r` takes it too.
+    fn as_uuid(id: MakiId) -> SessionId {
+        let bytes = id.as_bytes().iter();
+        SessionId(bytes.map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    /// Each answer names the session as it was asked about.
+    #[tokio::test]
+    async fn a_live_session_is_the_same_one_however_it_is_spelled() {
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let stored = store(&storage, state.path(), vec![Message::user(REPLY.into())]);
+        let (as_uuid, usual) = (as_uuid(stored.id), SessionId(stored.id.to_string()));
+        let host = scripted_host(Vec::new(), &state);
+
+        assert_eq!(resume_id(&host, as_uuid.clone()).await, as_uuid);
+        assert_eq!(resume_id(&host, usual.clone()).await, usual);
+        let _watching = attach(&host, &usual, interactive()).await;
+        let listed = host.list(ListFilter::default()).await.unwrap();
+        let listed: Vec<_> = listed.into_iter().map(|summary| summary.id).collect();
+        assert_eq!(listed, slice::from_ref(&as_uuid));
+
+        host.close(usual.clone()).await.unwrap();
+        for id in [as_uuid, usual] {
+            assert_eq!(host.close(id.clone()).await, Err(ended(&id)));
+        }
+    }
+
     /// A stored history is named from the session id itself, so a client
     /// that spells it as a UUID is told, and forks, the ids a base58 one is.
     #[tokio::test]
@@ -3910,14 +3917,7 @@ maki.api.register_tool({{
         let cwd = TempDir::new().unwrap();
         let storage = StateDir::from_path(state.path().to_path_buf());
         let stored = store(&storage, cwd.path(), vec![Message::user(REPLY.into())]);
-        let as_uuid = SessionId(
-            stored
-                .id
-                .as_bytes()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-        );
+        let as_uuid = as_uuid(stored.id);
         let canonical = vec![Some(format!("{}{STORED_ID_SEPARATOR}0", stored.id))];
         let host = scripted_host(Vec::new(), &state);
 

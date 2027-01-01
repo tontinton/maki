@@ -11,14 +11,9 @@ impl LocalHost {
     /// while a client is there, or a host nobody comes back to would stay for good. One that
     /// does not answer keeps the caller waiting, so a session that hangs never looks idle.
     pub async fn is_busy(&self) -> bool {
-        let sessions: Vec<_> = {
-            let sessions = self.registry.sessions();
-            let live = sessions.iter();
-            live.map(|(id, hosted)| (id.clone(), hosted.clone()))
-                .collect()
-        };
-        let sessions = sessions.iter();
-        let are_busy = sessions.map(|(id, hosted)| hosted.look(id, Driver::is_busy));
+        let sessions = self.registry.sessions().clone();
+        let sessions = sessions.values();
+        let are_busy = sessions.map(|hosted| hosted.look(&hosted.name, Driver::is_busy));
         // One that ended meanwhile is saved.
         join_all(are_busy).await.contains(&Ok(true))
     }
