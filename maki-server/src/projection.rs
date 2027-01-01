@@ -1325,6 +1325,8 @@ impl<M: FnMut() -> String> Projection<M> {
         if session.is_some() {
             add(&mut self.root.totals, &spent);
         }
+        // An agent that did not measure it leaves the word of the provider.
+        let size = context_size.unwrap_or_else(|| saturate(usage.context_tokens()));
         let (stream, mint) = self.stream(session);
         add(&mut stream.totals, &spent);
         out.push(SessionEvent::Usage {
@@ -1332,11 +1334,10 @@ impl<M: FnMut() -> String> Projection<M> {
             model: model_spec(&provider, &model),
             turn: spent,
             totals: stream.totals.clone(),
-            context_size,
+            context_size: Some(size),
             context_window,
             stop_reason,
         });
-        let size = context_size.unwrap_or_else(|| saturate(usage.context_tokens()));
         self.measure_subagent(session, size, out);
     }
 

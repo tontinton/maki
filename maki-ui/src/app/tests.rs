@@ -4779,7 +4779,7 @@ fn a_rewind_takes_a_summarized_call_only_with_its_summary(turn_index: usize, kep
     app.host_cuts(SMALL_HISTORY);
     // A prompt typed behind the rewind ran before the tab heard of the cut.
     mailbox.track(CUT_TURN_ID);
-    app.rewound(SMALL_HISTORY);
+    app.rewound();
 
     let stops = |command: &Command| matches!(command, Command::TaskStop { .. });
     assert_eq!(app.sent().iter().any(stops), !kept);
@@ -4862,7 +4862,7 @@ fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
     match cut {
         CutHeard::Told => {
             tell(&mut app, reset(&[], Some(FIRST_PROMPT_ID)));
-            app.rewound(SMALL_HISTORY);
+            app.rewound();
         }
         CutHeard::InAGap => {
             let mut view = Box::<SessionView>::default();
@@ -5079,7 +5079,7 @@ fn a_compaction_spares_what_ran_as_the_agent_wrote_it(asked: Asked) {
         Asked::Skipped => app.rewind_skipped(SKIPPED_REWIND.into()),
         Asked::Confirmed => {
             app.host_cuts(SMALL_HISTORY);
-            app.rewound(SMALL_HISTORY);
+            app.rewound();
         }
     }
     adopt_history(&mut app, summary("summary"));
@@ -5104,7 +5104,7 @@ fn a_rewind_takes_a_task_a_compaction_would_spare() {
     end_moved_task(&mut app);
 
     app.host_cuts(0);
-    app.rewound(0);
+    app.rewound();
     adopt_history(&mut app, vec![Message::user("summary".into())]);
 
     let session = app.session();
@@ -5693,9 +5693,8 @@ fn cursor_before(app: &App, index: usize) -> Cursor {
 /// A rewind the host made: asked, then confirmed with what it left.
 pub(super) fn rewind_confirmed(app: &mut App, entry: RewindEntry) {
     app.rewind_to(entry);
-    let measured = app.state.context_size;
-    app.host_cuts(measured);
-    app.rewound(measured);
+    app.host_cuts(app.state.context_size);
+    app.rewound();
 }
 
 pub(super) fn rewind_to_second_turn() -> RewindEntry {
@@ -5725,7 +5724,7 @@ fn rewind_to_middle_truncates_and_populates_input() {
     assert!(!app.root_cut, "{CUT_BEFORE_THE_HOST}");
 
     app.host_cuts(SMALL_HISTORY);
-    app.rewound(SMALL_HISTORY);
+    app.rewound();
 
     assert_eq!(app.session().messages().len(), 2);
     assert!(app.session().tool_outputs().contains_key("tool-1"));
@@ -5782,7 +5781,7 @@ fn a_rewind_leaves_what_waits_for_an_answer(open: fn(&mut App)) {
     assert!(attention.is_some());
 
     app.host_cuts(SMALL_HISTORY);
-    app.rewound(SMALL_HISTORY);
+    app.rewound();
 
     assert_eq!(app.attention(), attention);
     assert_eq!(app.keyboard_owner(), owner);
@@ -5798,7 +5797,7 @@ fn a_rewind_closes_a_picker_opened_since() {
     assert!(app.rewind_picker.list.is_open());
 
     app.host_cuts(SMALL_HISTORY);
-    app.rewound(SMALL_HISTORY);
+    app.rewound();
 
     assert!(!app.any_overlay_open());
 }
@@ -5836,7 +5835,7 @@ fn a_skipped_rewind_leaves_the_tab_as_it_was() {
 
     app.rewind_to(rewind_to_second_turn());
     app.rewind_skipped(SKIPPED_REWIND.into());
-    app.rewound(SMALL_HISTORY);
+    app.rewound();
 
     assert_eq!(app.session().messages().len(), 5, "{LATE_CUT_APPLIED}");
     assert!(
@@ -11461,7 +11460,7 @@ fn the_hosts_cut_reaches_disk_through_the_mirror() {
     app.checkpoint();
     assert_eq!(app.session().messages().len(), 2, "{CUT_BEFORE_THE_HOST}");
     app.host_cuts(app.state.context_size);
-    app.rewound(app.state.context_size);
+    app.rewound();
     app.checkpoint();
 
     let id = app.session().id;
@@ -11646,7 +11645,7 @@ fn rewinding_to_the_first_prompt_takes_the_session_off_disk() {
     });
     assert!(live.rewind(None, &mut ContextGauge::default()));
     app.host_cuts(0);
-    app.rewound(0);
+    app.rewound();
 
     drain_writer(app, writer);
     assert!(AppSession::load(id, &dir).is_err());

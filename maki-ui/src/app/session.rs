@@ -394,8 +394,7 @@ impl App {
     }
 
     /// The host cut the session as [`Self::rewind_to`] asked, and every
-    /// client heard of it, so the tab draws what is left, which measures
-    /// `context_size`.
+    /// client heard of it, so the tab draws what is left.
     ///
     /// A task whose receipt the rewind drops is stopped: its result
     /// would answer a call the model no longer made, and the agent waits for it no
@@ -407,7 +406,7 @@ impl App {
     /// A prompt sent since the tab asked runs after the cut, so it stays. The host's
     /// copy of the session may have its turn already, and the tab yet has to hear of
     /// it, so the rows come from what the tab was told.
-    pub(crate) fn rewound(&mut self, context_size: u32) {
+    pub(crate) fn rewound(&mut self) {
         let Some(PendingRewind {
             entry,
             on_screen,
@@ -447,7 +446,7 @@ impl App {
         if self.queue.tab.awaits_run(&self.view) {
             self.status = Status::Streaming;
         }
-        self.set_context_size(context_size);
+        self.show_context();
         self.show_spend();
         self.redraw_cut(badges);
         self.box_rewound(entry.prompt_text);

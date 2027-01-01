@@ -578,6 +578,15 @@ impl App {
             run_id: self.alone().run,
         };
         self.hear(envelope);
+        self.tell_alone(SessionEvent::Usage {
+            message: MessageId(String::new()),
+            model: String::new(),
+            turn: SessionTotals::default(),
+            totals: self.view.root.totals.clone(),
+            context_size: Some(context_size),
+            context_window: 0,
+            stop_reason: None,
+        });
         self.alone().saved.delete_emptied();
     }
 

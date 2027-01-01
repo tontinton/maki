@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use maki_protocol::{
-    CallBody, CallState, CommittedMessage, CompactionStage, EndReason, ModelProvider, Origin,
-    ProviderState, QueueItemId, RunEnd, RunOutcome, RunRecord, Seq, Sequenced, SessionEvent,
-    SessionId, SessionTotals, SessionView, Subagent, SubagentEnd, SubscriptionId, ThreadView,
-    ToolBodyPatch, ToolCall, ToolCallId, ToolStatus,
+    CallBody, CallState, CommittedMessage, EndReason, ModelProvider, Origin, ProviderState,
+    QueueItemId, RunEnd, RunOutcome, RunRecord, Seq, Sequenced, SessionEvent, SessionId,
+    SessionTotals, SessionView, Subagent, SubagentEnd, SubscriptionId, ThreadView, ToolBodyPatch,
+    ToolCall, ToolCallId, ToolStatus,
 };
 use maki_providers::{ContentBlock, TokenUsage};
 
@@ -211,46 +211,7 @@ impl App {
             origin, event, by, ..
         } = told;
         match origin {
-            None => {
-                match &event {
-                    SessionEvent::RunStarted { cause, .. } => {
-                        if !cut {
-                            self.hold_back_prompts(cause.items());
-                        }
-                        if !cut {
-                            self.run_began();
-                            if !self.queue.has_any(cause.items()) {
-                                self.yield_plan_to_run();
-                            }
-                        }
-                    }
-                    SessionEvent::ItemDropped { item, .. } => {
-                        self.queue.settled(slice::from_ref(item));
-                        self.settle_status();
-                    }
-                    SessionEvent::Models(_) => self.show_models(),
-                    SessionEvent::Cwd { cwd } => self.state.cwd.clone_from(cwd),
-                    // Plan mode names the file too.
-                    SessionEvent::PlanFile { .. } => self.follow_plan_file(),
-                    SessionEvent::Config { .. } => {
-                        self.follow_plan_file();
-                        self.follow_config();
-                    }
-                    SessionEvent::PlanOffer { .. } => self.follow_plan_offer(),
-                    SessionEvent::RunEnded { run, .. } => {
-                        let mut newest_first = self.view.root.runs.iter().rev();
-                        if let Some(record) = newest_first.find(|record| record.run == *run) {
-                            self.queue.settled(record.cause.items());
-                        }
-                    }
-                    SessionEvent::SessionEnded { reason, .. } => {
-                        self.is_deleted = *reason == EndReason::Deleted;
-                        self.remake_host_windows();
-                    }
-                    _ => {}
-                }
-                self.follow_root(event, by.as_ref(), left, cut);
-            }
+            None => self.follow_root(event, by.as_ref(), left, cut),
             Some(origin) => self.follow_child(&origin, event, left),
         }
         if let Some(note) = note {
@@ -363,14 +324,24 @@ impl App {
             self.retry_info = None;
         }
         match event {
-            SessionEvent::Usage {
-                turn, context_size, ..
-            } => {
-                // One that spent nothing is the host's word on what a rewind left, and the
-                // tab left its run for that rewind.
-                let is_left = context_size.is_some() && turn == SessionTotals::default();
-                if !cut || is_left {
-                    self.measure_turn(&turn, context_size);
+            SessionEvent::Cwd { .. } => self.show_folder(),
+            SessionEvent::Models(_) => self.show_models(),
+            // Plan mode names the file too.
+            SessionEvent::PlanFile { .. } => self.follow_plan_file(),
+            SessionEvent::Config { .. } => {
+                self.follow_plan_file();
+                self.follow_config();
+            }
+            SessionEvent::PlanOffer { .. } => self.follow_plan_offer(),
+            SessionEvent::ItemDropped { item, .. } => {
+                self.queue.settled(slice::from_ref(&item));
+                self.settle_status();
+            }
+            SessionEvent::Usage { turn, .. } => {
+                self.show_context();
+                // A cut tells what it left with a turn that spent nothing, which no row quotes.
+                if !cut && turn != SessionTotals::default() {
+                    self.main_chat().set_pending_turn_usage(usage_of(&turn));
                 }
             }
             SessionEvent::Subagent(Subagent { origin, ended, .. }) => {
@@ -409,7 +380,7 @@ impl App {
             SessionEvent::Shell { id, update } => self.follow_shell(&id, &update),
             SessionEvent::HistoryReset { ref messages, .. } if messages.is_empty() => {
                 if self.queue.tab.is_own(by) {
-                    self.rewound(self.state.context_size);
+                    self.rewound();
                 } else {
                     let badges = self.chats[MAIN_CHAT].background_badges();
                     self.redraw_cut(badges);
@@ -419,6 +390,22 @@ impl App {
             SessionEvent::Notice { text } if by.is_some() => {
                 if self.queue.tab.is_own(by) {
                     self.rewind_skipped(text);
+                }
+            }
+            SessionEvent::RunEnded { ref run, .. } => {
+                let mut newest_first = self.view.root.runs.iter().rev();
+                if let Some(record) = newest_first.find(|record| record.run == *run) {
+                    self.queue.settled(record.cause.items());
+                }
+                if !cut {
+                    self.end_turn(&event);
+                }
+            }
+            SessionEvent::SessionEnded { ref reason, .. } => {
+                self.is_deleted = *reason == EndReason::Deleted;
+                self.remake_host_windows();
+                if !cut {
+                    self.end_turn(&event);
                 }
             }
             _ if cut => {}
@@ -442,27 +429,46 @@ impl App {
             SessionEvent::Steered {
                 item: Some(item), ..
             } => self.run_takes(slice::from_ref(&item)),
+            SessionEvent::RunStarted { ref cause, .. } => {
+                let items = cause.items();
+                self.hold_back_prompts(items);
+                self.run_began();
+                if !self.queue.has_any(items) {
+                    self.yield_plan_to_run();
+                }
+                self.run_takes(items);
+                self.main_chat().draw(&event);
+            }
+            SessionEvent::MessageCommitted(ref committed) => {
+                self.show_prompt(committed);
+                self.main_chat().draw(&event);
+            }
+            SessionEvent::Compaction { .. } => {
+                self.show_context();
+                self.main_chat().draw(&event);
+            }
             event => {
-                if let SessionEvent::RunStarted { cause, .. } = &event {
-                    self.run_takes(cause.items());
-                }
-                if let SessionEvent::MessageCommitted(committed) = &event
-                    && let Some(text) = committed.message.user_text()
-                    && let item = QueueItemId(committed.id.0.clone())
-                    && self
-                        .open_run()
-                        .is_some_and(|open| open.cause.items().contains(&item))
-                    && let Some(QueuedMessage { text, images }) =
-                        self.queue.draw_committed(&item, text)
-                {
-                    self.main_chat().show_user_message(text, images);
-                }
-                self.measure_compaction(&event);
-                let is_over = matches!(event, SessionEvent::SessionEnded { .. });
-                let result = self.chats[MAIN_CHAT].draw(&event);
-                self.end_main_turn(result, is_over);
+                self.main_chat().draw(&event);
             }
         }
+    }
+
+    /// The bubble of a prompt that only its message told of.
+    fn show_prompt(&mut self, committed: &CommittedMessage) {
+        let item = QueueItemId(committed.id.0.clone());
+        let run = self.open_run();
+        if run.is_some_and(|run| run.cause.items().contains(&item))
+            && let Some(text) = committed.message.user_text()
+            && let Some(QueuedMessage { text, images }) = self.queue.draw_committed(&item, text)
+        {
+            self.main_chat().show_user_message(text, images);
+        }
+    }
+
+    fn end_turn(&mut self, end: &SessionEvent) {
+        let is_over = matches!(end, SessionEvent::SessionEnded { .. });
+        let result = self.main_chat().draw(end);
+        self.end_main_turn(result, is_over);
     }
 
     /// Never `cut`: a subagent goes with its turn, which took its chat off
@@ -550,32 +556,18 @@ impl App {
         self.draw_call(MAIN_CHAT, None, &call);
     }
 
-    /// A cut tells what it left with a turn that spent nothing, which no row
-    /// quotes.
-    fn measure_turn(&mut self, turn: &SessionTotals, context_size: Option<u32>) {
-        let is_turn = *turn != SessionTotals::default();
-        if let Some(size) = context_size.filter(|_| !is_turn) {
-            return self.set_context_size(size);
+    /// How full the context is, as the host measured it last.
+    pub(super) fn show_context(&mut self) {
+        let context = self.view.context.as_ref();
+        match context.and_then(|context| context.size) {
+            Some(size) => self.set_context_size(size),
+            None => self.take_told_window(),
         }
-        let usage = TokenUsage::from(billed(turn));
-        let size = context_size
-            .unwrap_or_else(|| u32::try_from(usage.context_tokens()).unwrap_or(u32::MAX));
-        self.set_context_size(size);
-        self.chats[MAIN_CHAT].set_pending_turn_usage(usage_of(turn));
     }
 
-    /// Compaction is the one thing that lowers the context size with no turn
-    /// behind it. The number is stored in the session meta and seeds the
-    /// next run's gauge, so left stale a session compacted just before exit
-    /// gets compacted again on resume.
-    fn measure_compaction(&mut self, event: &SessionEvent) {
-        if let SessionEvent::Compaction {
-            stage: CompactionStage::Done {
-                context_size_after, ..
-            },
-        } = event
-        {
-            self.set_context_size(*context_size_after);
+    fn show_folder(&mut self) {
+        if let Some(cwd) = &self.view.cwd {
+            self.state.cwd.clone_from(cwd);
         }
     }
 
@@ -836,9 +828,7 @@ impl App {
     pub(crate) fn resync(&mut self, view: Box<SessionView>) {
         let missed_end = self.missed_end(&view).is_some();
         let before = mem::replace(&mut self.view, *view);
-        if let Some(cwd) = &self.view.cwd {
-            self.state.cwd.clone_from(cwd);
-        }
+        self.show_folder();
         for (call, part) in self.view.forgotten.clone() {
             self.drop_forgotten(&call, part.as_deref());
         }
@@ -872,18 +862,13 @@ impl App {
                 let _ = self.queue.draw(item, &self.view);
             }
         }
-        let context = self.view.context.as_ref();
-        let size = context.and_then(|context| context.size);
         if let Some(asked) = &mut self.pending_rewind {
             asked.is_resynced = true;
         }
         // The fold knows of none, and the next word of the run may take long.
         self.retry_info = None;
         self.settle_rewind();
-        if let Some(size) = size {
-            self.set_context_size(size);
-        }
-        self.take_told_window();
+        self.show_context();
         let last = self.view.root.runs.last();
         let last = last.map(|record| (record.run.clone(), record.cause.items().to_vec()));
         let known = before.root.runs.last().map(|record| &record.run);
@@ -943,13 +928,11 @@ impl App {
             .iter()
             .any(|told| told.id == asked.cursor.message)
         {
-            let context = self.view.context.as_ref();
-            let context_size = context.and_then(|context| context.size);
             // The host cuts between runs, so one that is open came after. The tab is in it
             // already, unless Esc cut it.
             let is_open = self.open_run().is_some();
             let was_cut = self.root_cut;
-            self.rewound(context_size.unwrap_or_default());
+            self.rewound();
             if is_open {
                 self.root_cut = was_cut;
                 if !was_cut {
@@ -1485,8 +1468,7 @@ mod tests {
         assert_eq!(shown[left.len()..], [NEXT_PROMPT, REPLY]);
     }
 
-    /// The provider billed the turn all the same. What the turn measured is
-    /// about a context the next run does not have.
+    /// The provider billed the turn all the same, and the next run goes on with what it left.
     #[test]
     fn a_cut_run_still_bills_its_turn() {
         let mut app = streaming_app();
@@ -1495,7 +1477,7 @@ mod tests {
 
         assert_eq!(app.spent(), TURN.billed(Some(TURN_COST)));
         assert_eq!(app.session().usage_by_spec()[MODEL].input, TURN.input);
-        assert_eq!(app.state.context_size, 0);
+        assert_eq!(u64::from(app.state.context_size), TURN.context_tokens());
     }
 
     /// The session's own total counts a subagent's turn too, which must not count
