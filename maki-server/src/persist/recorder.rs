@@ -1505,7 +1505,6 @@ mod tests {
         fn start(&mut self) {
             self.say(AgentEvent::RunStarted {
                 origin: RunOrigin::Prompt {
-                    input: RUN,
                     text: PROMPT.into(),
                 },
             });
@@ -2031,7 +2030,7 @@ mod tests {
         stored.meta.mode = Some(StoredMode::Plan);
         let mut rig = reopened(Whose::Script, stored);
         rig.say(AgentEvent::RunStarted {
-            origin: RunOrigin::Compact { input: RUN },
+            origin: RunOrigin::Compact,
         });
         rig.summarize(TITLE);
         rig.end();

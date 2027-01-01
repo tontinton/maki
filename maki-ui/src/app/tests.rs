@@ -7325,7 +7325,6 @@ fn assert_unsent(app: &mut App, actions: &[Action], left: &str) {
 /// opens its run late, and that forgets a result told before.
 fn start_turn(app: &mut App) {
     let origin = RunOrigin::Prompt {
-        input: FIRST_RUN,
         text: HELD_INPUT.into(),
     };
     app.update(agent_msg(AgentEvent::RunStarted { origin }));

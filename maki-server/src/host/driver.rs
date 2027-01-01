@@ -14,7 +14,6 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use maki_agent::headless::Canceller;
 use maki_agent::{ModelSlot, SessionDefaults, SessionEndReason, SessionSpend};
 use maki_protocol::{
     ApiError, AskResolver, BackgroundMode, DropReason, EndReason, MessageId, ProjectAnswers,
@@ -129,8 +128,6 @@ pub(super) struct Driver {
     lifecycle: Lifecycle,
     events: RuntimeEvents,
     events_ended: bool,
-    /// The runtime's, so a run that wakes while it finishes still cancels.
-    canceller: Canceller,
     spend: SessionSpend,
     settled: SessionTotals,
     pricing: Option<Pricing>,
@@ -150,8 +147,6 @@ pub(super) struct Driver {
     shells: Shells,
     quotas: Quotas,
     plan: Plan,
-    /// The runtime's, so the host takes back a model it could not connect.
-    kept_model: watch::Receiver<String>,
     /// The runtime's, which plugins still read while the session ends.
     connection: watch::Receiver<Option<Arc<ModelSlot>>>,
     /// Where plan files start.
@@ -251,7 +246,6 @@ impl Driver {
                 }
                 read = self.plan.read() => self.on_plan_read(read),
                 () = self.moves.answered() => {}
-                Ok(()) = self.kept_model.changed() => self.on_model_kept(),
                 () = self.log.dropped() => {}
                 // A session on its way out shuts its servers down, which is no
                 // news of theirs.

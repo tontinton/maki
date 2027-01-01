@@ -12,13 +12,13 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use maki_agent::headless::{
-    self, BatchKey, Canceller, Connector, InteractiveHandle, InteractiveParams, SessionClosed,
-    SessionInput, SessionSetup, no_prompt_slots,
+    self, BatchKey, Connector, InteractiveHandle, InteractiveParams, SessionClosed, SessionInput,
+    SessionSetup, no_prompt_slots,
 };
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentInput, AgentMode, CancelTrigger, Envelope, ExtractedCommand, InputId, InterruptInput,
+    AgentInput, AgentMode, CancelHandle, CancelTrigger, Envelope, ExtractedCommand, InterruptInput,
     InterruptSource, ModelSlot, RunTracker, SessionEndReason, SessionEvents, SessionMailbox,
     SessionSpend, SharedMessages,
 };
@@ -65,8 +65,6 @@ pub(crate) struct SessionRuntime {
     /// Stops the session on close. The stop the frontend handed in
     /// [`SessionSetup::stop`] still stops it too.
     stop: CancelTrigger,
-    /// The newest input whose run ended, published by the reader.
-    answered: watch::Receiver<InputId>,
     /// The runtime reads the events itself, so plugins hear every one and
     /// no send from the agent fails, even once a frontend stopped reading.
     reader: JoinHandle<()>,
@@ -136,8 +134,8 @@ impl Steering {
     pub(crate) fn hand_over<E>(
         &self,
         items: Vec<(QueueItemId, AgentInput)>,
-        send: impl FnOnce() -> Result<InputId, E>,
-    ) -> Result<InputId, E> {
+        send: impl FnOnce() -> Result<CancelHandle, E>,
+    ) -> Result<CancelHandle, E> {
         let mut offer = self.offer_guard();
         let sent = send()?;
         offer.replace(items);
@@ -235,12 +233,11 @@ impl SessionRuntime {
         })
         .await;
         let passing = Passing::default();
-        let (reader, answered, events) = Reader::spawn(events, lua.clone(), Arc::clone(&passing));
+        let (reader, events) = Reader::spawn(events, lua.clone(), Arc::clone(&passing));
         (
             Self {
                 handle,
                 stop,
-                answered,
                 reader,
                 lua,
                 steering,
@@ -270,11 +267,6 @@ impl SessionRuntime {
         &self.handle.mailbox
     }
 
-    /// See [`headless::InputSender::rewind`].
-    pub(crate) fn rewind(&self, through: Option<String>) -> Result<(), SessionClosed> {
-        self.handle.input_tx.rewind(through)
-    }
-
     pub(crate) fn tool_names(&self) -> &[String] {
         &self.handle.tool_names
     }
@@ -293,15 +285,12 @@ impl SessionRuntime {
         &self.handle.answer_tx
     }
 
-    /// The id the run that answers the input names in its `RunOrigin`.
-    pub(crate) fn send(&self, input: impl Into<SessionInput>) -> Result<InputId, SessionClosed> {
+    /// See [`headless::InputSender::send`].
+    pub(crate) fn send(
+        &self,
+        input: impl Into<SessionInput>,
+    ) -> Result<CancelHandle, SessionClosed> {
         self.handle.input_tx.send(input)
-    }
-
-    /// See [`headless::Canceller::cancel`]. Outlives the runtime, so a host
-    /// still cancels runs after it handed the runtime to [`Self::finish`].
-    pub(crate) fn canceller(&self) -> Canceller {
-        self.handle.canceller.clone()
     }
 
     /// The user stops one running call of the root session, a moved one too, with
@@ -318,11 +307,6 @@ impl SessionRuntime {
         // The map forgets a call when its run ends, so the subagent a moved
         // call shares its id with is stopped through the call.
         self.handle.subagent_cancels.cancel(call.to_owned()) || self.cancel_call(call)
-    }
-
-    /// Whether the run of every input sent so far has ended.
-    pub(crate) fn idle(&self) -> bool {
-        *self.answered.borrow() >= self.handle.input_tx.last_sent()
     }
 
     /// Takes effect at the next run.
@@ -349,12 +333,6 @@ impl SessionRuntime {
     /// first connect.
     pub(crate) fn connection(&self) -> watch::Receiver<Option<Arc<ModelSlot>>> {
         self.handle.connection.clone()
-    }
-
-    /// Changes each time a switch failed, to the model the session stayed
-    /// on.
-    pub(crate) fn kept_model(&self) -> watch::Receiver<String> {
-        self.handle.kept_model.clone()
     }
 
     pub(crate) fn session_ref(&self) -> &SessionRef {
@@ -436,7 +414,6 @@ struct Reader {
     events: SessionEvents,
     runs: RunTracker,
     lua: Option<LuaSession>,
-    answered: watch::Sender<InputId>,
     out: UnboundedSender<Envelope>,
 }
 
@@ -445,21 +422,15 @@ impl Reader {
         events: SessionEvents,
         lua: Option<LuaSession>,
         passing: Passing,
-    ) -> (JoinHandle<()>, watch::Receiver<InputId>, RuntimeEvents) {
-        let (answered, answered_rx) = watch::channel(0);
+    ) -> (JoinHandle<()>, RuntimeEvents) {
         let (out, out_rx) = unbounded_channel();
         let reader = Self {
             events,
             runs: RunTracker::default(),
             lua,
-            answered,
             out,
         };
-        (
-            tokio::spawn(reader.run(passing)),
-            answered_rx,
-            RuntimeEvents(out_rx),
-        )
+        (tokio::spawn(reader.run(passing)), RuntimeEvents(out_rx))
     }
 
     async fn run(mut self, passing: Passing) {
@@ -483,10 +454,6 @@ impl Reader {
         let origin = self.runs.observe(envelope);
         if let Some(lua) = &self.lua {
             lua.observe(envelope, origin);
-        }
-        if let Some(input) = envelope.answered_input(origin) {
-            self.answered
-                .send_modify(|answered| *answered = (*answered).max(input));
         }
     }
 }
@@ -521,8 +488,8 @@ mod tests {
     use maki_agent::tools::test_support::stub_ctx;
     use maki_agent::tools::{LocalTools, ToolRegistry};
     use maki_agent::{
-        AgentConfig, AgentEvent, AgentInput, CancelToken, DoneReason, HostPrompt, InputSource,
-        PermissionsConfig, RunOrigin, ToolOutput, ToolOutputLines, event_stream,
+        AgentConfig, AgentEvent, AgentInput, CancelToken, HostPrompt, InputSource,
+        PermissionsConfig, ToolOutput, ToolOutputLines, event_stream,
     };
     use maki_config::SessionDefaults;
     use maki_config::project::{self, TrustMode};
@@ -535,7 +502,7 @@ mod tests {
         self, DeclAuthority, Hook, ProviderDecl, ProviderHooks, Registration,
     };
     use maki_providers::provider::BoxFuture;
-    use maki_providers::{AgentError, ModelInfo, Timeouts, TokenUsage};
+    use maki_providers::{AgentError, ModelInfo, Timeouts};
     use maki_storage::id::{MakiId, SessionRef};
     use serde_json::json;
     use tempfile::TempDir;
@@ -559,7 +526,6 @@ mod tests {
     const PROMPT: &str = "start the build";
     const LONG_WAIT_MS: u64 = 3_600_000;
     const RUN_ID: u64 = 7;
-    const ANSWERED_INPUT: InputId = 3;
     const LISTENER_PLUGIN: &str = "listener";
     const READ_LOG_TOOL: &str = "read_log";
     const READ_ASKED_TOOL: &str = "read_asked";
@@ -932,52 +898,13 @@ maki.api.register_tool({
         );
     }
 
-    /// The session is idle and its input ends on this, so every run a host
-    /// started publishes it, and only once it ended.
-    #[test_case(RunOrigin::Prompt { input: ANSWERED_INPUT, text: String::new() }, ANSWERED_INPUT ; "prompt")]
-    #[test_case(RunOrigin::Compact { input: ANSWERED_INPUT }, ANSWERED_INPUT ; "host_compact")]
-    #[test_case(RunOrigin::Woken { input: Some(ANSWERED_INPUT), text: String::new() }, ANSWERED_INPUT ; "host_wake")]
-    #[test_case(RunOrigin::Requested { input: Some(ANSWERED_INPUT) }, ANSWERED_INPUT ; "host_requested")]
-    #[test_case(RunOrigin::Woken { input: None, text: String::new() }, 0 ; "own_wake")]
-    #[test_case(RunOrigin::Requested { input: None }, 0 ; "own_requested")]
-    fn a_run_ending_publishes_the_input_it_answered(origin: RunOrigin, expected: InputId) {
-        let (_guard, events) = event_stream();
-        let (answered, answered_rx) = watch::channel(0);
-        let mut reader = Reader {
-            events,
-            runs: RunTracker::default(),
-            lua: None,
-            answered,
-            out: unbounded_channel().0,
-        };
-        let run = |event| Envelope {
-            event,
-            subagent: None,
-            run_id: RUN_ID,
-        };
-
-        reader.observe(&run(AgentEvent::RunStarted { origin }));
-        assert_eq!(*answered_rx.borrow(), 0);
-
-        reader.observe(&run(AgentEvent::Done {
-            usage: TokenUsage::default(),
-            cost: None,
-            list_cost: None,
-            context_size: 0,
-            context_window: 0,
-            num_turns: 0,
-            reason: DoneReason::EndTurn,
-        }));
-        assert_eq!(*answered_rx.borrow(), expected);
-    }
-
     /// Whoever takes the lock has to find the event on its way to the host.
     #[tokio::test]
     async fn an_event_is_passed_on_under_the_lock() {
         let (guard, events) = event_stream();
         let passing = Passing::default();
         let held = passing.lock().await;
-        let (_reader, _answered, mut passed) = Reader::spawn(events, None, Arc::clone(&passing));
+        let (_reader, mut passed) = Reader::spawn(events, None, Arc::clone(&passing));
         guard.sender(RUN_ID).send(AgentEvent::Nudge).unwrap();
         for _ in 0..ROUNDS {
             yield_now().await;

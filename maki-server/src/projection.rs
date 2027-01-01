@@ -955,6 +955,8 @@ impl<M: FnMut() -> String> Projection<M> {
             // this event lacks (input, file, where answers land) and mints
             // its `AskId`.
             AgentEvent::PermissionRequest { .. } => {}
+            // The driver announces the model with its level.
+            AgentEvent::ModelKept { .. } => {}
             AgentEvent::AllowedByPlugin { id, plugin } => {
                 self.upsert(session, &id, out, |call| {
                     append_annotation(&mut call.allowed_by, &plugin);
@@ -1145,7 +1147,7 @@ impl<M: FnMut() -> String> Projection<M> {
             // The result that woke it lands as an observation.
             RunOrigin::Woken { .. } => RunCause::Wake,
             // A plugin's request is an item the host mints (decision 16).
-            RunOrigin::Compact { .. } | RunOrigin::Requested { .. } => RunCause::Compact {
+            RunOrigin::Compact | RunOrigin::Requested => RunCause::Compact {
                 item: QueueItemId((self.mint)()),
             },
         }
@@ -1416,6 +1418,7 @@ fn opens_run(event: &AgentEvent, root: bool) -> bool {
         | AgentEvent::Nudge
         | AgentEvent::Notice { .. }
         | AgentEvent::RewindMissed
+        | AgentEvent::ModelKept { .. }
         | AgentEvent::SubagentHistory { .. }
         | AgentEvent::SubagentOpened
         | AgentEvent::ToolSnapshot { .. }
@@ -1608,7 +1611,7 @@ mod tests {
     use futures::FutureExt;
     use maki_agent::types::{ANNOTATION_SEP, tool_results};
     use maki_agent::{
-        CallRecord, Cutter, ImageMediaType, ImageSource, InputId, InstructionBlock, LineLayout,
+        CallRecord, Cutter, ImageMediaType, ImageSource, InstructionBlock, LineLayout,
         USER_CANCEL_MARKER,
     };
     use maki_config::ToolKey;
@@ -1627,7 +1630,6 @@ mod tests {
     const LINE_END: &str = "\n";
     const CUT_SEPARATOR: &str = "\n\n";
 
-    const INPUT: InputId = 1;
     const ITEM: &str = "key-1";
     const PROMPT: &str = "build it and find the auth check";
     const CALL: &str = "toolu_bash";
@@ -1822,7 +1824,6 @@ mod tests {
     fn prompt_run() -> AgentEvent {
         AgentEvent::RunStarted {
             origin: RunOrigin::Prompt {
-                input: INPUT,
                 text: PROMPT.into(),
             },
         }
@@ -2012,7 +2013,6 @@ mod tests {
             root(done(AgentDoneReason::EndTurn, 2)),
             root(AgentEvent::RunStarted {
                 origin: RunOrigin::Woken {
-                    input: None,
                     text: WAKE_RESULT.into(),
                 },
             }),
@@ -2169,6 +2169,7 @@ mod tests {
     #[test_case(tool_done(finished(CALL, TOOL, FILE_TEXT)), &[TOOL_CALL] ; "tool_done")]
     #[test_case(moved_end(CALL, TaskEnd::Lost, None), &[] ; "moved_call_ended_before_its_receipt")]
     #[test_case(AgentEvent::SubagentOpened, &[] ; "subagent_opened")]
+    #[test_case(AgentEvent::ModelKept { spec: String::new() }, &[] ; "model_kept")]
     #[test_case(AgentEvent::ToolMovable { id: CALL.into(), movable: true }, &[TOOL_MOVABLE] ; "tool_movable")]
     #[test_case(AgentEvent::ToolParts { id: CALL.into(), parts: vec![part()] }, &[TOOL_CALL] ; "tool_parts")]
     #[test_case(turn(assistant(ANSWER)), &[USAGE] ; "turn_complete")]
@@ -3230,8 +3231,8 @@ mod tests {
 
     #[test_case(vec![Step::Started], RunCause::Prompt { items: vec![item()] } ; "started_work_names_its_items")]
     #[test_case(vec![root(prompt_run())], RunCause::Prompt { items: Vec::new() } ; "a_prompt_the_host_never_handed_over_names_none")]
-    #[test_case(vec![root(AgentEvent::RunStarted { origin: RunOrigin::Woken { input: None, text: WAKE_RESULT.into() } })], RunCause::Wake ; "woken_is_a_wake")]
-    #[test_case(vec![root(AgentEvent::RunStarted { origin: RunOrigin::Requested { input: None } })], RunCause::Compact { item: QueueItemId(minted_id(1)) } ; "requested_compact_mints_its_item")]
+    #[test_case(vec![root(AgentEvent::RunStarted { origin: RunOrigin::Woken { text: WAKE_RESULT.into() } })], RunCause::Wake ; "woken_is_a_wake")]
+    #[test_case(vec![root(AgentEvent::RunStarted { origin: RunOrigin::Requested })], RunCause::Compact { item: QueueItemId(minted_id(1)) } ; "requested_compact_mints_its_item")]
     #[test_case(vec![child(text(SUBAGENT_ANSWER))], RunCause::Prompt { items: Vec::new() } ; "subagent_runs_from_its_first_word")]
     fn each_run_starts_once_where_it_is_caused(steps: Vec<Step>, expected: RunCause) {
         let causes: Vec<RunCause> = project_all(steps)

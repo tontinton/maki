@@ -67,12 +67,12 @@ pub use maki_providers::{
 };
 pub use types::{
     AgentEvent, BufWatch, BufferSnapshot, CallRecord, DoneReason, Envelope, EventSender,
-    EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InputId, InstructionBlock,
-    LineLayout, NO_FILES_FOUND, PartStatus, RunLedger, RunOrigin, RunTotals, RunTracker,
-    SYNTAX_DIM, SessionEndReason, SessionEvents, SessionSpend, SharedBuf, SnapshotLine,
-    SnapshotSpan, SpanColor, SpanStyle, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent,
-    ToolInput, ToolOutput, ToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker, WriteId,
-    event_stream, parse_reveal, parse_syntax, reveal_style, syntax_style_name,
+    EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock, LineLayout,
+    NO_FILES_FOUND, PartStatus, RunLedger, RunOrigin, RunTotals, RunTracker, SYNTAX_DIM,
+    SessionEndReason, SessionEvents, SessionSpend, SharedBuf, SnapshotLine, SnapshotSpan,
+    SpanColor, SpanStyle, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent, ToolInput,
+    ToolOutput, ToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker, WriteId, event_stream,
+    parse_reveal, parse_syntax, reveal_style, syntax_style_name,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

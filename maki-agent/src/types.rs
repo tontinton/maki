@@ -750,42 +750,25 @@ pub struct ToolPart {
     pub body: Option<Arc<SharedBuf>>,
 }
 
-/// A host input's number in its session, from 1. A cancel names the newest
-/// one it covers, so it reaches what was sent before it and nothing after.
-pub type InputId = u64;
-
 /// Why a run exists. The session knows it when the run starts, so hosts read
 /// it here instead of guessing from the events that follow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "origin", rename_all = "snake_case")]
 pub enum RunOrigin {
-    /// Answers host input `input`.
-    Prompt { input: InputId, text: String },
-    /// A host `/compact`.
-    Compact { input: InputId },
-    /// Background work finished and woke the session. `input` is the one a host
-    /// started the run with, `None` for a run the session started itself.
-    Woken {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        input: Option<InputId>,
+    Prompt {
         text: String,
     },
-    /// A plugin's `request_compact`, with `input` as for [`Self::Woken`].
-    Requested {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        input: Option<InputId>,
+    /// A `/compact`.
+    Compact,
+    /// Background work finished and the host started a run for it.
+    Woken {
+        text: String,
     },
+    /// A plugin's `request_compact`.
+    Requested,
 }
 
 impl RunOrigin {
-    /// The host input this run answers, `None` for one no host started.
-    pub fn input(&self) -> Option<InputId> {
-        match self {
-            Self::Prompt { input, .. } | Self::Compact { input } => Some(*input),
-            Self::Woken { input, .. } | Self::Requested { input } => *input,
-        }
-    }
-
     /// Prompt or Woken: the runs `TurnStart`, `TurnEnd` and `TurnError`
     /// describe. A compaction is never a turn, cancelled or not.
     pub fn is_turn(&self) -> bool {
@@ -878,6 +861,11 @@ pub enum AgentEvent {
     /// A rewind found no message under the id it named, as after a
     /// compaction that landed since it was asked for, so it cut nothing.
     RewindMissed,
+    /// The session stays on the model `spec`, as the switch to another failed. It
+    /// comes ahead of the end of the run that tried it.
+    ModelKept {
+        spec: String,
+    },
     QueueItemConsumed {
         text: String,
         images: Vec<ImageSource>,
@@ -1766,32 +1754,6 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// The host input whose run this ends, on that run's `Done` or `Error`.
-    /// `origin` is what [`RunTracker::observe`] said of it.
-    pub fn answered_input(&self, origin: Option<&RunOrigin>) -> Option<InputId> {
-        let ends_run = matches!(
-            self.event,
-            AgentEvent::Done { .. } | AgentEvent::Error { .. }
-        );
-        if !ends_run || self.subagent.is_some() {
-            return None;
-        }
-        origin?.input()
-    }
-
-    /// Whether this is the chat's own turn speaking: not a subagent, and not
-    /// what a moved call says between turns: its parts, its end and a
-    /// finished subagent's transcript.
-    pub fn is_chat_turn(&self) -> bool {
-        self.subagent.is_none()
-            && !matches!(
-                self.event,
-                AgentEvent::SubagentHistory { .. }
-                    | AgentEvent::MovedCallEnded { .. }
-                    | AgentEvent::ToolParts { .. }
-            )
-    }
-
     /// The marker that ends the stream it rides. A subagent's own close is
     /// stamped and passes through.
     pub fn closes_stream(&self) -> bool {

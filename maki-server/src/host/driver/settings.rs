@@ -110,8 +110,7 @@ impl Driver {
     /// A switch the session could not connect leaves it on the model it
     /// had, so the host takes back what it announced. Nobody asked for
     /// this, so it names no sender, and the session's notice says why.
-    pub(super) fn on_model_kept(&mut self) {
-        let kept = self.kept_model.borrow_and_update().clone();
+    pub(super) fn on_model_kept(&mut self, kept: String) {
         let config = self.log.view.config.as_ref();
         let Some(config) = config.filter(|config| config.model != kept) else {
             return;

@@ -8,7 +8,6 @@ use std::panic;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -29,7 +28,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, warn};
 
 use crate::agent::{self, AgentHooks, CompactTrigger, HostPrompt, RunContext, RunContextBuilder};
-use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
+use crate::cancel::{CancelHandle, CancelMap, CancelToken};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedPrompts;
 use crate::session::{Resumed, SessionTrack};
@@ -40,10 +39,10 @@ use crate::tools::{
 use crate::types::EventSender;
 use crate::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentSeed,
-    ChatSettings, DoneReason, EarlierInput, EventStreamGuard, InputId, InputSource,
-    InterruptSource, McpHandle, McpSession, ModelSlot, PermissionsConfig, RunOrigin, RunTotals,
-    SessionEvents, SessionMailbox, SessionSpend, SharedMessages, ToolDeferral, ToolOutputLines,
-    chat_options, event_stream,
+    ChatSettings, DoneReason, EarlierInput, EventStreamGuard, InputSource, InterruptSource,
+    McpHandle, McpSession, ModelSlot, PermissionsConfig, RunOrigin, RunTotals, SessionEvents,
+    SessionMailbox, SessionSpend, SharedMessages, ToolDeferral, ToolOutputLines, chat_options,
+    event_stream,
 };
 
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -84,84 +83,6 @@ pub fn warn_unreported(unreported: usize, cause: &str) {
     }
 }
 
-enum Next {
-    Prompt(InputId, AgentInput),
-    /// Prompts a host queued, answered by one run, each message under the
-    /// key the host gave it.
-    Batch(InputId, Batch),
-    Woken(InputId, AgentInput),
-    /// Under this workflow.
-    Compact(InputId, CompactTrigger, bool),
-}
-
-/// What the session does next: a run, or a rewind between two runs.
-enum Step {
-    Run(Box<Next>),
-    Rewind(Option<String>),
-}
-
-impl Step {
-    fn asked(id: InputId, input: SessionInput) -> Self {
-        Self::Run(Box::new(match input {
-            SessionInput::Prompt(input) => Next::Prompt(id, input),
-            SessionInput::Batch(batch) => Next::Batch(id, batch),
-            SessionInput::Woken(input) => Next::Woken(id, input),
-            SessionInput::Compaction { trigger, workflow } => Next::Compact(id, trigger, workflow),
-            SessionInput::Rewind { through } => return Self::Rewind(through),
-        }))
-    }
-}
-
-impl Next {
-    /// The host input whose cancel ends this run.
-    fn input(&self) -> InputId {
-        match self {
-            Self::Prompt(input, _)
-            | Self::Batch(input, _)
-            | Self::Woken(input, _)
-            | Self::Compact(input, ..) => *input,
-        }
-    }
-
-    fn origin(&self) -> RunOrigin {
-        match self {
-            Self::Prompt(input, agent_input) => RunOrigin::Prompt {
-                input: *input,
-                text: agent_input.message.clone(),
-            },
-            Self::Batch(input, batch) => RunOrigin::Prompt {
-                input: *input,
-                text: batch.text.clone(),
-            },
-            Self::Woken(input, agent_input) => RunOrigin::Woken {
-                input: Some(*input),
-                text: agent_input.message.clone(),
-            },
-            Self::Compact(input, CompactTrigger::Requested(_), _) => RunOrigin::Requested {
-                input: Some(*input),
-            },
-            Self::Compact(input, ..) => RunOrigin::Compact { input: *input },
-        }
-    }
-
-    /// Whether the turn still runs, on the model it had, once a switch
-    /// failed. A prompt's or compaction's caller has its answer in the
-    /// error. A wake has no caller and comes only once, so skipping the turn
-    /// leaves its results unread.
-    fn survives_failed_switch(&self) -> bool {
-        matches!(self, Self::Woken(..))
-    }
-
-    fn into_work(self) -> Work {
-        match self {
-            Self::Compact(_, trigger, workflow) => Work::Compact(trigger, workflow),
-            Self::Prompt(_, input) => Work::Turn(input, None),
-            Self::Woken(_, input) => Work::Turn(input, None),
-            Self::Batch(_, batch) => Work::Turn(batch.input, batch.key),
-        }
-    }
-}
-
 /// What a run does: a compaction under a workflow, or a turn on its input,
 /// with the key its prompt joins under.
 enum Work {
@@ -169,34 +90,16 @@ enum Work {
     Turn(AgentInput, Option<String>),
 }
 
-/// Where a session's runs come from. It starts none by itself.
-struct Inputs {
-    host: UnboundedReceiver<(InputId, SessionInput)>,
-    mailbox: SessionMailbox,
-    /// Ends the session at once, whatever is still out.
-    stop: CancelToken,
-}
+/// What a host sent, and what cancels its run.
+type Sent = (CancelToken, SessionInput);
 
-impl Inputs {
-    /// What was sent before the input ended still runs. The stop wins over an
-    /// input that is ready in the same poll.
-    async fn next(&mut self) -> Option<Step> {
-        let next = tokio::select! {
-            biased;
-            () = self.stop.cancelled() => None,
-            asked = self.host.recv() => asked,
-        };
-        if next.is_none() {
-            self.mailbox.close();
-        }
-        next.map(|(id, asked)| Step::asked(id, asked))
-    }
-
-    /// What never reached the model dies with the process once stopped.
-    fn warn_if_stopped(&self) {
-        if self.stop.is_cancelled() {
-            warn_unreported(self.mailbox.unsettled().len(), STOPPED_CAUSE);
-        }
+/// What was sent before the input ended still runs. The stop wins over an input
+/// that is ready in the same poll.
+async fn next_input(inputs: &mut UnboundedReceiver<Sent>, stop: &CancelToken) -> Option<Sent> {
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => None,
+        sent = inputs.recv() => sent,
     }
 }
 
@@ -496,8 +399,7 @@ pub enum SessionInput {
         workflow: bool,
     },
     /// Cuts the history back through the message whose id is `through`, to
-    /// none when `None`, once every input sent before it ran. It opens no
-    /// run. Send it with [`InputSender::rewind`].
+    /// none when `None`, once every input sent before it ran. It opens no run.
     Rewind {
         through: Option<String>,
     },
@@ -583,91 +485,40 @@ pub fn batch_key(input: &AgentInput) -> Option<BatchKey> {
 #[error("the session no longer takes input")]
 pub struct SessionClosed;
 
-/// Numbers each input it sends, so a cancel can name what it covers.
+/// How a host gives its session work. Dropping it ends the input.
 pub struct InputSender {
     /// `None` once [`Self::end`] ended the input.
-    tx: Option<UnboundedSender<(InputId, SessionInput)>>,
-    issued: Arc<AtomicU64>,
+    tx: Option<UnboundedSender<Sent>>,
+    stop: CancelToken,
 }
 
 impl InputSender {
-    /// The id the run that answers the input names in its `RunOrigin`. Ids
-    /// start at 1. Dropping the sender ends the input.
-    pub fn send(&self, input: impl Into<SessionInput>) -> Result<InputId, SessionClosed> {
+    fn new(stop: CancelToken) -> (Self, UnboundedReceiver<Sent>) {
+        let (tx, inputs) = unbounded_channel();
+        (Self { tx: Some(tx), stop }, inputs)
+    }
+
+    /// What it returns cancels the run of this input and no other, also ahead of
+    /// its start.
+    pub fn send(&self, input: impl Into<SessionInput>) -> Result<CancelHandle, SessionClosed> {
         let tx = self.tx.as_ref().ok_or(SessionClosed)?;
-        let id = self.issued.fetch_add(1, Ordering::SeqCst) + 1;
-        tx.send((id, input.into()))
-            .map(|()| id)
+        let cancel = self.stop.follower();
+        let handle = cancel.handle();
+        tx.send((cancel, input.into()))
+            .map(|()| handle)
             .map_err(|_| SessionClosed)
     }
 
-    /// See [`SessionInput::Rewind`]. It answers no run, so it takes no id
-    /// of its own, and a host waiting on its runs never waits on it.
-    pub fn rewind(&self, through: Option<String>) -> Result<(), SessionClosed> {
-        let tx = self.tx.as_ref().ok_or(SessionClosed)?;
-        tx.send((self.last_sent(), SessionInput::Rewind { through }))
-            .map_err(|_| SessionClosed)
-    }
-
-    /// Ends the input as dropping the sender does, for a holder that keeps
-    /// it for [`Self::last_sent`]. Every later send fails.
+    /// Ends the input as dropping the sender does. Every later send fails.
     pub fn end(&mut self) {
         self.tx = None;
     }
-
-    /// The id of the newest input sent, 0 before the first.
-    pub fn last_sent(&self) -> InputId {
-        self.issued.load(Ordering::SeqCst)
-    }
-}
-
-/// Cancels are a watermark: input ids only grow, so one number says what
-/// every cancel so far covers, and a late cancel never lets anything back in.
-#[derive(Clone)]
-pub struct Canceller {
-    issued: Arc<AtomicU64>,
-    cancel: Arc<watch::Sender<InputId>>,
-}
-
-impl Canceller {
-    /// Cancels every input sent so far, queued or running, and the run in
-    /// flight that answers no input. An input sent after it runs. Notifies even
-    /// when the line stays put, so such a run still hears a cancel made while it
-    /// runs.
-    pub fn cancel(&self) {
-        let first_live = self.issued.load(Ordering::SeqCst).saturating_add(1);
-        self.cancel
-            .send_modify(|current| *current = (*current).max(first_live));
-    }
-}
-
-/// The session's ends of an [`InputSender`] and its [`Canceller`].
-pub struct InputReceiver {
-    pub inputs: UnboundedReceiver<(InputId, SessionInput)>,
-    /// The oldest input no cancel covers, 0 before the first cancel.
-    pub cancels: watch::Receiver<InputId>,
-}
-
-pub fn input_channel() -> (InputSender, Canceller, InputReceiver) {
-    let (tx, inputs) = unbounded_channel();
-    let (cancel, cancels) = watch::channel(0);
-    let issued = Arc::new(AtomicU64::new(0));
-    let cancel = Arc::new(cancel);
-    (
-        InputSender {
-            tx: Some(tx),
-            issued: Arc::clone(&issued),
-        },
-        Canceller { issued, cancel },
-        InputReceiver { inputs, cancels },
-    )
 }
 
 pub struct InteractiveHandle {
     pub tool_names: Vec<String>,
     pub input_tx: InputSender,
     pub answer_tx: UnboundedSender<String>,
-    pub canceller: Canceller,
     pub model_tx: UnboundedSender<Model>,
     /// The session's cap on its model's context window, read as each run
     /// starts. `None` lifts it.
@@ -690,8 +541,6 @@ pub struct InteractiveHandle {
     /// The model and provider the session runs on as capped now, `None`
     /// until its first connect.
     pub connection: watch::Receiver<Option<Arc<ModelSlot>>>,
-    /// The model the session stayed on after a switch to another failed.
-    pub kept_model: watch::Receiver<String>,
     /// The session's transcript as it stands, which its host writes from.
     pub transcript: SharedMessages,
 }
@@ -739,18 +588,10 @@ async fn spawn_with_vars(
 
     let (guard, events) = event_stream();
     let base_tx = guard.sender(0);
-    let (
-        input_tx,
-        canceller,
-        InputReceiver {
-            inputs: input_rx,
-            cancels: cancel_rx,
-        },
-    ) = input_channel();
+    let (input_tx, inputs) = InputSender::new(params.stop.clone());
     let (answer_tx, answer_rx) = unbounded_channel::<String>();
     let (model_tx, model_rx) = unbounded_channel::<Model>();
     let (live, connection) = watch::channel(None);
-    let (kept, kept_model) = watch::channel(params.model.spec());
     let (context_cap_tx, context_cap) = watch::channel(
         params
             .resumed
@@ -780,7 +621,9 @@ async fn spawn_with_vars(
         let provider = match connect(&mut model, params.timeouts, connector.as_deref()).await {
             Ok(provider) => provider,
             // Before any run opened: the session itself fails to start.
+            // It takes nothing from here on, so what waits in the host stays there.
             Err(e) if ends_without_model => {
+                drop(inputs);
                 let _ = base_tx.send(AgentEvent::error(&e, RunTotals::default()));
                 return None;
             }
@@ -821,19 +664,14 @@ async fn spawn_with_vars(
             policy: Arc::clone(&params.model_policy),
             slot,
             live,
-            kept,
             wanted: None,
         };
         models.publish();
         Driver {
             session_id: session_ref_clone,
             base_tx,
-            inputs: Inputs {
-                host: input_rx,
-                mailbox: mailbox.clone(),
-                stop: params.stop,
-            },
-            cancels: cancel_rx,
+            inputs,
+            stop: params.stop,
             runs: 0,
             models: Box::new(models),
             track,
@@ -862,7 +700,6 @@ async fn spawn_with_vars(
             tool_names,
             input_tx,
             answer_tx,
-            canceller,
             model_tx,
             context_cap: context_cap_tx,
             chat,
@@ -873,7 +710,6 @@ async fn spawn_with_vars(
             subagent_cancels,
             mailbox: handle_mailbox,
             connection,
-            kept_model,
             transcript,
         },
         events,
@@ -908,9 +744,6 @@ struct Connection {
     slot: Arc<ArcSwap<ModelSlot>>,
     /// The same, for a host that waits for the first connect.
     live: watch::Sender<Option<Arc<ModelSlot>>>,
-    /// Set again after each failed switch, so the host takes back the model
-    /// it announced.
-    kept: watch::Sender<String>,
     /// What a run's host switched to meanwhile, until it connected. A run that
     /// ends first leaves it to the next one.
     wanted: Option<Model>,
@@ -919,7 +752,7 @@ struct Connection {
 impl Connection {
     async fn for_run(
         &mut self,
-        next: &Next,
+        origin: &RunOrigin,
         cancel: &CancelToken,
         event_tx: &EventSender,
     ) -> Result<(Arc<dyn Provider>, Model), AgentError> {
@@ -928,7 +761,10 @@ impl Connection {
         // answers nobody, so it leaves the switch to the host's next input.
         // A switch to the model already running connects it again, which is
         // how a login reaches a session that could not sign in before.
-        if !matches!(next.origin(), RunOrigin::Requested { .. })
+        // A prompt's or a `/compact`'s sender has its answer in the error. A wake
+        // has no sender and comes only once, so skipping the turn leaves its
+        // results unread.
+        if !matches!(origin, RunOrigin::Requested)
             && let Some(mut new_model) = iter::from_fn(|| self.switches.try_recv().ok())
                 .filter(|candidate| self.policy.allows(&candidate.spec()))
                 .last()
@@ -936,8 +772,8 @@ impl Connection {
         {
             match connect(&mut new_model, self.timeouts, self.connector.as_deref()).await {
                 Ok(switched) => self.switch(new_model, switched),
-                Err(e) if !next.survives_failed_switch() => {
-                    self.take_back();
+                Err(e) if !matches!(origin, RunOrigin::Woken { .. }) => {
+                    self.take_back(event_tx);
                     return Err(e);
                 }
                 Err(e) => self.keep(&new_model, &e, event_tx),
@@ -965,14 +801,15 @@ impl Connection {
         let _ = event_tx.send(AgentEvent::Notice {
             text: switch_failed_notice(wanted, &self.model, error),
         });
-        self.take_back();
+        self.take_back(event_tx);
     }
 
     /// Nothing while a newer switch waits: the host announced that one, and
     /// would go on naming the old model once it connects.
-    fn take_back(&self) {
+    fn take_back(&self, event_tx: &EventSender) {
         if self.switches.is_empty() {
-            self.kept.send_replace(self.model.spec());
+            let spec = self.model.spec();
+            let _ = event_tx.send(AgentEvent::ModelKept { spec });
         }
     }
 
@@ -1131,8 +968,9 @@ impl LiveContext {
 struct Driver {
     session_id: SessionRef,
     base_tx: EventSender,
-    inputs: Inputs,
-    cancels: watch::Receiver<InputId>,
+    inputs: UnboundedReceiver<Sent>,
+    /// Ends the session at once, whatever is still out.
+    stop: CancelToken,
     /// How many opened so far, which names the next one on the event stream.
     runs: u64,
     models: Box<Connection>,
@@ -1158,38 +996,58 @@ struct Driver {
 
 impl Driver {
     async fn run(mut self) -> Option<SessionTrack> {
-        while let Some(step) = self.inputs.next().await {
-            let next = match step {
-                Step::Run(next) => *next,
-                Step::Rewind(through) => {
+        while let Some((cancel, input)) = next_input(&mut self.inputs, &self.stop).await {
+            let (origin, work) = match input {
+                SessionInput::Rewind { through } => {
                     if !rewind(&mut self.track, through.as_deref(), &self.mailbox) {
                         let _ = self.base_tx.send(AgentEvent::RewindMissed);
                     }
                     continue;
+                }
+                SessionInput::Compaction { trigger, workflow } => {
+                    let origin = match trigger {
+                        CompactTrigger::Requested(_) => RunOrigin::Requested,
+                        _ => RunOrigin::Compact,
+                    };
+                    (origin, Work::Compact(trigger, workflow))
+                }
+                SessionInput::Woken(input) => {
+                    let text = input.message.clone();
+                    (RunOrigin::Woken { text }, Work::Turn(input, None))
+                }
+                SessionInput::Prompt(input) => {
+                    let text = input.message.clone();
+                    (RunOrigin::Prompt { text }, Work::Turn(input, None))
+                }
+                SessionInput::Batch(Batch { input, text, key }) => {
+                    (RunOrigin::Prompt { text }, Work::Turn(input, key))
                 }
             };
             let run_id = self.runs;
             self.runs += 1;
             let event_tx = self.base_tx.with_run_id(run_id);
             self.track.report_under(run_id);
-            let run = RunScope::open(event_tx.clone(), next.origin());
-            let (trigger, cancel) = self.inputs.stop.child();
-            let cancel_task = relay_cancel(&self.cancels, trigger, Some(next.input()));
-            let ended = self.serve(next, event_tx, &cancel).await;
-            cancel_task.abort();
-            let _ = cancel_task.await;
+            let run = RunScope::open(event_tx.clone(), origin.clone());
+            // Its drop ends whatever of the run is left once the run is over.
+            let (rest, cancel) = cancel.child();
+            let ended = self.serve(&origin, work, event_tx, &cancel).await;
+            drop(rest);
             // A call id only names work inside the run that made the call,
             // so the run ending is what stops whatever still hangs off one.
             self.subagent_cancels.cancel_all();
             run.end(ended);
         }
-        self.inputs.warn_if_stopped();
+        self.mailbox.close();
+        if self.stop.is_cancelled() {
+            warn_unreported(self.mailbox.unsettled().len(), STOPPED_CAUSE);
+        }
         Some(self.track)
     }
 
     async fn serve(
         &mut self,
-        next: Next,
+        origin: &RunOrigin,
+        work: Work,
         event_tx: EventSender,
         cancel: &CancelToken,
     ) -> (Result<DoneReason, AgentError>, RunTotals) {
@@ -1202,12 +1060,12 @@ impl Driver {
         let (context, slots) = self.context.current(self.seed.as_deref()).await;
         // After the awaits above: a pick can land while the run starts up,
         // and the frame and the request both name the model current now.
-        let picked = self.models.for_run(&next, cancel, &event_tx).await;
+        let picked = self.models.for_run(origin, cancel, &event_tx).await;
         let (provider, model) = match picked {
             Ok(picked) => picked,
             Err(e) => return (Err(e), RunTotals::default()),
         };
-        let (mut input, key) = match next.into_work() {
+        let (mut input, key) = match work {
             Work::Compact(trigger, workflow) => {
                 return compact_session(
                     &mut self.track,
@@ -1356,35 +1214,6 @@ async fn compact_session(
     (result, ledger.totals())
 }
 
-/// Fires the run's token on a cancel that covers `input`, at once for one
-/// sent before the run started: the host cancelled what it had sent, queued
-/// or not. A run that answers no input ends on any cancel made while it runs,
-/// as esc ends it in the TUI, and never on one made before.
-fn relay_cancel(
-    cancel_rx: &watch::Receiver<InputId>,
-    trigger: CancelTrigger,
-    input: Option<InputId>,
-) -> AbortOnDropHandle<()> {
-    let mut cancel_rx = cancel_rx.clone();
-    cancel_rx.mark_unchanged();
-    // Before the run's first step, not whenever the relay task gets polled.
-    if input.is_some_and(|input| *cancel_rx.borrow() > input) {
-        trigger.handle().fire();
-    }
-    AbortOnDropHandle::new(tokio::spawn(async move {
-        let fired = match input {
-            Some(input) => cancel_rx
-                .wait_for(|&first_live| first_live > input)
-                .await
-                .is_ok(),
-            None => cancel_rx.changed().await.is_ok(),
-        };
-        if fired {
-            trigger.cancel();
-        }
-    }))
-}
-
 /// Waits for the task of a stopped session, then tears its MCP down. A stop
 /// ends the run in flight cooperatively, but an await that does not race it (an
 /// MCP prompt preamble, a provider connect on a model switch) can outlast it, so
@@ -1475,7 +1304,6 @@ mod tests {
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
     use tokio::sync::{Notify, Semaphore, oneshot};
-    use tokio::task::yield_now;
 
     use super::*;
     use crate::agent::hook::testing::script_compact;
@@ -1501,7 +1329,6 @@ mod tests {
     const OPEN_GUARD: Duration = Duration::from_secs(30);
     const MUTE: &str = "mute";
     const HELD_UP: &str = "an open waits for a plugin";
-    const ENDS_WHEN_IDLE: &str = "nothing out and nothing woke: the session may end";
     const STREAM_ENDED: &str = "the stream must end with the run, not with teardown";
     const SHUTDOWN_WEDGED: &str = "shutting down must send the MCP shutdown and wait for its ack";
     const TEARDOWN_AFTER_TRACK: &str =
@@ -1512,15 +1339,8 @@ mod tests {
     const BODY_EVENT: &str = "the body's event must be delivered before the close";
     const STILL_WORKING: &str = "await_stopped must not return while the task still works";
     const TASK_DROPPED: &str = "await_stopped dropped a task that had work left";
-    const PROMPT_ARRIVES: &str = "a sent prompt is the next input";
     const STOP_ENDS_SESSION: &str = "a stop must end the session without another turn";
-    const STALE_CANCEL_IGNORED: &str =
-        "a cancel made before a run that answers no input must not end it";
-    const LIVE_CANCEL_ENDS_TURN: &str = "a cancel sent during the turn must end it";
-    const SENT_INPUT_CANCELLED: &str = "a cancel must end an input sent before it, queued or not";
-    const DROPPED_RELAY_FREES_CHANNEL: &str =
-        "a dropped relay must not take the next turn's cancel";
-    const RELAY_WAIT: Duration = Duration::from_secs(5);
+    const EVENT_WAIT: Duration = Duration::from_secs(5);
     const LISTED_PROVIDER: &str = "copilot";
     const LISTED_MODEL: &str = "listed-model";
     const UNLISTED_MODEL: &str = "unlisted-model";
@@ -1547,7 +1367,6 @@ mod tests {
     const GUIDANCE: &str = "keep the API decisions";
     const EMPTY_COMPACT_ENDS: &str = "an empty transcript must end its compaction with no request";
     const PROMPT_AFTER_COMPACT: &str = "the prompt after a compaction must run as its own turn";
-    const REWIND_OPENS_NO_RUN: &str = "a rewind is no run";
     const REWIND_THROUGH: &str = "m-kept";
     const REWIND_OUT_OF_ORDER: &str = "a rewind must take its place among the inputs sent";
     const REWIND_NOT_MISSED: &str = "a rewind to a message the history lacks must report the miss";
@@ -1565,8 +1384,7 @@ mod tests {
     const REQUEST_COMPACTS: &str = "the session must compact what a plugin asked for";
     const EACH_RUN_ENDS_ONCE: &str = "every run must end once, under the origin it opened with";
     const OPENS_WITH_ORIGIN: &str = "every event must belong to a run that opened with its origin";
-    const CANCEL_REACHES_SENT_INPUTS: &str =
-        "a cancel must end every input sent before it and the run in flight, and nothing after";
+    const CANCEL_ENDS_ITS_RUN: &str = "a cancel must end the run it is of and nothing else";
     const LAYER_SUMMARY: &str = "the layer's summary";
     const LAYER_PLUGIN: &str = "layer";
     const KEYLESS_SLUG: &str = "keyless";
@@ -1728,7 +1546,7 @@ mod tests {
 
     async fn next_done(events: &mut SessionEvents) -> DoneReason {
         loop {
-            let envelope = timeout(RELAY_WAIT, events.next())
+            let envelope = timeout(EVENT_WAIT, events.next())
                 .await
                 .expect(TURN_ENDS)
                 .expect(TURN_ENDS);
@@ -1750,7 +1568,7 @@ mod tests {
 
     async fn next_ending(events: &mut SessionEvents) -> Option<DoneReason> {
         loop {
-            let envelope = timeout(RELAY_WAIT, events.next())
+            let envelope = timeout(EVENT_WAIT, events.next())
                 .await
                 .expect(TURN_ENDS)
                 .expect(TURN_ENDS);
@@ -1762,7 +1580,7 @@ mod tests {
 
     async fn endings_until_closed(events: &mut SessionEvents) -> Vec<Option<DoneReason>> {
         let mut endings = Vec::new();
-        while let Some(envelope) = timeout(RELAY_WAIT, events.next())
+        while let Some(envelope) = timeout(EVENT_WAIT, events.next())
             .await
             .expect(STREAM_CLOSES)
         {
@@ -1795,7 +1613,7 @@ mod tests {
 
         async fn until_ending(&mut self, events: &mut SessionEvents) {
             loop {
-                let envelope = timeout(RELAY_WAIT, events.next())
+                let envelope = timeout(EVENT_WAIT, events.next())
                     .await
                     .expect(TURN_ENDS)
                     .expect(TURN_ENDS);
@@ -1806,7 +1624,7 @@ mod tests {
         }
 
         async fn until_closed(mut self, events: &mut SessionEvents) -> RunEndings {
-            while let Some(envelope) = timeout(RELAY_WAIT, events.next())
+            while let Some(envelope) = timeout(EVENT_WAIT, events.next())
                 .await
                 .expect(STREAM_CLOSES)
             {
@@ -1816,20 +1634,14 @@ mod tests {
         }
     }
 
-    fn requested_by(input: InputId) -> RunOrigin {
-        RunOrigin::Requested { input: Some(input) }
-    }
-
-    fn woken_by(input: InputId) -> RunOrigin {
+    fn woken_run() -> RunOrigin {
         RunOrigin::Woken {
-            input: Some(input),
             text: String::new(),
         }
     }
 
-    fn prompted(input: InputId) -> RunOrigin {
+    fn prompted() -> RunOrigin {
         RunOrigin::Prompt {
-            input,
             text: PROMPT.into(),
         }
     }
@@ -2049,7 +1861,7 @@ mod tests {
     }
 
     async fn next_of<T>(heard: &mut UnboundedReceiver<T>) -> T {
-        timeout(RELAY_WAIT, heard.recv())
+        timeout(EVENT_WAIT, heard.recv())
             .await
             .expect(TURN_ENDS)
             .expect(TURN_ENDS)
@@ -2081,7 +1893,7 @@ mod tests {
             handle.chat.set_mode(&mode);
         }
         let connected = handle.connection.wait_for(Option::is_some);
-        drop(timeout(RELAY_WAIT, connected).await.unwrap().unwrap());
+        drop(timeout(EVENT_WAIT, connected).await.unwrap().unwrap());
         let seed = AgentSeed::live(id).expect(SEED_PUBLISHED);
         (handle, events, seed)
     }
@@ -2182,7 +1994,7 @@ mod tests {
         let (handle, mut events) = spawn_unreachable(&tmp, &model, false).await;
 
         let notice = loop {
-            let told = timeout(RELAY_WAIT, events.next()).await.expect(TURN_ENDS);
+            let told = timeout(EVENT_WAIT, events.next()).await.expect(TURN_ENDS);
             if let AgentEvent::Notice { text } = told.expect(TURN_ENDS).event {
                 break text;
             }
@@ -2239,7 +2051,7 @@ mod tests {
     async fn a_failed_switch_takes_back_no_newer_one() {
         let tmp = TempDir::new().unwrap();
         let (model, mut requests, mut connecting) = GatedModel::new();
-        let (handle, _events) = spawn_interactive(gated_params(&tmp, &model)).await;
+        let (handle, mut events) = spawn_interactive(gated_params(&tmp, &model)).await;
         handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
         next_of(&mut requests).await;
 
@@ -2251,10 +2063,10 @@ mod tests {
         model.connects.add_permits(1);
         assert_eq!(next_of(&mut connecting).await, SWITCHED_TO);
 
-        assert!(
-            !handle.kept_model.has_changed().unwrap(),
-            "{NEWER_SWITCH_STANDS}"
-        );
+        while let Some(Some(said)) = events.next().now_or_never() {
+            let is_taken_back = matches!(said.event, AgentEvent::ModelKept { .. });
+            assert!(!is_taken_back, "{NEWER_SWITCH_STANDS}");
+        }
     }
 
     #[tokio::test]
@@ -2276,12 +2088,12 @@ mod tests {
 
         handle.model_tx.send(plugin_model(HANGING_SLUG)).unwrap();
         for _ in 0..2 {
-            handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
-            timeout(RELAY_WAIT, hung.recv())
+            let cancel = handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+            timeout(EVENT_WAIT, hung.recv())
                 .await
                 .expect(LISTING_DUE)
                 .unwrap();
-            handle.canceller.cancel();
+            cancel.fire();
             next_done(&mut events).await;
         }
     }
@@ -2459,7 +2271,7 @@ mod tests {
         runs.until_ending(&mut events).await;
 
         handle.input_tx.send(requested(Some(GUIDANCE))).unwrap();
-        let (reason, instructions) = timeout(RELAY_WAIT, job_rx.recv())
+        let (reason, instructions) = timeout(EVENT_WAIT, job_rx.recv())
             .await
             .expect(REQUEST_COMPACTS)
             .unwrap();
@@ -2470,7 +2282,7 @@ mod tests {
         drop(handle.input_tx);
 
         let mut compaction = Vec::new();
-        while let Some(envelope) = timeout(RELAY_WAIT, events.next())
+        while let Some(envelope) = timeout(EVENT_WAIT, events.next())
             .await
             .expect(STREAM_CLOSES)
         {
@@ -2494,9 +2306,9 @@ mod tests {
         assert_eq!(
             runs.runs,
             [
-                (prompted(1), vec![Some(DoneReason::MaxTurns)]),
-                (requested_by(2), vec![Some(DoneReason::Compact)]),
-                (prompted(3), vec![Some(DoneReason::MaxTurns)]),
+                (prompted(), vec![Some(DoneReason::MaxTurns)]),
+                (RunOrigin::Requested, vec![Some(DoneReason::Compact)]),
+                (prompted(), vec![Some(DoneReason::MaxTurns)]),
             ],
             "{EACH_RUN_ENDS_ONCE}"
         );
@@ -2504,36 +2316,36 @@ mod tests {
 
     enum CancelAt {
         /// A plugin's compaction is in flight, the prompt queued behind it.
-        QueuedBehindRequestedCompaction,
-        /// The session is idle and has not picked the prompt up yet.
-        BeforePickup,
-        /// Nothing runs, and the prompt comes after the cancel.
-        BeforeTheNextPrompt,
+        RunningAndQueued,
+        /// Another prompt is queued behind it.
+        Queued,
+        /// The run is over, and the prompt comes after the cancel.
+        OnceItEnded,
     }
 
     /// The first prompt fills the transcript. A prompt that reaches its turn
     /// fails at the refused auth, so only a cancelled one ends `Cancelled`,
     /// and the parked layer only ends on a cancel.
     #[test_case(
-        CancelAt::QueuedBehindRequestedCompaction,
+        CancelAt::RunningAndQueued,
         vec![
-            (requested_by(2), vec![Some(DoneReason::Cancelled)]),
-            (prompted(3), vec![Some(DoneReason::Cancelled)]),
+            (RunOrigin::Requested, vec![Some(DoneReason::Cancelled)]),
+            (prompted(), vec![Some(DoneReason::Cancelled)]),
         ] ;
-        "queued_behind_requested_compaction"
+        "running_and_queued"
     )]
     #[test_case(
-        CancelAt::BeforePickup,
-        vec![(prompted(2), vec![Some(DoneReason::Cancelled)])] ;
-        "before_pickup"
+        CancelAt::Queued,
+        vec![
+            (RunOrigin::Requested, vec![Some(DoneReason::Cancelled)]),
+            (prompted(), vec![Some(DoneReason::Cancelled)]),
+            (prompted(), vec![None]),
+        ] ;
+        "queued"
     )]
-    #[test_case(
-        CancelAt::BeforeTheNextPrompt,
-        vec![(prompted(2), vec![None])] ;
-        "after_done_then_new_prompt"
-    )]
+    #[test_case(CancelAt::OnceItEnded, vec![(prompted(), vec![None])] ; "once_it_ended")]
     #[tokio::test]
-    async fn a_cancel_reaches_exactly_the_inputs_sent_before_it(
+    async fn a_cancel_ends_the_run_of_its_input_and_no_other(
         cancel_at: CancelAt,
         after_first: RunEndings,
     ) {
@@ -2557,37 +2369,40 @@ mod tests {
             None,
         )
         .await;
-        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        let first = handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
         let mut runs = Runs::default();
         runs.until_ending(&mut events).await;
 
+        let send = |input| handle.input_tx.send(input).unwrap();
         match cancel_at {
-            CancelAt::QueuedBehindRequestedCompaction => {
-                handle.input_tx.send(requested(None)).unwrap();
-                timeout(RELAY_WAIT, job_rx.recv())
+            CancelAt::RunningAndQueued => {
+                let compaction = send(requested(None));
+                timeout(EVENT_WAIT, job_rx.recv())
                     .await
                     .expect(REQUEST_COMPACTS)
                     .unwrap();
-                handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
-                handle.canceller.cancel();
+                send(prompt_in(AgentMode::Build).into()).fire();
+                compaction.fire();
             }
-            CancelAt::BeforePickup => {
-                handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
-                handle.canceller.cancel();
+            CancelAt::Queued => {
+                let running = send(requested(None));
+                send(prompt_in(AgentMode::Build).into()).fire();
+                send(prompt_in(AgentMode::Build).into());
+                running.fire();
             }
-            CancelAt::BeforeTheNextPrompt => {
-                handle.canceller.cancel();
-                handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+            CancelAt::OnceItEnded => {
+                first.fire();
+                send(prompt_in(AgentMode::Build).into());
             }
         }
         drop(handle.input_tx);
 
-        let mut expected = vec![(prompted(1), vec![None])];
+        let mut expected = vec![(prompted(), vec![None])];
         expected.extend(after_first);
         assert_eq!(
             runs.until_closed(&mut events).await,
             expected,
-            "{CANCEL_REACHES_SENT_INPUTS}"
+            "{CANCEL_ENDS_ITS_RUN}"
         );
     }
 
@@ -2603,33 +2418,33 @@ mod tests {
 
     #[test_case(
         Opening::Prompt,
-        vec![(prompted(1), vec![Some(DoneReason::MaxTurns)])] ;
+        vec![(prompted(), vec![Some(DoneReason::MaxTurns)])] ;
         "prompt"
     )]
     #[test_case(
         Opening::Woken,
         vec![
-            (prompted(1), vec![Some(DoneReason::MaxTurns)]),
-            (woken_by(2), vec![Some(DoneReason::MaxTurns)]),
+            (prompted(), vec![Some(DoneReason::MaxTurns)]),
+            (woken_run(), vec![Some(DoneReason::MaxTurns)]),
         ] ;
         "woken"
     )]
     #[test_case(
         Opening::ManualCompact,
-        vec![(RunOrigin::Compact { input: 1 }, vec![Some(DoneReason::Compact)])] ;
+        vec![(RunOrigin::Compact, vec![Some(DoneReason::Compact)])] ;
         "manual_compact"
     )]
     #[test_case(
         Opening::RequestedCompact,
-        vec![(requested_by(1), vec![Some(DoneReason::Compact)])] ;
+        vec![(RunOrigin::Requested, vec![Some(DoneReason::Compact)])] ;
         "requested_compact"
     )]
-    #[test_case(Opening::FailedSwitch, vec![(prompted(1), vec![None])] ; "failed_switch")]
+    #[test_case(Opening::FailedSwitch, vec![(prompted(), vec![None])] ; "failed_switch")]
     #[test_case(
         Opening::WokenFailedSwitch,
         vec![
-            (prompted(1), vec![Some(DoneReason::MaxTurns)]),
-            (woken_by(2), vec![Some(DoneReason::MaxTurns)]),
+            (prompted(), vec![Some(DoneReason::MaxTurns)]),
+            (woken_run(), vec![Some(DoneReason::MaxTurns)]),
         ] ;
         "woken_failed_switch"
     )]
@@ -2695,13 +2510,12 @@ mod tests {
             None,
         )
         .await;
-        handle.input_tx.send(woken()).unwrap();
-        handle.canceller.cancel();
+        handle.input_tx.send(woken()).unwrap().fire();
         drop(handle.input_tx);
 
         assert_eq!(
             Runs::default().until_closed(&mut events).await,
-            [(woken_by(1), vec![Some(DoneReason::Cancelled)])]
+            [(woken_run(), vec![Some(DoneReason::Cancelled)])]
         );
         let kept = &handle.transcript.load().messages[0];
         assert_eq!(kept.first_text_content(), Some(NOTICE_BODY));
@@ -2711,24 +2525,35 @@ mod tests {
     /// sent after, and opens no run of its own.
     #[tokio::test]
     async fn a_rewind_takes_its_place_among_the_inputs() {
-        let mailbox = SessionMailbox::register(MakiId::generate());
-        let (mut inputs, prompt_tx) = inputs_for(&mailbox, CancelToken::none());
-        let prompted =
-            |step: Option<Step>| matches!(step.map(Step::into_run), Some(Next::Prompt(..)));
+        plugin::begin_load();
+        let _listed = register_refusing(REFUSING_SLUG);
+        plugin::commit_load();
+        let tmp = TempDir::new().unwrap();
+        let (handle, mut events) =
+            spawn_listing_session(&tmp, plugin_model(REFUSING_SLUG), false).await;
 
-        prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
-        prompt_tx.rewind(Some(REWIND_THROUGH.into())).unwrap();
-        prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
-        drop(prompt_tx);
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        let through = None;
+        handle
+            .input_tx
+            .send(SessionInput::Rewind { through })
+            .unwrap();
+        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        drop(handle.input_tx);
 
-        assert!(prompted(inputs.next().await), "{PROMPT_ARRIVES}");
-        let rewound = inputs.next().await;
-        assert!(
-            matches!(&rewound, Some(Step::Rewind(Some(through))) if through == REWIND_THROUGH),
-            "{REWIND_OUT_OF_ORDER}"
-        );
-        assert!(prompted(inputs.next().await), "{REWIND_OUT_OF_ORDER}");
-        assert!(inputs.next().await.is_none(), "{ENDS_WHEN_IDLE}");
+        let mut runs_ahead = Vec::new();
+        let mut started = 0;
+        while let Some(envelope) = timeout(EVENT_WAIT, events.next())
+            .await
+            .expect(STREAM_CLOSES)
+        {
+            match envelope.event {
+                AgentEvent::RunStarted { .. } => started += 1,
+                AgentEvent::HistoryCut { .. } => runs_ahead.push(started),
+                _ => {}
+            }
+        }
+        assert_eq!((runs_ahead, started), (vec![1], 2), "{REWIND_OUT_OF_ORDER}");
     }
 
     /// The host tells the client that asked, since no `HistoryReset` will.
@@ -2742,11 +2567,15 @@ mod tests {
         let (handle, mut events) =
             spawn_listing_session(&tmp, plugin_model(REFUSING_SLUG), false).await;
 
-        handle.input_tx.rewind(Some(REWIND_THROUGH.into())).unwrap();
+        let through = Some(REWIND_THROUGH.into());
+        handle
+            .input_tx
+            .send(SessionInput::Rewind { through })
+            .unwrap();
         drop(handle.input_tx);
 
         let mut missed = false;
-        while let Some(envelope) = timeout(RELAY_WAIT, events.next())
+        while let Some(envelope) = timeout(EVENT_WAIT, events.next())
             .await
             .expect(STREAM_CLOSES)
         {
@@ -2826,12 +2655,12 @@ mod tests {
         let (handle, mut events) =
             spawn_listing_session(&tmp, plugin_model(HANGING_SLUG), false).await;
 
-        handle.input_tx.send(compact(None)).unwrap();
-        timeout(RELAY_WAIT, hung.recv())
+        let cancel = handle.input_tx.send(compact(None)).unwrap();
+        timeout(EVENT_WAIT, hung.recv())
             .await
             .expect(LISTING_DUE)
             .unwrap();
-        handle.canceller.cancel();
+        cancel.fire();
         drop(handle.input_tx);
 
         assert_eq!(
@@ -3001,64 +2830,6 @@ mod tests {
         assert!(matches!(asked, Ok(McpCommand::Shutdown { .. })));
     }
 
-    /// A run that answers no input must not take a cancel made before it
-    /// started. One that answers an input takes a cancel that covers it,
-    /// whenever that was made.
-    #[test_case(None, false ; "answering_no_input")]
-    #[test_case(Some(1), true ; "answering_a_covered_input")]
-    #[test_case(Some(2), false ; "answering_a_later_input")]
-    #[tokio::test]
-    async fn a_cancel_made_before_the_run_ends_only_a_covered_input(
-        input: Option<InputId>,
-        cancelled: bool,
-    ) {
-        let (sender, canceller, receiver) = input_channel();
-        sender.send(prompt_in(AgentMode::Build)).unwrap();
-        canceller.cancel();
-        let (trigger, cancel) = CancelToken::none().child();
-        let _relay = relay_cancel(&receiver.cancels, trigger, input);
-        yield_now().await;
-        let message = if cancelled {
-            SENT_INPUT_CANCELLED
-        } else {
-            STALE_CANCEL_IGNORED
-        };
-        assert_eq!(cancel.is_cancelled(), cancelled, "{message}");
-    }
-
-    #[test_case(None ; "answering_no_input")]
-    #[test_case(Some(2) ; "answering_a_later_input")]
-    #[tokio::test]
-    async fn a_cancel_during_the_run_ends_it(input: Option<InputId>) {
-        let (sender, canceller, receiver) = input_channel();
-        sender.send(prompt_in(AgentMode::Build)).unwrap();
-        canceller.cancel();
-        let (trigger, cancel) = CancelToken::none().child();
-        let relay = relay_cancel(&receiver.cancels, trigger, input);
-
-        sender.send(prompt_in(AgentMode::Build)).unwrap();
-        canceller.cancel();
-        relay.await.unwrap();
-        assert!(cancel.is_cancelled(), "{LIVE_CANCEL_ENDS_TURN}");
-    }
-
-    /// A turn skipped by a failed model switch drops its relay unawaited.
-    #[tokio::test]
-    async fn a_dropped_relay_does_not_take_the_next_turns_cancel() {
-        let (_sender, canceller, receiver) = input_channel();
-        let (stale_trigger, _stale) = CancelToken::none().child();
-        drop(relay_cancel(&receiver.cancels, stale_trigger, None));
-        let (trigger, cancel) = CancelToken::none().child();
-        let relay = relay_cancel(&receiver.cancels, trigger, None);
-
-        canceller.cancel();
-        assert!(
-            timeout(RELAY_WAIT, relay).await.is_ok(),
-            "{DROPPED_RELAY_FREES_CHANNEL}"
-        );
-        assert!(cancel.is_cancelled(), "{LIVE_CANCEL_ENDS_TURN}");
-    }
-
     fn queued(text: &str) -> Queued {
         Queued {
             text: text.into(),
@@ -3154,25 +2925,6 @@ mod tests {
         );
     }
 
-    fn inputs_for(mailbox: &SessionMailbox, stop: CancelToken) -> (Inputs, InputSender) {
-        let (prompt_tx, _canceller, receiver) = input_channel();
-        let inputs = Inputs {
-            host: receiver.inputs,
-            mailbox: mailbox.clone(),
-            stop,
-        };
-        (inputs, prompt_tx)
-    }
-
-    impl Step {
-        fn into_run(self) -> Next {
-            match self {
-                Self::Run(next) => *next,
-                Self::Rewind(_) => panic!("{REWIND_OPENS_NO_RUN}"),
-            }
-        }
-    }
-
     #[test]
     fn open_mailbox_restores_the_receipts_a_stored_session_left() {
         let mut stored = StoredSession::new("", CWD);
@@ -3207,17 +2959,16 @@ mod tests {
         assert_eq!(AgentSeed::live(id).is_some(), background);
     }
 
-    /// A stopped session takes nothing it would not deliver, and no receipt either.
+    /// A stopped session takes nothing it would not run.
     #[tokio::test]
     async fn a_stop_wins_over_a_ready_input() {
-        let mailbox = SessionMailbox::register(MakiId::generate());
         let (trigger, stop) = CancelToken::new();
-        let (mut inputs, prompt_tx) = inputs_for(&mailbox, stop);
-        prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
+        let (input_tx, mut inputs) = InputSender::new(stop.clone());
+        input_tx.send(prompt_in(AgentMode::Build)).unwrap();
         trigger.cancel();
 
-        assert!(inputs.next().await.is_none(), "{STOP_ENDS_SESSION}");
-        assert!(!mailbox.track(TASK_ID));
+        let taken = next_input(&mut inputs, &stop).await;
+        assert!(taken.is_none(), "{STOP_ENDS_SESSION}");
     }
 
     /// Within its grace a task with work left runs to completion.

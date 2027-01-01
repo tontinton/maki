@@ -6,7 +6,9 @@ use std::iter;
 use std::sync::Arc;
 
 use maki_agent::headless::{self, Batch, SessionInput, batch_key};
-use maki_agent::{AgentEvent, AgentInput, CompactTrigger, InputId, RunTotals, SessionDefaults};
+use maki_agent::{
+    AgentEvent, AgentInput, CancelHandle, CompactTrigger, RunTotals, SessionDefaults,
+};
 use maki_protocol::{
     ApiError, CommandAck, CommandKey, Cursor, DropReason, MessageId, PromptInput, QueueItem,
     QueueItemId, QueuedWork, RejectCode, RunCause, SessionEvent, SessionTotals, SteerKind,
@@ -19,7 +21,7 @@ use super::Driver;
 use super::clients::source;
 use crate::host::{agent_mode, cut_at, ended, rejected};
 use crate::projection::Input;
-use crate::runtime::{JoinKey, SessionRuntime, Steering};
+use crate::runtime::{JoinKey, Steering};
 use crate::services::commands::{Attached, Queued};
 
 const ITEM_NOT_QUEUED: &str = "the item already left the queue";
@@ -29,6 +31,8 @@ const NEVER_STARTED: &str = "the session ended before this work started";
 /// What the agent has in its hands and no event told of yet, which the fold cannot know.
 pub(super) struct InHand {
     pub(super) dispatched: Option<Dispatch>,
+    /// Cancels the last work handed over, which may have ended since.
+    pub(super) cancel: Option<CancelHandle>,
     /// Who asked for each rewind the agent has yet to take, oldest first,
     /// so its cut or its miss names the client that asked.
     pub(super) rewinds: VecDeque<SubscriptionId>,
@@ -45,6 +49,7 @@ impl InHand {
     pub(super) fn new(steering: Arc<Steering>) -> Self {
         Self {
             dispatched: None,
+            cancel: None,
             rewinds: VecDeque::new(),
             steering,
             joining: None,
@@ -55,36 +60,30 @@ impl InHand {
 /// Work the host handed the idle agent, whose run has not started yet.
 /// There is one at most, since the host hands work only to an idle agent.
 ///
-/// Its run opens on the agent's own `RunStarted`, not at the hand-over: the
-/// agent may run something else first (a compaction a plugin asked for, unless
-/// the host starts those), and that run must keep its own cause. What may join
+/// Its run opens on the agent's own `RunStarted`, not at the hand-over. What may join
 /// it is offered at the hand-over, so its first turn boundary finds it.
 pub(super) struct Dispatch {
-    /// What the run that answers it names in its `RunOrigin`.
-    pub(super) input: InputId,
     pub(super) cause: RunCause,
     /// The sender of its item.
     pub(super) by: Option<SubscriptionId>,
 }
 
-impl Dispatch {
-    /// Whether the root agent's `event` starts this work's run, or ends the
-    /// work before its run could start: an error while no root run is open.
-    pub(super) fn opened_by(&self, event: &AgentEvent, root_running: bool) -> bool {
-        match event {
-            AgentEvent::RunStarted { origin } => origin.input() == Some(self.input),
-            AgentEvent::Error { .. } => !root_running,
-            _ => false,
-        }
+/// Whether the root agent's `event` starts the run of what it was handed, or ends
+/// that before its run could start: an error while no root run is open.
+pub(super) fn opens(event: &AgentEvent, root_running: bool) -> bool {
+    match event {
+        AgentEvent::RunStarted { .. } => true,
+        AgentEvent::Error { .. } => !root_running,
+        _ => false,
     }
 }
 
 impl Driver {
-    /// Whether the agent may be handed work: it answered all it was handed, and
+    /// Whether the agent may be handed work: it ran all it was handed, and took
     /// every rewind, since only the cut tells which results of the user's commands
     /// a prompt behind it has to bring.
     pub(super) fn is_idle(&self) -> bool {
-        self.runtime().is_some_and(SessionRuntime::idle)
+        self.runtime().is_some()
             && self.hand.rewinds.is_empty()
             && self.hand.dispatched.is_none()
             && !self.root_running()
@@ -182,15 +181,12 @@ impl Driver {
             let sent = self
                 .runtime()
                 .map(|runtime| self.hand.steering.hand_over(offer, || runtime.send(input)));
-            let Some(Ok(sent)) = sent else {
+            let Some(Ok(cancel)) = sent else {
                 self.hand.joining = None;
                 return;
             };
-            self.hand.dispatched = Some(Dispatch {
-                input: sent,
-                cause,
-                by,
-            });
+            self.hand.cancel = Some(cancel);
+            self.hand.dispatched = Some(Dispatch { cause, by });
         }
     }
 
@@ -344,7 +340,9 @@ impl Driver {
         self.end_wake();
         self.hand.joining = None;
         self.hand.steering.withdraw();
-        self.canceller.cancel();
+        if let Some(cancel) = &self.hand.cancel {
+            cancel.fire();
+        }
     }
 
     /// Cuts the run if it took `item` and has not landed it, since the run
@@ -462,7 +460,9 @@ impl Driver {
         let through = keep
             .checked_sub(1)
             .map(|last| transcript[last].id.0.clone());
-        runtime.rewind(through).map_err(|_| ended(&self.session))?;
+        runtime
+            .send(SessionInput::Rewind { through })
+            .map_err(|_| ended(&self.session))?;
         self.hand.rewinds.push_back(by.clone());
         if self.root_running() || self.hand.dispatched.is_some() {
             self.cut_run();
@@ -525,17 +525,10 @@ mod tests {
 
     use super::*;
 
-    const INPUT: InputId = 3;
-
-    fn started(origin: RunOrigin) -> AgentEvent {
-        AgentEvent::RunStarted { origin }
-    }
-
-    fn prompted(input: InputId) -> AgentEvent {
-        started(RunOrigin::Prompt {
-            input,
-            text: String::new(),
-        })
+    fn started() -> AgentEvent {
+        AgentEvent::RunStarted {
+            origin: RunOrigin::Compact,
+        }
     }
 
     fn failed() -> AgentEvent {
@@ -546,18 +539,15 @@ mod tests {
         }
     }
 
-    #[test_case(prompted(INPUT), false, true ; "its_own_run_starts_it")]
-    #[test_case(started(RunOrigin::Compact { input: INPUT }), false, true ; "its_compaction_starts_it")]
-    #[test_case(prompted(INPUT + 1), false, false ; "another_inputs_run_does_not")]
-    #[test_case(started(RunOrigin::Requested { input: None }), false, false ; "a_plugin_compaction_does_not")]
+    #[test_case(started(), false, true ; "its_run_starts_it")]
     #[test_case(failed(), false, true ; "an_error_before_any_run_ends_it")]
-    #[test_case(failed(), true, false ; "an_error_in_another_run_does_not")]
-    fn dispatched_work_opens_only_its_own_run(event: AgentEvent, root_running: bool, opens: bool) {
-        let dispatch = Dispatch {
-            input: INPUT,
-            cause: RunCause::Prompt { items: Vec::new() },
-            by: None,
-        };
-        assert_eq!(dispatch.opened_by(&event, root_running), opens);
+    #[test_case(failed(), true, false ; "an_error_of_the_run_before_does_not")]
+    #[test_case(AgentEvent::Nudge, false, false ; "nothing_else_does")]
+    fn what_was_handed_over_opens_with_its_run(
+        event: AgentEvent,
+        root_running: bool,
+        is_open: bool,
+    ) {
+        assert_eq!(opens(&event, root_running), is_open);
     }
 }

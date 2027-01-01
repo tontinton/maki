@@ -443,14 +443,12 @@ mod tests {
     const TOOL_TEXT: &str = "ok";
     const TOOL_COMMAND: &str = "cargo test";
     const TOOL_MILLIS: u64 = 42;
-    const PROMPT_INPUT: u64 = 1;
     const OUTPUT_TOKENS: u64 = 200;
     const RESPONSE_MS: u64 = 2_000;
     const TTFT_MS: u64 = 500;
 
     fn prompted() -> RunOrigin {
         RunOrigin::Prompt {
-            input: PROMPT_INPUT,
             text: SAMPLE_TEXT.into(),
         }
     }
@@ -580,9 +578,9 @@ mod tests {
     /// "continue" mid cleanup, so only a turn's run fires turn events, and
     /// whatever reason it ends with. Only a compaction run ends `Compact`.
     #[test_case(Some(prompted()), true ; "prompt")]
-    #[test_case(Some(RunOrigin::Woken { input: None, text: String::new() }), true ; "woken")]
-    #[test_case(Some(RunOrigin::Compact { input: PROMPT_INPUT }), false ; "manual_compact")]
-    #[test_case(Some(RunOrigin::Requested { input: None }), false ; "requested_compact")]
+    #[test_case(Some(RunOrigin::Woken { text: String::new() }), true ; "woken")]
+    #[test_case(Some(RunOrigin::Compact), false ; "manual_compact")]
+    #[test_case(Some(RunOrigin::Requested), false ; "requested_compact")]
     #[test_case(None, false ; "unannounced_run")]
     fn turn_events_follow_the_origin(origin: Option<RunOrigin>, turn: bool) {
         let fired_by = |event: &AgentEvent| {

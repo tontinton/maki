@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use super::Driver;
 use super::plan::went_well;
+use super::queue::opens;
 use crate::clock::epoch_ms;
 use crate::host::log::EventLog;
 use crate::persist::Recorder;
@@ -84,12 +85,14 @@ impl Driver {
         }
         let running = self.root_running();
         let dispatched = &mut self.hand.dispatched;
-        if let Some(dispatch) = dispatched.take_if(|it| it.opened_by(event, running)) {
+        if let Some(dispatch) = dispatched.take_if(|_| opens(event, running)) {
             self.start(dispatch);
             return matches!(event, AgentEvent::RunStarted { .. });
         }
-        if let AgentEvent::QueueItemConsumed { text, .. } = event {
-            self.steered(text);
+        match event {
+            AgentEvent::QueueItemConsumed { text, .. } => self.steered(text),
+            AgentEvent::ModelKept { spec } => self.on_model_kept(spec.clone()),
+            _ => {}
         }
         false
     }

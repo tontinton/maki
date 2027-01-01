@@ -89,7 +89,12 @@ impl CancelToken {
         (child_trigger, child_token)
     }
 
-    /// A child with no trigger of its own: only a parent fires it.
+    /// Fires this token, and keeps nothing alive.
+    pub(crate) fn handle(&self) -> CancelHandle {
+        CancelHandle(Arc::downgrade(&self.0))
+    }
+
+    /// A child with no trigger of its own: a parent fires it, or a handle.
     pub fn follower(&self) -> Self {
         let token = Self::none();
         self.adopt(&token);
@@ -150,7 +155,7 @@ impl CancelTrigger {
     }
 
     pub fn handle(&self) -> CancelHandle {
-        CancelHandle(Arc::downgrade(&self.0))
+        self.token().handle()
     }
 
     pub fn token(&self) -> CancelToken {

@@ -7,7 +7,9 @@ use std::future::pending;
 use std::time::Duration;
 
 use maki_agent::headless::{SessionInput, batch_key, warn_unreported};
-use maki_agent::{AgentInput, Backlog, CompactRequest, CompactTrigger, InputId, SessionMailbox};
+use maki_agent::{
+    AgentInput, Backlog, CancelHandle, CompactRequest, CompactTrigger, SessionMailbox,
+};
 use maki_protocol::{
     Ask, BackgroundMode, EndReason, QueueItemId, RunCause, RunOutcome, SessionEvent,
 };
@@ -196,9 +198,9 @@ impl Driver {
         let key = batch_key(&input).map(|key| (user, key));
         let woken = self
             .hand_from_mailbox(|mailbox| mailbox.claim_wake().then(|| SessionInput::Woken(input)));
-        if let Some(input) = woken {
+        if let Some(cancel) = woken {
             info!(session = %self.session, "a background result starts a run");
-            self.started_alone(input, RunCause::Wake, key);
+            self.started_alone(cancel, RunCause::Wake, key);
         }
     }
 
@@ -212,11 +214,11 @@ impl Driver {
             let trigger = CompactTrigger::Requested(take(mailbox)?);
             Some(SessionInput::Compaction { trigger, workflow })
         });
-        let Some(input) = compaction else {
+        let Some(cancel) = compaction else {
             return false;
         };
         let item = QueueItemId(mint());
-        self.started_alone(input, RunCause::Compact { item }, None);
+        self.started_alone(cancel, RunCause::Compact { item }, None);
         true
     }
 
@@ -249,7 +251,7 @@ impl Driver {
     fn hand_from_mailbox(
         &self,
         take: impl FnOnce(&SessionMailbox) -> Option<SessionInput>,
-    ) -> Option<InputId> {
+    ) -> Option<CancelHandle> {
         let runtime = self.runtime()?;
         let send = || {
             runtime
@@ -259,13 +261,10 @@ impl Driver {
         self.hand.steering.hand_over(Vec::new(), send).ok()
     }
 
-    fn started_alone(&mut self, input: InputId, cause: RunCause, joining: Option<JoinKey>) {
+    fn started_alone(&mut self, cancel: CancelHandle, cause: RunCause, joining: Option<JoinKey>) {
         self.hand.joining = joining;
-        self.hand.dispatched = Some(Dispatch {
-            input,
-            cause,
-            by: None,
-        });
+        self.hand.cancel = Some(cancel);
+        self.hand.dispatched = Some(Dispatch { cause, by: None });
     }
 }
 
