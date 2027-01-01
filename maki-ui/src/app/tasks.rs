@@ -216,23 +216,15 @@ impl App {
     pub(super) fn move_to_background(&mut self, only: Option<&str>) -> bool {
         let origin = self.background_origin();
         let mut asked = false;
-        for call in self.chats[origin]
-            .running_calls()
-            .iter()
-            .filter(|call| only.is_none_or(|id| id == call.id))
-        {
+        let mut calls = self.running_calls(origin);
+        calls.retain(|(call, _)| only.is_none_or(|only| *only == call.0));
+        for (call, tool) in calls {
             asked = true;
-            if self.permission_prompt.is_asking(&call.id) {
-                self.background_moves
-                    .record(MoveOutcome::NotMovable(format!(
-                        "{}{AWAITING_PERMISSION_SUFFIX}",
-                        call.tool
-                    )));
+            if self.permission_prompt.is_asking(&call.0) {
+                let why = format!("{tool}{AWAITING_PERMISSION_SUFFIX}");
+                self.background_moves.record(MoveOutcome::NotMovable(why));
             } else {
-                let answer = self
-                    .queue
-                    .tab
-                    .move_to_background(ToolCallId(call.id.clone()));
+                let answer = self.queue.tab.move_to_background(call);
                 self.background_moves.pending.push(answer);
             }
         }
@@ -247,14 +239,26 @@ impl App {
     /// main chat. A moved call reports to the agent that made it, and with
     /// nothing running in the tab the call to move is the main one that owns
     /// the subagent.
-    fn background_origin(&mut self) -> usize {
+    fn background_origin(&self) -> usize {
         let idx = self.active_chat;
-        let chat = &mut self.chats[idx];
-        if idx != MAIN_CHAT && !chat.is_finished() && !chat.running_calls().is_empty() {
+        if !self.chats[idx].is_finished() && !self.running_calls(idx).is_empty() {
             idx
         } else {
             MAIN_CHAT
         }
+    }
+
+    /// The calls and their tools that run on the turn of chat `idx`, oldest first. A cut can
+    /// have ended the row of one the host still runs.
+    fn running_calls(&self, idx: usize) -> Vec<(ToolCallId, String)> {
+        let chat = &self.chats[idx];
+        let child = chat.task_id().and_then(|call| self.child_of(call));
+        let calls = chat.open_calls();
+        let calls = calls.filter_map(|id| Some(&self.call_in(child.as_ref(), id)?.call));
+        let running = calls.filter(|call| call.status == CallStatus::Running);
+        running
+            .map(|call| (call.id.clone(), call.tool.clone()))
+            .collect()
     }
 
     pub(super) fn tick_background_moves(&mut self) -> Dirty {

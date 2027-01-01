@@ -37,7 +37,7 @@ use maki_storage::sessions::{SessionClaim, StoredMode, StoredThinking};
 use crate::AppSession;
 use crate::agent::shared_queue::tests::Takes;
 use crate::app::session_state::SessionState;
-use crate::app::{App, CANCEL_MSG, FLASH_NO_PLAN, MAIN_CHAT, Mode as TabMode};
+use crate::app::{App, CANCEL_MSG, FLASH_NO_PLAN, Mode as TabMode};
 use crate::chat::Chat;
 use crate::components::Action;
 use crate::components::host_forms::HostForms;
@@ -286,7 +286,7 @@ impl App {
         view.commands.clone_from(&self.view.commands);
         self.resync(Box::new(view));
         // The host measures the context only with the next turn.
-        self.set_context_size(MAIN_CHAT, self.state.context_size);
+        self.set_context_size(self.state.context_size);
         self.restore_draft();
     }
 

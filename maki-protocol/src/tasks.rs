@@ -220,6 +220,16 @@ impl SessionView {
         tasks.into_iter().map(|(_, task)| task).collect()
     }
 
+    /// Whether `subagent` runs nothing. One of a call has yet to start, one of a plugin waits for
+    /// its first prompt.
+    pub fn is_quiet(&self, subagent: &Subagent) -> bool {
+        let thread = self.children.get(&subagent.origin.child);
+        let last_run = thread.and_then(|thread| thread.runs.last());
+        let call = subagent.parent_call.as_ref();
+        let is_of_a_call = call.is_some_and(|call| self.root.calls.contains_key(call));
+        last_run.map_or(!is_of_a_call, |run| run.ended.is_some())
+    }
+
     fn subagent_task(&self, subagent: &Subagent) -> Task {
         let id = &subagent.origin.parent_tool_call;
         let call = |id: &ToolCallId| Some(&self.root.calls.get(id)?.call);
@@ -234,11 +244,7 @@ impl SessionView {
             Some(call) => plugin.or_else(|| Some(TaskOwner::Tool(call.tool.clone()))),
             None => plugin.filter(|_| own.is_none() && outer.is_none()),
         };
-        let thread = self.children.get(&subagent.origin.child);
-        let last_run = thread.and_then(|thread| thread.runs.last());
-        // One of a call has yet to start, one of a plugin waits for its first prompt.
-        let is_quiet = last_run.map_or(outer.is_none(), |run| run.ended.is_some());
-        let live = match owner.is_some() && own.is_none() && is_quiet {
+        let live = match owner.is_some() && own.is_none() && self.is_quiet(subagent) {
             true => TaskStatus::Idle,
             false => TaskStatus::Working,
         };
@@ -261,6 +267,7 @@ impl SessionView {
             Some(end) => end.ended_at,
             None => own.and_then(|call| call.ended_at),
         };
+        let thread = self.children.get(&subagent.origin.child);
         Task {
             call: id.clone(),
             part: None,

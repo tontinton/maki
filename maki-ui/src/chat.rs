@@ -75,12 +75,6 @@ pub enum ChatEventResult {
     Error(String),
 }
 
-/// A call this chat's agent started that has not reported done.
-pub(crate) struct RunningCall {
-    pub(crate) id: String,
-    pub(crate) tool: Arc<str>,
-}
-
 pub struct Chat {
     pub name: String,
     /// The plugin that opened this task with `maki.agent.session`. A tool task
@@ -122,9 +116,6 @@ pub struct Chat {
     /// The ending and the index of the bubble announcing it, so a later, better
     /// informed outcome can fix that bubble instead of appending a second one.
     finish: Option<(TaskOutcome, usize)>,
-    /// Candidates only: a row can stop running without a `ToolDone` (a cancel,
-    /// a retry), so [`Self::running_calls`] checks each against its row.
-    running_calls: Vec<RunningCall>,
 }
 
 impl Chat {
@@ -154,7 +145,6 @@ impl Chat {
             pending_turn_usage: None,
             messages_panel,
             finish: None,
-            running_calls: Vec::new(),
         }
     }
 
@@ -242,17 +232,12 @@ impl Chat {
         self.pending_turn_usage = Some(usage);
     }
 
-    /// Draws `event` of the thread this chat shows. The App draws what takes
-    /// more than this chat to place: the calls and their bodies, the subagents
-    /// and the bubble of a queued item.
+    /// Draws `event` of the thread this chat shows. What the fold has of a thread beside its
+    /// transcript the App draws from there.
     pub fn draw(&mut self, event: &SessionEvent) -> ChatEventResult {
         match event {
-            SessionEvent::RunStarted { .. } => {
-                self.idle = false;
-                self.messages_panel.reply_ended();
-            }
+            SessionEvent::RunStarted { .. } => self.messages_panel.reply_ended(),
             SessionEvent::RunEnded { outcome, .. } => {
-                self.idle = self.plugin.is_some();
                 self.messages_panel.flush();
                 return match outcome {
                     RunOutcome::Error(failure) => ChatEventResult::Error(failure.message.clone()),
@@ -270,9 +255,6 @@ impl Chat {
             SessionEvent::Retry { .. } => self.messages_panel.stream_reset(),
             SessionEvent::MessageChunk { kind, delta, .. } => self.chunk(kind, delta),
             SessionEvent::MessageCommitted(committed) => self.committed(&committed.message),
-            SessionEvent::ToolMovable { call, movable } => {
-                self.messages_panel.set_tool_movable(&call.0, *movable);
-            }
             SessionEvent::Steered {
                 kind,
                 text,
@@ -284,7 +266,6 @@ impl Chat {
                 markdown,
                 end,
             } => self.observation(text.clone(), detail.clone(), *markdown, *end),
-            SessionEvent::Inbox { messages } => self.show_inbox(messages),
             SessionEvent::Compaction { stage } => self.compaction(stage),
             SessionEvent::Notice { text } => self.notice(text.clone()),
             SessionEvent::PromptProgress {
@@ -312,23 +293,12 @@ impl Chat {
     }
 
     /// The row of a call of this thread, from its whole state.
-    pub fn tool_call(&mut self, call: &ToolCall, subagent: Option<&Subagent>) {
-        let row = CallRow::new(call, subagent);
-        let id = call.id.0.as_str();
-        if row.is_settled() {
-            self.running_calls.retain(|call| call.id != id);
-        } else if row.is_running() && !self.running_calls.iter().any(|call| call.id == id) {
-            self.running_calls.push(RunningCall {
-                id: id.to_owned(),
-                tool: Arc::from(call.tool.as_str()),
-            });
-        }
+    pub fn tool_call(&mut self, row: CallRow) {
         self.messages_panel.tool_call(row);
     }
 
-    /// The header of `call`, on its row and as the name of the tab it moved to.
-    pub fn head_call(&mut self, call: &ToolCall, subagent: Option<&Subagent>) {
-        let row = CallRow::new(call, subagent);
+    /// The header of the call of `row`, there and as the name of the tab it moved to.
+    pub fn head_call(&mut self, row: CallRow) {
         if self.mirrors_body {
             self.name = row.title().to_owned();
         }
@@ -733,19 +703,9 @@ impl Chat {
         self.messages_panel.upsert_plugin_item(item);
     }
 
-    pub fn set_tool_turn_usage(&mut self, tool_id: &str, usage: String) {
-        self.messages_panel.set_tool_turn_usage(tool_id, usage);
-    }
-
-    /// The calls still running now, oldest first.
-    pub(crate) fn running_calls(&mut self) -> &[RunningCall] {
-        let panel = &self.messages_panel;
-        self.running_calls.retain(|call| {
-            panel.tool_message(&call.id).is_some_and(|msg| {
-                matches!(&msg.role, DisplayRole::Tool(t) if t.status == ToolStatus::InProgress)
-            })
-        });
-        &self.running_calls
+    /// See [`MessagesPanel::open_calls`].
+    pub(crate) fn open_calls(&self) -> impl Iterator<Item = &str> {
+        self.messages_panel.open_calls()
     }
 
     pub(crate) fn tool_message(&self, tool_id: &str) -> Option<DisplayMessage> {
@@ -773,7 +733,6 @@ impl Chat {
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
-        self.running_calls.clear();
         self.messages_panel.load_messages(msgs);
     }
 
@@ -1265,7 +1224,6 @@ mod tests {
     const REPLY_TEXT: &str = "on it";
     const NOTICE_BODY: &str = "Background task find auth finished:\n\nok";
     const NOTICE_LINE: &str = "Background agent finished: find auth";
-    const TASK_PLUGIN: &str = "monitor";
 
     /// A chat that draws what its agent says, as the App feeds it: every event
     /// goes through the projection first.
@@ -1313,7 +1271,7 @@ mod tests {
                 match event {
                     _ if origin.is_some() != self.stamp.is_some() => {}
                     SessionEvent::ToolCall { call } => {
-                        self.chat.tool_call(&call, None);
+                        self.chat.tool_call(CallRow::new(&call, None));
                     }
                     SessionEvent::ToolBody { call, body } => {
                         self.chat.tool_body(&call.0, &body);
@@ -2043,52 +2001,6 @@ mod tests {
         assert_eq!(sub.task_id().map(|id| &**id), Some(TASK_ID));
     }
 
-    /// Once its run ends, only another run brings a task back. A woken run
-    /// opens with no prompt, and what trails a run says nothing of the next.
-    #[test_case(AgentEvent::TextDelta { text: USER_TEXT.into() }, TaskStatus::Working ; "a_run_streams")]
-    #[test_case(AgentEvent::ObservationLine { text: USER_TEXT.into(), detail: None, markdown: false, end: None }, TaskStatus::Working ; "a_woken_run_lands_its_notice")]
-    #[test_case(AgentEvent::SubagentHistory { tool_use_id: TASK_ID.into(), messages: Vec::new() }, TaskStatus::Idle ; "transcript_trails_the_run")]
-    #[test_case(AgentEvent::StreamClosed, TaskStatus::Idle ; "close_trails_the_run")]
-    #[test_case(moved_call_ended(), TaskStatus::Idle ; "a_call_it_moved_ends")]
-    #[test_case(parts_reported(), TaskStatus::Idle ; "a_call_it_moved_reports_parts")]
-    #[test_case(movable_told(), TaskStatus::Idle ; "a_call_tells_if_it_can_move")]
-    fn only_a_run_event_brings_an_idle_task_back(event: AgentEvent, status: TaskStatus) {
-        let mut sub = subagent_chat();
-        sub.plugin = Some(TASK_PLUGIN.into());
-        sub.hear(AgentEvent::Error {
-            message: ERROR_TEXT.into(),
-            auth: false,
-            totals: RunTotals::default(),
-        });
-        assert_eq!(sub.task_status(), TaskStatus::Idle);
-
-        sub.hear(event);
-
-        assert_eq!(sub.task_status(), status);
-    }
-
-    fn moved_call_ended() -> AgentEvent {
-        AgentEvent::MovedCallEnded {
-            id: TASK_ID.into(),
-            end: TaskEnd::Finished,
-            done: None,
-        }
-    }
-
-    fn parts_reported() -> AgentEvent {
-        AgentEvent::ToolParts {
-            id: TASK_ID.into(),
-            parts: Vec::new(),
-        }
-    }
-
-    fn movable_told() -> AgentEvent {
-        AgentEvent::ToolMovable {
-            id: TASK_ID.into(),
-            movable: false,
-        }
-    }
-
     const STEER_TEXT: &str = "keep going";
 
     #[test_case(SteerKind::MessageRewritten, REWRITTEN_PREFIX ; "message_rewritten")]
@@ -2612,7 +2524,7 @@ mod tests {
     }
 
     fn show(chat: &mut Chat, call: &ToolCall) {
-        chat.tool_call(call, None);
+        chat.tool_call(CallRow::new(call, None));
     }
 
     fn row_status(chat: &Chat) -> ToolStatus {
@@ -2638,7 +2550,7 @@ mod tests {
         let row = chat.tool_message(CALL).unwrap();
         assert!(row.text.contains(RECEIPT), "{}", row.text);
         assert_eq!(row.background.unwrap().outcome, Some(outcome));
-        assert!(chat.running_calls().is_empty());
+        assert_eq!(chat.open_calls().count(), 0);
     }
 
     /// The tab of a moved call: a copy of the row it left, from before the
@@ -2698,8 +2610,9 @@ mod tests {
             allowed_by: Some(format!("{PLUGIN} · {OTHER_PLUGIN}")),
             ..wire_call(WireStatus::Running)
         };
-        chat.tool_call(&noted(DEADLINE), Some(&subagent));
-        chat.tool_call(&noted(NOTE), Some(&subagent));
+        for note in [DEADLINE, NOTE] {
+            chat.tool_call(CallRow::new(&noted(note), Some(&subagent)));
+        }
 
         let row = chat.tool_message(CALL).unwrap();
         assert_eq!(row.text, SUBAGENT_NAME);

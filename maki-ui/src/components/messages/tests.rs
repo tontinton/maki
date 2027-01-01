@@ -829,7 +829,7 @@ fn search_text_includes_role_label() {
 }
 
 #[test]
-fn set_tool_turn_usage_updates_exact_tool_and_keeps_annotation() {
+fn what_a_subagent_spent_is_on_the_row_of_its_call_beside_the_note() {
     const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
     const USAGE: &str = "1.2k↑ 345↓ $0.010";
 
@@ -838,9 +838,10 @@ fn set_tool_turn_usage_updates_exact_tool_and_keeps_annotation() {
         annotation: Some(MODEL.into()),
         ..call("t1", "task", WireStatus::Running)
     };
-    show(&mut panel, &noted);
-
-    panel.set_tool_turn_usage("t1", USAGE.into());
+    panel.tool_call(CallRow {
+        spent: Some(USAGE.into()),
+        ..CallRow::new(&noted, None)
+    });
 
     assert_eq!(panel.tool_turn_usage("t1"), Some(USAGE));
     assert_eq!(panel.tool_turn_usage("t2"), None);
@@ -2971,7 +2972,10 @@ const NOTICE_DETAIL: &str = "all 8175 tests passed";
 fn movable_panel(movable: bool) -> MessagesPanel {
     let mut panel = panel_with_tools(&[(MOVABLE_ID, BASH_TOOL_NAME)]);
     panel.messages[0].timestamp = None;
-    panel.set_tool_movable(MOVABLE_ID, movable);
+    panel.tool_call(CallRow {
+        movable,
+        ..CallRow::new(&running(MOVABLE_ID, BASH_TOOL_NAME), None)
+    });
     panel
 }
 

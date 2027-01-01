@@ -447,7 +447,7 @@ impl App {
         if self.queue.tab.awaits_run(&self.view) {
             self.status = Status::Streaming;
         }
-        self.set_context_size(MAIN_CHAT, context_size);
+        self.set_context_size(context_size);
         self.show_spend();
         self.redraw_cut(badges);
         self.box_rewound(entry.prompt_text);

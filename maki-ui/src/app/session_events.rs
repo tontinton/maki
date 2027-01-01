@@ -56,6 +56,10 @@ impl EndOutput {
     }
 }
 
+fn usage_of(turn: &SessionTotals) -> String {
+    TokenUsage::from(billed(turn)).format(turn.cost)
+}
+
 /// What the main chat spent of the session's `total`, given what each subagent did.
 fn own_cost(total: Option<f64>, theirs: impl Iterator<Item = Option<f64>>) -> Option<f64> {
     let theirs: f64 = theirs.flatten().sum();
@@ -71,6 +75,22 @@ fn subagent_of<'a>(
 ) -> Option<&'a Subagent> {
     let mut subagents = view.subagents.values();
     subagents.find(|subagent| child.is_none() && subagent.origin.parent_tool_call == *call)
+}
+
+/// The row of `state`, a call of the thread `child`, or of the session's own.
+fn row_of(view: &SessionView, child: Option<&SessionId>, state: &CallState) -> CallRow {
+    let subagent = subagent_of(view, child, &state.call.id);
+    let thread = subagent.and_then(|it| view.children.get(&it.origin.child));
+    let totals = thread.map(|thread| &thread.totals);
+    let totals = totals.filter(|totals| **totals != SessionTotals::default());
+    CallRow {
+        movable: state.movable,
+        spent: totals.map(|totals| {
+            let spent = TokenUsage::from(billed(totals));
+            spent.format_total_cost(totals.cost)
+        }),
+        ..CallRow::new(&state.call, subagent)
+    }
 }
 
 fn is_open(call: &ToolCall) -> bool {
@@ -343,7 +363,7 @@ impl App {
                 // tab left its run for that rewind.
                 let is_left = context_size.is_some() && turn == SessionTotals::default();
                 if !cut || is_left {
-                    self.measure_turn(MAIN_CHAT, &turn, context_size);
+                    self.measure_turn(&turn, context_size);
                 }
             }
             SessionEvent::Subagent(Subagent { origin, ended, .. }) => {
@@ -358,6 +378,9 @@ impl App {
             }
             SessionEvent::PartBody { call, part, body } => {
                 self.sync_parts(None, &call.0, Some((&part, &body)));
+            }
+            SessionEvent::ToolMovable { call, .. } if !cut => {
+                self.draw_call(MAIN_CHAT, None, &call);
             }
             SessionEvent::ToolCall { call } => {
                 let is_on_screen = || {
@@ -427,7 +450,7 @@ impl App {
                 {
                     self.main_chat().show_user_message(text, images);
                 }
-                self.measure_compaction(MAIN_CHAT, &event);
+                self.measure_compaction(&event);
                 let is_over = matches!(event, SessionEvent::SessionEnded { .. });
                 let result = self.chats[MAIN_CHAT].draw(&event);
                 self.end_main_turn(result, is_over);
@@ -449,21 +472,18 @@ impl App {
         if !self.follows_chat(idx) {
             // Its rows are drawn once they are seen, and their headers come like this.
             if let SessionEvent::ToolCall { call } = &event {
-                self.head_call(idx, Some(&origin.child), call);
+                self.head_call(idx, Some(&origin.child), &call.id);
             }
             return;
         }
         match &event {
-            SessionEvent::Usage {
-                turn,
-                totals,
-                context_size,
-                ..
-            } => {
-                self.bill_chat(idx, totals);
-                self.measure_turn(idx, turn, *context_size);
-                let so_far = TokenUsage::from(billed(turn)).format_total_cost(totals.cost);
-                self.chats[MAIN_CHAT].set_tool_turn_usage(&origin.parent_tool_call.0, so_far);
+            SessionEvent::Usage { turn, .. } => {
+                self.show_subagent(idx, &origin.child);
+                self.chats[idx].set_pending_turn_usage(usage_of(turn));
+            }
+            SessionEvent::Inbox { .. } => self.show_inbox(idx, &origin.child),
+            SessionEvent::ToolMovable { call, .. } => {
+                self.draw_call(idx, Some(&origin.child), call);
             }
             SessionEvent::PartBody { call, part, body } => {
                 self.sync_parts(Some(&origin.child), &call.0, Some((part, body)));
@@ -472,7 +492,13 @@ impl App {
                 self.follow_call(idx, Some(&origin.child), call, left);
             }
             event => {
-                self.measure_compaction(idx, event);
+                let is_turning = matches!(
+                    event,
+                    SessionEvent::RunStarted { .. } | SessionEvent::RunEnded { .. }
+                );
+                if is_turning {
+                    self.show_subagent(idx, &origin.child);
+                }
                 let result = self.chats[idx].draw(event);
                 if self.chats[idx].plugin.is_some() {
                     self.end_plugin_prompt(idx, result);
@@ -497,51 +523,60 @@ impl App {
                 .is_some_and(|id| self.chat_index.get(&**id) == Some(&idx))
     }
 
-    /// The subagent of chat `idx` spent `totals` so far.
-    fn bill_chat(&mut self, idx: usize, totals: &SessionTotals) {
-        let spent = billed(totals);
+    /// What the subagent `child` is at and what it took, in its chat `idx` and on the row of
+    /// the call that opened it.
+    fn show_subagent(&mut self, idx: usize, child: &SessionId) {
+        let Some(subagent) = self.view.subagents.get(child) else {
+            return;
+        };
+        let thread = self.view.children.get(child);
+        let spent = thread.map(|thread| billed(&thread.totals));
+        let spent = spent.unwrap_or_default();
         let chat = &mut self.chats[idx];
+        chat.idle = chat.plugin.is_some() && self.view.is_quiet(subagent);
         chat.cost = spent.cost;
         chat.list_cost = spent.subsidised_list_cost;
+        if let Some(size) = subagent.context_tokens {
+            chat.context_size = size;
+        }
+        let call = subagent.origin.parent_tool_call.clone();
+        self.draw_call(MAIN_CHAT, None, &call);
     }
 
     /// A cut tells what it left with a turn that spent nothing, which no row
     /// quotes.
-    fn measure_turn(&mut self, idx: usize, turn: &SessionTotals, context_size: Option<u32>) {
+    fn measure_turn(&mut self, turn: &SessionTotals, context_size: Option<u32>) {
         let is_turn = *turn != SessionTotals::default();
         if let Some(size) = context_size.filter(|_| !is_turn) {
-            return self.set_context_size(idx, size);
+            return self.set_context_size(size);
         }
         let usage = TokenUsage::from(billed(turn));
         let size = context_size
             .unwrap_or_else(|| u32::try_from(usage.context_tokens()).unwrap_or(u32::MAX));
-        self.set_context_size(idx, size);
-        self.chats[idx].set_pending_turn_usage(usage.format(turn.cost));
+        self.set_context_size(size);
+        self.chats[MAIN_CHAT].set_pending_turn_usage(usage_of(turn));
     }
 
     /// Compaction is the one thing that lowers the context size with no turn
     /// behind it. The number is stored in the session meta and seeds the
     /// next run's gauge, so left stale a session compacted just before exit
     /// gets compacted again on resume.
-    fn measure_compaction(&mut self, idx: usize, event: &SessionEvent) {
+    fn measure_compaction(&mut self, event: &SessionEvent) {
         if let SessionEvent::Compaction {
             stage: CompactionStage::Done {
                 context_size_after, ..
             },
         } = event
         {
-            self.set_context_size(idx, *context_size_after);
+            self.set_context_size(*context_size_after);
         }
     }
 
-    /// Chat 0 is the session itself, and its size is the one stored in the
-    /// session meta.
-    pub(super) fn set_context_size(&mut self, idx: usize, size: u32) {
-        self.chats[idx].context_size = size;
-        if idx == MAIN_CHAT {
-            self.state.context_size = size;
-            self.take_told_window();
-        }
+    /// Of the session itself, whose size is the one stored in its meta.
+    pub(super) fn set_context_size(&mut self, size: u32) {
+        self.chats[MAIN_CHAT].context_size = size;
+        self.state.context_size = size;
+        self.take_told_window();
     }
 
     /// An upsert of a call of the thread `child`, whose rows chat `idx`
@@ -556,10 +591,10 @@ impl App {
         if call.moved_at.is_some() {
             self.open_background_call(idx, child, call);
         }
-        self.draw_call(idx, child, call);
+        self.draw_call(idx, child, &call.id);
         let tab = self.tab_of_call(child, &call.id.0);
         if let Some(tab) = tab.filter(|&tab| self.chats[tab].mirrors_body) {
-            self.head_call(tab, child, call);
+            self.head_call(tab, child, &call.id);
         }
         if call.ended_at.is_some() {
             self.finish_background_call(idx, child, call, left);
@@ -571,14 +606,18 @@ impl App {
         self.sync_parts(child, &call.id.0, None);
     }
 
-    pub(super) fn draw_call(&mut self, idx: usize, child: Option<&SessionId>, call: &ToolCall) {
-        let subagent = subagent_of(&self.view, child, &call.id);
-        self.chats[idx].tool_call(call, subagent);
+    fn draw_call(&mut self, idx: usize, child: Option<&SessionId>, call: &ToolCallId) {
+        if let Some(state) = self.call_in(child, &call.0) {
+            let row = row_of(&self.view, child, state);
+            self.chats[idx].tool_call(row);
+        }
     }
 
-    fn head_call(&mut self, idx: usize, child: Option<&SessionId>, call: &ToolCall) {
-        let subagent = subagent_of(&self.view, child, &call.id);
-        self.chats[idx].head_call(call, subagent);
+    fn head_call(&mut self, idx: usize, child: Option<&SessionId>, call: &ToolCallId) {
+        if let Some(state) = self.call_in(child, &call.0) {
+            let row = row_of(&self.view, child, state);
+            self.chats[idx].head_call(row);
+        }
     }
 
     /// A moved call's row and its task tab show the same body. The tab of a
@@ -651,6 +690,8 @@ impl App {
             return None;
         }
         self.show_inbox(idx, child);
+        // Its name and model go on the row of the call that opened it too.
+        self.show_subagent(idx, child);
         let chat = &mut self.chats[idx];
         if chat.mirrors_body {
             chat.taken_by_subagent(id);
@@ -672,13 +713,6 @@ impl App {
                 chat.push_user_message(prompt);
             }
         }
-        if chat.plugin.is_none()
-            && let Some(state) = self.view.root.calls.get(&subagent.origin.parent_tool_call)
-        {
-            // Its name and model go on the row of the call that opened it.
-            let call = state.call.clone();
-            self.draw_call(MAIN_CHAT, None, &call);
-        }
         Some(idx)
     }
 
@@ -697,8 +731,6 @@ impl App {
         let idx = self.chats.len();
         if let Some(plugin) = plugin {
             chat.plugin = Some(Arc::from(plugin));
-            // Its first run says so when it starts.
-            chat.idle = true;
         } else {
             self.chat_index.insert(id.to_owned(), idx);
         }
@@ -754,6 +786,7 @@ impl App {
                 && let Some(plugin) = self.moved_with(&subagent)
             {
                 self.adopt_subagent(idx, &plugin);
+                self.show_subagent(idx, &subagent.origin.child);
                 self.end_subagent(idx, subagent.ended.as_ref());
             }
         }
@@ -839,7 +872,7 @@ impl App {
         }
         self.settle_rewind();
         if let Some(size) = size {
-            self.set_context_size(MAIN_CHAT, size);
+            self.set_context_size(size);
         }
         self.take_told_window();
         let last = self.view.root.runs.last();
@@ -980,9 +1013,6 @@ impl App {
             // for once the chat is seen, as when a session loads.
             self.chats[idx].defer_restores();
             self.resync_moved_calls(Some(&child), before);
-            let told = self.view.children.get(&child);
-            let totals = told.map(|it| it.totals.clone()).unwrap_or_default();
-            self.bill_chat(idx, &totals);
             let ended = self.view.subagents.get(&child);
             let ended = ended.and_then(|subagent| subagent.ended.clone());
             self.end_subagent(idx, ended.as_ref());
@@ -1074,8 +1104,8 @@ impl App {
             Some(_) => &[],
         };
         let call_row = |id: &str| {
-            let call = &thread.calls.get(&ToolCallId(id.to_owned()))?.call;
-            Some(CallRow::new(call, subagent_of(view, child, &call.id)))
+            let state = thread.calls.get(&ToolCallId(id.to_owned()))?;
+            Some(row_of(view, child, state))
         };
         let mut rows = history_to_display(
             &with_shells(&thread.transcript, shells),
@@ -1108,27 +1138,16 @@ impl App {
                 chat.set_tool_background(&id.0, badge);
             }
         }
-        let draw = |chat: &mut Chat, state: &CallState| {
-            let id = &state.call.id;
-            // The row of one that is over has the rest already.
-            if is_open(&state.call) {
-                chat.tool_call(&state.call, subagent_of(view, child, id));
-            }
+        let draw_body = |chat: &mut Chat, state: &CallState| {
             if let Some(body) = &state.body {
-                chat.tool_body(&id.0, &whole(body));
-            }
-            if state.movable {
-                chat.draw(&SessionEvent::ToolMovable {
-                    call: id.clone(),
-                    movable: true,
-                });
+                chat.tool_body(&state.call.id.0, &whole(body));
             }
         };
         let calls = thread.calls.values();
         let (named, unnamed): (Vec<_>, Vec<_>) =
             calls.partition(|state| named.contains(&state.call.id.0));
         for state in named {
-            draw(chat, state);
+            draw_body(chat, state);
         }
         let is_cut = child.is_none() && self.root_cut;
         for streaming in thread.streaming.iter().filter(|_| !is_cut) {
@@ -1141,7 +1160,8 @@ impl App {
             }
         }
         for state in unnamed.into_iter().filter(|_| !is_cut) {
-            draw(chat, state);
+            chat.tool_call(row_of(view, child, state));
+            draw_body(chat, state);
         }
         if is_cut {
             chat.cancel_in_progress();
@@ -1215,8 +1235,8 @@ impl App {
 mod tests {
     use maki_agent::{
         ANNOTATION_SEP, AgentEvent, BufferSnapshot, DoneReason, Envelope, PartStatus, RunOrigin,
-        SharedBuf, SnapshotLine, SubagentInfo, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput,
-        ToolPart, TurnCompleteEvent, tool_results,
+        RunTotals, SharedBuf, SnapshotLine, SubagentInfo, TaskEnd, TextOutput, ToolDoneEvent,
+        ToolOutput, ToolPart, TurnCompleteEvent, tool_results,
     };
     use maki_protocol::{
         AskId, CommittedMessage, MessageId, RunCause, Seq, SpentOn, SubagentStatus,
@@ -1231,11 +1251,11 @@ mod tests {
     use super::super::tasks::TaskStatus;
     use super::super::tests::alone::{TabProjection, project, projection};
     use super::super::tests::{
-        MOVE_RECEIPT, MOVED_ID, RESEARCH_NAME, SLOW_TOOL, agent_msg, app_with_moved_call,
-        app_with_plugin_task, app_with_subagent_call, build_rewind_app, cancel_app, done,
-        end_moved_call, end_turn, host_asks, moved_call_ended, moved_done, moved_subagent_event,
-        rewind_confirmed, rewind_to_second_turn, streaming_app, subagent_info, test_app,
-        tool_start,
+        MONITOR_ID, MOVE_RECEIPT, MOVED_ID, RESEARCH_NAME, SLOW_TOOL, agent_msg,
+        app_with_moved_call, app_with_plugin_task, app_with_subagent_call, build_rewind_app,
+        cancel_app, done, end_moved_call, end_turn, host_asks, moved_call_ended, moved_done,
+        moved_subagent_event, plugin_event, rewind_confirmed, rewind_to_second_turn, streaming_app,
+        subagent_info, test_app, tool_start,
     };
     use super::*;
     use crate::agent::HostUpdate;
@@ -1262,6 +1282,7 @@ mod tests {
     const IMAGE_DATA: &str = "dGVzdA==";
     const TURN_COST: f64 = 0.25;
     const LIST_COST: f64 = 0.75;
+    const COMPACTED_TO: u32 = 7;
     const STORED_COST: f64 = 1.5;
     const TURN: TokenUsage = TokenUsage {
         input: 100,
@@ -1990,6 +2011,46 @@ mod tests {
         assert!(hear(&mut app, NEXT_RUN, None));
     }
 
+    /// Once its run ends, only another run brings a session of a plugin back. A woken run opens
+    /// with no prompt, and what trails a run says nothing of the next.
+    #[test_case(text(REPLY), TaskStatus::Working ; "a_run_streams")]
+    #[test_case(AgentEvent::ObservationLine { text: REPLY.into(), detail: None, markdown: false, end: None }, TaskStatus::Working ; "a_woken_run_lands_its_notice")]
+    #[test_case(AgentEvent::SubagentHistory { tool_use_id: MONITOR_ID.into(), messages: Vec::new() }, TaskStatus::Idle ; "transcript_trails_the_run")]
+    #[test_case(moved_call_ended(CALL, TaskEnd::Finished, None), TaskStatus::Idle ; "a_call_it_moved_ends")]
+    #[test_case(AgentEvent::ToolParts { id: CALL.into(), parts: Vec::new() }, TaskStatus::Idle ; "a_call_it_moved_reports_parts")]
+    #[test_case(AgentEvent::ToolMovable { id: CALL.into(), movable: false }, TaskStatus::Idle ; "a_call_tells_if_it_can_move")]
+    fn only_a_run_event_brings_an_idle_task_back(event: AgentEvent, status: TaskStatus) {
+        let mut app = app_with_plugin_task();
+        plugin_event(&mut app, failed());
+        assert_eq!(app.chats[1].task_status(), TaskStatus::Idle);
+
+        plugin_event(&mut app, event);
+
+        assert_eq!(app.chats[1].task_status(), status);
+    }
+
+    #[test]
+    fn the_tab_of_a_subagent_says_how_full_its_context_is() {
+        let mut app = app_with_subagent_call(CALL);
+        from_subagent(&mut app, CALL, turn());
+        assert_eq!(u64::from(app.chats[1].context_size), TURN.context_tokens());
+
+        from_subagent(
+            &mut app,
+            CALL,
+            AgentEvent::CompactionDone {
+                context_size_before: 0,
+                context_size_after: COMPACTED_TO,
+                context_window: 0,
+                summary: REPLY.into(),
+                duration_ms: 0,
+                plugin: None,
+            },
+        );
+
+        assert_eq!(app.chats[1].context_size, COMPACTED_TO);
+    }
+
     /// What a moved subagent says lands once its turn is over too, and what an
     /// unmoved one trails after its turn does not.
     #[test_case(true ; "moved")]
@@ -2252,6 +2313,7 @@ mod tests {
     struct Drawn {
         name: String,
         status: TaskStatus,
+        context_size: u32,
         cost: Option<f64>,
         unread: Vec<String>,
         rows: Vec<DrawnRow>,
@@ -2265,7 +2327,14 @@ mod tests {
         note: Option<String>,
         body: Option<String>,
         images: usize,
+        spent: Option<String>,
+        movable: bool,
         badge: Option<Option<BackgroundOutcome>>,
+    }
+
+    /// What a turn spent is on its last row only as it ends.
+    fn is_of_subagent(row: &DisplayMessage) -> bool {
+        matches!(&row.role, DisplayRole::Tool(tool) if tool.id == TASK)
     }
 
     fn drawn(app: &mut App) -> Vec<Drawn> {
@@ -2283,6 +2352,8 @@ mod tests {
                     .iter()
                     .map(|it| it.images().len())
                     .sum::<usize>(),
+            spent: row.turn_usage.clone().filter(|_| is_of_subagent(row)),
+            movable: row.movable,
             badge: row.background.as_ref().map(|badge| badge.outcome),
         };
         app.chats
@@ -2290,6 +2361,7 @@ mod tests {
             .map(|chat| Drawn {
                 name: chat.name.clone(),
                 status: chat.task_status(),
+                context_size: chat.context_size,
                 cost: chat.cost,
                 unread: chat.unread().map(|it| it.text.clone()).collect(),
                 rows: (0..chat.message_count())
@@ -2356,6 +2428,11 @@ mod tests {
         envelopes.into()
     }
 
+    /// A task, a movable call and one that prints, all still at work.
+    fn work_goes_on() -> Vec<Envelope> {
+        calls_of_each_kind().into_iter().take(12).collect()
+    }
+
     /// The images are in the message that has the result, and not in what the call left.
     fn an_image_is_read() -> Vec<Envelope> {
         let image = ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA));
@@ -2418,6 +2495,42 @@ mod tests {
         events.map(of_run).into()
     }
 
+    fn of_plugin(event: AgentEvent) -> Envelope {
+        Envelope {
+            event,
+            subagent: Some(SubagentInfo {
+                prompt: Some(NEXT_PROMPT.into()),
+                ..subagent_info(TASK, RESEARCH_NAME)
+            }),
+            run_id: 0,
+        }
+    }
+
+    /// A plugin has its session at work.
+    fn a_plugins_session_works() -> Vec<Envelope> {
+        vec![
+            of_plugin(AgentEvent::SubagentOpened),
+            of_plugin(committed(Role::User, vec![said(NEXT_PROMPT)])),
+            of_plugin(text(REPLY)),
+        ]
+    }
+
+    /// It waits for the next prompt.
+    fn a_plugins_session_waits() -> Vec<Envelope> {
+        let mut told = a_plugins_session_works();
+        told.push(of_plugin(committed(Role::Assistant, vec![said(REPLY)])));
+        told.push(of_plugin(done()));
+        told
+    }
+
+    fn failed() -> AgentEvent {
+        AgentEvent::Error {
+            message: OVERLOADED.into(),
+            auth: false,
+            totals: RunTotals::default(),
+        }
+    }
+
     /// Has the run that `told` begins with answer `item`, whose message comes right behind.
     fn answers(told: &mut [Sequenced], item: QueueItemId) {
         for event in told.iter_mut().map(|told| &mut told.event).take(2) {
@@ -2436,9 +2549,12 @@ mod tests {
     /// Wherever the tab lost the stream, the fold brings it to what it would
     /// show had it heard every event.
     #[test_case(calls_of_each_kind ; "calls_of_each_kind")]
+    #[test_case(work_goes_on ; "work_that_goes_on")]
     #[test_case(an_image_is_read ; "an_image_a_call_read")]
     #[test_case(a_reply_thinks_twice ; "a_reply_that_thinks_twice")]
     #[test_case(a_call_is_retried ; "a_call_of_a_failed_attempt")]
+    #[test_case(a_plugins_session_works ; "a_session_of_a_plugin_at_work")]
+    #[test_case(a_plugins_session_waits ; "a_session_of_a_plugin_that_waits")]
     fn a_resync_draws_what_was_missed(script: fn() -> Vec<Envelope>) {
         let mut projection = projection();
         let start = AgentEvent::RunStarted {

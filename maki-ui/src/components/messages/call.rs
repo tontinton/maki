@@ -16,19 +16,23 @@ use crate::app::tasks::first_line;
 use crate::components::{BackgroundBadge, BackgroundOutcome, ToolStatus};
 
 pub struct CallRow {
-    pub(super) id: String,
-    pub(super) tool: Arc<str>,
+    pub id: String,
+    pub tool: Arc<str>,
     /// The model named the call and it has yet to start.
-    pub(super) pending: bool,
-    pub(super) status: ToolStatus,
-    pub(super) summary: String,
-    pub(super) header: Option<BufferSnapshot>,
-    pub(super) annotation: Option<String>,
+    pub pending: bool,
+    pub status: ToolStatus,
+    /// The host would move it to the background now.
+    pub movable: bool,
+    pub summary: String,
+    pub header: Option<BufferSnapshot>,
+    pub annotation: Option<String>,
     /// What the row shows as code.
-    pub(super) input: Option<Arc<ToolInput>>,
-    pub(super) raw_input: Option<Arc<Value>>,
-    pub(super) output: Option<Arc<ToolOutput>>,
-    pub(super) badge: Option<BackgroundBadge>,
+    pub input: Option<Arc<ToolInput>>,
+    pub raw_input: Option<Arc<Value>>,
+    pub output: Option<Arc<ToolOutput>>,
+    /// What the subagent of the call spent so far.
+    pub spent: Option<String>,
+    pub badge: Option<BackgroundBadge>,
 }
 
 impl CallRow {
@@ -41,6 +45,7 @@ impl CallRow {
             tool: Arc::from(call.tool.as_str()),
             pending: call.status == WireStatus::Pending,
             status: row_status(&call.status),
+            movable: false,
             summary: name.or(call.summary.as_ref()).cloned().unwrap_or_default(),
             header: call
                 .header
@@ -50,6 +55,7 @@ impl CallRow {
             input: None,
             raw_input: call.raw_input.clone(),
             output: call.output.clone(),
+            spent: None,
             badge: badge(call),
         }
     }
@@ -70,12 +76,14 @@ impl CallRow {
             tool: Arc::from(SHELL_TOOL),
             pending: false,
             status: end.map_or(ToolStatus::InProgress, |end| row_status(&end.status)),
+            movable: false,
             summary: shell.command.clone(),
             header: None,
             annotation: note.map(str::to_owned).or(count),
             input: Some(Arc::new(shell_code(shell.command.clone()))),
             raw_input: None,
             output: Some(Arc::new(output)),
+            spent: None,
             badge: None,
         }
     }
@@ -92,10 +100,6 @@ impl CallRow {
     /// What a tab of the call goes by.
     pub fn title(&self) -> &str {
         first_line(&self.summary).unwrap_or(&self.tool)
-    }
-
-    pub fn is_running(&self) -> bool {
-        !self.pending && self.status == ToolStatus::InProgress
     }
 
     pub fn is_settled(&self) -> bool {

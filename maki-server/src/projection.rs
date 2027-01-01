@@ -918,16 +918,19 @@ impl<M: FnMut() -> String> Projection<M> {
                 summary,
                 duration_ms,
                 plugin,
-            } => out.push(SessionEvent::Compaction {
-                stage: CompactionStage::Done {
-                    context_size_before,
-                    context_size_after,
-                    context_window,
-                    summary,
-                    duration_ms,
-                    plugin,
-                },
-            }),
+            } => {
+                out.push(SessionEvent::Compaction {
+                    stage: CompactionStage::Done {
+                        context_size_before,
+                        context_size_after,
+                        context_window,
+                        summary,
+                        duration_ms,
+                        plugin,
+                    },
+                });
+                self.measure_subagent(session, context_size_after, out);
+            }
             AgentEvent::Retry {
                 attempt,
                 message,
@@ -1333,8 +1336,14 @@ impl<M: FnMut() -> String> Projection<M> {
             context_window,
             stop_reason,
         });
+        let size = context_size.unwrap_or_else(|| saturate(usage.context_tokens()));
+        self.measure_subagent(session, size, out);
+    }
+
+    /// No `Usage` of a subagent is in the fold, so it says itself how full its context is.
+    fn measure_subagent(&mut self, session: Option<&str>, size: u32, out: &mut Out) {
         if let Some(subagent) = session.and_then(|key| self.subagents.get_mut(key)) {
-            subagent.announced.context_tokens = Some(saturate(usage.context_tokens()));
+            subagent.announced.context_tokens = Some(size);
             out.push_root(subagent.event());
         }
     }

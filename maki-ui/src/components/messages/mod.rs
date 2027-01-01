@@ -488,10 +488,6 @@ impl MessagesPanel {
         }
     }
 
-    pub fn set_tool_movable(&mut self, tool_id: &str, movable: bool) {
-        self.update_tool(tool_id, |msg| msg.movable = movable);
-    }
-
     pub fn set_tool_background(&mut self, tool_id: &str, badge: BackgroundBadge) {
         self.update_tool(tool_id, |msg| msg.background = Some(badge));
     }
@@ -525,15 +521,9 @@ impl MessagesPanel {
             DisplayRole::Tool(tool) => Some((tool.id.clone(), msg.turn_usage.is_none())),
             _ => None,
         });
-        if let Some((id, unstamped)) = last_tool
-            && unstamped
-        {
-            self.set_tool_turn_usage(&id, usage);
+        if let Some((id, true)) = last_tool {
+            self.update_tool(&id, |msg| msg.turn_usage = Some(usage));
         }
-    }
-
-    pub fn set_tool_turn_usage(&mut self, tool_id: &str, usage: String) {
-        self.update_tool(tool_id, |msg| msg.turn_usage = Some(usage));
     }
 
     fn upsert_instruction_segment(&mut self, parent_id: &str, blocks: &[InstructionBlock]) {
@@ -630,13 +620,18 @@ impl MessagesPanel {
         }
     }
 
+    /// The calls whose rows did not end yet, in the order of the rows.
+    pub fn open_calls(&self) -> impl Iterator<Item = &str> {
+        self.messages.iter().filter_map(|msg| match &msg.role {
+            DisplayRole::Tool(tool) if tool.status == ToolStatus::InProgress => {
+                Some(tool.id.as_str())
+            }
+            _ => None,
+        })
+    }
+
     pub fn in_progress_count(&self) -> usize {
-        self.messages
-            .iter()
-            .filter(
-                |m| matches!(&m.role, DisplayRole::Tool(t) if t.status == ToolStatus::InProgress),
-            )
-            .count()
+        self.open_calls().count()
     }
 
     pub fn message_count(&self) -> usize {
@@ -1624,6 +1619,9 @@ impl CallRow {
     }
 
     fn show_on(self, msg: &mut DisplayMessage, max_output_lines: usize) {
+        if self.spent.is_some() {
+            msg.turn_usage.clone_from(&self.spent);
+        }
         let ended = self.badge.as_ref().and_then(|badge| badge.outcome);
         // The row a call moved out of keeps its receipt. The final result is
         // the task tab's to show, and a stop that was drawn already stands.
@@ -1634,9 +1632,9 @@ impl CallRow {
         }
         if let DisplayRole::Tool(row) = &mut msg.role {
             row.name = self.tool;
+            msg.movable = self.movable && self.status == ToolStatus::InProgress;
             if self.status != ToolStatus::InProgress {
                 row.status = self.status;
-                msg.movable = false;
             }
         }
         msg.text = self.summary;
