@@ -456,6 +456,8 @@ impl Stream for Feed {
         if let Some(event) = self.catchup.next() {
             return Poll::Ready(Some(Arc::unwrap_or_clone(event)));
         }
+        // Read to its end it would keep its memory, which is that of all it ever held.
+        self.catchup = Vec::new().into_iter();
         self.live
             .poll_recv(cx)
             .map(|event| event.map(Arc::unwrap_or_clone))

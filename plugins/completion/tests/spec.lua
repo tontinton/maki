@@ -151,7 +151,7 @@ case("source_rows_say_on_which_side_of_the_files_they_go", function()
       { text = "@low", score = -1 },
       { text = "@tie" },
       { text = "@high", score = 2 },
-      { text = "@nan", score = 0 / 0 },
+      { text = "@nan", score = math.nan },
     })
     local answer = Answer.to(typed(FILES, ""))
     eq(texts(answer), "@high @tie @nan @low")
