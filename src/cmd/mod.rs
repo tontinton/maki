@@ -37,6 +37,7 @@ use crate::cli::{
     AuthAction, Cli, Command, McpAction, MigrateAction, ServeAction, SessionAction, TrustAction,
 };
 use crate::project_trust;
+use crate::setup;
 use crate::update;
 
 const CWD_GONE_MSG: &str =
@@ -68,7 +69,7 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
     let trust_mode = bootstrap::trust_mode(&cli);
     match cli.command.take() {
         Some(Command::Auth { action }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
+            let storage = setup::state_dir()?;
             // Providers registered by a Lua plugin only reach the registry once
             // plugin load has published them, and `login`/`logout` drive a hook
             // that runs on the host's Lua thread, so `_host` stays bound for the
@@ -89,7 +90,7 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             subcmd::models(cli.no_plugins, cli.no_jit, refresh, trust_mode).await?
         }
         Some(Command::Session { action }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
+            let storage = setup::state_dir()?;
             match action {
                 SessionAction::List { global, json } => {
                     let live = live_sessions(global).await;
@@ -112,7 +113,7 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             before,
             json,
         }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
+            let storage = setup::state_dir()?;
             // Pricing resolves each session's model against the registry, so
             // plugin providers and the catalog must load first, as in `maki
             // models`.
@@ -132,7 +133,7 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             )?;
         }
         Some(Command::Mcp { action }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
+            let storage = setup::state_dir()?;
             match action {
                 McpAction::Auth { server } => {
                     subcmd::mcp_auth(&server, &storage, trust_mode).await?
@@ -181,7 +182,7 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             }
         },
         Some(Command::Trust { action }) => {
-            let storage = StateDir::resolve().context("resolve state directory")?;
+            let storage = setup::state_dir()?;
             match action {
                 TrustAction::Add { path, yes } => {
                     if let Some(root) = project_trust::add(&storage, path.as_deref(), yes)? {

@@ -21,25 +21,18 @@ pub async fn run(cli: Cli, attach: bool) -> Result<()> {
     // Taken before any `.env` loads, so a child for another folder never sees this one's.
     let child_env = env::vars_os().collect();
     let relay = env::var_os(RELAYED_ENV).is_none();
-    let Bootstrap {
-        launch,
-        stack,
-        teardown,
-        interrupt,
-        ..
-    } = Bootstrap::start(cli, Mode::Acp).await?;
-    let interrupt = interrupt.expect("ACP catches signals at startup");
+    let boot = Bootstrap::start(cli, Mode::Acp).await?;
+    let Launch { cli, cwd, .. } = &boot.launch;
     maki_acp::run(AcpParams {
-        host: host_params(&stack, &launch),
-        launch_dir: launch.cwd.canonicalize().unwrap_or(launch.cwd),
+        host: host_params(&boot.stack, &boot.launch),
+        launch_dir: cwd.canonicalize().unwrap_or_else(|_| cwd.clone()),
         child_env,
         relay,
-        background: launch.cli.background_wait().is_some(),
-        stop: interrupt.stop(),
+        background: cli.background_wait().is_some(),
+        stop: boot.stop(),
     })
     .await?;
-    teardown.finish(stack.plugin_host);
-    interrupt.exit_if_caught().await;
+    boot.finish().await;
     Ok(())
 }
 

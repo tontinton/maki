@@ -37,11 +37,11 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 use tracing::{debug, info, warn};
 
+use super::attach::{BRIDGE_ARGS, END_OF_OPTIONS, REDIAL};
 use super::knock::{
     ALPN, Answer, HELLO_MAX, Hello, KNOCK_LIMIT, REACHED, Refusal, Secret, Sha256Sum, Token,
     encode, keep_alive, listener_tls, read_line, sum, write_line,
 };
-use super::attach::{BRIDGE_ARGS, END_OF_OPTIONS, REDIAL};
 use super::serve;
 use crate::interrupt::Interrupt;
 use crate::remote::{Address, Machine, Target};
@@ -85,7 +85,6 @@ const NO_KEY: &str = "make a key";
 const NO_RANDOM: &str = "the system gives no random bytes";
 const OLD_IS_VOID: &str = "The old secret lets nobody in any more, and who came in with it is out.";
 const HOSTS_GO_ON: &str = "Hosts and what runs in them go on. `maki serve stop` ends them.";
-const NO_STATE_DIR: &str = "resolve state directory";
 const NO_EXECUTABLE: &str = "find the maki executable";
 const NO_HOME: &str = "this user has no home directory";
 const CWD_GONE: &str = "read the current directory";
@@ -96,7 +95,7 @@ const NO_WORDS: &str = "maki ended there and did not say why";
 /// `maki serve --listen`, until a signal ends it. The hosts go on.
 pub async fn run(address: SocketAddr, no_jit: bool) -> Result<()> {
     let here = env::current_dir().context(CWD_GONE)?;
-    let state = StateDir::resolve().context(NO_STATE_DIR)?;
+    let state = setup::state_dir()?;
     let Some(home) = paths::home() else {
         bail!(NO_HOME);
     };

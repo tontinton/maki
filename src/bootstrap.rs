@@ -255,7 +255,7 @@ pub struct Bootstrap {
 
 impl Bootstrap {
     pub async fn start(cli: Cli, mode: Mode) -> Result<Self> {
-        let storage = StateDir::resolve().context("resolve data directory")?;
+        let storage = setup::state_dir()?;
         maki_providers::model_registry::load(&storage);
 
         let launch = Launch {
@@ -322,9 +322,11 @@ impl Bootstrap {
             None => {}
         }
 
-        setup::init_logging(&stack.config.storage, trust.project_config.config_root());
-        setup::init_telemetry(&stack.config.telemetry);
-        setup::install_panic_log_hook();
+        setup::init_reports(
+            &stack.config.storage,
+            &stack.config.telemetry,
+            trust.project_config.config_root(),
+        );
         setup::warn_ignored_provider_fields();
 
         if mode != Mode::Tui {
@@ -365,6 +367,15 @@ impl Bootstrap {
             .as_ref()
             .map_or_else(CancelToken::none, Interrupt::stop)
     }
+
+    /// The end of every mode without the UI, once its sessions ended. The plugin host goes, and
+    /// a caught signal then exits as the signal would have.
+    pub async fn finish(self) {
+        self.teardown.finish(self.stack.plugin_host);
+        if let Some(interrupt) = self.interrupt {
+            interrupt.exit_if_caught().await;
+        }
+    }
 }
 
 /// Everything a non-session subcommand needs before it can do work: the model
@@ -378,7 +389,7 @@ pub async fn subcommand_stack(
 ) -> Result<(PluginHost, Config)> {
     // First, as in `Bootstrap::start`, so anything that resolves a model sees
     // the models a session would.
-    let storage = StateDir::resolve().context("resolve data directory")?;
+    let storage = setup::state_dir()?;
     maki_providers::model_registry::load(&storage);
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
     // The `trust.paths` policy deliberately stops at the session entry points
@@ -426,9 +437,11 @@ pub async fn subcommand_stack(
     .await?;
     // Plugins load before logging, as in `Bootstrap::start`, because the
     // config that sets logging up comes from Lua.
-    setup::init_logging(&config.storage, trust.project_config.config_root());
-    setup::init_telemetry(&config.telemetry);
-    setup::install_panic_log_hook();
+    setup::init_reports(
+        &config.storage,
+        &config.telemetry,
+        trust.project_config.config_root(),
+    );
     report_warnings(warnings);
     Ok((host, config))
 }

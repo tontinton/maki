@@ -21,8 +21,8 @@ use super::listen;
 use super::session::{Live, LiveSessions};
 use crate::bootstrap::report_warnings;
 use crate::cli::ServeAction;
+use crate::setup;
 
-const NO_STATE_DIR: &str = "resolve state directory";
 const NONE_RUNS: &str = "no host runs";
 const NONE_THERE: &str = "no host runs for";
 const STOPPED: &str = "stopped the host of";
@@ -73,7 +73,7 @@ pub(super) async fn client_settings(no_jit: bool) -> Result<ClientSettings> {
 }
 
 pub async fn run(action: ServeAction) -> Result<()> {
-    let state = StateDir::resolve().context(NO_STATE_DIR)?;
+    let state = setup::state_dir()?;
     match action {
         ServeAction::Status => status(&state).await,
         ServeAction::Stop { folder } => stop(&state, folder.as_deref()).await,
@@ -169,7 +169,7 @@ pub async fn folder_of(pid: u32, state: &StateDir) -> Option<PathBuf> {
 /// The sessions that run in a host, for `maki session list`: of this folder, or of all with
 /// `global`. A host that does not answer is named and left out.
 pub async fn live_sessions(global: bool) -> Result<LiveSessions> {
-    let state = StateDir::resolve().context(NO_STATE_DIR)?;
+    let state = setup::state_dir()?;
     let mut hosts = Place::held(&state).await;
     if !global {
         let here = env::current_dir()?;

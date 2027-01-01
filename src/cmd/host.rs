@@ -26,22 +26,14 @@ pub async fn run(cli: Cli, socket: PathBuf, folder: PathBuf) -> Result<()> {
     let Some(listening) = Listening::at(&place, &folder).await? else {
         return Ok(());
     };
-    let Bootstrap {
-        launch,
-        mut stack,
-        teardown,
-        interrupt,
-        ..
-    } = Bootstrap::start(cli, Mode::Host).await?;
-    let interrupt = interrupt.expect("a host catches signals at startup");
-    let mut params = host_params(&stack, &launch);
+    let mut boot = Bootstrap::start(cli, Mode::Host).await?;
+    let mut params = host_params(&boot.stack, &boot.launch);
     params.models = Models::discover(params.factory.model_policy());
     params.settings.folder = Some(folder);
-    params.ui = PluginUi::of(&mut stack.plugin_host, None);
+    params.ui = PluginUi::of(&mut boot.stack.plugin_host, None);
     params.terminals = TerminalPrograms::of_this_process();
     let host = Arc::new(LocalHost::new(params));
-    listening.serve(host, IDLE_LIMIT, interrupt.stop()).await;
-    teardown.finish(stack.plugin_host);
-    interrupt.exit_if_caught().await;
+    listening.serve(host, IDLE_LIMIT, boot.stop()).await;
+    boot.finish().await;
     Ok(())
 }

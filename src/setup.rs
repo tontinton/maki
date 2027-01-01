@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 
-use maki_config::{ModelPolicy, ProviderConfig, SessionDefaults};
+use maki_config::{ModelPolicy, ProviderConfig, SessionDefaults, StorageConfig, TelemetryConfig};
 use maki_providers::model::{Model, ModelError, ModelTier};
 use maki_providers::provider::provider_for_slug;
 use maki_providers::spec::ProviderRegistry;
@@ -204,10 +204,22 @@ pub fn install_panic_log_hook() {
     }));
 }
 
+pub fn state_dir() -> Result<StateDir> {
+    StateDir::resolve().context("resolve state directory")
+}
+
+/// Where a run reports to: the log, telemetry, and the log again for a panic. `project` is the
+/// folder whose config it runs on.
+pub fn init_reports(storage: &StorageConfig, telemetry: &TelemetryConfig, project: &Path) {
+    init_logging(storage, project);
+    init_telemetry(telemetry);
+    install_panic_log_hook();
+}
+
 /// Telemetry is opt-in and must never stop maki from starting, so a bad
 /// setting is a warning in the log, not an error to the user. Call this after
 /// `init_logging` or the warning has nowhere to go.
-pub fn init_telemetry(config: &maki_config::TelemetryConfig) {
+fn init_telemetry(config: &TelemetryConfig) {
     if let Err(error) = maki_otel::init(config) {
         tracing::warn!(%error, "telemetry disabled");
     }
@@ -320,7 +332,7 @@ where
 /// Logging is the first thing to set up and the last thing allowed to stop the
 /// program, but a failure here used to be swallowed whole, so an unwritable log
 /// dir looked exactly like an idle one: no logs, no reason, no clue.
-pub fn init_logging(storage_config: &maki_config::StorageConfig, project: &Path) {
+pub fn init_logging(storage_config: &StorageConfig, project: &Path) {
     let writer =
         match RotatingFileWriter::new(storage_config.max_log_bytes, storage_config.max_log_files) {
             Ok(writer) => writer,

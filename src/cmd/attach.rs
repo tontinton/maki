@@ -186,7 +186,6 @@ const UNREACHABLE: &str = "reach the maki host on";
 const NO_EXECUTABLE: &str = "find the maki executable";
 const NO_FOLDER: &str =
     "the session has no folder to work in. Name one behind the host, like `box:src/app`";
-const NO_STATE_DIR: &str = "resolve state directory";
 const NO_HOME: &str = "maki does not know the home of a container, name the folder in full";
 const WORKS_AGAIN: &str = "the session works again, so it stays in its folder";
 const CWD_GONE: &str = "read the current directory";
@@ -256,9 +255,7 @@ impl Client {
 
     /// A client that runs a session logs as a session of `here` does.
     fn log_to(&self, here: &Path) {
-        setup::init_logging(&self.settings.storage, here);
-        setup::init_telemetry(&self.settings.telemetry);
-        setup::install_panic_log_hook();
+        setup::init_reports(&self.settings.storage, &self.settings.telemetry, here);
     }
 
     /// `folder` is canonical.
@@ -281,7 +278,7 @@ impl Client {
         let way = match &target.machine {
             Machine::Local => {
                 let folder = canonical(folder)?;
-                let storage = StateDir::resolve().context(NO_STATE_DIR)?;
+                let storage = setup::state_dir()?;
                 if can_answer {
                     self.ask_here(&storage, &folder).await?;
                 }
@@ -293,7 +290,7 @@ impl Client {
             // It asks no trust question, as it has no terminal there. The chat names the
             // files that stay out.
             Machine::Port(address) => {
-                let state = StateDir::resolve().context(NO_STATE_DIR)?;
+                let state = setup::state_dir()?;
                 let dialer = port::open(&state, address, folder).await;
                 let dialer = dialer.with_context(|| format!("{UNREACHABLE} {target}"))?;
                 return reached(target, RemoteHost::connect_to_stay(Arc::new(dialer)).await);
@@ -545,7 +542,7 @@ pub async fn bridge(folder: &Path, asks: bool, redial: bool, no_jit: bool) -> Re
     let launcher = launcher()?;
     // In full ahead of any error, since the client may not know the home here.
     let folder = canonical(&path::absolute(folder)?).context(NO_FOLDER)?;
-    let storage = StateDir::resolve().context(NO_STATE_DIR)?;
+    let storage = setup::state_dir()?;
     if asks {
         let policy = serve::client_settings(no_jit).await?.trust;
         if project_trust::has_open_question(&storage, &folder, &policy) {
@@ -693,7 +690,7 @@ impl Rounds {
             }
         };
         self.target = self.target.at(&cwd);
-        let state = StateDir::resolve().context(NO_STATE_DIR)?;
+        let state = setup::state_dir()?;
         persist_last_remote(&state, &self.target.to_string());
         let ClientSettings { storage, ui, .. } = &client.settings;
         Ok(EventLoopParams {
@@ -790,7 +787,7 @@ fn typed_ahead(target: &Target) -> TypedAhead {
 
 /// Says which one it is, as the user did not.
 fn last_target() -> Result<Target> {
-    let state = StateDir::resolve().context(NO_STATE_DIR)?;
+    let state = setup::state_dir()?;
     let last = read_last_remote(&state).and_then(|target| target.parse::<Target>().ok());
     let Some(target) = last else {
         bail!(NO_LAST_TARGET);
@@ -839,7 +836,7 @@ pub async fn acp(cli: Cli) -> Result<()> {
     let here = canonical(&env::current_dir().context(CWD_GONE)?)?;
     client.log_to(&here);
     let interrupt = Interrupt::install();
-    let storage = StateDir::resolve().context(NO_STATE_DIR)?;
+    let storage = setup::state_dir()?;
     maki_acp::attach(AttachParams {
         dialer: client.local_dialer(&storage, here.clone())?,
         launch_dir: here,

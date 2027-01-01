@@ -134,11 +134,11 @@ pub async fn run(cli: Cli, legacy_notice: Option<String>) -> Result<()> {
     // the session, under the id it runs as.
     if boot.launch.cli.is_sdk_mode() {
         let answered = sdk_mode::run(&boot).await.context("run sdk mode");
-        finish_headless(boot).await;
+        boot.finish().await;
         exit_unless_answered(answered?).await;
     } else if boot.launch.cli.print {
         let answered = print::run(&boot).await.context("run print mode");
-        finish_headless(boot).await;
+        boot.finish().await;
         exit_unless_answered(answered?).await;
     } else {
         run_ui(boot, legacy_notice).await?;
@@ -168,21 +168,6 @@ async fn remote_ui(
     _legacy_notice: Option<String>,
 ) -> Result<()> {
     bail!(super::HOSTS_UNIX_ONLY)
-}
-
-/// The plugin host goes once the session has ended, and a caught signal
-/// then exits as the signal would have.
-async fn finish_headless(boot: Bootstrap) {
-    let Bootstrap {
-        stack,
-        teardown,
-        interrupt,
-        ..
-    } = boot;
-    teardown.finish(stack.plugin_host);
-    if let Some(interrupt) = interrupt {
-        interrupt.exit_if_caught().await;
-    }
 }
 
 /// What a `/reload` leaves for the next host and its UI.
