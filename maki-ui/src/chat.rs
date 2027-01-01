@@ -21,8 +21,8 @@ use crate::markdown::{TRUNCATION_PREFIX, truncate_output};
 
 use crate::selection::{DocPos, RowPos, Selection};
 use jiff::Timestamp;
+use maki_agent::append_annotation;
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
-use maki_agent::types::append_annotation;
 use maki_agent::user_shell::read_told;
 use maki_agent::{DisplayItem, ToolOutput, display_order, observation_detail};
 use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
@@ -1076,12 +1076,12 @@ mod tests {
     use super::*;
     use crate::AppSession;
     use crate::components::{IMAGE_PLACEHOLDER, PluginItemRole};
-    use maki_agent::types::{ALLOWED_BY, TodoItem, TodoPriority, TodoStatus, tool_results};
     use maki_agent::user_shell::told_as;
     use maki_agent::{
-        AgentEvent, BufferSnapshot, DoneReason, GrepFileEntry, GrepMatchGroup, InstructionBlock,
-        NO_FILES_FOUND, RunTotals, SharedBuf, SnapshotLine, SteerKind, SubagentInfo, TextOutput,
-        ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
+        ALLOWED_BY, AgentEvent, BufferSnapshot, DoneReason, GrepFileEntry, GrepMatchGroup,
+        InstructionBlock, NO_FILES_FOUND, RunTotals, SharedBuf, SnapshotLine, SteerKind,
+        SubagentInfo, TextOutput, TodoItem, TodoPriority, TodoStatus, ToolDoneEvent, ToolOutput,
+        ToolStartEvent, TurnCompleteEvent, tool_results,
     };
     use maki_config::UiConfig;
     use maki_lua::ChatItemStatus;

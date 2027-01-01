@@ -20,10 +20,9 @@ use jiff::tz::TimeZone;
 
 use crate::markdown::{should_truncate, text_to_lines, truncate_output, truncation_notice};
 use maki_agent::tools::is_timeout_annotation;
-use maki_agent::types::ANNOTATION_SEP;
 use maki_agent::{
-    BufferSnapshot, InstructionBlock, SnapshotLine, SnapshotSpan, SpanColor, SpanStyle, ToolInput,
-    ToolOutput, parse_reveal,
+    ANNOTATION_SEP, BufferSnapshot, InstructionBlock, SnapshotLine, SnapshotSpan, SpanColor,
+    SpanStyle, ToolInput, ToolOutput, parse_reveal,
 };
 use maki_lua::{Documents, search_text};
 use ratatui::style::{Color, Modifier, Style};
@@ -984,7 +983,7 @@ mod tests {
     use crate::markdown::TRUNCATION_PREFIX;
     use crate::theme::Theme;
     use maki_agent::tools::{BASH_TOOL_NAME, READ_TOOL_NAME, TASK_TOOL_NAME};
-    use maki_agent::types::{DefaultColor, InlineStyle};
+    use maki_agent::{DefaultColor, InlineStyle};
     use maki_agent::{LineLayout, TextOutput, ToolInput, ToolOutput};
     use std::time::Duration;
     use test_case::test_case;

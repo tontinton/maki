@@ -45,9 +45,9 @@ use self::config::{
 use self::error::McpError;
 use self::transport::{McpTransport, PromptMessage, PromptRole, ToolReply};
 use crate::McpPromptRef;
+use crate::TextOutput;
 use crate::tools::CallOrigin;
 use crate::tools::schema::sanitize_tool_input_schema;
-use crate::types::TextOutput;
 
 const SEPARATOR: &str = ".";
 const WIRE_SEPARATOR: &str = "__";

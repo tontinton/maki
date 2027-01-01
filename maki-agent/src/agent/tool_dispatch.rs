@@ -1539,7 +1539,7 @@ pub(super) async fn process_tool_calls(
     let moved = results.iter().any(|done| done.backgrounded);
     let mut all_results = results;
     all_results.extend(immediate_errors);
-    let tool_msg = crate::types::tool_results(all_results);
+    let tool_msg = crate::tool_results(all_results);
     ctx.event_tx.send(AgentEvent::ToolResultsSubmitted {
         message: Box::new(tool_msg.clone()),
     })?;

@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use super::scrollbar::{self, ScrollOwner, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
 use super::thinking;
-use maki_agent::types::append_annotation;
+use maki_agent::append_annotation;
 use maki_agent::{BufferSnapshot, ImageSource, InstructionBlock, NO_FILES_FOUND, ToolOutput};
 use maki_lua::{ChatItem, ChatItemStatus, Documents, WinView};
 use maki_protocol::{CommandInfo, ToolBodyPatch, splice_lines};

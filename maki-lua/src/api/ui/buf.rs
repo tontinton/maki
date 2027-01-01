@@ -1,9 +1,8 @@
 use std::sync::{Arc, Weak};
 
-use maki_agent::types::{DefaultColor, InlineStyle, SpanColor};
 use maki_agent::{
-    LineLayout, SYNTAX_DIM, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, parse_syntax,
-    syntax_style_name,
+    DefaultColor, InlineStyle, LineLayout, SYNTAX_DIM, SharedBuf, SnapshotLine, SnapshotSpan,
+    SpanColor, SpanStyle, parse_syntax, syntax_style_name,
 };
 use maki_highlight::{SegmentColor, scopes_style};
 use maki_lua_macro::{lua_class, lua_fn};

@@ -16,9 +16,9 @@ use crate::agent::{
     CallIds, History, HistorySnapshot, RunContextBuilder, SharedHeader, SharedMessages,
     publish_live_session,
 };
-use crate::types::EventSender;
 use crate::{
-    AgentInput, AgentMode, AgentRunParams, RunLedger, RunTotals, SessionSpend, ToolOutput,
+    AgentInput, AgentMode, AgentRunParams, EventSender, RunLedger, RunTotals, SessionSpend,
+    ToolOutput,
 };
 
 pub const NOTHING_TO_STORE: &str = "session has no messages, nothing to store";

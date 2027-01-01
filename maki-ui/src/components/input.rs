@@ -942,7 +942,7 @@ mod tests {
     use crate::decor_worker;
     use crate::text_buffer::test_support::{mark_ranges, text_edit};
     use crate::text_buffer::{Decoration, INPUT_REPLACED_ERR, Reveal, RuleSet, VirtTextPos};
-    use maki_agent::types::InlineStyle;
+    use maki_agent::InlineStyle;
     use maki_agent::{SnapshotSpan, SpanColor, SpanStyle};
     use maki_lua::{InputRule, PatternRule, SyntaxRule};
     use maki_providers::ImageMediaType;

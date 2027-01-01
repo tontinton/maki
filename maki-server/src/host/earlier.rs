@@ -537,11 +537,11 @@ mod tests {
 
     use futures::StreamExt;
     use maki_agent::session::tool_use_ids;
+    use maki_agent::tool_results;
     use maki_agent::tools::{
         DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolContext,
         ToolExecResult, ToolInvocation, ToolSource,
     };
-    use maki_agent::types::tool_results;
     use maki_agent::{BufferSnapshot, ImageSource};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{

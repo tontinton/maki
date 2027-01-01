@@ -8,7 +8,7 @@ use std::mem;
 use std::ops::Range;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use maki_agent::types::InlineStyle;
+use maki_agent::InlineStyle;
 use maki_agent::{LineLayout, SnapshotLine, SnapshotSpan, SpanStyle, syntax_style_name};
 use maki_highlight::{BlockSegments, highlight_block, pool, theme_generation};
 use maki_markdown::Emphasis;

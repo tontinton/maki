@@ -54,7 +54,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::types::TextOutput;
+    use crate::TextOutput;
     use crate::{ToolDoneEvent, ToolOutput};
 
     const SHOT_TEXT: &str = "shot";

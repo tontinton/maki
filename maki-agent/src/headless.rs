@@ -32,17 +32,15 @@ use crate::cancel::{CancelHandle, CancelMap, CancelToken};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedPrompts;
 use crate::session::{Resumed, SessionTrack};
-use crate::template;
 use crate::tools::{
     BackgroundFor, FileAccess, LocalTools, RequestTools, ToolAudience, ToolRegistry,
 };
-use crate::types::EventSender;
 use crate::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentSeed,
-    ChatSettings, DoneReason, EarlierInput, EventStreamGuard, InputSource, InterruptSource,
-    McpHandle, McpSession, ModelSlot, PermissionsConfig, RunOrigin, RunTotals, SessionEvents,
-    SessionMailbox, SessionSpend, SharedMessages, ToolDeferral, ToolOutputLines, chat_options,
-    event_stream,
+    ChatSettings, DoneReason, EarlierInput, EventSender, EventStreamGuard, InputSource,
+    InterruptSource, McpHandle, McpSession, ModelSlot, PermissionsConfig, RunOrigin, RunTotals,
+    SessionEvents, SessionMailbox, SessionSpend, SharedMessages, ToolDeferral, ToolOutputLines,
+    chat_options, event_stream, template,
 };
 
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);

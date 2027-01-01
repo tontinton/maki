@@ -5,6 +5,7 @@
 #![warn(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod agent;
+mod buffer;
 pub mod call_scope;
 pub mod cancel;
 pub mod channel;
@@ -48,31 +49,40 @@ pub use maki_config::{AgentConfig, PermissionsConfig, SessionDefaults, ToolOutpu
 pub use session_loop::{CutShort, TurnHost, run_turns};
 pub mod command;
 pub mod diff;
+mod events;
 pub mod permissions;
 pub mod pick;
 pub mod prompt;
+mod spend;
 pub mod template;
+mod tool_output;
 pub mod tools;
 pub use tools::ToolFilter;
-pub mod types;
 pub mod user_shell;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub use buffer::{
+    BufWatch, BufferSnapshot, DefaultColor, InlineStyle, LineLayout, SYNTAX_DIM, SharedBuf,
+    SnapshotLine, SnapshotSpan, SpanColor, SpanStyle, UiWaker, WriteId, parse_reveal, parse_syntax,
+    reveal_style, syntax_style_name,
+};
+pub use events::{
+    ALLOWED_BY, ANNOTATION_SEP, AgentEvent, CallRecord, DoneReason, Envelope, EventSender,
+    EventStreamGuard, PartStatus, RunOrigin, RunTracker, SessionEndReason, SessionEvents,
+    SteerKind, SubagentInfo, ToolDoneEvent, ToolPart, ToolStartEvent, TurnCompleteEvent,
+    append_annotation, event_stream, tool_results,
+};
 pub use maki_providers::AgentError;
 use maki_providers::Message;
 pub use maki_providers::{
     EMPTY_RESPONSE_MARKER, ImageMediaType, ImageSource, TaskEnd, ThinkingConfig,
 };
-pub use types::{
-    AgentEvent, BufWatch, BufferSnapshot, CallRecord, DoneReason, Envelope, EventSender,
-    EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock, LineLayout,
-    NO_FILES_FOUND, PartStatus, RunLedger, RunOrigin, RunTotals, RunTracker, SYNTAX_DIM,
-    SessionEndReason, SessionEvents, SessionSpend, SharedBuf, SnapshotLine, SnapshotSpan,
-    SpanColor, SpanStyle, SteerKind, SubagentInfo, TextOutput, ToolDoneEvent, ToolInput,
-    ToolOutput, ToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker, WriteId, event_stream,
-    parse_reveal, parse_syntax, reveal_style, syntax_style_name,
+pub use spend::{RunLedger, RunTotals, SessionSpend};
+pub use tool_output::{
+    GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock, NO_FILES_FOUND, TextOutput,
+    TodoItem, TodoPriority, TodoStatus, ToolInput, ToolOutput,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

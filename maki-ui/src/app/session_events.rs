@@ -1208,10 +1208,10 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use maki_agent::types::ANNOTATION_SEP;
     use maki_agent::{
-        AgentEvent, BufferSnapshot, DoneReason, Envelope, PartStatus, SharedBuf, SnapshotLine,
-        SubagentInfo, TaskEnd, ToolDoneEvent, ToolOutput, ToolPart, TurnCompleteEvent,
+        ANNOTATION_SEP, AgentEvent, BufferSnapshot, DoneReason, Envelope, PartStatus, SharedBuf,
+        SnapshotLine, SubagentInfo, TaskEnd, ToolDoneEvent, ToolOutput, ToolPart,
+        TurnCompleteEvent,
     };
     use maki_protocol::{AskId, CommittedMessage, MessageId, Seq, SpentOn, SubagentStatus};
     use maki_providers::{ImageMediaType, ImageSource, Message, Role};

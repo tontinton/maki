@@ -1,4 +1,4 @@
-use maki_agent::types::{InlineStyle, SpanColor};
+use maki_agent::{InlineStyle, SpanColor};
 use maki_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
 use thiserror::Error;
 use unicode_width::UnicodeWidthStr;

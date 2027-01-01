@@ -81,10 +81,10 @@ mod tests {
     use maki_agent::pick::{
         PickDid, PickKey, PickList, PickPatch, PickRow, RowId, RowSplice, Then,
     };
-    use maki_agent::types::{DefaultColor, InlineStyle, TodoItem, TodoPriority, TodoStatus};
     use maki_agent::{
-        GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock, LineLayout, SnapshotLine,
-        SnapshotSpan, SpanColor, SpanStyle, TextOutput, ToolOutput,
+        DefaultColor, GrepFileEntry, GrepLine, GrepMatchGroup, InlineStyle, InstructionBlock,
+        LineLayout, SnapshotLine, SnapshotSpan, SpanColor, SpanStyle, TextOutput, TodoItem,
+        TodoPriority, TodoStatus, ToolOutput,
     };
     use maki_providers::{ContentBlock, ImageMediaType, Message, StopReason, TaskEnd};
     use maki_storage::sessions::StoredWriters;
@@ -137,10 +137,11 @@ mod tests {
     const SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
     const SOURCE_EXTENSION: &str = "rs";
     /// Where others declare the types that cross the wire as they are.
-    const FOREIGN_SOURCES: [&str; 5] = [
+    const FOREIGN_SOURCES: [&str; 6] = [
+        include_str!("../../maki-agent/src/buffer.rs"),
         include_str!("../../maki-agent/src/float.rs"),
         include_str!("../../maki-agent/src/pick.rs"),
-        include_str!("../../maki-agent/src/types.rs"),
+        include_str!("../../maki-agent/src/tool_output.rs"),
         include_str!("../../maki-providers/src/types.rs"),
         include_str!("../../maki-storage/src/sessions.rs"),
     ];

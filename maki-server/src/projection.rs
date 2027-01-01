@@ -14,12 +14,12 @@ use std::sync::Arc;
 
 use maki_agent::session::StoredSession;
 use maki_agent::tools::is_timeout_annotation;
-use maki_agent::types::append_annotation;
 use maki_agent::{
     AgentEvent, BufWatch, BufferSnapshot, DoneReason as AgentDoneReason, EndReason as ControlEnd,
     PartStatus, RunOrigin, RunTotals, SessionControl, SharedBuf, SnapshotLine,
     SteerKind as AgentSteerKind, SubagentInfo, TaskEnd, TextOutput, ToolDoneEvent, ToolOutput,
     ToolPart as AgentToolPart, ToolStartEvent, TurnCompleteEvent, UiWaker, WriteId,
+    append_annotation,
 };
 use maki_lua::changed_lines;
 use maki_protocol::{
@@ -1601,10 +1601,9 @@ mod tests {
     use std::{env, fs};
 
     use futures::FutureExt;
-    use maki_agent::types::{ANNOTATION_SEP, tool_results};
     use maki_agent::{
-        CallRecord, Cutter, ImageMediaType, ImageSource, InstructionBlock, LineLayout,
-        USER_CANCEL_MARKER,
+        ANNOTATION_SEP, CallRecord, Cutter, ImageMediaType, ImageSource, InstructionBlock,
+        LineLayout, USER_CANCEL_MARKER, tool_results,
     };
     use maki_config::ToolKey;
     use maki_protocol::testing::fixtures::{Fixture, RECORD};

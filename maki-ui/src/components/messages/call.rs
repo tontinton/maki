@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use maki_agent::types::{ALLOWED_BY, ANNOTATION_SEP, append_annotation};
+use maki_agent::{ALLOWED_BY, ANNOTATION_SEP, append_annotation};
 use maki_agent::{BufferSnapshot, ToolInput, ToolOutput};
 use maki_protocol::{ShellRun, Subagent, ToolCall, ToolStatus as WireStatus};
 use maki_storage::now_millis;

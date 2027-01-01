@@ -97,7 +97,7 @@ pub(crate) fn convert_segment(seg: &StyledSegment) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maki_agent::types::{InlineStyle, SpanColor};
+    use maki_agent::{InlineStyle, SpanColor};
     use maki_agent::{SYNTAX_DIM, SpanStyle, syntax_style_name};
     use maki_highlight::pool::{Lane, run_async};
     use maki_highlight::{SegmentColor, highlight_code};

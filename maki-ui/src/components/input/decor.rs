@@ -543,7 +543,7 @@ fn mark_style(style: &SpanStyle) -> Style {
 mod tests {
     use std::sync::Arc;
 
-    use maki_agent::types::InlineStyle;
+    use maki_agent::InlineStyle;
     use maki_agent::{SnapshotSpan, SpanColor, SpanStyle};
     use maki_lua::{InputRule, PatternRule, SyntaxRule};
     use test_case::test_case;
