@@ -21,7 +21,7 @@ use super::{
     scripted, subscribe_request, subscriber,
 };
 use crate::front::INITIALIZE;
-use crate::remote_host::{Dialer, FAILED_MAX, PEER, RemoteHost, Unreached, no_host};
+use crate::remote_host::{Dialer, FAILED_FOR, FAILED_MAX, PEER, RemoteHost, Unreached, no_host};
 use crate::testing::{NO_LATENCY, Pipes};
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -184,7 +184,8 @@ async fn a_host_that_does_not_let_the_client_in_is_given_up_on() {
     assert_eq!(pipes.dials(), 2, "{NOT_GONE}");
 }
 
-/// One that came up in between starts the count over, and no route to it counts for nothing.
+/// One that came up in between starts the count over, and so does no route to it. An update takes a
+/// moment, however often it is dialed meanwhile.
 #[tokio::test(start_paused = true)]
 async fn a_host_that_fails_each_time_is_given_up_on() {
     let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
@@ -193,23 +194,22 @@ async fn a_host_that_fails_each_time_is_given_up_on() {
     let mut link = remote.link();
     let broken = Unreached::Failed(no_host(&BROKEN));
     for _ in 0..2 {
-        let nearly = pipes.dials() + FAILED_MAX as usize - 1;
+        let dialed = pipes.dials();
         pipes.turn_away(broken.clone());
-        while pipes.dials() < nearly {
-            sleep(TICK).await;
-        }
+        sleep(FAILED_FOR - TICK).await;
+        assert!(pipes.dials() - dialed >= FAILED_MAX as usize, "{GAVE_UP}");
         pipes.plug_in();
         guarded(until(&mut link, |state| *state == LinkState::Up)).await;
     }
     pipes.unplug(io::ErrorKind::ConnectionRefused);
     sleep(HOUR).await;
-    let dialed = pipes.dials();
 
     pipes.turn_away(broken);
 
+    let turned_away = Instant::now();
     let gone = guarded(until(&mut link, is_gone)).await;
     assert_eq!(gone, LinkState::Gone(no_host(&BROKEN)));
-    assert_eq!(pipes.dials() - dialed, FAILED_MAX as usize, "{NOT_GONE}");
+    assert!(turned_away.elapsed() <= FAILED_FOR + CAP * 2, "{NOT_GONE}");
 }
 
 /// Neither a host that is away nor one that takes each dial and hangs up is

@@ -164,9 +164,9 @@ A link can also go silent while it stays open, like when ssh stalls. So Maki ask
 
 Maki dials again for as long as the TUI runs. Only the first dial can ask you for a password, a second factor or a new host key. The ones it makes by itself have no terminal and skip `SSH_ASKPASS`, so they need a key that logs in by itself, like one in your ssh agent, or a `ControlMaster` connection that already runs.
 
-Maki gives up when ssh refuses the login, when the host takes the login and hangs up five times in a row, or when the host now speaks [another wire](#versions). The status bar then says `Enter: connect again`. Press `Enter`, and the TUI steps aside and dials as at the start, so ssh can ask for a password. All tabs come back, and what you typed or what was never sent stands in the input. None of it runs until you press `Enter` again. If you stop at the login with `Ctrl+C`, Maki prints what waited and how to come back.
+Maki gives up when ssh refuses the login, when the host takes the login and hangs up five times in a row, or when the host now speaks [another wire](#versions). For a host that hangs up it tries for at least 30 seconds. The status bar then says `Enter: connect again`. Press `Enter`, and the TUI steps aside and dials as at the start, so ssh can ask for a password. All tabs come back, and what you typed or what was never sent stands in the input. None of it runs until you press `Enter` again. If you stop at the login with `Ctrl+C`, Maki prints what waited and how to come back.
 
-A container has no login, so Maki dials until it is back. On a port Maki gives up when the secret is refused, or when the host fails to start five times in a row.
+A container has no login, so Maki dials until it is back. On a port Maki gives up when the secret is refused, or when the host fails to start five times in a row over at least 30 seconds.
 
 ### What does not work yet
 

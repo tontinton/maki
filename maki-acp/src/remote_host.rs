@@ -58,9 +58,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// slower one is taken for dead and sent again. A lower floor would let a dead
 /// link look alive for longer after an upload.
 const UPLOAD_FLOOR: u64 = 10_000;
-/// A host that just started can turn a few dials away, and they are seconds apart by then. This
-/// many in a row are no bad luck, and a machine may ban who goes on knocking.
+/// A host that just started can turn a few dials away. This many in a row are no bad luck, and a
+/// machine may ban who goes on knocking.
 pub const FAILED_MAX: u32 = 5;
+/// The first redials are within a second or two, and an update or a full machine keeps a host from
+/// its start for longer.
+pub const FAILED_FOR: Duration = Duration::from_secs(30);
 const UNREADABLE: &str = "unreadable answer";
 pub(crate) const UNREADABLE_LINE: &str = "said something this maki cannot read";
 pub(crate) const HOST_GONE: &str = "the connection to the host is gone";
@@ -77,7 +80,8 @@ pub enum Unreached {
     /// The link is lost or the machine is away, which may pass. The host is dialed for as long
     /// as the client is there.
     Lost(ApiError),
-    /// The machine is there and the host did not come up. [`FAILED_MAX`] in a row are the end.
+    /// The machine is there and the host did not come up. [`FAILED_MAX`] in a row are the end,
+    /// though not within [`FAILED_FOR`].
     Failed(ApiError),
     /// No later dial gets in either: a person has to do something first, or the peer is no maki
     /// host or one of another wire.
@@ -450,6 +454,7 @@ async fn reconnect(
 ) -> Result<Connection, ApiError> {
     let mut attempt = 1;
     let mut failed = 0;
+    let mut failed_since = Instant::now();
     loop {
         backoff.wait().await;
         let mut unreached = match shared.handshake(dialer, true).await {
@@ -460,8 +465,20 @@ async fn reconnect(
             unreached = dialer.autopsy().await.unwrap_or(unreached);
         }
         debug!(attempt, ?unreached, "could not reach the host again");
-        failed += u32::from(matches!(unreached, Unreached::Failed(_)));
-        let is_over = failed == FAILED_MAX || matches!(unreached, Unreached::Refused(_));
+        let is_over = match unreached {
+            Unreached::Lost(_) => {
+                failed = 0;
+                false
+            }
+            Unreached::Failed(_) => {
+                if failed == 0 {
+                    failed_since = Instant::now();
+                }
+                failed += 1;
+                failed >= FAILED_MAX && failed_since.elapsed() >= FAILED_FOR
+            }
+            Unreached::Refused(_) => true,
+        };
         match ApiError::from(unreached) {
             error if is_over => return Err(error),
             ApiError::Transport { message } => shared.dial_failed(message),
