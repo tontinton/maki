@@ -1,6 +1,6 @@
 use crate::animation::Typewriter;
 use crate::components::thinking::{self, LiveTail};
-use crate::markdown::paint_semantic;
+use crate::markdown::{LinkRun, paint_semantic_with_links};
 use crate::theme;
 
 use maki_markdown::render::Renderer;
@@ -23,6 +23,7 @@ const STREAMING_MAX_LINE_BYTES: usize = 5_000;
 struct StreamingCache {
     key: Option<CacheKey>,
     lines: Vec<Line<'static>>,
+    links: Vec<LinkRun>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,7 @@ impl StreamingCache {
     fn invalidate(&mut self) {
         self.key = None;
         self.lines.clear();
+        self.links.clear();
     }
 
     /// Returns `true` when the cache was repopulated. The caller passes a
@@ -70,7 +72,9 @@ impl StreamingCache {
         }
         let text = maki_markdown::render::truncate_long_lines_at(visible, STREAMING_MAX_LINE_BYTES);
         let semantic = renderer.render(text.as_ref(), width);
-        self.lines = paint_semantic(&semantic, prefix, text_style, prefix_style);
+        let (lines, links) = paint_semantic_with_links(&semantic, prefix, text_style, prefix_style);
+        self.lines = lines;
+        self.links = links;
         self.key = Some(key);
         true
     }
@@ -157,6 +161,11 @@ impl StreamingContent {
     }
 
     pub fn render_lines(&mut self, width: u16) -> &[Line<'static>] {
+        self.render_lines_and_links(width).0
+    }
+
+    /// [`Self::render_lines`] plus the link runs painted on the cached lines.
+    pub fn render_lines_and_links(&mut self, width: u16) -> (&[Line<'static>], &[LinkRun]) {
         self.typewriter.tick();
         self.cache.get_or_update(
             &mut self.renderer,
@@ -166,7 +175,7 @@ impl StreamingContent {
             self.prefix_style,
             width,
         );
-        &self.cache.lines
+        (&self.cache.lines, &self.cache.links)
     }
 
     /// [`thinking::render_tail`] of what the typewriter has revealed.

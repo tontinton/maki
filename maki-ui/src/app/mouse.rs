@@ -7,9 +7,10 @@ use crate::selection::{
     self, ContentRegion, DocPos, EdgeScroll, RowPos, ScreenSelection, Selection, SelectionState,
     SelectionZone,
 };
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
+use crate::components::Action;
 use crate::components::input::InputAction;
 use crate::image;
 use crate::repaint::Dirty;
@@ -94,7 +95,7 @@ impl App {
                         let zone = sel.zone;
                         self.selection_state = None;
                         if zone == SelectionZone::Messages {
-                            self.click_messages(event.row, event.column);
+                            self.click_messages(event.row, event.column, event.modifiers);
                         }
                     }
                 }
@@ -136,9 +137,22 @@ impl App {
 
     /// A moved row whose task tab was deleted, or never restored, has no task
     /// to open, so it takes the click any row would.
-    fn click_messages(&mut self, row: u16, col: u16) {
+    fn click_messages(&mut self, row: u16, col: u16, modifiers: KeyModifiers) {
         let area = self.msg_area();
         let chat = self.active_chat;
+        // Ctrl/Cmd-click on a link opens it, the way terminals and editors do
+        // it; a plain click keeps the transcript's own click actions.
+        if self.ui_config.hyperlinks
+            && modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+            && let Some(url) = self.chats[chat]
+                .link_hitmap()
+                .iter()
+                .find(|l| l.contains(row, col))
+                .map(|l| l.url.clone())
+        {
+            self.handle_click_outcome(ClickOutcome::OpenUrl(url));
+            return;
+        }
         let outcome = self.chats[chat].handle_click(row, col, area);
         let outcome = match outcome {
             ClickOutcome::OpenTask(id) if self.chat_of_task(&id).is_err() => {
@@ -158,6 +172,9 @@ impl App {
             }
             ClickOutcome::MoveCall(id) => {
                 self.move_to_background(Some(&id));
+            }
+            ClickOutcome::OpenUrl(url) => {
+                self.pending_actions.push(Action::OpenUrl(url));
             }
             ClickOutcome::Handled | ClickOutcome::None => {}
         }
@@ -348,6 +365,22 @@ impl App {
 
     pub(super) fn zone_at(&self, row: u16, col: u16) -> Option<selection::SelectableZone> {
         self.zones.zone_at(row, col)
+    }
+
+    /// Wrap the active chat's link cells in OSC 8 escapes, after the frame is
+    /// painted and before the diff is flushed. Cells under an overlay are
+    /// left alone: the overlay owns them now.
+    pub(crate) fn mark_hyperlinks(&self, buffer: &mut ratatui::buffer::Buffer) {
+        if !self.ui_config.hyperlinks {
+            return;
+        }
+        let links = self.chats[self.active_chat].link_hitmap();
+        crate::hyperlinks::mark(buffer, links, |row, col| {
+            matches!(
+                self.zone_at(row, col).map(|z| z.zone),
+                Some(SelectionZone::Messages)
+            )
+        });
     }
 
     /// The one place a screen position becomes a document position. The

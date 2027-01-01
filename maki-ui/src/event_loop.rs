@@ -1197,6 +1197,7 @@ impl<'t> EventLoop<'t> {
             if app.ui_config.transparent_background {
                 crate::theme::clear_background(frame.buffer_mut());
             }
+            app.mark_hyperlinks(frame.buffer_mut());
             color_compat::downgrade_if_needed(frame.buffer_mut());
             position.map(|position| Caret {
                 position,

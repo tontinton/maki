@@ -359,6 +359,100 @@ fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Msg {
     })
 }
 
+fn mouse_event_with_modifiers(
+    kind: MouseEventKind,
+    column: u16,
+    row: u16,
+    modifiers: KeyModifiers,
+) -> Msg {
+    Msg::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers,
+    })
+}
+
+#[test]
+fn ctrl_click_opens_a_link_and_a_plain_click_does_not() {
+    const URL: &str = "https://docs.example.com";
+    let zone = Rect::new(0, 0, 80, 30);
+    let mut app = test_app();
+    app.active_chat().push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        format!("see [the docs]({URL}) now"),
+    ));
+    set_zone(&mut app, SelectionZone::Messages, zone);
+    let backend = ratatui::backend::TestBackend::new(zone.width, zone.height);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| app.active_chat().view(frame, zone, false, true, &[]))
+        .unwrap();
+    let link = app.active_chat().link_hitmap()[0].clone();
+
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.update(mouse_event(kind, link.x, link.y));
+    }
+    assert!(
+        app.pending_actions.is_empty(),
+        "a plain click on a link must not open it"
+    );
+
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.update(mouse_event_with_modifiers(
+            kind,
+            link.x,
+            link.y,
+            KeyModifiers::CONTROL,
+        ));
+    }
+    assert!(
+        matches!(&app.pending_actions[..], [Action::OpenUrl(url)] if url == URL),
+        "Ctrl-click must open the link"
+    );
+}
+
+#[test]
+fn ctrl_click_with_hyperlinks_off_does_not_open() {
+    const URL: &str = "https://docs.example.com";
+    let zone = Rect::new(0, 0, 80, 30);
+    let mut app = test_app();
+    app.ui_config.hyperlinks = false;
+    app.active_chat().push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        format!("see [the docs]({URL}) now"),
+    ));
+    set_zone(&mut app, SelectionZone::Messages, zone);
+    let backend = ratatui::backend::TestBackend::new(zone.width, zone.height);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| app.active_chat().view(frame, zone, false, true, &[]))
+        .unwrap();
+    let link = app.active_chat().link_hitmap()[0].clone();
+
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.update(mouse_event_with_modifiers(
+            kind,
+            link.x,
+            link.y,
+            KeyModifiers::CONTROL,
+        ));
+    }
+    assert!(
+        app.pending_actions.is_empty(),
+        "Ctrl-click with the setting off must not open anything"
+    );
+}
+
 pub(crate) fn agent_msg(event: AgentEvent) -> Msg {
     agent_msg_with_run_id(event, 1)
 }
