@@ -90,6 +90,7 @@ return {
   ["maki.ui.input_decorate"] = true,
   ["maki.ui.input_edit"] = true,
   ["maki.ui.input_submit"] = true,
+  ["maki.ui.transcript_positions"] = true,
   ["maki.version.cmp"] = true,
   ["maki.version.eq"] = true,
   ["maki.version.ge"] = true,

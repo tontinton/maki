@@ -828,6 +828,9 @@ pub enum UiAction {
         req: TaskRequest,
         reply_tx: oneshot::Sender<UiReply>,
     },
+    TranscriptPositions {
+        reply_tx: oneshot::Sender<UiReply>,
+    },
     WinSaveView {
         reply_tx: oneshot::Sender<WinView>,
     },
