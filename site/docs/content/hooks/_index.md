@@ -585,10 +585,9 @@ To fit a small compaction model, drop the oldest turns of `req.input` until
 
 ## Completion sources
 
-The bundled completion plugin offers files after `@`. Other plugins add entries
-through the `completion.sources` slot. Layering it needs `session_read`,
-because a source sees what the user is typing. Append your sources and pass
-the list on:
+Maki offers files after `@` in the chat input. Plugins add entries through the
+`completion.sources` slot. Layering it needs `session_read`, because a source
+sees what the user is typing. Append your sources and pass the list on:
 
 ```lua
 maki.api.set_slot("completion.sources", function(prev, sources)

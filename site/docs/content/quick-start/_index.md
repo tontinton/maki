@@ -95,6 +95,7 @@ Type what you want done, press Enter, watch it work. Worth knowing on day one:
 - **Models.** `/model` switches mid-session.
 - **Sessions.** `/sessions` switches between sessions, and `Ctrl+N` in that list starts another while the first keeps working. `/new` replaces the current one, unless it still works. Then that one goes on behind the new one. Tomorrow, `maki --continue` resumes where you left off.
 - **Slow commands.** `Ctrl+B` moves a running build or subagent to the background and the agent carries on. In tmux, press it twice. See [Background Tasks](/docs/background-tasks/).
+- **Another machine.** `maki --remote devbox` opens a session over ssh that goes on when you quit. See [Remote Sessions](/docs/remote/).
 - **Your shell.** Prefix input with `!` to run a command yourself (`!cargo test`). `!!` hides command and output from the agent.
 - **Escape hatch.** `Esc Esc` cancels a streaming response. When idle, it rewinds instead.
 - **Help.** `/help` lists every keybinding.

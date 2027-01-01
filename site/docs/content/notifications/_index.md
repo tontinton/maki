@@ -40,7 +40,7 @@ maki.setup({
 | `auto` | A notification from your terminal if Maki knows it supports them, the bell otherwise. |
 | `osc9` | Always a notification from your terminal, sent as OSC 9. |
 | `bell` | Always the terminal bell. Your terminal decides if that is a sound or a visual alert. |
-| `notify` | A desktop notification from the machine that runs Maki, so it does not reach you over SSH. Linux needs a D-Bus session bus. |
+| `notify` | A desktop notification from the machine that runs the TUI. That is yours with `maki --remote`, and the other one when you type `maki` inside ssh. Linux needs a D-Bus session bus. |
 | `off` | No notifications. |
 
 What `auto` does in each terminal:
@@ -54,6 +54,13 @@ What `auto` does in each terminal:
 
 If you get the bell in a terminal that supports OSC 9, such as WezTerm over SSH,
 set `osc9`.
+
+## With no client attached
+
+A session in a [host](/docs/remote/) can wait on a permission prompt or a
+question while nobody is attached. Set a URL of
+[`plugins.ask_notify`](/docs/configuration/#plugins-ask-notify) in the `init.lua`
+of that machine, and it sends a message to ntfy or to a webhook.
 
 ## Program status
 

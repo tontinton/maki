@@ -91,7 +91,7 @@ A session runs on the [MCP](/docs/mcp/) servers configured for its cwd, plus any
 
 ### Sessions that outlive the editor
 
-`maki acp --attach` runs every session in the background [host](/docs/remote/#hosts) of its folder and starts it if it is not running. Threads keep running when the editor quits, and other Maki clients can follow them. Use `"args": ["acp", "--attach"]` in the Zed setup above. See [Remote Sessions](/docs/remote/#editors).
+`maki acp --attach` runs every session in the background [host](/docs/remote/#hosts) of its folder and starts it if it is not running. Threads keep running when the editor quits, and other Maki clients can work in them too. If one of those answers a permission prompt first, the editor gets `$/cancel_request` for the request it was sent. Use `"args": ["acp", "--attach"]` in the Zed setup above. See [Remote Sessions](/docs/remote/#editors).
 
 ## Commands
 

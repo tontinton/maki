@@ -183,7 +183,7 @@ If one server fails, the rest still work. A tool search that finds nothing names
 
 ## OAuth
 
-When an HTTP server needs a login, Maki opens your browser. Other servers keep working while you log in, and tokens refresh on their own. If you change the server URL, you log in again.
+When an HTTP server needs a login, the TUI opens your browser. In a [remote session](/docs/remote/), in an editor and under `maki -p`, run `maki mcp auth` on the machine of the session instead. Other servers keep working while you log in, and tokens refresh on their own. If you change the server URL, you log in again.
 
 ```bash
 maki mcp auth <server-name>     # manually trigger auth

@@ -68,6 +68,7 @@ The whole conversation is re-sent to the model on every turn, so anything that l
 ### Outside the TUI
 
 * Use `--print --output-format stream-json` to run UI-less. Output is compatible with Claude Code, so you can easily replace your existing solutions. Same goes for `--input-format stream-json`, which speaks the Claude Code SDK protocol. See [Headless Mode](https://maki.sh/docs/headless/).
+* `maki --remote devbox` (preview) opens the TUI on a session on another machine over ssh, in a container or in the background. It keeps running when you quit or the connection drops. See [Remote Sessions](https://maki.sh/docs/remote/).
 * ACP, for editors like Zed. See [below](#acp).
 * Opt-in [OpenTelemetry](https://maki.sh/docs/telemetry/) export, same format as Claude Code's.
 

@@ -95,8 +95,8 @@ run can resume it with `-c` or `-r <id>`. `text` output prints `session: <id>`
 on stderr to keep stdout clean for pipes. `json` and `stream-json` return it as
 `session_id`.
 
-Maki saves about once a second and when the run ends. A run that dies before the
-model's first answer stores nothing. If a save fails, for example on a full disk,
+Maki saves while the run goes on, several times a second, and when it ends. A run that
+dies before the model's first answer stores nothing. If a save fails, for example on a full disk,
 Maki tries again for up to 30 seconds at the end. The exit code does not change,
 so look for `maki: failed to save session <id>` on stderr before a script resumes
 with `-c`.
@@ -118,7 +118,7 @@ copy.
 
 ### One process per session
 
-Only one Maki process can have a session open. A second one that resumes it with `-c` or `-r` exits with an error before it sends any request. Pass `--fork-session` to work on a copy instead.
+Only one Maki process can have a session open. A second one that resumes it with `-c` or `-r` exits before it sends any request, and the error names the process that has it. Pass `--fork-session` to work on a copy instead.
 
 Some network filesystems, such as some NFS mounts, have no file locks. There Maki only logs a warning, and two runs can overwrite each other's turns.
 
@@ -194,7 +194,7 @@ echo "run the tests and fix what fails" | ssh devbox 'cd /srv/app && maki -p'
 - A non-interactive ssh does not read `~/.profile`. API keys exported only there are missing, and so is a `PATH` set there. If ssh does not find `maki`, write `~/.local/bin/maki`, where the installer puts it. Put the keys in `~/.config/maki/.env` on the host, or sign in there with `maki auth login`.
 - When the connection ends, by `Ctrl+C` or a dropped link, the output is lost and the run can stop halfway. Start a long run in `tmux` or as a service on the host.
 
-To follow a session on another machine yourself, open [the TUI on it](/docs/remote/#the-tui-on-a-host-preview).
+To work in a session on another machine yourself, open [the TUI on it](/docs/remote/).
 
 ## Claude Code Compatibility
 

@@ -22,6 +22,7 @@ A prompt argument or piped stdin becomes the first message in the TUI. With `--p
 |------|-----|-----------|---------------------|
 | `-m` / `--model` | yes | yes | yes |
 | `--yolo` | yes | yes | yes (or `--permission-mode bypassPermissions`) |
+| `--trust` | yes | yes | yes |
 | `--no-plugins` / `--no-commands` / `--no-jit` | yes | yes | yes |
 | `--allowed-tools` / `--disallowed-tools` | yes | yes | yes |
 | `-c` / `--continue`, `-r` / `--resume` | yes | yes | yes |
@@ -46,7 +47,7 @@ A prompt argument or piped stdin becomes the first message in the TUI. With `--p
 | `--image <PATH>` | Attach an image in `--print` mode (repeatable). Paths must be png, jpeg, gif, or webp |
 | `-m`, `--model <SPEC>` | Model as `provider/model-id`. Default: the last used model if it is still available, then `provider.default_model` from the config, then the first provider Maki finds |
 | `--verbose` | Add every message of the run to `--print --output-format json` |
-| `-c`, `--continue` | Resume the most recent session in this directory |
+| `-c`, `--continue` | Go on with the last session of this directory, the one you opened or ran last. If Maki cannot read it, it starts a new one and the TUI says why |
 | `-r`, `--resume [ID]` | Resume a session by ID, or pick one from a list when you give no ID (aliases: `-s`, `--session`). `--print` and `--fork-session` need the ID |
 | `--output-format <text\|json\|stream-json>` | Output shape for `--print` (default `text`) |
 | `--input-format <text\|stream-json>` | With `--print`, `stream-json` enters SDK mode |
@@ -67,7 +68,7 @@ A prompt argument or piped stdin becomes the first message in the TUI. With `--p
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
 | `--include-partial-messages` | Stream partial deltas in SDK mode |
-| `--remote [TARGET]` | Open the TUI on a session that runs in the [background](/docs/remote/): `host[:folder]` over ssh, `docker://name[/folder]` or `podman://` in a [container](/docs/remote/#containers), `maki://host[:port][/folder]` on a [port](/docs/remote/#a-port-preview), or `local[:folder]` on this machine. Without a target it is the last one. See [The TUI on a host](/docs/remote/#the-tui-on-a-host-preview). A script [runs `maki -p` over ssh](/docs/headless/#on-another-machine) instead |
+| `--remote [TARGET]` | Open the TUI on a session that runs in the [background](/docs/remote/): `host[:folder]` over ssh, `docker://name[/folder]` or `podman://` in a [container](/docs/remote/#containers), `maki://host[:port][/folder]` on a [port](/docs/remote/#a-port-preview), or `local[:folder]` on this machine. Without a target it is the last one. A script [runs `maki -p` over ssh](/docs/headless/#on-another-machine) instead |
 
 ### Resume a session
 
@@ -253,7 +254,7 @@ maki --append-system-prompt "..." acp
 
 Starts an [ACP](/docs/acp/) server on stdio for editors like Zed. Subcommand flags are only `-m` / `--model`, `--yolo` and `--attach`. Global flags like `--no-jit` must come before the subcommand.
 
-`maki acp --attach` runs the editor's sessions in [background hosts](/docs/remote/#editors), started if need be, so they outlive the editor. It [refuses](/docs/acp/#flags) `-m`, `--yolo` and other flags that would not reach a host.
+`maki acp --attach` runs the editor's sessions in [background hosts](/docs/remote/#editors), started if need be, so they outlive the editor. It [refuses](/docs/acp/#flags) flags that would not reach a host, like `-m` and `--yolo`.
 
 ### `maki serve`
 

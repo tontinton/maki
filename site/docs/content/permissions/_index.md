@@ -16,7 +16,7 @@ answered once per folder. See [folder trust](/docs/folder-trust/).
 
 Rules come from four layers:
 
-1. **Session rules**, set during the current session and stored with it, so a resume keeps them
+1. **Session rules**, set during the current session. The TUI brings them back when you resume the session on the same machine
 2. **Config rules**, loaded from the global and project `permissions.toml`
 3. **Builtin rules**, the hardcoded defaults
 4. **Plugin rules**, declared by plugins via [`maki.api.register_permission_rule`](/docs/lua-api/#maki-api-register_permission_rule)
@@ -178,7 +178,8 @@ In a folder you have not [trusted](/docs/folder-trust/#in-an-untrusted-folder),
 
 When nobody can answer, a call that would prompt is denied. This happens with
 `maki -p` and in [background subagents](/docs/lua-api/#maki-agent-session) that a
-plugin starts. Add allow rules for what they need.
+plugin starts. Add allow rules for what they need. A session in a
+[host](/docs/remote/#what-goes-on-without-you) waits for a client instead.
 
 In ACP clients, "Allow always" lasts for the session. "Reject always" is saved
 for the project, or reads "Reject for this session" in an untrusted folder.
@@ -214,7 +215,7 @@ YOLO mode skips the prompts. Toggle it with `/yolo`, or start with `--yolo`. The
 
 Deny rules still apply. Two kinds of calls still ask: MCP tools in [plan mode](#plan-mode), and calls that a [plugin sends to you](/docs/hooks/#asking-the-user).
 
-`/yolo` is stored with the session, so a resume comes back the same way. `--yolo` only sets the starting value for sessions you never toggled.
+`/yolo` is stored with the session, so the TUI resumes it the same way. `--yolo` only sets the starting value for sessions you never toggled. In a [remote session](/docs/remote/#what-differs-from-a-local-session) and in an editor YOLO never comes back by itself.
 
 To start in YOLO mode every time:
 
