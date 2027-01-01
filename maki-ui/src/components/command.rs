@@ -1,12 +1,12 @@
+use std::cmp::Reverse;
 use std::mem;
-use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_agent::command::COMPACT_DESCRIPTION;
 use maki_lua::{LuaCommandInfo, LuaCommandReader, Missing, Permission, PluginReach, SENDS_PROMPT};
 use maki_protocol::CommandInfo;
-use nucleo::pattern::{CaseMatching, Normalization};
-use nucleo::{Config, Matcher, Nucleo, Utf32String};
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32String};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -18,7 +18,6 @@ use crate::components::input::{COMMAND_PREFIX, sent_text};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 
-const TICK_TIMEOUT_MS: u64 = 10;
 pub(crate) const USER_ONLY_SUFFIX: &str = " can only be run by you";
 const STARTS_TURNS: PluginAccess = PluginAccess::Needs(&[Permission::Agent]);
 /// A prompt starts a turn and adds to the transcript, like `maki.session.prompt`.
@@ -350,8 +349,6 @@ pub struct CommandPalette {
     /// The commands of plugins in this process, with what each reaches, for a plugin that runs
     /// one of another. Nobody else needs to know more than the host offers.
     lua_reader: LuaCommandReader,
-    nucleo: Nucleo<CommandItem>,
-    matcher: Matcher,
     current_arg_count: usize,
     current_bang: bool,
 }
@@ -366,8 +363,6 @@ impl CommandPalette {
             filtered: Vec::new(),
             offered: Vec::new(),
             lua_reader,
-            nucleo: Self::build_nucleo(&[]),
-            matcher: Matcher::new(Config::DEFAULT),
             current_arg_count: 0,
             current_bang: false,
         }
@@ -387,19 +382,6 @@ impl CommandPalette {
             command_type: CommandType::Offered(i),
         });
         builtins.chain(offered)
-    }
-
-    fn build_nucleo(offered: &[CommandInfo]) -> Nucleo<CommandItem> {
-        let nucleo = Nucleo::new(Config::DEFAULT, Arc::new(|| {}), None, 1);
-        let injector = nucleo.injector();
-
-        for item in Self::items(offered) {
-            injector.push(item, |item, cols| {
-                cols[0] = Utf32String::from(item.name.as_str());
-            });
-        }
-
-        nucleo
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, input: &TextBuffer) -> CommandAction {
@@ -499,7 +481,6 @@ impl CommandPalette {
     }
 
     fn rebuild(&mut self, input: &TextBuffer) {
-        self.nucleo = Self::build_nucleo(&self.offered);
         if !self.tracking_query {
             return;
         }
@@ -538,15 +519,7 @@ impl CommandPalette {
         // argument yet and the palette stays on the command Enter would run.
         self.current_arg_count = parts.len().saturating_sub(1);
 
-        self.nucleo.pattern.reparse(
-            0,
-            cmd_word,
-            CaseMatching::Ignore,
-            Normalization::Smart,
-            false,
-        );
-
-        self.tick();
+        self.match_names(cmd_word);
 
         let typed = format!("/{cmd_word}");
         match self
@@ -569,57 +542,33 @@ impl CommandPalette {
         }
     }
 
-    fn tick(&mut self) {
-        loop {
-            let status = self.nucleo.tick(TICK_TIMEOUT_MS);
-            if status.changed {
-                self.refresh_matches();
-            }
-            if !status.running {
-                break;
-            }
-        }
-    }
-
-    fn refresh_matches(&mut self) {
-        let snapshot = self.nucleo.snapshot();
-        let pattern = snapshot.pattern();
-        let has_pattern = !pattern.column_pattern(0).atoms.is_empty();
-
-        self.filtered.clear();
-        let count = snapshot.matched_item_count();
-        for item in snapshot.matched_items(0..count) {
-            let cmd_item = &item.data;
-            let col = &item.matcher_columns[0];
-
-            if !cmd_item.takes(self.current_arg_count) {
+    /// The commands that `word` and the rest of the line leave, the best first.
+    fn match_names(&mut self, word: &str) {
+        let pattern = Pattern::parse(word, CaseMatching::Ignore, Normalization::Smart);
+        // 135 kB, so a tab nobody types a command in has none.
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let mut ranked = Vec::new();
+        for item in Self::items(&self.offered) {
+            let reads_bang = matches!(item.command_type, CommandType::Builtin(cmd) if cmd.bang);
+            if !item.takes(self.current_arg_count) || (self.current_bang && !reads_bang) {
                 continue;
             }
-            if self.current_bang
-                && !matches!(cmd_item.command_type, CommandType::Builtin(command) if command.bang)
-            {
-                continue;
+            let name = Utf32String::from(item.name.as_str());
+            let mut indices = Vec::new();
+            let score = pattern.indices(name.slice(..), &mut matcher, &mut indices);
+            if let Some(score) = score {
+                let found = Match {
+                    name: item.name,
+                    command_type: item.command_type,
+                    indices,
+                };
+                ranked.push((Reverse(score), name.len(), found));
             }
-
-            let indices = if has_pattern {
-                let mut indices_buf = vec![];
-                pattern.column_pattern(0).indices(
-                    col.slice(..),
-                    &mut self.matcher,
-                    &mut indices_buf,
-                );
-                indices_buf
-            } else {
-                Vec::new()
-            };
-
-            self.filtered.push(Match {
-                name: cmd_item.name.clone(),
-                command_type: cmd_item.command_type.clone(),
-                indices,
-            });
         }
-
+        if !pattern.atoms.is_empty() {
+            ranked.sort_by_key(|(score, len, _)| (*score, *len));
+        }
+        self.filtered = ranked.into_iter().map(|(.., found)| found).collect();
         self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
     }
 
@@ -1084,7 +1033,7 @@ mod tests {
     #[test_case("/cmp", "/compact" ; "compact_fuzzy")]
     #[test_case("/new", "/new" ; "new_exact")]
     #[test_case("/thm", "/theme" ; "theme_fuzzy")]
-    fn nucleo_highlights_matching_indices(input: &str, expected_cmd: &str) {
+    fn the_letters_typed_are_highlighted(input: &str, expected_cmd: &str) {
         let p = synced(input);
         assert!(p.is_open(), "Input '{}' should activate palette", input);
         // Find the expected match

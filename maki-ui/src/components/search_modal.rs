@@ -45,7 +45,6 @@ pub struct SearchModal {
     viewport_height: usize,
     open: bool,
     saved_scroll: Option<(ScrollPos, bool)>,
-    matcher: Matcher,
 }
 
 impl SearchModal {
@@ -58,7 +57,6 @@ impl SearchModal {
             viewport_height: 0,
             open: false,
             saved_scroll: None,
-            matcher: Matcher::new(Config::DEFAULT),
         }
     }
 
@@ -181,6 +179,8 @@ impl SearchModal {
             false,
         );
 
+        // 135 kB, so a tab nobody searches in has none.
+        let mut matcher = Matcher::new(Config::DEFAULT);
         let mut buf = Vec::new();
         let mut indices = Vec::new();
         for (idx, text) in corpus().iter().enumerate() {
@@ -190,7 +190,7 @@ impl SearchModal {
             buf.clear();
             indices.clear();
             let haystack = Utf32Str::new(text, &mut buf);
-            if let Some(score) = atom.indices(haystack, &mut self.matcher, &mut indices) {
+            if let Some(score) = atom.indices(haystack, &mut matcher, &mut indices) {
                 let (display_line, display_indices) = pick_display_line(text, &indices);
                 self.matches.push(SearchMatch {
                     segment_index: idx,
