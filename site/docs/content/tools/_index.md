@@ -40,7 +40,7 @@ List directory contents. Returns entry names sorted alphabetically, directories 
 
 ### `read` {#read}
 
-Read a file. Returns contents with line numbers (1-indexed).
+Read a line range from a text file. Returns line-numbered contents.
 
 **Permission:** `fs_read`
 

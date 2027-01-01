@@ -13,20 +13,15 @@ local INVALID_LIMIT_HINT = "Use index or grep to find a section, then pass a pos
   .. "For an index range [start-end], use offset=start and limit=end-start+1; "
   .. "for the last N lines use offset=-N and limit=N."
 
-local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed).
+local DESCRIPTION = [[Read a line range from a text file. Returns line-numbered contents.
 
-- Supports absolute, relative, and ~/ paths.
-- **offset** and **limit** are required. Use offset=1 to start at the top of the file.
-- **limit is a line count, not an end line. It must be positive. Never pass 0 or a negative value.**
-- A negative offset counts from the end: offset=-20 with limit=20 reads the last 20 lines.
-- Use the **index** tool or **grep** tool first to find the offset and limit.
-- An index range [start-end] maps to offset=start and limit=end-start+1. Example: [10-14] means offset=10, limit=5.
-- Only read the sections you actually need.
-- Use truncation hints (e.g. "truncated lines X-Y") to continue with the correct offset.
-- Do not reread the same range (same file and same offset).
-- Prefer grep to locate content instead of scanning full files.
-- Call in parallel when reading multiple files.
-- Avoid tiny repeated slices - read a larger window if you need more context.]]
+- Required: path (string), offset (integer, 1-indexed), limit (positive integer line count). Never pass 0 or a negative limit.
+- Direct whole-file request with unknown size: use offset=1, limit=200.
+- Index range [start-end]: use offset=start, limit=end-start+1. Example: [10-14] means offset=10, limit=5.
+- Grep hit at line N: use offset=max(1, N-5), limit=15 unless a wider function context is needed.
+- Last N lines: use offset=-N, limit=N.
+- Continuation: use the truncation hint's offset; if the last line shown is L, use offset=L+1.
+- Only read needed sections; do not reread the same range.""]]
 
 local opts = maki.api.register_options({
   max_line_bytes = { default = 500, min = 80, desc = "Truncate lines the model sees at this many bytes." },
