@@ -25,7 +25,6 @@ use crossterm::event::{
 };
 use futures::future::{LocalBoxFuture, join_all, select_all};
 use maki_acp::{LinkState, RemoteHost};
-use maki_agent::command::CustomCommand;
 use maki_agent::{CancelToken, SessionMailbox, UiWaker};
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, UiConfig};
@@ -739,7 +738,6 @@ struct SpawnCtx {
     storage: StateDir,
     ui_config: UiConfig,
     input_history_size: usize,
-    custom_commands: Arc<[CustomCommand]>,
     lua_command_reader: LuaCommandReader,
     keymap_reader: KeymapReader,
     input_rules_reader: InputRulesReader,
@@ -748,6 +746,8 @@ struct SpawnCtx {
     picker_memory: Arc<PickerMemory>,
     storage_writer: Arc<StorageWriter>,
     trust: TrustState,
+    /// The host of all tabs, for what is of no session.
+    api: Arc<dyn SessionApi>,
     backend: Backend,
     model_policy: Arc<ModelPolicy>,
     /// What a session comes up on when its own model will not resolve.
@@ -779,7 +779,6 @@ impl SpawnCtx {
             self.storage.clone(),
             Arc::clone(&self.available_models),
             Arc::clone(&self.picker_memory),
-            host.mcp_reader(),
             self.lua_command_reader.clone(),
             self.keymap_reader.clone(),
             self.input_rules_reader.clone(),
@@ -787,7 +786,6 @@ impl SpawnCtx {
             self.ui_config.clone(),
             InputHistory::load(&self.storage, project, self.input_history_size),
             host.permissions(),
-            Arc::clone(&self.custom_commands),
             self.lua_event_handle.clone(),
         );
         app.trust = self.trust.clone();
@@ -1206,12 +1204,12 @@ impl<'t> EventLoop<'t> {
             .collect();
         let picker_memory = PickerMemory::new(recent_models, read_expanded_providers(&storage));
         let ctx = SpawnCtx {
+            api: host.shared_api(),
             backend: Backend::Here(Arc::clone(&host)),
             model_policy,
             storage,
             ui_config,
             input_history_size,
-            custom_commands: Arc::clone(host.commands()),
             lua_command_reader,
             keymap_reader,
             input_rules_reader,
@@ -1305,17 +1303,17 @@ impl<'t> EventLoop<'t> {
         let writer = StorageWriter::with_pen(Pen::default(), storage.clone(), warn_tx.clone());
         let there = There {
             link: host.link(),
-            host,
+            host: Arc::clone(&host),
             name: name.into(),
             is_away: false,
         };
         let ctx = SpawnCtx {
+            api: host,
             backend: Backend::There(there),
             model_policy: Arc::default(),
             storage,
             ui_config,
             input_history_size,
-            custom_commands: Arc::from([]),
             lua_command_reader: LuaCommandReader::empty(),
             keymap_reader: KeymapReader::empty(),
             input_rules_reader: InputRulesReader::empty(),
@@ -2371,7 +2369,7 @@ impl<'t> EventLoop<'t> {
                 self.edit_for_plugin(idx, call, &path, text);
             }
             Action::ListFiles { search, reply } => {
-                self.ask_there(reply, |host| async move { host.files(search).await });
+                self.ask_host(reply, |host| async move { host.files(search).await });
             }
             Action::ChangeModel(spec) => self.change_model(self.focused, spec),
             Action::RebuildModel => self.reconnect_models(None),
@@ -2762,15 +2760,12 @@ impl EventLoop<'_> {
     }
 
     /// Until the picker that waits for the answer drops the question.
-    fn ask_there<T, F>(&self, mut reply: Reply<T>, ask: impl FnOnce(Arc<RemoteHost>) -> F)
+    fn ask_host<T, F>(&self, mut reply: Reply<T>, ask: impl FnOnce(Arc<dyn SessionApi>) -> F)
     where
         T: Send + 'static,
         F: Future<Output = Result<T, ApiError>> + Send + 'static,
     {
-        let Backend::There(there) = &self.ctx.backend else {
-            return;
-        };
-        let host = Arc::clone(&there.host);
+        let host = Arc::clone(&self.ctx.api);
         let asked = ask(Arc::clone(&host));
         let waker = self.ui_waker.clone();
         tokio::spawn(async move {

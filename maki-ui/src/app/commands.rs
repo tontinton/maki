@@ -1,8 +1,9 @@
 use std::env;
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use maki_lua::{BuiltinAction, CommandCaller, PackCommand, PackPreparation, PluginReach};
+use maki_lua::{
+    BuiltinAction, CommandCaller, LuaCommandInfo, PackCommand, PackPreparation, PluginReach,
+};
 use maki_protocol::ConfigChange;
 use maki_storage::input_history::InputHistory;
 use maki_storage::paths;
@@ -13,7 +14,7 @@ use super::{
     YOLO_OFF_MSG, YOLO_ON_MSG,
 };
 use crate::agent::shared_queue::mint_key;
-use crate::components::command::ParsedCommand;
+use crate::components::command::{ParsedCommand, max_args};
 use crate::components::permissions_picker::PermissionsPickerAction;
 use crate::components::{Action, ExitRequest, Status};
 
@@ -52,7 +53,15 @@ impl App {
 
     /// {depth} is the `maki.api.run_command` hop count, 0 for what the user did.
     fn execute_at(&mut self, cmd: ParsedCommand, depth: u8) -> Vec<Action> {
-        if let Some(actions) = self.execute_elsewhere(&cmd) {
+        let offered = self.command_palette.offered(&cmd.name);
+        let is_of_a_plugin = offered.is_some_and(|command| command.plugin);
+        if offered.is_some() && self.is_over() {
+            self.flash(self.why_over().into());
+            return vec![];
+        }
+        if offered.is_none()
+            && let Some(actions) = self.execute_elsewhere(&cmd)
+        {
             return actions;
         }
         match cmd.name.as_str() {
@@ -154,16 +163,35 @@ impl App {
                     }
                 }
             }
-            name if self.command_palette.is_expanded(name) => self.submit_command(&cmd),
-            name if self.command_palette.find_lua_command(name).is_some() => {
-                if depth == 0 {
-                    return self.run_on_host(cmd.line());
-                }
+            // The host expands it, as it does what any other client typed.
+            name if self.command_palette.is_expanded(name) => self.submit_or_queue(QueuedMessage {
+                text: cmd.line(),
+                images: Vec::new(),
+            }),
+            _ if depth > 0 => {
                 self.run_lua_command(cmd, depth);
                 vec![]
             }
+            _ if is_of_a_plugin => self.run_on_host(cmd.line()),
             _ => vec![],
         }
+    }
+
+    /// The palette has what the host offers, on every tab.
+    pub(super) fn offer_commands(&mut self) {
+        let buffer = &self.input_box.buffer;
+        self.command_palette.offer(&self.view.commands, buffer);
+    }
+
+    /// Whether `line` is a command of a plugin, which takes all that is typed behind its name.
+    /// A prompt can begin with such a name too, and goes to the model.
+    pub(super) fn is_host_command(&self, line: &str) -> bool {
+        let line = line.trim();
+        let (name, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let command = self.command_palette.offered(name);
+        command.is_some_and(|command| {
+            command.plugin && args.split_whitespace().count() <= max_args(command)
+        })
     }
 
     /// For a plugin of this process. It goes past the host, which takes a command of a tab
@@ -172,7 +200,7 @@ impl App {
         let Some(command) = self.command_palette.find_lua_command(&cmd.name) else {
             return;
         };
-        let (plugin, name) = (Arc::clone(&command.plugin), Arc::clone(&command.name));
+        let LuaCommandInfo { plugin, name, .. } = command;
         let lua = &self.lua_event_handle;
         let Some(client) = self.queue.subscription() else {
             return lua.run_command(plugin, name, cmd.args, depth);
@@ -198,20 +226,6 @@ impl App {
                 Vec::new()
             }
         }
-    }
-
-    /// The host expands it, as it does what any other client typed. It would refuse one that
-    /// cannot run as typed, so where the tab knows that already nothing is sent.
-    fn submit_command(&mut self, cmd: &ParsedCommand) -> Vec<Action> {
-        let prompt = self.command_palette.find_mcp_prompt(&cmd.name);
-        if let Some(Err(usage)) = prompt.map(|prompt| prompt.resolve(&cmd.args)) {
-            self.flash(usage);
-            return vec![];
-        }
-        self.submit_or_queue(QueuedMessage {
-            text: cmd.line(),
-            images: Vec::new(),
-        })
     }
 
     fn cmd_cd(&mut self, args: &str) -> Vec<Action> {

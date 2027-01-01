@@ -1,7 +1,8 @@
-//! The files of another host behind an `@`, and what only the host of a session knows of its
+//! The files behind Ctrl+S and an `@`, and what only the host of a session knows of its
 //! providers: their names, and what is left of the quota.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::FileIndex;
@@ -19,6 +20,10 @@ const MENTION: char = '@';
 /// It ends a mention, as in the popup of a local tab.
 const MENTION_END: char = ' ';
 const NO_ANSWER: &str = "the host gave no answer";
+/// Not "empty": a directory full of ignored files walks up just as short.
+pub(crate) const NOTHING_TO_PICK_MSG: &str = "Nothing to pick in the current directory";
+/// Files stream in while the host reads its folder, and each question ranks all of them.
+const ASKS_AGAIN_AFTER: Duration = Duration::from_millis(100);
 
 /// A question to the host. Dropping it takes the question back.
 struct Asked<T>(Option<oneshot::Receiver<Result<T, String>>>);
@@ -56,6 +61,8 @@ pub(super) struct HostLists {
     found: Asked<FoundFiles>,
     /// What `found` or the last answer is for.
     searched: Option<String>,
+    /// The host still read its folder, so the same query finds more then.
+    again_at: Option<Instant>,
     /// An `@` opened the file picker, and is still in the box.
     is_mention: bool,
 }
@@ -66,6 +73,7 @@ impl Default for HostLists {
             files: FileIndex::detached(""),
             found: Asked::default(),
             searched: None,
+            again_at: None,
             is_mention: false,
         }
     }
@@ -82,24 +90,19 @@ pub(super) fn provider_names(models: &[ModelInfo]) -> HashMap<String, String> {
 }
 
 impl App {
-    /// Over the files of the host. `false` while it is out of reach.
-    pub(super) fn open_hosts_files(&mut self) -> bool {
+    /// `false` while the host is out of reach.
+    pub(super) fn open_files(&mut self) -> bool {
         if let Some(why) = self.out_of_reach() {
             self.flash(why.into());
             return false;
         }
-        if let Some(elsewhere) = &mut self.elsewhere {
-            let lists = &mut elsewhere.lists;
-            lists.files = FileIndex::detached("");
-            lists.searched = None;
-            lists.is_mention = false;
-            self.file_picker.open_elsewhere(&lists.files);
-        }
+        self.lists = HostLists::default();
+        self.file_picker.open(&self.lists.files);
         true
     }
 
     /// Whether `key` is an `@` that starts a word, which goes into the box and opens the
-    /// file picker over it.
+    /// file picker over it. Where plugins reach the box, one of them completes it there.
     pub(super) fn starts_mention(&mut self, key: KeyEvent) -> bool {
         if self.elsewhere.is_none() {
             return false;
@@ -117,16 +120,9 @@ impl App {
             return false;
         }
         self.type_in(&MENTION.to_string());
-        self.open_hosts_files();
-        if let Some(elsewhere) = &mut self.elsewhere {
-            elsewhere.lists.is_mention = true;
-        }
+        self.open_files();
+        self.lists.is_mention = true;
         true
-    }
-
-    fn is_mention(&self) -> bool {
-        let lists = self.elsewhere.as_ref().map(|it| &it.lists);
-        lists.is_some_and(|lists| lists.is_mention)
     }
 
     fn type_in(&mut self, text: &str) {
@@ -136,7 +132,7 @@ impl App {
     }
 
     pub(super) fn ends_mention(&mut self, key: KeyEvent) -> bool {
-        let ends = key.code == KeyCode::Char(MENTION_END) && self.is_mention();
+        let ends = key.code == KeyCode::Char(MENTION_END) && self.lists.is_mention;
         if ends {
             self.leave_files();
             self.type_in(&MENTION_END.to_string());
@@ -149,14 +145,14 @@ impl App {
     pub(super) fn leave_files(&mut self) {
         let typed = self.file_picker.query().map(str::to_owned);
         self.file_picker.close();
-        if let Some(typed) = typed.filter(|_| self.is_mention()) {
+        if let Some(typed) = typed.filter(|_| self.lists.is_mention) {
             self.type_in(&typed);
         }
     }
 
     /// What a pick of `path` puts in the box. For a mention it takes the place of the `@`.
     pub(super) fn picked(&mut self, path: String) -> String {
-        if !self.is_mention() {
+        if !self.lists.is_mention {
             return path;
         }
         let buffer = &mut self.input_box.buffer;
@@ -178,39 +174,53 @@ impl App {
 
     /// Takes in what the host found and asks for what the file picker needs next, ahead of
     /// its tick. It draws what `files` has, so nothing here owes a frame but a refusal.
-    pub(super) fn tick_hosts_files(&mut self) -> Dirty {
-        let Some(elsewhere) = &mut self.elsewhere else {
-            return Dirty::NO;
-        };
-        let lists = &mut elsewhere.lists;
-        let Some(query) = self.file_picker.query() else {
+    pub(super) fn tick_files(&mut self) -> Dirty {
+        let lists = &mut self.lists;
+        let Some(query) = self.file_picker.query().map(str::to_owned) else {
             lists.found = Asked::default();
             return Dirty::NO;
         };
-        match lists.found.answer() {
-            None => {}
+        // An answer to what was typed before would put its best match on top.
+        let is_new = lists.searched.as_ref() != Some(&query);
+        let answer = match is_new {
+            true => None,
+            false => lists.found.answer(),
+        };
+        let refusal = match answer {
+            None => None,
+            Some(Ok(found)) if found.complete && found.paths.is_empty() && query.is_empty() => {
+                Some(NOTHING_TO_PICK_MSG.to_owned())
+            }
             Some(Ok(FoundFiles { paths, complete })) => {
-                if !complete {
-                    lists.searched = None;
-                }
+                lists.again_at = (!complete).then(|| Instant::now() + ASKS_AGAIN_AFTER);
                 lists.files.publish(paths, complete);
+                self.file_picker.answered();
+                None
             }
-            Some(Err(why)) => {
-                self.leave_files();
-                self.flash(why);
-                return Dirty::YES;
-            }
+            Some(Err(why)) => Some(why),
+        };
+        if let Some(why) = refusal {
+            self.leave_files();
+            self.flash(why);
+            return Dirty::YES;
         }
-        if lists.searched.as_deref() != Some(query) {
-            lists.searched = Some(query.to_owned());
-            let search = FileSearch {
-                cwd: self.state.session.cwd.clone().into(),
-                query: query.to_owned(),
-            };
-            let reply = lists.found.ask();
-            let ask = Action::ListFiles { search, reply };
-            self.pending_actions.push(ask);
+        let lists = &mut self.lists;
+        let is_due = lists.again_at.is_some_and(|at| at <= Instant::now());
+        if !is_new && !is_due {
+            return Dirty::NO;
         }
+        if is_new {
+            self.file_picker.asked();
+        }
+        lists.again_at = None;
+        lists.searched = Some(query.clone());
+        let search = FileSearch {
+            cwd: self.state.session.cwd.clone().into(),
+            query,
+        };
+        let reply = lists.found.ask();
+        self.pending_actions
+            .push(Action::ListFiles { search, reply });
         Dirty::NO
     }
 }

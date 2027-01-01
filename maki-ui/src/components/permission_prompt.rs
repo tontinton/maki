@@ -9,8 +9,7 @@ use ratatui::widgets::Paragraph;
 
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
 use maki_config::ToolKey;
-use maki_config::project::TrustState;
-use maki_protocol::AskId;
+use maki_protocol::{AskId, ProjectAnswers};
 
 use crate::components::Overlay;
 use crate::components::form::{FORM_WRAP, render_form};
@@ -126,26 +125,6 @@ pub(crate) enum PromptState {
     DenyEditing,
 }
 
-/// Where a project answer lands, which decides what the rows promise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProjectAnswers {
-    Saved,
-    /// Untrusted, and `/trust` would load nothing. Only here may the prompt
-    /// suggest it, because anywhere else that yes runs the repository's code.
-    SessionUntilTrusted,
-    SessionOnly,
-}
-
-impl ProjectAnswers {
-    pub fn new(project_trusted: bool, trust: &TrustState) -> Self {
-        match (project_trusted, trust) {
-            (true, _) => Self::Saved,
-            (false, TrustState::Vacant(_)) => Self::SessionUntilTrusted,
-            (false, _) => Self::SessionOnly,
-        }
-    }
-}
-
 /// Who waits on an answer: the call parked on it, the subagent whose call it
 /// is, and the host's ask that settles it.
 pub struct Asker {
@@ -161,6 +140,7 @@ struct Request {
     subagent_id: Option<String>,
     ask: AskId,
     allow_scopes: Vec<String>,
+    /// Where the host puts a project answer, which decides what the rows promise.
     project_answers: ProjectAnswers,
     /// Set when a plugin escalated the call, so the user sees why they are
     /// asked about a call their rules might have let through.
@@ -196,6 +176,8 @@ pub struct PermissionPrompt {
     state: PromptState,
     buffer: TextBuffer,
     title: String,
+    /// `/trust` does nothing for a folder of another host yet.
+    can_trust: bool,
 }
 
 impl Overlay for PermissionPrompt {
@@ -227,12 +209,14 @@ impl PermissionPrompt {
             state: PromptState::Normal,
             buffer: TextBuffer::new(String::new()),
             title: format!(" {TITLE} "),
+            can_trust: true,
         }
     }
 
     /// The work runs on another {host}, whose files keep the rules too.
     pub(crate) fn name_host(&mut self, host: &str) {
         self.title = format!(" {TITLE} on {host} ");
+        self.can_trust = false;
     }
 
     pub fn push(
@@ -498,8 +482,12 @@ impl PermissionPrompt {
         let saved = *project_answers == ProjectAnswers::Saved;
         let notices: &[&'static str] = match project_answers {
             ProjectAnswers::Saved => &[],
-            ProjectAnswers::SessionUntilTrusted => &[UNTRUSTED_NOTICE, TRUST_TO_SAVE_NOTICE],
-            ProjectAnswers::SessionOnly => &[UNTRUSTED_NOTICE, UNTRUSTED_DURABLE_ANSWER],
+            ProjectAnswers::SessionUntilTrusted if self.can_trust => {
+                &[UNTRUSTED_NOTICE, TRUST_TO_SAVE_NOTICE]
+            }
+            ProjectAnswers::SessionUntilTrusted | ProjectAnswers::SessionOnly => {
+                &[UNTRUSTED_NOTICE, UNTRUSTED_DURABLE_ANSWER]
+            }
         };
         for &notice in notices {
             lines.push(Line::from(vec![
@@ -580,22 +568,18 @@ impl PermissionPrompt {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
-
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use maki_agent::permissions::PermissionAnswer;
     use maki_config::ToolKey;
-    use maki_config::project::{TrustQuestion, TrustState};
-    use maki_storage::trusted_folders::CanonicalFolder;
+    use maki_protocol::{AskId, ProjectAnswers};
     use test_case::test_case;
 
     use super::{
         Asker, CONFIRM_ALLOW_PROJECT_HINTS, CONFIRM_ALLOW_PROJECT_SESSION_HINTS,
         CONFIRM_DENY_PROJECT_HINTS, CONFIRM_DENY_PROJECT_SESSION_HINTS, Overlay, PermissionPrompt,
-        ProjectAnswers, PromptState, QUEUED_NOTICE, TRUST_TO_SAVE_NOTICE, UNTRUSTED_DURABLE_ANSWER,
+        PromptState, QUEUED_NOTICE, TRUST_TO_SAVE_NOTICE, UNTRUSTED_DURABLE_ANSWER,
         UNTRUSTED_NOTICE,
     };
-    use maki_protocol::AskId;
 
     const MAIN_ID: &str = "id";
     const SUB_ID: &str = "id-2";
@@ -876,25 +860,6 @@ mod tests {
             None,
             "the project answer stays available either way"
         );
-    }
-
-    /// Only a folder with nothing to load may point at `/trust`. Anywhere else
-    /// that yes runs repository code the card already asked about, a declined
-    /// folder included.
-    #[test_case(true, |_| TrustState::Inert, ProjectAnswers::Saved ; "trusted_project_saves")]
-    #[test_case(false, TrustState::Vacant, ProjectAnswers::SessionUntilTrusted ; "vacant_points_at_trust")]
-    #[test_case(false, TrustState::Unanswered, ProjectAnswers::SessionOnly ; "unanswered")]
-    #[test_case(false, TrustState::Declined, ProjectAnswers::SessionOnly ; "declined")]
-    #[test_case(false, |_| TrustState::Inert, ProjectAnswers::SessionOnly ; "inert")]
-    fn project_answers_follow_trust(
-        project_trusted: bool,
-        trust: fn(TrustQuestion) -> TrustState,
-        expected: ProjectAnswers,
-    ) {
-        let folder = CanonicalFolder::resolve(&env::temp_dir()).unwrap();
-        let trust = trust(TrustQuestion::for_folder(&folder));
-
-        assert_eq!(ProjectAnswers::new(project_trusted, &trust), expected);
     }
 
     const ASK_REASON: &str = "plugin wants a human to look";

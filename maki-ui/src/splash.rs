@@ -3,7 +3,6 @@ use crate::repaint::{Cadence, Dirty};
 use crate::terminal::ctrl_h_is_backspace;
 use crate::theme::{self, lerp_u8};
 use crate::update;
-use maki_lua::LuaCommandInfo;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -236,13 +235,7 @@ impl Splash {
         )
     }
 
-    pub fn render(
-        &self,
-        area: Rect,
-        buf: &mut Buffer,
-        accent: Color,
-        lua_commands: &[LuaCommandInfo],
-    ) {
+    pub fn render(&self, area: Rect, buf: &mut Buffer, accent: Color, plugin_commands: &[&str]) {
         if area.width < 20 || area.height < 5 {
             return;
         }
@@ -266,7 +259,7 @@ impl Splash {
         self.render_logo(area, buf, t, fade, top_y, accent);
         render_tagline(area, buf, fade, tag_y);
         self.render_help(area, buf, fade, help_y, accent);
-        self.render_tip(area, buf, fade, tip_y, accent, lua_commands);
+        self.render_tip(area, buf, fade, tip_y, accent, plugin_commands);
         render_version(area, buf, fade, area.y, self.latest_version);
     }
 
@@ -458,7 +451,7 @@ impl Splash {
         fade: f32,
         tip_y: u16,
         accent: Color,
-        lua_commands: &[LuaCommandInfo],
+        plugin_commands: &[&str],
     ) {
         if tip_y >= area.y + area.height {
             return;
@@ -467,7 +460,7 @@ impl Splash {
             true => nth_tip(self.tip_seed, |(label, _, needs)| {
                 needs.is_none() && !NOT_ELSEWHERE.contains(label)
             }),
-            false => pick_tip(self.tip_seed, lua_commands),
+            false => pick_tip(self.tip_seed, plugin_commands),
         };
         let Some(&(label, desc, _)) = tip else {
             return;
@@ -497,9 +490,11 @@ fn centred_x(area: Rect, width: u16) -> u16 {
     area.x + area.width.saturating_sub(width) / 2
 }
 
-fn pick_tip(seed: usize, lua_commands: &[LuaCommandInfo]) -> Option<&'static Tip> {
+/// Without the slash, as the host names the commands of its plugins.
+fn pick_tip(seed: usize, plugin_commands: &[&str]) -> Option<&'static Tip> {
     nth_tip(seed, |(_, _, needs)| {
-        needs.is_none_or(|name| lua_commands.iter().any(|c| c.name.as_ref() == name))
+        let bare = needs.map(|name| name.trim_start_matches('/'));
+        bare.is_none_or(|name| plugin_commands.contains(&name))
     })
 }
 
@@ -581,7 +576,6 @@ mod tests {
     use super::*;
     use crate::components::buffer_text;
     use crate::repaint::expect::{OWED, QUIET};
-    use maki_lua::{PluginPermissions, PluginReach};
     use std::time::Duration;
     use test_case::test_case;
 
@@ -651,16 +645,10 @@ mod tests {
     #[test_case(false ; "hidden_while_its_plugin_is_disabled")]
     #[test_case(true  ; "shown_once_its_plugin_registered_the_command")]
     fn plugin_tip_follows_its_command(loaded: bool) {
-        let thinking = [LuaCommandInfo {
-            name: THINKING_COMMAND.into(),
-            description: "".into(),
-            plugin: "thinking".into(),
-            reach: PluginReach::new(PluginPermissions::trusted()),
-            max_args: 0,
-        }];
-        let lua_commands: &[LuaCommandInfo] = if loaded { &thinking } else { &[] };
+        let thinking = [THINKING_COMMAND.trim_start_matches('/')];
+        let commands: &[&str] = if loaded { &thinking } else { &[] };
         let shown = (0..TIPS.len()).any(|seed| {
-            pick_tip(seed, lua_commands).is_some_and(|(label, ..)| *label == THINKING_COMMAND)
+            pick_tip(seed, commands).is_some_and(|(label, ..)| *label == THINKING_COMMAND)
         });
         assert_eq!(shown, loaded);
     }

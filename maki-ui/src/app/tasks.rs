@@ -234,12 +234,7 @@ impl App {
                         call.tool
                     )));
             } else {
-                let answer = match self.elsewhere {
-                    Some(_) => self.queue.move_to_background(&call.id),
-                    None => self
-                        .lua_event_handle
-                        .request_background_in(self.state.session.id, call.id.clone()),
-                };
+                let answer = self.queue.move_to_background(&call.id);
                 self.background_moves.pending.push(answer);
             }
         }

@@ -888,7 +888,11 @@ mod tests {
         /// A tab on a session of this process, which reaches its host by the same port.
         fn here(mut view: SessionView) -> Self {
             view.config.as_mut().unwrap().model = KNOWN_MODEL.into();
-            let mut there = Self::open(view.clone());
+            Self::open(view.clone()).in_this_process(view)
+        }
+
+        fn in_this_process(self, view: SessionView) -> Self {
+            let mut there = self;
             let mut app = test_app();
             app.alone.is_hosted = true;
             app.queue.set_shared(there.queue.clone());
@@ -1518,16 +1522,22 @@ mod tests {
     }
 
     /// The host expands them, so they go out as they were typed.
-    #[test_case(GREET, "world" ; "a_custom_command")]
-    #[test_case(FIX, "" ; "one_that_takes_no_arguments")]
-    fn the_palette_offers_what_the_host_runs(name: &str, args: &str) {
+    #[test_case(There::open, GREET, "world" ; "a_custom_command")]
+    #[test_case(There::open, FIX, "" ; "one_that_takes_no_arguments")]
+    #[test_case(There::here, GREET, "world" ; "a_custom_command_of_this_process")]
+    #[test_case(There::here, FIX, "" ; "one_of_this_process_that_takes_no_arguments")]
+    fn the_palette_has_what_the_host_offers(
+        open: fn(SessionView) -> There,
+        name: &str,
+        args: &str,
+    ) {
         let offered = |name: &str, hint: Option<&str>| CommandInfo {
             name: name.into(),
             description: PROMPT.into(),
             hint: hint.map(str::to_owned),
             plugin: false,
         };
-        let mut there = There::open(SessionView {
+        let mut there = open(SessionView {
             commands: vec![
                 offered("compact", Some("[what]")),
                 offered(GREET, Some("<who>")),
@@ -1656,6 +1666,31 @@ mod tests {
         assert!(matches!(&actions[..], [Action::AnswerAsk { .. }]));
     }
 
+    /// `/trust` helps here, and only where it loads nothing. Anywhere else that yes runs
+    /// what the user was asked about already.
+    #[test_case(ProjectAnswers::Saved, false, false ; "a_trusted_folder")]
+    #[test_case(ProjectAnswers::SessionUntilTrusted, true, true ; "one_with_nothing_to_load")]
+    #[test_case(ProjectAnswers::SessionOnly, true, false ; "an_untrusted_one")]
+    fn a_prompt_in_this_process_goes_by_the_word_of_its_host(
+        told: ProjectAnswers,
+        warns: bool,
+        suggests_trust: bool,
+    ) {
+        let mut tab = There::here(view_with(config()));
+        let permission = PermissionAsk {
+            tool_call: ToolCallId(CALL.into()),
+            tool: BASH.into(),
+            raw_input: Default::default(),
+            scopes: vec!["ls".into()],
+            reason: None,
+            project_answers: told,
+        };
+        tab.app.host_permission(AskId(ASK.into()), None, permission);
+        let screen = tab.screen();
+        assert_eq!(screen.contains("not trusted"), warns, "{screen}");
+        assert_eq!(screen.contains("/trust"), suggests_trust, "{screen}");
+    }
+
     fn finished_call() -> SessionView {
         let mut view = running_call();
         view.root.runs.clear();
@@ -1712,11 +1747,13 @@ mod tests {
         view
     }
 
-    /// Only the host has the plugin that decides, and the user hears what it said.
-    #[test_case(None, "Moved 1 call to the background" ; "moved")]
-    #[test_case(Some(PROMPT), PROMPT ; "not_movable")]
+    /// The host asks the plugin that decides, and the user hears what it said.
+    #[test_case(None, "Moved 1 call to the background", false ; "moved")]
+    #[test_case(Some(PROMPT), PROMPT, false ; "not_movable")]
+    #[test_case(None, "Moved 1 call to the background", true ; "moved_in_this_process")]
+    #[test_case(Some(PROMPT), PROMPT, true ; "not_movable_in_this_process")]
     #[tokio::test]
-    async fn the_host_moves_a_call(refusal: Option<&str>, told: &str) {
+    async fn the_host_moves_a_call(refusal: Option<&str>, told: &str, is_here: bool) {
         let refuses = refusal.map(|message| ApiError::Rejected {
             code: RejectCode::NotMovable,
             message: message.into(),
@@ -1725,7 +1762,19 @@ mod tests {
             refuses,
             ..Phony::default()
         };
-        let mut there = There::on(host, running_call());
+        let mut view = running_call();
+        view.config.as_mut().unwrap().model = KNOWN_MODEL.into();
+        let mut there = There::on(host, view.clone());
+        if is_here {
+            there = there.in_this_process(view.clone());
+            there.app.resync(Resync {
+                view: Box::new(view),
+                run: None,
+                attached: false,
+                missed_end: false,
+                rewind_taken: None,
+            });
+        }
         assert_eq!(there.app.status, Status::Streaming);
         let press = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
         assert!(there.app.update(Msg::Key(press)).is_empty());

@@ -4,9 +4,7 @@
 #[cfg(test)]
 use maki_agent::{AgentEvent, Envelope};
 use maki_config::ToolKey;
-use maki_protocol::{
-    Ask, AskId, PendingAsk, PermissionAsk, ProjectAnswers as ToldAnswers, SessionId,
-};
+use maki_protocol::{Ask, AskId, PendingAsk, PermissionAsk, ProjectAnswers, SessionId};
 #[cfg(test)]
 use maki_protocol::{
     Mode, PromptInput, QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent,
@@ -19,11 +17,10 @@ use maki_server::projection::{Child, Input, Projected, Projection};
 #[cfg(test)]
 use maki_storage::id::MakiId;
 
-use super::elsewhere::project_answers;
 use super::{App, MAIN_CHAT};
 #[cfg(test)]
 use crate::agent::Told;
-use crate::components::permission_prompt::{Asker, ProjectAnswers};
+use crate::components::permission_prompt::Asker;
 use crate::components::{DisplayMessage, DisplayRole};
 #[cfg(test)]
 use crate::repaint::Dirty;
@@ -208,12 +205,8 @@ impl App {
         tool: ToolKey,
         scopes: Vec<String>,
         reason: Option<String>,
-        told: &ToldAnswers,
+        project_answers: ProjectAnswers,
     ) {
-        let project_answers = match self.elsewhere {
-            Some(_) => project_answers(told),
-            None => ProjectAnswers::new(self.permissions.project_is_trusted(), &self.trust),
-        };
         self.open_prompt(|app| {
             app.permission_prompt
                 .push(asker, tool, scopes, project_answers, reason);
@@ -247,7 +240,7 @@ impl App {
             subagent_id: subagent,
             ask,
         };
-        self.ask_permission(asker, tool, scopes, reason, &project_answers);
+        self.ask_permission(asker, tool, scopes, reason, project_answers);
     }
 
     /// Any other ask of the host, for one of its forms.

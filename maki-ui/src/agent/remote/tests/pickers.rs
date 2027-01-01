@@ -12,10 +12,9 @@ use maki_protocol::{
 };
 use test_case::test_case;
 
-use super::{
-    CWD, DRAFT, KNOWN_MODEL, LINE, PROMPT, REASON, There, ago, config, type_text, view_with,
-};
+use super::{DRAFT, KNOWN_MODEL, LINE, PROMPT, REASON, There, ago, config, type_text, view_with};
 use crate::app::Msg;
+use crate::app::host_lists::NOTHING_TO_PICK_MSG;
 use crate::components::{Action, Reply, key};
 
 const ESCAPE: char = '\u{1b}';
@@ -43,15 +42,18 @@ impl There {
         self.app.input_box.buffer.value()
     }
 
-    /// The search the file picker asked for last, and where the answer goes.
+    /// The search the file picker asked for last, and where the answer goes. It waits a moment
+    /// ahead of the same one again.
     fn searched(&mut self) -> (String, Reply<FoundFiles>) {
-        let _ = self.app.tick();
-        match self.app.pending_actions.pop() {
-            Some(Action::ListFiles { search, reply }) => {
-                assert_eq!(search.cwd, Path::new(CWD));
-                (search.query, reply)
+        let gives_up = Instant::now() + PATIENCE;
+        loop {
+            let _ = self.app.tick();
+            if let Some(Action::ListFiles { search, reply }) = self.app.pending_actions.pop() {
+                assert_eq!(search.cwd, Path::new(&self.app.state.session.cwd));
+                return (search.query, reply);
             }
-            _ => panic!("{NOT_ASKED}"),
+            assert!(Instant::now() < gives_up, "{NOT_ASKED}");
+            thread::yield_now();
         }
     }
 
@@ -139,9 +141,10 @@ fn a_mention_left_with_esc_keeps_what_was_typed() {
     assert_eq!(there.input(), "@ali");
 }
 
-#[test]
-fn a_host_that_still_reads_its_folder_is_asked_again() {
-    let mut there = There::open(view_with(config()));
+#[test_case(There::open ; "on_another_host")]
+#[test_case(There::here ; "in_this_process")]
+fn a_host_that_still_reads_its_folder_is_asked_again(open: fn(SessionView) -> There) {
+    let mut there = open(view_with(config()));
     there.press(ctrl('s'));
     let (_, reply) = there.searched();
     let half = FoundFiles {
@@ -155,6 +158,36 @@ fn a_host_that_still_reads_its_folder_is_asked_again() {
     let _ = there.app.tick();
     assert!(!there.app.file_picker.is_open());
     assert_eq!(there.flash(), REASON);
+}
+
+#[test_case(There::open ; "on_another_host")]
+#[test_case(There::here ; "in_this_process")]
+fn a_folder_without_files_opens_no_list(open: fn(SessionView) -> There) {
+    let mut there = open(view_with(config()));
+    there.press(ctrl('s'));
+    let (_, reply) = there.searched();
+    reply.send(found(&[])).unwrap();
+    let _ = there.app.tick();
+    assert!(!there.app.file_picker.is_open());
+    assert_eq!(there.flash(), NOTHING_TO_PICK_MSG);
+}
+
+/// Taken for the answer to what was typed since, it would keep a worse match on top.
+#[test]
+fn an_answer_to_an_older_query_is_dropped() {
+    let mut there = There::here(view_with(config()));
+    there.press(ctrl('s'));
+    let (_, reply) = there.searched();
+    type_text(&mut there.app, "main");
+    reply.send(found(&[NOTES])).unwrap();
+    let (query, reply) = there.searched();
+    assert_eq!(query, "main");
+    assert!(!there.screen().contains(NOTES));
+
+    reply.send(found(&[MAIN])).unwrap();
+    there.until(|screen| screen.contains(MAIN));
+    there.press(key(KeyCode::Enter));
+    assert_eq!(there.input(), MAIN);
 }
 
 /// ratatui drops them from every cell, so this holds for as long as all goes through it.

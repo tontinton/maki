@@ -11,7 +11,7 @@ mod alone;
 mod btw;
 mod commands;
 pub(crate) mod elsewhere;
-mod host_lists;
+pub(crate) mod host_lists;
 mod host_windows;
 mod image_paste;
 pub(crate) mod mode;
@@ -77,7 +77,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use maki_agent::permissions::PermissionManager;
 #[cfg(test)]
 use maki_agent::{AgentEvent, Envelope};
-use maki_agent::{McpSnapshotReader, SessionMailbox, SharedMessages};
+use maki_agent::{SessionMailbox, SharedMessages};
 use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
 use maki_lua::agent_autocmd::HostEvent;
@@ -109,6 +109,7 @@ use agent_events::TabProjection;
 pub(crate) use elsewhere::Client;
 use elsewhere::Elsewhere;
 pub(crate) use elsewhere::NOT_HERE_MSG;
+use host_lists::HostLists;
 use host_windows::HostWindows;
 pub(crate) use host_windows::clean;
 use image_paste::PastedContent;
@@ -623,6 +624,7 @@ pub struct App {
     pub(super) plugin_picker: PluginPicker,
     pub(super) search_modal: SearchModal,
     pub(super) file_picker: FilePickerModal,
+    lists: HostLists,
     pub(super) pack_review: PackReview,
     pub(super) permission_prompt: PermissionPrompt,
     /// The other asks of a session on another host.
@@ -736,7 +738,6 @@ impl App {
         storage: StateDir,
         available_models: Arc<ArcSwapOption<ModelList>>,
         picker_memory: Arc<PickerMemory>,
-        mcp_reader: McpSnapshotReader,
         lua_command_reader: LuaCommandReader,
         keymap_reader: KeymapReader,
         input_rules_reader: InputRulesReader,
@@ -744,7 +745,6 @@ impl App {
         ui_config: UiConfig,
         history: InputHistory,
         permissions: Arc<PermissionManager>,
-        custom_commands: Arc<[maki_agent::command::CustomCommand]>,
         lua_event_handle: EventHandle,
     ) -> Self {
         scrollbar::set_enabled(ui_config.scrollbar);
@@ -767,7 +767,7 @@ impl App {
             chat_index: HashMap::new(),
             deleted_tasks: HashSet::new(),
             input_box,
-            command_palette: CommandPalette::new(custom_commands, mcp_reader, lua_command_reader),
+            command_palette: CommandPalette::new(lua_command_reader),
             theme_picker: ThemePicker::new(),
             model_picker: ModelPicker::new(available_models).sharing(picker_memory),
             login_picker: LoginPicker::new(),
@@ -784,6 +784,7 @@ impl App {
             plugin_picker: PluginPicker::default(),
             search_modal: SearchModal::new(),
             file_picker: FilePickerModal::new(),
+            lists: HostLists::default(),
             pack_review: PackReview::new(),
             permission_prompt: PermissionPrompt::new(),
             host_forms: HostForms::default(),
@@ -1865,11 +1866,7 @@ impl App {
 
     fn run_builtin_action(&mut self, action: BuiltinAction) -> (bool, Vec<Action>) {
         let handled = match action {
-            BuiltinAction::FilePicker if self.elsewhere.is_some() => self.open_hosts_files(),
-            BuiltinAction::FilePicker => {
-                self.file_picker.open(&self.state.session.cwd);
-                true
-            }
+            BuiltinAction::FilePicker => self.open_files(),
             BuiltinAction::Search => {
                 let chat = &self.chats[self.active_chat];
                 self.search_modal
@@ -2620,7 +2617,7 @@ impl App {
             Sending::AuthRetry | Sending::Nothing => vec![],
             Sending::Exit => self.quit(),
             Sending::Shell(prefix) => self.run_shell_line(prefix),
-            // The palette passes by one with more arguments than it takes.
+            // The palette was closed over it.
             Sending::Message if self.is_host_command(&sub.text) => self.run_on_host(sub.text),
             Sending::Message if self.is_main_chat() => self.submit_or_queue(sub.into()),
             Sending::Message => self.queue_for_subagent(sub.into()),
@@ -2832,7 +2829,7 @@ impl App {
         #[cfg(not(test))]
         let projected = Dirty::NO;
         projected
-            | self.tick_hosts_files()
+            | self.tick_files()
             | self.float_mgr.tick()
             | self.tick_typeahead()
             | self.tick_host_windows()
@@ -2842,12 +2839,11 @@ impl App {
             | self.poll_mouse_paste()
             | self.btw_modal.poll()
             | self.status_bar.clear_expired_hint()
-            | self.command_palette.refresh(&self.input_box.buffer)
             | self.model_picker.refresh()
             | self.poll_input_rules()
             | Dirty::from(self.input_box.poll_decor())
             | self.tick_plan()
-            | self.tick_file_picker()
+            | self.file_picker.tick()
             | self.tick_input_changed()
             | self.tick_background_moves()
             | Dirty::any(self.chats.iter_mut().map(Chat::tick))
@@ -2900,14 +2896,6 @@ impl App {
             self.input_box
                 .buffer
                 .set_rules(RuleSet::with_plugins(&plugin_rules));
-        }
-        dirty
-    }
-
-    fn tick_file_picker(&mut self) -> Dirty {
-        let (dirty, flash) = self.file_picker.tick();
-        if let Some(flash) = flash {
-            self.status_bar.flash(flash);
         }
         dirty
     }

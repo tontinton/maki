@@ -26,10 +26,10 @@ use maki_agent::types::append_annotation;
 use maki_agent::user_shell::read_told;
 use maki_agent::{DisplayItem, SessionControl, ToolOutput, display_order, observation_detail};
 use maki_config::{ClockFormat, ToolOutputLines, UiConfig};
-use maki_lua::{ChatItem, LuaCommandInfo, WinView};
+use maki_lua::{ChatItem, WinView};
 use maki_protocol::{
-    ChunkKind, CompactionStage, RunOutcome, SessionEvent, SessionId, ShellRun, SteerKind, Subagent,
-    TaskEnd, ToolBodyPatch, ToolCall,
+    ChunkKind, CommandInfo, CompactionStage, RunOutcome, SessionEvent, SessionId, ShellRun,
+    SteerKind, Subagent, TaskEnd, ToolBodyPatch, ToolCall,
 };
 use maki_providers::{ContentBlock, ImageSource, Message, RequestOptions, Role, format_tokens};
 use maki_storage::id::MakiId;
@@ -579,10 +579,10 @@ impl Chat {
         area: Rect,
         has_selection: bool,
         images_visible: bool,
-        lua_commands: &[LuaCommandInfo],
+        commands: &[CommandInfo],
     ) {
         self.messages_panel
-            .view(frame, area, has_selection, images_visible, lua_commands);
+            .view(frame, area, has_selection, images_visible, commands);
     }
 
     pub fn scroll_pos(&self) -> ScrollPos {

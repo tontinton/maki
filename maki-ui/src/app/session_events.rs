@@ -378,6 +378,7 @@ impl App {
                 }
             }
             SessionEvent::Mcp { .. } => self.mcp_picker.show(&self.view),
+            SessionEvent::Commands { .. } => self.offer_commands(),
             SessionEvent::PermissionRules(rules) => self.permissions_picker.show(&rules),
             SessionEvent::Ui(event) => self.follow_ui(&event),
             SessionEvent::TaskForgotten { call, part } => {
@@ -804,6 +805,7 @@ impl App {
             self.drop_forgotten(&call, part.as_deref());
         }
         self.mcp_picker.show(&self.view);
+        self.offer_commands();
         if attached {
             self.follow_plan_file();
             self.follow_plan_offer();

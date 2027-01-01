@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use maki_agent::channel::try_recv;
-use maki_agent::{McpSnapshotReader, RunTracker, SessionMailbox};
+use maki_agent::{RunTracker, SessionMailbox};
 use maki_config::UiConfig;
 use maki_lua::test_support::{RequestProbe, probed_event_handle};
 use maki_lua::{InputRulesReader, KeymapReader, LuaCommandReader};
@@ -65,7 +65,6 @@ pub(super) fn open_tab(
         disk.storage.clone(),
         Arc::new(ArcSwapOption::empty()),
         Arc::default(),
-        McpSnapshotReader::empty(),
         LuaCommandReader::empty(),
         KeymapReader::empty(),
         InputRulesReader::empty(),
@@ -73,7 +72,6 @@ pub(super) fn open_tab(
         UiConfig::default(),
         InputHistory::default(),
         host.permissions(),
-        Arc::from([]),
         handle.clone(),
     );
     let deps = AgentDeps {

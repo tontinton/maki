@@ -399,7 +399,6 @@ impl World {
             storage.clone(),
             Arc::new(ArcSwapOption::empty()),
             Arc::default(),
-            handles.mcp_reader(),
             LuaCommandReader::empty(),
             KeymapReader::empty(),
             InputRulesReader::empty(),
@@ -407,7 +406,6 @@ impl World {
             UiConfig::default(),
             InputHistory::default(),
             permissions,
-            Arc::from([]),
             host.event_handle(),
         );
         handles.apply_to_app(&mut tab);

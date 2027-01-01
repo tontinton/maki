@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use maki_agent::permissions::PermissionManager;
 use maki_agent::{AgentConfig, HostPrompt, ToolOutputLines};
-use maki_config::project::{self, TrustMode};
+use maki_config::project::{self, TrustMode, TrustState};
 use maki_config::{PermissionsConfig, SessionDefaults};
 use maki_providers::Timeouts;
 use maki_server::testing::sessions::{block, copy_dir, log_in, state_dir, tear, unblock};
@@ -65,6 +65,7 @@ impl Disk {
             },
             tool_output_lines: ToolOutputLines::default(),
             permissions,
+            trust: TrustState::Inert,
             mcp: None,
             mcp_error: None,
             timeouts: Timeouts::default(),

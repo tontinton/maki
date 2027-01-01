@@ -639,7 +639,7 @@ impl FileIndex {
     ///
     /// A hand-published index has no walker to owe it anything, and its
     /// corpus already says for itself whether more is coming.
-    fn walk_owed(&self) -> bool {
+    pub fn walk_owed(&self) -> bool {
         if self.shared.detached {
             return false;
         }
@@ -730,6 +730,27 @@ impl FileIndex {
             walk.ended = None;
         }
         self.refresh();
+    }
+
+    /// [`Self::rescan`], unless the last walk ended within `age`: for a caller that asks
+    /// again until the walk is over, and would start the next one with that. A tree that a
+    /// tool marked waits out its `DEBOUNCE`, see [`Self::is_behind`].
+    pub fn rescan_after(&self, age: Duration) {
+        let is_fresh = {
+            let walk = lock(&self.shared.walk);
+            let ended = walk.ended.as_ref();
+            ended.is_some_and(|ended| ended.at.elapsed() < age)
+        };
+        if !is_fresh {
+            self.rescan();
+        }
+    }
+
+    /// Whether the list is still to change by what is known now, for a caller that holds no
+    /// reader and so has to ask again.
+    pub fn is_behind(&self) -> bool {
+        let is_marked = lock(&self.shared.walk).dirty;
+        self.walk_owed() || is_marked || !self.corpus().complete
     }
 
     /// Whether a cancel is pending. A walk starting from here clears it, so a

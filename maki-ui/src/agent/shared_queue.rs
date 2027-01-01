@@ -757,8 +757,7 @@ impl TabQueue {
         self.stop(Command::TaskStop { call });
     }
 
-    /// Has the host move {call} to the background, for a tab without the plugins of its
-    /// session.
+    /// Has the host move {call} to the background.
     pub(crate) fn move_to_background(&self, call: ToolCallId) -> oneshot::Receiver<MoveOutcome> {
         let (told, answer) = oneshot::channel();
         self.ask(mint_key(), Command::Background { call }, Asked::Move(told));

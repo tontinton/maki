@@ -7,12 +7,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::float::{Border, Dimension, FloatConfig, Split};
 use maki_agent::pick::{PickDid, PickKey, PickList, PickPatch, PickRow, RowId, RowSplice, Then};
 use maki_agent::tools::{MAIN_TASK_ID, ToolRegistry};
-use maki_agent::{McpSnapshotReader, SnapshotLine};
+use maki_agent::{ImageMediaType, ImageSource, SnapshotLine};
 use maki_lua::test_support::wait_next;
-use maki_lua::{
-    LuaCommandInfo, LuaCommandReader, PluginHost, PluginPermissions, PluginReach, SLICE_WARN,
-    UiAction,
-};
+use maki_lua::{PluginHost, PluginPermissions, PluginReach, SLICE_WARN, UiAction};
 use maki_protocol::{
     AskId, Command, CommandInfo, OpenPick, OpenWindow, PendingCall, PermissionAsk, ProjectAnswers,
     SessionEvent, SessionId, SessionView, SubscriptionId, ToolBodyPatch, ToolCallId, UiAnswer,
@@ -38,6 +35,7 @@ use crate::components::{Action, key};
 
 const LUA_COMMAND_RAN: &str = "lua command with args must reach the plugin";
 const LUA_COMMAND_NOT_SENT: &str = "lua command with args must not reach the model";
+const PROMPT_NOT_SENT: &str = "the prompt did not reach the model";
 const HANDLER_TIMEOUT: Duration = Duration::from_secs(30);
 const HANDLER_SILENT: &str = "the handler neither runs a command nor says why it cannot";
 const ALIASES: &str = "aliases";
@@ -135,10 +133,6 @@ fn popup_key(key: &str) -> UiInput {
 
 fn letters(text: &str) -> Vec<UiKey> {
     text.chars().map(|it| UiKey::Key(it.into())).collect()
-}
-
-fn palette(commands: LuaCommandReader) -> CommandPalette {
-    CommandPalette::new(Arc::from([]), McpSnapshotReader::empty(), commands)
 }
 
 fn command(hint: Option<&str>) -> CommandInfo {
@@ -240,10 +234,8 @@ impl There {
     }
 }
 
-/// The palette lets one with more arguments than it takes pass, and that is no prompt either.
 #[test_case(Some(""), "", RUN, false ; "alone")]
 #[test_case(Some(""), PASTED, "/memory two words", false ; "with_arguments")]
-#[test_case(None, PASTED, "/memory two words", false ; "with_more_than_it_takes")]
 #[test_case(Some(""), "", RUN, true ; "during_a_run")]
 fn a_command_of_a_plugin_goes_out_as_one(hint: Option<&str>, args: &str, line: &str, runs: bool) {
     let view = match runs {
@@ -263,22 +255,34 @@ fn a_command_of_a_plugin_goes_out_as_one(hint: Option<&str>, args: &str, line: &
     assert_eq!(there.boxed(), "");
 }
 
-/// The palette hides a lua command once the typed words pass its `max_args`, and a hidden
-/// command falls through to `handle_submit`, so a multi word `nargs` command must still be
-/// routed to its plugin.
+/// The user writes to the model, and begins with a word that is a command too.
+#[test_case(There::on_plugins ; "on_another_host")]
+#[test_case(There::on_plugins_here ; "in_this_process")]
+fn a_prompt_with_more_words_than_the_command_takes_goes_to_the_model(
+    open: fn(SessionView) -> There,
+) {
+    let mut there = open(SessionView {
+        commands: vec![command(None)],
+        ..view_with(config())
+    });
+    let image = ImageSource::new(ImageMediaType::Png, Arc::from(LINE));
+    there.app.input_box.attach_image(image);
+
+    let line = "/memory is confusing, fix it";
+    type_text(&mut there.app, line);
+    let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
+
+    let [Action::SendMessage(sent)] = &actions[..] else {
+        panic!("{PROMPT_NOT_SENT}");
+    };
+    assert_eq!((sent.text.as_str(), sent.images.len()), (line, 1));
+    assert_eq!(there.sent(), []);
+}
+
 #[test]
 fn typed_lua_command_with_args_executes() {
     let mut there = There::on_plugins_here(told(Vec::new()));
-    let commands = LuaCommandReader::from_commands(vec![LuaCommandInfo {
-        name: "/rename".into(),
-        description: "Rename the current session".into(),
-        plugin: "sessions".into(),
-        reach: PluginReach::new(PluginPermissions::trusted()),
-        max_args: usize::MAX,
-    }]);
-    there.app.command_palette = palette(commands);
-
-    let line = "/rename my title";
+    let line = "/memory my notes";
     type_text(&mut there.app, line);
     let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
 
@@ -295,7 +299,7 @@ fn commands_that_run_each_other_stop_at_the_cap() {
     host.load_source(ALIASES, RUN_EACH_OTHER).unwrap();
     let mut asked = host.take_ui_action_rx().unwrap();
     let mut there = There::on_plugins_here(told(Vec::new()));
-    there.app.command_palette = palette(host.command_reader());
+    there.app.command_palette = CommandPalette::new(host.command_reader());
     there.app.lua_event_handle = host.event_handle();
     let trusted = PluginReach::new(PluginPermissions::trusted());
     there.app.run_cmdline(PING, 1, &trusted).unwrap();

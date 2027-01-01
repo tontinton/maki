@@ -2,12 +2,8 @@ use std::mem;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use maki_agent::command::{COMPACT_DESCRIPTION, CustomCommand, PromptCommand};
-use maki_agent::{McpPromptInfo, McpSnapshot, McpSnapshotReader};
-use maki_lua::{
-    LuaCommandInfo, LuaCommandReader, LuaCommandSnapshot, Missing, Permission, PluginReach,
-    SENDS_PROMPT,
-};
+use maki_agent::command::COMPACT_DESCRIPTION;
+use maki_lua::{LuaCommandInfo, LuaCommandReader, Missing, Permission, PluginReach, SENDS_PROMPT};
 use maki_protocol::CommandInfo;
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Matcher, Nucleo, Utf32String};
@@ -19,7 +15,6 @@ use ratatui::widgets::{Clear, Paragraph};
 
 use crate::components::Reach;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
-use crate::repaint::{Dirty, Watch};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 
@@ -286,10 +281,7 @@ pub enum CommandAction {
 #[derive(Clone)]
 enum CommandType {
     Builtin(&'static BuiltinCommand),
-    Custom(usize),
-    McpPrompt(usize),
-    Lua(usize),
-    /// Of another host, which runs it.
+    /// Of the host of the session, which runs it.
     Offered(usize),
 }
 
@@ -304,8 +296,14 @@ fn slash_name(command: &CommandInfo) -> String {
     format!("{COMMAND_PREFIX}{}", command.name)
 }
 
-/// One that takes any says so with a hint.
-fn max_args(command: &CommandInfo) -> usize {
+fn is_named(command: &CommandInfo, slash_name: &str) -> bool {
+    let name = slash_name.strip_prefix(COMMAND_PREFIX);
+    name.is_some_and(|name| command.name.eq_ignore_ascii_case(name))
+}
+
+/// One that takes any says so with a hint. How many a plugin's command takes at most is not
+/// on the wire.
+pub(crate) fn max_args(command: &CommandInfo) -> usize {
     match command.hint {
         Some(_) => usize::MAX,
         None => 0,
@@ -330,13 +328,11 @@ pub struct CommandPalette {
     selected: usize,
     scroll_offset: usize,
     filtered: Vec<Match>,
-    custom: Arc<[CustomCommand]>,
-    mcp_reader: McpSnapshotReader,
-    mcp: Watch<McpSnapshot>,
-    lua_reader: LuaCommandReader,
-    lua: Watch<LuaCommandSnapshot>,
-    /// What another host runs of itself, see [`Self::offer`].
+    /// What the host of the session runs, see [`Self::offer`].
     offered: Vec<CommandInfo>,
+    /// The commands of plugins in this process, with what each reaches, for a plugin that runs
+    /// one of another. Nobody else needs to know more than the host offers.
+    lua_reader: LuaCommandReader,
     nucleo: Nucleo<CommandItem>,
     matcher: Matcher,
     current_arg_count: usize,
@@ -344,78 +340,43 @@ pub struct CommandPalette {
 }
 
 impl CommandPalette {
-    pub fn new(
-        custom_commands: Arc<[CustomCommand]>,
-        mcp_reader: McpSnapshotReader,
-        lua_reader: LuaCommandReader,
-    ) -> Self {
-        let mcp = mcp_reader.load_full();
-        let lua = Arc::clone(&lua_reader.load());
-        let nucleo = Self::build_nucleo(&custom_commands, &mcp.prompts, &lua.commands, &[]);
+    pub fn new(lua_reader: LuaCommandReader) -> Self {
         Self {
             synced_version: None,
             tracking_query: false,
             selected: 0,
             scroll_offset: 0,
             filtered: Vec::new(),
-            custom: custom_commands,
-            mcp_reader,
-            mcp: Watch::seeded(mcp),
-            lua_reader,
-            lua: Watch::seeded(lua),
             offered: Vec::new(),
-            nucleo,
+            lua_reader,
+            nucleo: Self::build_nucleo(&[]),
             matcher: Matcher::new(Config::DEFAULT),
             current_arg_count: 0,
             current_bang: false,
         }
     }
 
-    /// Every command the palette knows, in display order. The one place that
-    /// enumerates the five sources: matching and name lookup both read it.
-    fn items<'a>(
-        custom_commands: &'a [CustomCommand],
-        mcp_prompts: &'a [McpPromptInfo],
-        lua_commands: &'a [LuaCommandInfo],
-        offered: &'a [CommandInfo],
-    ) -> impl Iterator<Item = CommandItem> + 'a {
+    /// Every command the palette knows, in display order. Matching and name
+    /// lookup both read it.
+    fn items(offered: &[CommandInfo]) -> impl Iterator<Item = CommandItem> {
         let builtins = BUILTIN_COMMANDS.iter().map(|cmd| CommandItem {
             name: cmd.name.to_string(),
             max_args: cmd.max_args,
             command_type: CommandType::Builtin(cmd),
-        });
-        let prompt_commands =
-            PromptCommand::catalog(custom_commands, mcp_prompts).map(|(i, command)| CommandItem {
-                name: command.slash_name(),
-                max_args: if command.takes_args() { usize::MAX } else { 0 },
-                command_type: match command {
-                    PromptCommand::Custom(_) => CommandType::Custom(i),
-                    PromptCommand::Mcp(_) => CommandType::McpPrompt(i),
-                },
-            });
-        let lua = lua_commands.iter().enumerate().map(|(i, cmd)| CommandItem {
-            name: cmd.name.to_string(),
-            max_args: cmd.max_args,
-            command_type: CommandType::Lua(i),
         });
         let offered = offered.iter().enumerate().map(|(i, cmd)| CommandItem {
             name: slash_name(cmd),
             max_args: max_args(cmd),
             command_type: CommandType::Offered(i),
         });
-        builtins.chain(prompt_commands).chain(lua).chain(offered)
+        builtins.chain(offered)
     }
 
-    fn build_nucleo(
-        custom_commands: &[CustomCommand],
-        mcp_prompts: &[McpPromptInfo],
-        lua_commands: &[LuaCommandInfo],
-        offered: &[CommandInfo],
-    ) -> Nucleo<CommandItem> {
+    fn build_nucleo(offered: &[CommandInfo]) -> Nucleo<CommandItem> {
         let nucleo = Nucleo::new(Config::DEFAULT, Arc::new(|| {}), None, 1);
         let injector = nucleo.injector();
 
-        for item in Self::items(custom_commands, mcp_prompts, lua_commands, offered) {
+        for item in Self::items(offered) {
             injector.push(item, |item, cols| {
                 cols[0] = Utf32String::from(item.name.as_str());
             });
@@ -492,22 +453,12 @@ impl CommandPalette {
         self.selected = self.filtered.len();
     }
 
-    pub fn refresh(&mut self, input: &TextBuffer) -> Dirty {
-        let changed = self.mcp.poll(self.mcp_reader.load_full())
-            | self.lua.poll(Arc::clone(&self.lua_reader.load()));
-        if changed == Dirty::NO {
-            return Dirty::NO;
-        }
-        self.rebuild(input)
-    }
-
-    /// The commands another host runs, for a tab on a session of its. One a built-in
-    /// has the name of is that one's.
+    /// The commands the host of the session runs. One a built-in has the name of is that
+    /// one's.
     pub fn offer(&mut self, commands: &[CommandInfo], input: &TextBuffer) {
         let is_builtin = |command: &&CommandInfo| {
-            let name = slash_name(command);
             let mut builtins = BUILTIN_COMMANDS.iter();
-            builtins.any(|builtin| builtin.name.eq_ignore_ascii_case(&name))
+            builtins.any(|builtin| is_named(command, builtin.name))
         };
         let offered: Vec<_> = commands
             .iter()
@@ -516,34 +467,24 @@ impl CommandPalette {
             .collect();
         if offered != self.offered {
             self.offered = offered;
-            let _ = self.rebuild(input);
+            self.rebuild(input);
         }
     }
 
-    pub fn is_offered(&self, name: &str) -> bool {
-        self.offered
-            .iter()
-            .any(|command| slash_name(command) == name)
+    pub fn offered(&self, name: &str) -> Option<&CommandInfo> {
+        self.offered.iter().find(|command| is_named(command, name))
     }
 
     /// Whether the host of the session expands `name` in the prompt that leads with it.
     pub fn is_expanded(&self, name: &str) -> bool {
-        self.is_offered(name)
-            || self.find_custom_command(name).is_some()
-            || self.find_mcp_prompt(name).is_some()
+        self.offered(name).is_some_and(|command| !command.plugin)
     }
 
-    fn rebuild(&mut self, input: &TextBuffer) -> Dirty {
-        self.nucleo = Self::build_nucleo(
-            &self.custom,
-            self.mcp_prompts(),
-            self.lua_commands(),
-            &self.offered,
-        );
+    fn rebuild(&mut self, input: &TextBuffer) {
+        self.nucleo = Self::build_nucleo(&self.offered);
         if !self.tracking_query {
-            return Dirty::NO;
+            return;
         }
-        let was_open = self.is_open();
         let selected = self.filtered.get(self.selected).map(|m| m.name.clone());
         self.sync(input.value());
         if let Some(name) = selected
@@ -551,7 +492,6 @@ impl CommandPalette {
         {
             self.selected = index;
         }
-        Dirty::from(was_open || self.is_open())
     }
 
     /// The box keeps one buffer for life and its version only climbs, so a
@@ -711,9 +651,6 @@ impl CommandPalette {
     fn item_has_args(&self, m: &Match) -> bool {
         match m.command_type {
             CommandType::Builtin(cmd) => cmd.max_args > 0,
-            CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).takes_args(),
-            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts()[i]).takes_args(),
-            CommandType::Lua(i) => self.lua_commands()[i].max_args > 0,
             CommandType::Offered(i) => max_args(&self.offered[i]) > 0,
         }
     }
@@ -721,9 +658,6 @@ impl CommandPalette {
     fn item_description(&self, m: &Match) -> &str {
         match m.command_type {
             CommandType::Builtin(cmd) => cmd.description,
-            CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).description(),
-            CommandType::McpPrompt(i) => PromptCommand::Mcp(&self.mcp_prompts()[i]).description(),
-            CommandType::Lua(i) => &self.lua_commands()[i].description,
             CommandType::Offered(i) => &self.offered[i].description,
         }
     }
@@ -747,60 +681,42 @@ impl CommandPalette {
     /// alias names one command on purpose, and a typo should report itself
     /// instead of running the closest neighbor.
     fn find_item(&self, name: &str) -> Option<CommandItem> {
-        let (mcp, lua) = (self.mcp_prompts(), self.lua_commands());
-        Self::items(&self.custom, mcp, lua, &self.offered)
-            .find(|item| item.name.eq_ignore_ascii_case(name))
+        Self::items(&self.offered).find(|item| item.name.eq_ignore_ascii_case(name))
     }
 
     /// Hands back the registered spelling, because that is the only one
     /// [`crate::app::App`] dispatches on. `Err` goes back to the plugin as is.
+    ///
+    /// A plugin can run a command right behind its registration, ahead of the word of the
+    /// host, so those of this process are read where plugins register them.
     pub fn resolve_for_plugin(&self, name: &str, caller: &PluginReach) -> Result<String, String> {
-        let item = self
-            .find_item(name)
-            .ok_or_else(|| format!("unknown command '{name}'"))?;
-        match self.plugin_refusal(&item, caller) {
-            Some(refusal) => Err(refusal),
-            None => Ok(item.name),
-        }
-    }
-
-    fn plugin_refusal(&self, item: &CommandItem, caller: &PluginReach) -> Option<String> {
-        let access = match item.command_type {
-            CommandType::Builtin(cmd) => cmd.plugin_access,
-            CommandType::Custom(_) | CommandType::McpPrompt(_) | CommandType::Offered(_) => {
-                SUBMITS_PROMPT
-            }
-            CommandType::Lua(i) => {
-                return caller
-                    .first_missing(&self.lua_commands()[i].reach)
-                    .map(|missing| missing.refusal(&item.name));
-            }
+        let item = self.find_item(name);
+        let access = match item.as_ref().map(|item| &item.command_type) {
+            Some(CommandType::Builtin(command)) => Some(command.plugin_access),
+            Some(CommandType::Offered(i)) if !self.offered[*i].plugin => Some(SUBMITS_PROMPT),
+            _ => None,
         };
-        access.refusal(&item.name, caller)
+        let command = self.find_lua_command(name).filter(|_| access.is_none());
+        let (name, refusal) = match (command, item) {
+            (Some(LuaCommandInfo { name, reach, .. }), _) => {
+                let missing = caller.first_missing(&reach);
+                let refusal = missing.map(|missing| missing.refusal(&name));
+                (name.to_string(), refusal)
+            }
+            (None, Some(CommandItem { name, .. })) => {
+                let refusal = access.unwrap_or(SUBMITS_PROMPT).refusal(&name, caller);
+                (name, refusal)
+            }
+            (None, None) => return Err(format!("unknown command '{name}'")),
+        };
+        refusal.map_or(Ok(name), Err)
     }
 
-    pub fn find_custom_command(&self, display_name: &str) -> Option<&CustomCommand> {
-        let name = display_name.strip_prefix(COMMAND_PREFIX)?;
-        self.custom
-            .iter()
-            .find(|&cmd| PromptCommand::Custom(cmd).is_named(name))
-    }
-
-    pub fn find_mcp_prompt(&self, slash_name: &str) -> Option<&McpPromptInfo> {
-        let name = slash_name.strip_prefix('/')?;
-        self.mcp_prompts().iter().find(|p| p.display_name == name)
-    }
-
-    pub fn find_lua_command(&self, name: &str) -> Option<&LuaCommandInfo> {
-        self.lua_commands().iter().find(|c| c.name.as_ref() == name)
-    }
-
-    fn mcp_prompts(&self) -> &[McpPromptInfo] {
-        self.mcp.get().map_or(&[], |s| &s.prompts)
-    }
-
-    pub fn lua_commands(&self) -> &[LuaCommandInfo] {
-        self.lua.get().map_or(&[], |s| &s.commands)
+    pub fn find_lua_command(&self, name: &str) -> Option<LuaCommandInfo> {
+        let known = self.lua_reader.load();
+        let mut commands = known.commands.iter();
+        let command = commands.find(|command| command.name.eq_ignore_ascii_case(name));
+        command.cloned()
     }
 
     pub fn view(
@@ -929,50 +845,58 @@ fn highlighted_spans<'a>(
 mod tests {
     use super::*;
     use crate::components::key;
-    use crate::repaint::expect::{OWED, QUIET};
-    use maki_agent::McpPromptArg;
     use maki_agent::command::COMPACT_NAME;
     use maki_lua::PluginPermissions;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::style::{Color, Modifier};
+    use std::slice::from_ref;
     use test_case::test_case;
 
-    fn empty_snapshot() -> McpSnapshotReader {
-        McpSnapshotReader::empty()
+    const REVIEW: &str = "/project:review";
+    const FIX: &str = "/user:fix";
+    const MCP_REVIEW: &str = "/myserver:code-review";
+    const MCP_SUMMARY: &str = "/myserver:summarize";
+    const MEMORY: &str = "/memory";
+    const RENAME: &str = "/rename";
+    const NEWS: &str = "/deploy";
+    const ANY: Option<&str> = Some("arguments");
+
+    fn command(slash_name: &str, hint: Option<&str>, plugin: bool) -> CommandInfo {
+        CommandInfo {
+            name: slash_name.trim_start_matches('/').to_owned(),
+            description: "d".into(),
+            hint: hint.map(str::to_owned),
+            plugin,
+        }
+    }
+
+    /// A command from a file, a prompt of an MCP server and a command of a plugin, each with
+    /// arguments and without.
+    fn hosted() -> Vec<CommandInfo> {
+        vec![
+            command(REVIEW, ANY, false),
+            command(FIX, None, false),
+            command(MCP_REVIEW, Some("<diff>"), false),
+            command(MCP_SUMMARY, None, false),
+            command(RENAME, Some(""), true),
+            command(MEMORY, None, true),
+        ]
+    }
+
+    fn synced_with(input: &str, commands: &[CommandInfo]) -> CommandPalette {
+        let mut p = CommandPalette::new(LuaCommandReader::empty());
+        p.offer(commands, &TextBuffer::new(String::new()));
+        p.sync(input);
+        p
     }
 
     fn synced(input: &str) -> CommandPalette {
-        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), LuaCommandReader::empty());
-        p.sync(input);
-        p
+        synced_with(input, &[])
     }
 
-    fn synced_with_custom(input: &str, custom: Arc<[CustomCommand]>) -> CommandPalette {
-        let mut p = CommandPalette::new(custom, empty_snapshot(), LuaCommandReader::empty());
-        p.sync(input);
-        p
-    }
-
-    fn sample_custom() -> Arc<[CustomCommand]> {
-        Arc::from([
-            CustomCommand {
-                name: "review".into(),
-                description: "Code review".into(),
-                content: "Review $ARGUMENTS".into(),
-                scope: maki_agent::command::CommandScope::Project,
-                accepts_args: true,
-                argument_hint: None,
-            },
-            CustomCommand {
-                name: "fix".into(),
-                description: "Quick fix".into(),
-                content: "Fix the code".into(),
-                scope: maki_agent::command::CommandScope::User,
-                accepts_args: false,
-                argument_hint: None,
-            },
-        ])
+    fn names(p: &CommandPalette) -> Vec<&str> {
+        p.filtered.iter().map(|item| item.name.as_str()).collect()
     }
 
     /// A builtin is open to plugins only when it neither reads nor changes a
@@ -994,15 +918,21 @@ mod tests {
     }
 
     #[test]
-    fn slash_shows_builtins_plus_extras() {
-        let builtin_count = synced("/").filtered.len();
-        assert!(builtin_count > 0);
+    fn a_slash_shows_the_builtins_and_what_the_host_offers() {
+        let builtins = synced("/").filtered.len();
+        assert!(builtins > 0);
+        let shown = synced_with("/", &hosted());
+        let offered: Vec<String> = hosted().iter().map(slash_name).collect();
+        assert_eq!(names(&shown)[builtins..], offered);
+    }
 
-        let with_custom = synced_with_custom("/", sample_custom());
-        assert_eq!(with_custom.filtered.len(), builtin_count + 2);
-
-        let with_prompts = synced_with_prompts("/");
-        assert_eq!(with_prompts.filtered.len(), builtin_count + 2);
+    /// The host lists `/compact` for clients without built-ins.
+    #[test]
+    fn a_builtin_is_there_once() {
+        let compact = command(COMPACT_NAME, ANY, false);
+        let p = synced_with("/", &[compact]);
+        assert_eq!(p.filtered.len(), synced("/").filtered.len());
+        assert!(!p.is_expanded("/compact"));
     }
 
     #[test]
@@ -1021,12 +951,16 @@ mod tests {
         assert_eq!(p.is_open(), expect_active);
     }
 
-    #[test]
-    fn filter_custom_by_substring() {
-        let p = synced_with_custom("/review", sample_custom());
-        assert!(p.is_open());
-        assert_eq!(p.filtered.len(), 1);
-        assert!(matches!(p.filtered[0].command_type, CommandType::Custom(0)));
+    #[test_case("/review", &[REVIEW, MCP_REVIEW] ; "of_a_file_and_a_server")]
+    #[test_case("/memo", &[MEMORY] ; "of_a_plugin")]
+    fn an_offered_command_is_found_by_a_part_of_its_name(input: &str, expected: &[&str]) {
+        let p = synced_with(input, &hosted());
+        let mut found = names(&p);
+        found.retain(|name| hosted().iter().any(|command| is_named(command, name)));
+        found.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(found, expected);
     }
 
     #[test]
@@ -1040,7 +974,7 @@ mod tests {
 
     #[test]
     fn confirm_when_inactive_returns_none() {
-        let p = CommandPalette::new(Arc::from([]), empty_snapshot(), LuaCommandReader::empty());
+        let p = CommandPalette::new(LuaCommandReader::empty());
         assert!(p.confirm("").is_none());
     }
 
@@ -1074,16 +1008,16 @@ mod tests {
         assert_eq!(p.is_open(), expect_active);
     }
 
-    #[test]
-    fn custom_command_with_args_stays_active() {
-        let p = synced_with_custom("/project:review some args", sample_custom());
-        assert!(p.is_open());
-    }
-
-    #[test]
-    fn custom_command_without_args_hides_on_an_arg() {
-        let p = synced_with_custom("/user:fix now", sample_custom());
-        assert!(!p.is_open());
+    #[test_case("/project:review some args", true ; "a_file_with_arguments")]
+    #[test_case("/user:fix now", false ; "a_file_without")]
+    #[test_case("/myserver:code-review some diff", true ; "a_prompt_with_arguments")]
+    #[test_case("/myserver:summarize now", false ; "a_prompt_without")]
+    #[test_case("/rename", true ; "a_plugin_alone")]
+    #[test_case("/rename my title", true ; "a_plugin_with_arguments")]
+    #[test_case("/memory ", true ; "a_plugin_with_a_space_behind")]
+    #[test_case("/memory is confusing", false ; "a_plugin_without")]
+    fn an_offered_command_shows_while_it_takes_what_is_typed(input: &str, shown: bool) {
+        assert_eq!(synced_with(input, &hosted()).is_open(), shown);
     }
 
     #[test_case("/cd", "/cd", ""              ; "no_args")]
@@ -1094,193 +1028,21 @@ mod tests {
     #[test_case("/cpt", "/compact", ""    ; "fuzzy-match-2")]
     #[test_case("/btw hello world", "/btw", "hello world" ; "btw_multi_word")]
     fn confirm_parses_args(input: &str, expected_name: &str, expected_args: &str) {
-        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), LuaCommandReader::empty());
-        p.sync(input);
-        let cmd = p.confirm(input).unwrap();
+        let cmd = synced(input).confirm(input).unwrap();
         assert_eq!(cmd.name, expected_name);
         assert_eq!(cmd.args, expected_args);
     }
 
-    #[test]
-    fn confirm_custom_command() {
-        let custom = sample_custom();
-        let mut p = CommandPalette::new(custom, empty_snapshot(), LuaCommandReader::empty());
-        p.sync("/project:review");
-        assert!(p.is_open());
-        let cmd = p.confirm("/project:review some-file.rs").unwrap();
-        assert_eq!(cmd.name, "/project:review");
-        assert_eq!(cmd.args, "some-file.rs");
-    }
-
-    #[test]
-    fn find_custom_command_lookup() {
-        let custom = sample_custom();
-        let p = CommandPalette::new(custom, empty_snapshot(), LuaCommandReader::empty());
-        let found = p.find_custom_command("/project:review");
-        assert!(found.is_some());
-        assert_eq!(found.unwrap().content, "Review $ARGUMENTS");
-        assert!(p.find_custom_command("/nonexistent").is_none());
-    }
-
-    fn sample_prompts() -> McpSnapshotReader {
-        McpSnapshotReader::from_snapshot(McpSnapshot {
-            infos: vec![],
-            prompts: vec![
-                McpPromptInfo {
-                    display_name: "myserver:code-review".into(),
-                    qualified_name: "myserver/code-review".into(),
-                    description: "Review code changes".into(),
-                    arguments: vec![McpPromptArg {
-                        name: "diff".into(),
-                        description: "The diff".into(),
-                        required: true,
-                    }],
-                },
-                McpPromptInfo {
-                    display_name: "myserver:summarize".into(),
-                    qualified_name: "myserver/summarize".into(),
-                    description: "Summarize text".into(),
-                    arguments: vec![],
-                },
-            ],
-            pids: vec![],
-            generation: 0,
-        })
-    }
-
-    fn synced_with_prompts(input: &str) -> CommandPalette {
-        let mut p = CommandPalette::new(Arc::from([]), sample_prompts(), LuaCommandReader::empty());
-        p.sync(input);
-        p
-    }
-
-    #[test]
-    fn filter_mcp_prompt_by_substring() {
-        let p = synced_with_prompts("/code");
-        assert!(p.is_open());
-        assert_eq!(p.filtered.len(), 1);
-        assert!(matches!(
-            p.filtered[0].command_type,
-            CommandType::McpPrompt(0)
-        ));
-    }
-
-    #[test]
-    fn mcp_prompt_with_args_stays_active() {
-        let p = synced_with_prompts("/myserver:code-review some diff");
-        assert!(p.is_open());
-    }
-
-    #[test]
-    fn mcp_prompt_without_args_hides_on_an_arg() {
-        let p = synced_with_prompts("/myserver:summarize now");
-        assert!(
-            !p.filtered
-                .iter()
-                .any(|f| matches!(f.command_type, CommandType::McpPrompt(1)))
-        );
-    }
-
-    #[test]
-    fn find_mcp_prompt_lookup() {
-        let p = synced_with_prompts("/");
-        let found = p.find_mcp_prompt("/myserver:code-review");
-        assert!(found.is_some());
-        assert_eq!(found.unwrap().qualified_name, "myserver/code-review");
-        assert!(p.find_mcp_prompt("/nonexistent").is_none());
-    }
-
-    /// ACP advertises `compact` plus [`PromptCommand::catalog`] without the
-    /// `/`, so each of those names typed here has to reach the same command.
-    #[test]
-    fn palette_runs_every_name_acp_advertises() {
-        let custom = sample_custom();
-        let prompts = sample_prompts().load().prompts.clone();
-        let p = CommandPalette::new(custom.clone(), sample_prompts(), LuaCommandReader::empty());
-        let compact = p.find_item(&format!("{COMMAND_PREFIX}{COMPACT_NAME}"));
-        assert!(matches!(
-            compact.map(|item| item.command_type),
-            Some(CommandType::Builtin(_))
-        ));
-        for (_, command) in PromptCommand::catalog(&custom, &prompts) {
-            let item = p.find_item(&format!("{COMMAND_PREFIX}{command}"));
-            let same = match (item.map(|item| item.command_type), command) {
-                (Some(CommandType::Custom(i)), PromptCommand::Custom(cmd)) => custom[i] == *cmd,
-                (Some(CommandType::McpPrompt(i)), PromptCommand::Mcp(prompt)) => {
-                    prompts[i].qualified_name == prompt.qualified_name
-                }
-                _ => false,
-            };
-            assert!(same, "{command} does not reach the same command in the TUI");
-        }
-    }
-
-    #[test]
-    fn confirm_mcp_prompt_parses_args() {
-        let input = "/myserver:code-review my-diff-content";
-        let mut p = synced_with_prompts(input);
-        p.selected = p
-            .filtered
-            .iter()
-            .position(|f| matches!(f.command_type, CommandType::McpPrompt(0)))
-            .unwrap();
-        let cmd = p.confirm(input).unwrap();
-        assert_eq!(cmd.name, "/myserver:code-review");
-        assert_eq!(cmd.args, "my-diff-content");
-    }
-
-    #[test]
-    fn mcp_update_clears_old_prompts() {
-        let reader = sample_prompts();
-        let mut p = CommandPalette::new(Arc::from([]), reader, LuaCommandReader::empty());
-
-        let input = TextBuffer::new("/".into());
-        assert!(p.is_active(&input));
-        let initial_count = p
-            .filtered
-            .iter()
-            .filter(|f| matches!(f.command_type, CommandType::McpPrompt(_)))
-            .count();
-        assert_eq!(initial_count, 2, "Should have 2 MCP prompts initially");
-
-        let updated_reader = McpSnapshotReader::from_snapshot(McpSnapshot {
-            infos: vec![],
-            prompts: vec![McpPromptInfo {
-                display_name: "myserver:new-prompt".into(),
-                qualified_name: "myserver/new-prompt".into(),
-                description: "A new prompt".into(),
-                arguments: vec![],
-            }],
-            pids: vec![],
-            generation: 1,
-        });
-
-        p.mcp_reader = updated_reader;
-        assert_eq!(p.refresh(&input), Dirty::YES, "{OWED}");
-        assert_eq!(p.refresh(&input), Dirty::NO, "{QUIET}");
-
-        let updated_count = p
-            .filtered
-            .iter()
-            .filter(|f| matches!(f.command_type, CommandType::McpPrompt(_)))
-            .count();
-        assert_eq!(
-            updated_count, 1,
-            "Should have only 1 MCP prompt after update"
-        );
-
-        assert!(!p.filtered.is_empty(), "Should have filtered results");
-        let prompt = &p
-            .filtered
-            .iter()
-            .find(|f| matches!(f.command_type, CommandType::McpPrompt(_)))
-            .expect("Should have at least one MCP prompt");
-        match &prompt.command_type {
-            CommandType::McpPrompt(i) => {
-                assert_eq!(p.mcp_prompts()[*i].display_name, "myserver:new-prompt");
-            }
-            _ => panic!("Should have MCP prompt"),
-        }
+    #[test_case(REVIEW, "some-file.rs", true ; "from_a_file")]
+    #[test_case(MCP_REVIEW, "my-diff-content", true ; "a_prompt_of_a_server")]
+    #[test_case(RENAME, "my new title", false ; "of_a_plugin")]
+    fn an_offered_command_runs_with_its_arguments(name: &str, args: &str, is_expanded: bool) {
+        let input = format!("{name} {args}");
+        let p = synced_with(&input, &hosted());
+        let cmd = p.confirm(&input).unwrap();
+        assert_eq!((cmd.name.as_str(), cmd.args.as_str()), (name, args));
+        assert_eq!(p.is_expanded(name), is_expanded);
+        assert!(p.offered(name).is_some());
     }
 
     #[test_case("/cmp", "/compact" ; "compact_fuzzy")]
@@ -1302,103 +1064,6 @@ mod tests {
         );
     }
 
-    fn sample_lua_commands() -> LuaCommandReader {
-        LuaCommandReader::from_commands(vec![
-            LuaCommandInfo {
-                name: Arc::from("/memory"),
-                description: Arc::from("View memory files"),
-                plugin: Arc::from("memory"),
-                reach: PluginReach::new(PluginPermissions::trusted()),
-                max_args: 0,
-            },
-            LuaCommandInfo {
-                name: Arc::from("/deploy"),
-                description: Arc::from("Deploy the project"),
-                plugin: Arc::from("deploy_plugin"),
-                reach: PluginReach::new(PluginPermissions::trusted()),
-                max_args: 0,
-            },
-        ])
-    }
-
-    fn synced_with_nargs(input: &str, max_args: usize) -> CommandPalette {
-        let reader = LuaCommandReader::from_commands(vec![LuaCommandInfo {
-            name: Arc::from("/rename"),
-            description: Arc::from("Rename the current session"),
-            plugin: Arc::from("sessions"),
-            reach: PluginReach::new(PluginPermissions::trusted()),
-            max_args,
-        }]);
-        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), reader);
-        p.sync(input);
-        p
-    }
-
-    #[test_case("/rename", usize::MAX, true           ; "nargs_plus_no_args")]
-    #[test_case("/rename ", usize::MAX, true          ; "nargs_plus_trailing_space")]
-    #[test_case("/rename my title", usize::MAX, true  ; "nargs_plus_multi_word")]
-    #[test_case("/rename title", 1, true              ; "nargs_one_single_word")]
-    #[test_case("/rename my title", 1, false          ; "nargs_one_too_many")]
-    #[test_case("/rename", 0, true                    ; "nargs_zero_no_args")]
-    #[test_case("/rename title", 0, false             ; "nargs_zero_with_arg")]
-    fn lua_command_respects_nargs(input: &str, max_args: usize, expect_active: bool) {
-        assert_eq!(synced_with_nargs(input, max_args).is_open(), expect_active);
-    }
-
-    #[test]
-    fn confirm_lua_command_keeps_multi_word_args() {
-        let input = "/rename my new title";
-        let cmd = synced_with_nargs(input, usize::MAX).confirm(input).unwrap();
-        assert_eq!(cmd.name, "/rename");
-        assert_eq!(cmd.args, "my new title");
-    }
-
-    fn synced_with_lua(input: &str) -> CommandPalette {
-        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), sample_lua_commands());
-        p.sync(input);
-        p
-    }
-
-    #[test]
-    fn lua_commands_appear_in_unfiltered_list() {
-        let p = synced_with_lua("/");
-        let lua_count = p
-            .filtered
-            .iter()
-            .filter(|f| matches!(f.command_type, CommandType::Lua(_)))
-            .count();
-        assert_eq!(lua_count, 2);
-    }
-
-    #[test]
-    fn lua_command_filtered_by_substring() {
-        let p = synced_with_lua("/mem");
-        assert!(p.is_open());
-        let found = p
-            .filtered
-            .iter()
-            .any(|f| matches!(f.command_type, CommandType::Lua(_)) && f.name == "/memory");
-        assert!(found);
-    }
-
-    #[test]
-    fn find_lua_command_returns_matching_entry() {
-        let p = synced_with_lua("/");
-        let found = p.find_lua_command("/memory");
-        assert!(found.is_some());
-        assert_eq!(found.unwrap().plugin.as_ref(), "memory");
-        assert!(p.find_lua_command("/nonexistent").is_none());
-    }
-
-    #[test]
-    fn confirm_lua_command_parses_args() {
-        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), sample_lua_commands());
-        p.sync("/memory");
-        let cmd = p.confirm("/memory some-arg").unwrap();
-        assert_eq!(cmd.name, "/memory");
-        assert_eq!(cmd.args, "some-arg");
-    }
-
     #[test]
     fn packupdate_bang_reaches_the_builtin_handler() {
         let input = "/packupdate! ++lockfile demo";
@@ -1410,16 +1075,7 @@ mod tests {
 
     #[test]
     fn exact_match_ranks_first_without_hiding_fuzzy_matches() {
-        let reader = LuaCommandReader::from_commands(vec![LuaCommandInfo {
-            name: Arc::from("/models"),
-            description: Arc::from("List models"),
-            plugin: Arc::from("models"),
-            reach: PluginReach::new(PluginPermissions::trusted()),
-            max_args: 0,
-        }]);
-        let mut palette = CommandPalette::new(Arc::from([]), empty_snapshot(), reader);
-
-        palette.sync("/model");
+        let mut palette = synced_with("/model", &[command("/models", None, true)]);
 
         assert_eq!(palette.filtered[0].name, "/model");
         assert!(palette.filtered.iter().any(|item| item.name == "/models"));
@@ -1438,102 +1094,74 @@ mod tests {
     }
 
     #[test]
-    fn lua_commands_update_on_publish() {
-        let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
-        writer.publish(vec![LuaCommandInfo {
-            name: Arc::from("/old"),
-            description: Arc::from("old command"),
-            plugin: Arc::from("p"),
-            reach: PluginReach::new(PluginPermissions::trusted()),
-            max_args: 0,
-        }]);
-        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), reader);
+    fn a_new_offer_takes_the_place_of_the_last_one() {
+        let mut p = synced_with("/", &hosted());
         let input = TextBuffer::new("/".into());
-        assert!(p.is_active(&input));
-        let initial_lua = p
-            .filtered
-            .iter()
-            .filter(|f| matches!(f.command_type, CommandType::Lua(_)))
-            .count();
-        assert_eq!(initial_lua, 1);
-
-        writer.publish(vec![
-            LuaCommandInfo {
-                name: Arc::from("/new1"),
-                description: Arc::from("new"),
-                plugin: Arc::from("p"),
-                reach: PluginReach::new(PluginPermissions::trusted()),
-                max_args: 0,
-            },
-            LuaCommandInfo {
-                name: Arc::from("/new2"),
-                description: Arc::from("new2"),
-                plugin: Arc::from("p"),
-                reach: PluginReach::new(PluginPermissions::trusted()),
-                max_args: 0,
-            },
-        ]);
-        assert_eq!(p.refresh(&input), Dirty::YES, "{OWED}");
-        let updated_lua = p
-            .filtered
-            .iter()
-            .filter(|f| matches!(f.command_type, CommandType::Lua(_)))
-            .count();
-        assert_eq!(updated_lua, 2);
-        assert!(p.find_lua_command("/old").is_none());
-        assert!(p.find_lua_command("/new1").is_some());
+        p.offer(&[command(NEWS, None, true)], &input);
+        assert!(names(&p).contains(&NEWS));
+        assert!(p.offered(MEMORY).is_none() && !names(&p).contains(&MEMORY));
     }
 
     #[test]
-    fn unmatched_search_picks_up_lua_commands_until_dismissed() {
-        let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
-        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), reader);
-        let input = TextBuffer::new("/deploy".into());
+    fn unmatched_search_picks_up_an_offer_until_dismissed() {
+        let mut p = synced("");
+        let input = TextBuffer::new(NEWS.into());
         assert!(!p.is_active(&input));
 
-        let commands = sample_lua_commands().load().commands.clone();
-        writer.publish(commands.clone());
-        assert_eq!(p.refresh(&input), Dirty::YES, "{OWED}");
-        assert_eq!(p.enter_target(&input).as_deref(), Some(input.value()));
+        p.offer(&[command(NEWS, None, true)], &input);
+        assert_eq!(p.enter_target(&input).as_deref(), Some(NEWS));
 
         p.handle_key(key(KeyCode::Esc), &input);
-        writer.publish(commands);
-        assert_eq!(p.refresh(&input), Dirty::NO, "{QUIET}");
+        p.offer(&hosted(), &input);
         assert!(!p.is_active(&input));
     }
 
     #[test]
-    fn mcp_prompts_arriving_above_the_selected_command_keep_it_highlighted() {
-        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), sample_lua_commands());
+    fn an_offer_above_the_selected_command_keeps_it_highlighted() {
+        let memory = command(MEMORY, None, true);
+        let mut p = synced_with("", from_ref(&memory));
         let input = TextBuffer::new("/".into());
         p.handle_key(key(KeyCode::Up), &input);
-        let selected = p.enter_target(&input).unwrap();
+        assert_eq!(p.enter_target(&input).as_deref(), Some(MEMORY));
 
-        p.mcp_reader = sample_prompts();
-        assert_eq!(p.refresh(&input), Dirty::YES, "{OWED}");
-        assert_eq!(p.enter_target(&input), Some(selected));
+        p.offer(&[command(REVIEW, ANY, false), memory], &input);
+        assert_eq!(p.enter_target(&input).as_deref(), Some(MEMORY));
     }
 
-    #[test]
-    fn enter_uses_the_checked_target_even_if_lua_publishes_an_exact_match() {
-        let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
-        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), reader);
-        let input = TextBuffer::new("/hel".into());
-        let checked = p.enter_target(&input).unwrap();
-        assert_eq!(checked, "/help");
+    fn registered(name: &str, reach: PluginPermissions) -> LuaCommandReader {
+        LuaCommandReader::from_commands(vec![LuaCommandInfo {
+            name: name.into(),
+            description: "d".into(),
+            plugin: "p".into(),
+            reach: PluginReach::new(reach),
+            max_args: 0,
+        }])
+    }
 
-        let mut command = sample_lua_commands().load().commands[0].clone();
-        command.name = input.value().into();
-        writer.publish(vec![command]);
-        assert!(matches!(
-            p.handle_key(key(KeyCode::Enter), &input),
-            CommandAction::Execute(cmd) if cmd.name == checked
-        ));
+    /// The word of the host comes a moment later, and `init.lua` runs what it registered.
+    #[test]
+    fn a_plugin_runs_a_command_the_host_has_yet_to_offer() {
+        let p = CommandPalette::new(registered(NEWS, PluginPermissions::denied()));
+        let caller = PluginReach::new(PluginPermissions::denied());
+        assert_eq!(p.resolve_for_plugin(NEWS, &caller), Ok(NEWS.to_owned()));
+        assert!(p.resolve_for_plugin(MEMORY, &caller).is_err());
+    }
+
+    /// It gets the command that Enter would run under that name.
+    #[test]
+    fn a_plugin_is_held_to_what_the_name_runs() {
+        let mut p = CommandPalette::new(registered(REVIEW, PluginPermissions::denied()));
+        p.offer(&hosted(), &TextBuffer::new(String::new()));
+        let caller = PluginReach::new(PluginPermissions::denied());
+        assert_eq!(
+            p.resolve_for_plugin(REVIEW, &caller).err(),
+            SUBMITS_PROMPT.refusal(REVIEW, &caller)
+        );
     }
 
     #[test]
     fn reads_follow_the_buffer_and_esc_holds_until_it_changes() {
-        let mut p = CommandPalette::new(Arc::from([]), empty_snapshot(), LuaCommandReader::empty());
+        let mut p = synced("");
         let mut input = TextBuffer::new("/he".into());
         assert!(p.is_active(&input));
 
@@ -1547,19 +1175,9 @@ mod tests {
         assert!(!p.is_active(&input));
     }
 
-    fn many_custom(n: usize) -> Arc<[CustomCommand]> {
-        Arc::from(
-            (0..n)
-                .map(|i| CustomCommand {
-                    name: format!("cmd{i:02}"),
-                    description: "d".into(),
-                    content: String::new(),
-                    scope: maki_agent::command::CommandScope::User,
-                    accepts_args: false,
-                    argument_hint: None,
-                })
-                .collect::<Vec<_>>(),
-        )
+    fn many(n: usize) -> Vec<CommandInfo> {
+        let nth = |i| command(&format!("/user:cmd{i:02}"), None, false);
+        (0..n).map(nth).collect()
     }
 
     fn render_rows(p: &mut CommandPalette, width: u16, height: u16) -> String {
@@ -1584,7 +1202,7 @@ mod tests {
 
     #[test]
     fn view_scrolls_to_keep_the_selection_on_screen() {
-        let mut p = synced_with_custom("/", many_custom(30));
+        let mut p = synced_with("/", &many(30));
         let last = p.filtered.len() - 1;
         p.selected = last;
         let last_name = p.filtered[last].name.clone();
@@ -1610,7 +1228,7 @@ mod tests {
 
     #[test]
     fn view_keeps_the_window_when_selection_is_already_visible() {
-        let mut p = synced_with_custom("/", many_custom(30));
+        let mut p = synced_with("/", &many(30));
         p.selected = 5;
         let first_name = p.filtered[0].name.clone();
         let text = render_rows(&mut p, 60, 10);
@@ -1622,7 +1240,7 @@ mod tests {
 
     #[test]
     fn view_clamps_the_window_after_the_list_shrinks() {
-        let mut p = synced_with_custom("/", many_custom(30));
+        let mut p = synced_with("/", &many(30));
         p.selected = p.filtered.len() - 1;
         render_rows(&mut p, 60, 10);
 

@@ -79,15 +79,20 @@ impl LuaCommandReader {
 pub(crate) struct LuaCommandWriter {
     store: Arc<ArcSwap<LuaCommandSnapshot>>,
     generation: AtomicU64,
+    /// See [`KeymapReader::changes`].
+    ///
+    /// [`KeymapReader::changes`]: crate::KeymapReader::changes
+    changed: watch::Sender<()>,
 }
 
 impl LuaCommandWriter {
-    pub fn new() -> (Self, LuaCommandReader) {
+    pub fn new(changed: watch::Sender<()>) -> (Self, LuaCommandReader) {
         let inner = Arc::new(ArcSwap::from_pointee(LuaCommandSnapshot::default()));
         (
             Self {
                 store: Arc::clone(&inner),
                 generation: AtomicU64::new(0),
+                changed,
             },
             LuaCommandReader(inner),
         )
@@ -99,6 +104,7 @@ impl LuaCommandWriter {
             commands,
             generation,
         }));
+        self.changed.send_replace(());
     }
 }
 
@@ -827,7 +833,7 @@ mod tests {
             .or_default()
             .insert(Arc::from("/cmd3"), make_entry(&lua, "desc3"));
 
-        let (writer, reader) = LuaCommandWriter::new();
+        let (writer, reader) = LuaCommandWriter::new(watch::Sender::default());
         publish_command_snapshot(&map, &writer);
 
         let snap = reader.load();
@@ -859,7 +865,7 @@ mod tests {
 
     #[test]
     fn writer_generation_increments() {
-        let (writer, reader) = LuaCommandWriter::new();
+        let (writer, reader) = LuaCommandWriter::new(watch::Sender::default());
         writer.publish(vec![]);
         assert_eq!(reader.load().generation, 1);
         writer.publish(vec![]);

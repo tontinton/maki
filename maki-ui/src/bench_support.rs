@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use maki_agent::permissions::PermissionManager;
-use maki_agent::{McpSnapshotReader, SnapshotSpan, SpanStyle};
+use maki_agent::{SnapshotSpan, SpanStyle};
 use maki_config::{PermissionsConfig, ProjectConfig, UiConfig};
 use maki_lua::{
     EventHandle, InputEdit, InputRule, InputRulesReader, KeymapReader, LuaCommandReader,
@@ -71,7 +71,6 @@ pub fn app(storage: StateDir) -> App {
         storage,
         Arc::default(),
         Arc::default(),
-        McpSnapshotReader::empty(),
         LuaCommandReader::empty(),
         KeymapReader::empty(),
         InputRulesReader::empty(),
@@ -79,7 +78,6 @@ pub fn app(storage: StateDir) -> App {
         UiConfig::default(),
         InputHistory::default(),
         permissions,
-        Arc::from([]),
         EventHandle::disconnected_for_test(),
     )
 }

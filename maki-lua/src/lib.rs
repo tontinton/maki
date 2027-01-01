@@ -197,7 +197,7 @@ pub mod test_support {
     }
 
     pub fn lua_command_writer_pair() -> (LuaCommandWriterHandle, LuaCommandReader) {
-        let (writer, reader) = LuaCommandWriter::new();
+        let (writer, reader) = LuaCommandWriter::new(Default::default());
         (LuaCommandWriterHandle(writer), reader)
     }
 

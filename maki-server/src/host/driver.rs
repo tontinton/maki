@@ -631,6 +631,8 @@ impl Driver {
                 // news of theirs.
                 () = self.lists.changed(), if matches!(self.lifecycle, Lifecycle::Running(_)) => {
                     self.lists.tell(&mut self.log);
+                    // The prompts of a server come and go with it.
+                    self.publish_commands();
                 }
                 () = self.place.changed() => self.place.tell(&mut self.log),
                 heard = self.rules.heard() => self.rules.hear(heard, &mut self.log, &mut self.acks),
@@ -653,6 +655,9 @@ impl Driver {
                 () = plugins_heard(self.ui.as_mut()), if self.ui.is_some() => {
                     if let Some(ui) = &mut self.ui {
                         ui.take_in(&mut self.log, &mut self.draft_acks);
+                    }
+                    if matches!(self.lifecycle, Lifecycle::Running(_)) {
+                        self.publish_commands();
                     }
                     // A window can need the user.
                     self.tell_plugins();

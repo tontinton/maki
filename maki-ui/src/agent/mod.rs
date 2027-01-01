@@ -17,8 +17,6 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use futures::FutureExt;
 use futures::future::maybe_done;
-#[cfg(test)]
-use maki_agent::McpSnapshotReader;
 use maki_agent::agent::publish_live_history;
 use maki_agent::channel::try_recv;
 use maki_agent::headless::Connector;
@@ -142,11 +140,6 @@ impl TabSession {
             #[cfg(test)]
             Spoken::default(),
         )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mcp_reader(&self) -> McpSnapshotReader {
-        self.deps.host.mcp_reader()
     }
 
     pub(crate) fn apply_to_app(&self, app: &mut App) {
@@ -434,7 +427,7 @@ pub(crate) mod tests {
         AgentConfig, AgentEvent, AgentSeed, BufferSnapshot, Envelope, EventSender, HostPrompt,
         ModelSlot, SessionControl, SubagentInfo, ToolOutputLines, TurnCompleteEvent,
     };
-    use maki_config::project::{self, TrustMode};
+    use maki_config::project::{self, TrustMode, TrustState};
     use maki_config::{
         Effect, ModelDefaults, PermissionRule, PermissionsConfig, ProjectConfig, SessionDefaults,
         ToolKey, install_model_settings, load_permissions,
@@ -872,6 +865,7 @@ maki.api.register_tool({
             config: AgentConfig::default(),
             tool_output_lines: ToolOutputLines::default(),
             permissions,
+            trust: TrustState::Inert,
             mcp: None,
             mcp_error: None,
             timeouts: Timeouts::default(),

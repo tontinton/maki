@@ -332,8 +332,8 @@ impl KeymapReader {
         self.snapshot.load()
     }
 
-    /// Hears of each change of the bindings, the hints and the segments, for a session
-    /// host, which has no key turn and no frame to look in.
+    /// Hears of each change of the bindings, the hints, the segments and the commands, for a
+    /// session host, which has no key turn and no frame to look in.
     pub fn changes(&self) -> watch::Receiver<()> {
         self.changes.clone()
     }

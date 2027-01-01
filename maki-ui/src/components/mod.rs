@@ -368,7 +368,7 @@ pub enum Action {
     },
     /// A plugin tells the user something, in whichever tab he looks at.
     Flash(String),
-    /// Asks another host for its files.
+    /// Asks the host of the session for its files.
     ListFiles {
         search: FileSearch,
         reply: Reply<FoundFiles>,

@@ -1,18 +1,15 @@
 use std::mem;
-use std::path::Path;
-use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent};
-use maki_agent::file_index::MAX_ENTRIES;
-use maki_agent::{FILE_MATCH_CONFIG, FileIndex, FileReader, file_haystack_owned, file_index};
+use maki_agent::{FILE_MATCH_CONFIG, FileIndex, FileReader, file_haystack_owned};
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Matcher, Nucleo};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use tracing::warn;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -32,54 +29,15 @@ const MAX_HEIGHT_PERCENT: u16 = 80;
 const SEARCH_ROW: u16 = 1;
 const NO_MATCHES: &str = "  No matches";
 const LABEL_INDENT: &str = "  ";
-/// Not "empty": a directory full of ignored files walks up just as short.
-const NOTHING_TO_PICK_MSG: &str = "Nothing to pick in the current directory";
-pub(crate) const UNREADABLE_DIR_MSG: &str = "Cannot list the current directory";
-const WALKER_CRASHED_MSG: &str = "File scanner crashed";
 const PENDING_DEBOUNCE_MS: u128 = 100;
+/// How long the rows of the last query stay for the answer to the next. A host of this process
+/// is faster, so there the list changes once per key. Over a slow link it narrows what it has.
+const ROWS_STAY: Duration = Duration::from_millis(100);
 const MAX_MATERIALIZED: u32 = 640;
 /// Paths handed to the matcher in one tick. A generation swap starts the
 /// cursor over, so without a ceiling one tick on the render thread owns an
 /// allocation and a haystack per path in the whole corpus.
 const INJECT_BATCH: usize = 2048;
-
-static TITLE_CAPPED: LazyLock<String> =
-    LazyLock::new(|| format!(" Files (showing the first {MAX_ENTRIES} entries) "));
-
-/// An empty directory, a fully ignored one and one that could not be opened
-/// all look identical from the injector's side, so how the walk ended is what
-/// tells them apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Walk {
-    Running,
-    Listed,
-    /// The walk stopped at `MAX_ENTRIES`, so the list is a prefix of the tree
-    /// and which prefix differs from one walk to the next.
-    Capped,
-    Unreadable,
-    Crashed,
-}
-
-impl Walk {
-    /// What to tell the user when the walk is over and the list is still empty.
-    /// Total over the state, so no ending can be forgotten.
-    fn nothing_found_msg(self) -> Option<&'static str> {
-        match self {
-            Self::Running => None,
-            Self::Listed | Self::Capped => Some(NOTHING_TO_PICK_MSG),
-            Self::Unreadable => Some(UNREADABLE_DIR_MSG),
-            Self::Crashed => Some(WALKER_CRASHED_MSG),
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::Running => TITLE_WALKING,
-            Self::Capped => &TITLE_CAPPED,
-            Self::Listed | Self::Unreadable | Self::Crashed => TITLE,
-        }
-    }
-}
 
 pub enum FilePickerModalAction {
     Consumed,
@@ -119,27 +77,25 @@ struct Session {
     viewport_height: usize,
     inner_area: Rect,
 
-    /// The walk this picker draws. Shared with every other file ranking in
-    /// the process, so opening the picker twice walks the tree once, and held
-    /// as a reader so closing the picker only stops the walk when nothing
-    /// else is reading it.
+    /// What the host found for the last query, which it published here.
     index: FileReader,
-    /// Entries already handed to the matcher, so a tick only picks up what
-    /// the walk added since the last one. Only meaningful against the
-    /// generation below: a re-walk replaces the list rather than extending it,
-    /// and a cursor into the old one then names different entries.
+    /// Entries already handed to the matcher, so a tick only picks up what is
+    /// left. Only meaningful against the generation below: each answer
+    /// replaces the list, and a cursor into the old one then names different
+    /// entries.
     injected: usize,
     /// The corpus generation `injected` counts into.
     generation: u64,
-    /// Whether the root could be listed at all, asked once when the picker
-    /// opened rather than read off a corpus that can be twenty seconds old.
-    readable: bool,
-    /// Another host walks the tree, and only what it finds for the query is published here.
-    /// So an empty list is a miss, and says nothing about the tree.
-    is_searched_elsewhere: bool,
+    /// The next list is the first one for what the user typed, so its top row
+    /// is the best match and not the row he had.
+    is_new_query: bool,
+    /// Since when the host owes the list for a new query.
+    asked_at: Option<Instant>,
     started_at: Instant,
 
-    walk: Walk,
+    /// The host still reads its folder, or the matcher has yet to get some of
+    /// what it found.
+    is_walking: bool,
     /// The matcher owes an answer. Nothing delivers it, so `tick` has to look.
     matching: bool,
     visible: bool,
@@ -154,26 +110,24 @@ impl FilePickerModal {
         Self { session: None }
     }
 
-    pub fn open(&mut self, cwd: &str) {
-        self.close();
-        let root = Path::new(cwd);
-        let index = file_index(root);
-        // `Ctrl+S` is the user asking to see the tree as it is now, and the
-        // last walk can be twenty seconds old. The fresh walk builds
-        // alongside the list the last one left rather than over it, so the
-        // rows the picker opens on are the rows it keeps until the whole new
-        // tree is ready to take their place in one go.
-        index.rescan();
-        self.session = Some(session(index.reader(), readable(root)));
+    /// Over what the host finds. The owner of `index` asks it for each
+    /// [`Self::query`] and publishes the answer there.
+    pub fn open(&mut self, index: &FileIndex) {
+        self.session = Some(session(index.clone().reader()));
     }
 
-    /// Over what another host finds. Its owner publishes that to `index` for each
-    /// [`Self::query`].
-    pub fn open_elsewhere(&mut self, index: &FileIndex) {
-        self.session = Some(Session {
-            is_searched_elsewhere: true,
-            ..session(index.clone().reader(), true)
-        });
+    /// The host was asked for a new query.
+    pub fn asked(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.asked_at = Some(Instant::now());
+        }
+    }
+
+    /// The answer is in the index.
+    pub fn answered(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.asked_at = None;
+        }
     }
 
     /// What the user typed so far. `None` while closed.
@@ -282,23 +236,27 @@ impl FilePickerModal {
             return Cadence::IDLE;
         };
         Cadence::any([
-            Cadence::when(s.visible && s.walk == Walk::Running, Cadence::SPINNER),
+            Cadence::when(s.visible && s.is_walking, Cadence::SPINNER),
             // Results stream in all through the walk, and the spinner above is
             // already bringing the loop back for them. Once it ends, every
             // keystroke leaves one last answer in flight, and the list sits on
             // the old query until someone looks.
-            Cadence::when(s.matching && s.walk != Walk::Running, Cadence::PENDING),
+            Cadence::when(s.matching && !s.is_walking, Cadence::PENDING),
+            // The rows stay only for so long.
+            Cadence::when(s.asked_at.is_some(), Cadence::PENDING),
             // A corpus is handed over a batch per tick, so the loop has to
             // come back for the rest of it however quiet everything else is.
             Cadence::when(s.injected < s.index.corpus().len(), Cadence::PENDING),
         ])
     }
 
-    /// Returns the frame owed plus a message to flash if the picker gave up.
-    pub fn tick(&mut self) -> (Dirty, Option<String>) {
+    pub fn tick(&mut self) -> Dirty {
         let Some(s) = self.session.as_mut() else {
-            return (Dirty::NO, None);
+            return Dirty::NO;
         };
+        if s.asked_at.is_some_and(|at| at.elapsed() < ROWS_STAY) {
+            return Dirty::NO;
+        }
 
         let walked = pull(s);
         let status = s.nucleo.tick(0);
@@ -306,22 +264,8 @@ impl FilePickerModal {
         // The title says "scanning…" while walking, so finishing redraws too.
         let mut dirty = Dirty::from(status.changed) | Dirty::from(walked);
 
-        // Counted here rather than off the injector: `injected_items` only
-        // grows, so a re-walk that swapped in an empty or unreadable corpus
-        // would be masked by whatever the previous one had found.
-        let has_files = s.injected > 0;
-
-        // A walk slow enough to cross the debounce is already on screen when it
-        // answers, so the close cannot sit behind the visibility gate below.
-        if !has_files
-            && !s.is_searched_elsewhere
-            && let Some(msg) = s.walk.nothing_found_msg()
-        {
-            self.session = None;
-            return (Dirty::YES, Some(msg.into()));
-        }
-
-        if !s.visible && (has_files || s.started_at.elapsed().as_millis() >= PENDING_DEBOUNCE_MS) {
+        let is_slow = s.started_at.elapsed().as_millis() >= PENDING_DEBOUNCE_MS;
+        if !s.visible && (s.injected > 0 || is_slow) {
             s.visible = true;
             dirty = Dirty::YES;
         }
@@ -332,7 +276,7 @@ impl FilePickerModal {
             clamp_selection(s);
         }
 
-        (dirty, None)
+        dirty
     }
 
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
@@ -352,7 +296,7 @@ impl FilePickerModal {
         };
 
         let modal = Modal {
-            title: s.walk.title(),
+            title: if s.is_walking { TITLE_WALKING } else { TITLE },
             width_percent: WIDTH_PERCENT,
             min_width: 0,
             max_height_percent: MAX_HEIGHT_PERCENT,
@@ -400,21 +344,8 @@ impl Overlay for FilePickerModal {
     }
 }
 
-/// Only the directory itself can say whether an empty walk means "nothing to
-/// pick" or "I could not even look", and the answer has to be about now rather
-/// than about whenever the last walk happened to end.
-fn readable(root: &Path) -> bool {
-    match root.read_dir() {
-        Ok(_) => true,
-        Err(e) => {
-            warn!("{UNREADABLE_DIR_MSG}: {}: {e}", root.display());
-            false
-        }
-    }
-}
-
 /// A picker over {index}, hidden until the walk has something to show.
-fn session(index: FileReader, readable: bool) -> Session {
+fn session(index: FileReader) -> Session {
     let notify = Arc::new(|| {});
     Session {
         nucleo: Nucleo::new(FILE_MATCH_CONFIG, notify, None, 1),
@@ -430,46 +361,34 @@ fn session(index: FileReader, readable: bool) -> Session {
         index,
         injected: 0,
         generation: 0,
-        readable,
-        is_searched_elsewhere: false,
+        is_new_query: false,
+        asked_at: None,
         started_at: Instant::now(),
-        walk: Walk::Running,
+        is_walking: true,
         matching: false,
         visible: false,
     }
 }
 
-/// Hands the matcher whatever the shared walk has found since the last tick.
+/// Hands the matcher whatever the host has found since the last tick.
 /// Returns whether that changed anything worth a frame, which for a walk
 /// still running is the spinner and the title tracking it.
 ///
-/// A re-walk replaces the list in an order no previous walk can predict, so a
-/// cursor carried across that swap pushes an arbitrary suffix of the new list
-/// on top of the old one. The matcher cannot take an item back, so a new
-/// generation has to start the matcher over.
+/// The matcher cannot take an item back, so a new generation has to start the
+/// matcher over.
 fn pull(s: &mut Session) -> bool {
     let corpus = s.index.corpus();
-    // Two halves of one question: a walk is still owed this picker a list,
-    // which is what `Ctrl+S` and a tool writing a file both leave behind, or
-    // one is filling the list right now. Asking first is the point: a walk
-    // another reader cancelled a moment before this picker opened, and a walk
-    // the host had no slot to start, are both walks that happen only because
-    // the reader waiting for one says so. A list that has landed and has not
-    // been marked stale since answers no and starts nothing.
-    let owed = s.index.scanning() || !corpus.complete;
     if corpus.generation() != s.generation {
         // The path on the selected row has to come back by name: the new list
         // is a different list, re-ranked and re-numbered, so row N of it is a
         // different file. Row 0 included, because with an empty query it is
         // whatever the fresh walk happened to reach first, and it is the row
         // the user reads and the row Enter takes without arrowing at all.
-        // The list of another host is one for the last key typed, so there the top row is
-        // the best match until the user picks another.
-        s.reselect = s
-            .matches
-            .get(s.selected)
-            .filter(|_| !s.is_searched_elsewhere || s.selected > 0)
-            .map(|m| m.path.clone());
+        // The first list for a new query is another one still: there the top
+        // row is the best match, until the user picks another.
+        let takes_top = mem::take(&mut s.is_new_query) && s.selected == 0;
+        let row = s.matches.get(s.selected).filter(|_| !takes_top);
+        s.reselect = row.map(|m| m.path.clone());
         // Not `restart(true)`: that empties the snapshot there and then, and
         // the list would collapse to nothing and grow back a batch a tick
         // while the user is looking at it. The rows on show stay the old
@@ -498,15 +417,8 @@ fn pull(s: &mut Session) -> bool {
     // and a title that says the scan is done over a list reading "No matches"
     // is a lie they act on. Read after the injection above, so the tick that
     // hands over the last batch is the tick the title settles on.
-    let walk = match (owed || s.injected < corpus.len(), corpus.crashed) {
-        (true, _) => Walk::Running,
-        // Ahead of a crash: a dead re-walk keeps the capped list it had.
-        (false, _) if corpus.truncated => Walk::Capped,
-        (false, true) => Walk::Crashed,
-        (false, false) if s.readable => Walk::Listed,
-        (false, false) => Walk::Unreadable,
-    };
-    let moved = mem::replace(&mut s.walk, walk) != walk;
+    let is_walking = !corpus.complete || s.injected < corpus.len();
+    let moved = mem::replace(&mut s.is_walking, is_walking) != is_walking;
     moved || pushed > 0
 }
 
@@ -518,6 +430,7 @@ fn reparse_pattern(s: &mut Session) {
     s.selected = 0;
     s.scroll_offset = 0;
     s.reselect = None;
+    s.is_new_query = true;
 }
 
 fn refresh_matches(s: &mut Session) {
@@ -649,7 +562,7 @@ fn render_list(frame: &mut Frame, area: Rect, s: &Session) {
 fn render_search(frame: &mut Frame, area: Rect, s: &Session) -> Option<Position> {
     let t = theme::current();
     let mut prefix = vec![chevron_span()];
-    if s.walk == Walk::Running {
+    if s.is_walking {
         let ch = spinner_frame(s.started_at.elapsed().as_millis());
         prefix.push(Span::styled(format!("{ch} "), t.item_desc));
     }
@@ -715,11 +628,7 @@ mod tests {
     use crate::repaint::expect::{OWED, QUIET};
     use crossterm::event::{KeyEventKind, KeyEventState, KeyModifiers};
     use maki_agent::{FileIndex, FileQuery, Ranked, file_pattern};
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
     use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
-    use tempfile::TempDir;
     use test_case::test_case;
 
     /// Waits on the matcher are bounded by wall clock, not by a tick budget:
@@ -730,7 +639,6 @@ mod tests {
     /// cross it in either direction.
     const DEBOUNCE_HELD_OFF: Duration = Duration::from_secs(60);
     const NEVER_CONVERGED: &str = "picker never rebuilt its matches from later ticks";
-    const NEVER_CLOSED: &str = "picker never closed on an empty walk";
     const NEVER_IDLE: &str = "picker never went idle after its last match";
     const QUERY_ANSWERED: &str = "an uncancelled query answers";
     const NOT_A_TIE: &str = "the fixture was supposed to score the same for every path";
@@ -781,12 +689,6 @@ mod tests {
     /// acute rides along with the `e` it sits on rather than opening a span
     /// of its own.
     const NFD_HIGHLIGHT_SPANS: [&str; 4] = [LABEL_INDENT, "src/", "e\u{301}dit", ".rs"];
-    /// Enough that a walk of them is still going when the picker is reopened,
-    /// and few enough that the reopened one finishes well inside the timeout.
-    const REOPENED_FILES: usize = 64;
-    /// Wide enough that the modal's share of it fits the capped title whole.
-    const TERMINAL_WIDTH: u16 = 120;
-    const TERMINAL_HEIGHT: u16 = 30;
     static NEVER: AtomicBool = AtomicBool::new(false);
 
     /// Ticks until `ready` holds, collecting the frames owed on the way, or
@@ -795,8 +697,7 @@ mod tests {
         let deadline = Instant::now() + CONVERGE_TIMEOUT;
         let mut dirty = Dirty::NO;
         while Instant::now() < deadline {
-            let (owed, _) = picker.tick();
-            dirty |= owed;
+            dirty |= picker.tick();
             if picker.session.as_ref().is_some_and(&ready) {
                 return Some(dirty);
             }
@@ -817,13 +718,9 @@ mod tests {
     /// A picker over an index nothing walks, so a test can put the walk in
     /// any state it likes and have it stay there.
     fn pending_picker() -> (FilePickerModal, FileIndex) {
-        readable_picker(true)
-    }
-
-    fn readable_picker(readable: bool) -> (FilePickerModal, FileIndex) {
         let index = FileIndex::detached(DETACHED_ROOT);
         let mut picker = FilePickerModal::new();
-        picker.session = Some(session(index.clone().reader(), readable));
+        picker.session = Some(session(index.clone().reader()));
         (picker, index)
     }
 
@@ -921,71 +818,13 @@ mod tests {
         tick_once_before_the_debounce(&mut picker);
 
         let s = picker.session.as_ref().unwrap();
-        assert_eq!(s.walk, Walk::Running);
+        assert!(s.is_walking);
         assert_eq!(
             s.visible,
             !files.is_empty(),
             "the picker shows itself exactly when it has something"
         );
         picker.cadence()
-    }
-
-    /// A picker with nothing to pick closes itself: one frame, one flash, and
-    /// then quiet, or the loop never settles again. The flash is the only
-    /// trace the user gets, so it has to tell "there is nothing here" from "I
-    /// could not look", and a picker already on screen has to close too.
-    #[test_case(true,  false => NOTHING_TO_PICK_MSG  ; "walk_finished_with_nothing")]
-    #[test_case(true,  true  => NOTHING_TO_PICK_MSG  ; "shown_walk_finished_with_nothing")]
-    #[test_case(false, false => UNREADABLE_DIR_MSG   ; "root_could_not_be_listed")]
-    fn self_close_flashes_once_then_stays_quiet(readable: bool, on_screen: bool) -> String {
-        let (mut picker, index) = readable_picker(readable);
-        picker.session.as_mut().unwrap().visible = on_screen;
-        index.publish(Vec::new(), true);
-
-        let (dirty, flash) = picker.tick();
-        assert!(picker.session.is_none());
-        assert_eq!(dirty, Dirty::YES, "{OWED}");
-        assert_eq!(picker.tick(), (Dirty::NO, None), "{QUIET}");
-        flash.unwrap()
-    }
-
-    /// Depth 0 is the root itself, which strips to an empty name: a bare
-    /// separator at the top of the list, selected by default, one Enter away
-    /// from picking the user's own directory. It also counts as an injected
-    /// item, so every directory used to look non-empty.
-    #[test]
-    fn a_real_walk_offers_the_files_and_not_the_root_itself() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join(MAIN_FILE), "").unwrap();
-
-        let mut picker = FilePickerModal::new();
-        picker.open(&tmp.path().to_string_lossy());
-        let _ = tick_until(&mut picker, |s| !s.matches.is_empty()).expect(NEVER_CONVERGED);
-
-        let s = picker.session.as_ref().unwrap();
-        let paths: Vec<&str> = s.matches.iter().map(|m| m.path.as_str()).collect();
-        assert_eq!(paths, [MAIN_FILE]);
-    }
-
-    /// An empty directory only reads as empty once the root stops counting as
-    /// a find, so this is the close that never used to happen.
-    #[test]
-    fn a_real_walk_of_an_empty_directory_closes_the_picker() {
-        let tmp = TempDir::new().unwrap();
-        let mut picker = FilePickerModal::new();
-        picker.open(&tmp.path().to_string_lossy());
-
-        let deadline = Instant::now() + CONVERGE_TIMEOUT;
-        let flash = loop {
-            if let (_, Some(flash)) = picker.tick() {
-                break flash;
-            }
-            assert!(Instant::now() < deadline, "{NEVER_CLOSED}");
-            std::thread::yield_now();
-        };
-
-        assert_eq!(flash, NOTHING_TO_PICK_MSG);
-        assert!(!picker.is_open());
     }
 
     /// A walk with nothing to show yet still opens once it drags on, so the
@@ -1025,7 +864,7 @@ mod tests {
             std::thread::yield_now();
         }
 
-        assert_eq!(picker.tick(), (Dirty::NO, None), "{QUIET}");
+        assert_eq!(picker.tick(), Dirty::NO, "{QUIET}");
         assert_eq!(picker.cadence(), Cadence::IDLE);
     }
 
@@ -1058,15 +897,15 @@ mod tests {
     /// idle cadence here leaves the list on the previous query until some
     /// unrelated poll comes round. It is not motion either: nothing lands, so
     /// there is nothing to paint.
-    #[test_case(true,  Walk::Listed  => Cadence::PENDING ; "matching_after_the_walk")]
-    #[test_case(true,  Walk::Running => Cadence::SPINNER ; "walk_spinner_already_comes_back")]
-    #[test_case(false, Walk::Listed  => Cadence::IDLE    ; "settled")]
-    fn a_matcher_mid_answer_keeps_the_loop_coming_back(matching: bool, walk: Walk) -> Cadence {
+    #[test_case(true,  false => Cadence::PENDING ; "matching_after_the_walk")]
+    #[test_case(true,  true  => Cadence::SPINNER ; "walk_spinner_already_comes_back")]
+    #[test_case(false, false => Cadence::IDLE    ; "settled")]
+    fn a_matcher_mid_answer_keeps_the_loop_coming_back(matching: bool, walking: bool) -> Cadence {
         let (mut picker, _index) = pending_picker();
         let s = picker.session.as_mut().unwrap();
         s.visible = true;
         s.matching = matching;
-        s.walk = walk;
+        s.is_walking = walking;
 
         picker.cadence()
     }
@@ -1136,44 +975,58 @@ mod tests {
         assert_eq!(shown_paths(&picker), owned(&[A, B]));
     }
 
-    /// The walk used to belong to the picker and die with it. It is shared
-    /// now, so the session going away is the only thing left that can stop a
-    /// walk of a whole repo nobody is watching any more.
+    /// It says nothing about the folder, only about what was typed.
     #[test]
-    fn closing_the_picker_cancels_the_walk() {
-        let (mut picker, index) = pending_picker();
-        assert!(!index.cancelled());
-        picker.close();
-        assert!(index.cancelled());
-    }
-
-    /// A dead walker used to reach the picker as a disconnected channel. It
-    /// reaches it as a flag on the corpus now, and without it a walker that
-    /// fell over is indistinguishable from an empty directory.
-    #[test]
-    fn a_crashed_walk_closes_the_picker_and_says_so() {
-        let (mut picker, index) = pending_picker();
-        index.crash();
-
-        let (dirty, flash) = picker.tick();
-        assert_eq!(dirty, Dirty::YES, "{OWED}");
-        assert_eq!(flash.unwrap(), WALKER_CRASHED_MSG);
-        assert!(!picker.is_open());
-    }
-
-    /// `injected_items` only ever grows, so counting off the injector let a
-    /// re-walk that came back with nothing keep the picker open on rows the
-    /// matcher had already been told to forget.
-    #[test]
-    fn a_re_walk_that_finds_nothing_closes_the_picker() {
+    fn a_query_that_finds_nothing_keeps_the_picker_open() {
         let (mut picker, index) = pending_picker();
         walked(&index, &[A]);
         let _ = tick_until(&mut picker, |s| s.matches.len() == 1).expect(NEVER_CONVERGED);
 
+        typed(&mut picker, README_QUERY);
         walked(&index, &[]);
-        let (_, flash) = picker.tick();
-        assert_eq!(flash.unwrap(), NOTHING_TO_PICK_MSG);
-        assert!(!picker.is_open());
+        let _ = tick_until(&mut picker, |s| s.matches.is_empty()).expect(NEVER_CONVERGED);
+        assert!(picker.is_visible());
+    }
+
+    /// The host is asked for each key. Were the rows of the query before narrowed first, the
+    /// list would jump twice per key.
+    #[test]
+    fn the_rows_stay_until_the_host_answers() {
+        let (mut picker, index) = pending_picker();
+        walked(&index, &[A, B]);
+        let _ = tick_until(&mut picker, |s| s.matches.len() == 2).expect(NEVER_CONVERGED);
+
+        typed(&mut picker, README_QUERY);
+        picker.asked();
+        picker.session.as_mut().unwrap().asked_at = Some(Instant::now() + DEBOUNCE_HELD_OFF);
+        assert_eq!(picker.tick(), Dirty::NO, "{QUIET}");
+        assert_eq!(picker.cadence(), Cadence::PENDING);
+        assert_eq!(shown_paths(&picker), owned(&[A, B]));
+
+        walked(&index, &[README_PATH]);
+        picker.answered();
+        let _ = tick_until(&mut picker, |s| in_order(s) == owned(&[README_PATH]))
+            .expect(NEVER_CONVERGED);
+    }
+
+    /// The best match for what was typed is on top, and no list for the same query moves the
+    /// row away that the user reads by then.
+    #[test]
+    fn a_new_query_takes_the_top_row_of_its_first_list() {
+        let (mut picker, index) = pending_picker();
+        walked(&index, &[TIE_FIRST, TIE_SECOND]);
+        let _ = tick_until(&mut picker, |s| s.matches.len() == 2).expect(NEVER_CONVERGED);
+
+        typed(&mut picker, TIE_QUERY);
+        walked(&index, &[TIE_SECOND, TIE_FIRST]);
+        let swapped = owned(&[TIE_SECOND, TIE_FIRST]);
+        let _ = tick_until(&mut picker, |s| in_order(s) == swapped).expect(NEVER_CONVERGED);
+        assert_eq!(selected_path(&picker), TIE_SECOND);
+
+        walked(&index, &[TIE_FIRST, TIE_SECOND]);
+        let back = owned(&[TIE_FIRST, TIE_SECOND]);
+        let _ = tick_until(&mut picker, |s| in_order(s) == back).expect(NEVER_CONVERGED);
+        assert_eq!(selected_path(&picker), TIE_SECOND);
     }
 
     /// The picker ranks through nucleo and `maki.fs.fuzzy_files` ranks through
@@ -1296,74 +1149,16 @@ mod tests {
         index.publish(files, true);
 
         let _ = picker.tick();
-        assert_eq!(
-            picker.session.as_ref().unwrap().walk,
-            Walk::Running,
+        assert!(
+            picker.session.as_ref().unwrap().is_walking,
             "a batch of a finished walk is still to come"
         );
 
         let _ = picker.tick();
-        assert_eq!(
-            picker.session.as_ref().unwrap().walk,
-            Walk::Listed,
+        assert!(
+            !picker.session.as_ref().unwrap().is_walking,
             "and the tick that hands over the last of it settles the title"
         );
-    }
-
-    /// A walk stopped at `MAX_ENTRIES` is over like any other, and its list
-    /// used to be drawn exactly like the whole tree, with the missing files
-    /// different on every walk.
-    #[test_case(true  => (Walk::Capped, true)  ; "capped_walk_says_so")]
-    #[test_case(false => (Walk::Listed, false) ; "complete_walk_does_not")]
-    fn a_capped_walk_says_the_list_is_short(capped: bool) -> (Walk, bool) {
-        let (mut picker, index) = pending_picker();
-        walked(&index, &[A, B]);
-        if capped {
-            index.cap();
-        }
-        let _ = tick_until(&mut picker, |s| s.visible && s.walk != Walk::Running)
-            .expect(NEVER_CONVERGED);
-
-        let mut terminal =
-            Terminal::new(TestBackend::new(TERMINAL_WIDTH, TERMINAL_HEIGHT)).unwrap();
-        terminal
-            .draw(|frame| {
-                picker.view(frame, frame.area());
-            })
-            .unwrap();
-        let screen: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        (
-            picker.session.as_ref().unwrap().walk,
-            screen.contains(TITLE_CAPPED.trim()),
-        )
-    }
-
-    /// Opening the picker closes it first, so `Ctrl+S` on an open picker is a
-    /// cancel and an ask on the same walk a moment apart. What the user ends
-    /// up looking at has to be the whole tree, not the prefix the cancelled
-    /// walk had reached when it was stopped.
-    #[test]
-    fn reopening_the_picker_still_lists_the_whole_tree() {
-        let tmp = TempDir::new().unwrap();
-        for i in 0..REOPENED_FILES {
-            std::fs::write(tmp.path().join(format!("file_{i:03}.rs")), "").unwrap();
-        }
-
-        let mut picker = FilePickerModal::new();
-        let cwd = tmp.path().to_string_lossy().into_owned();
-        picker.open(&cwd);
-        picker.open(&cwd);
-
-        let _ = tick_until(&mut picker, |s| {
-            s.walk == Walk::Listed && s.matches.len() == REOPENED_FILES
-        })
-        .expect(NEVER_CONVERGED);
     }
 
     #[test]
@@ -1405,7 +1200,7 @@ mod tests {
     fn picker_with_matches(n: usize) -> FilePickerModal {
         let (mut picker, _index) = pending_picker();
         let s = picker.session.as_mut().unwrap();
-        s.walk = Walk::Listed;
+        s.is_walking = false;
         s.visible = true;
         s.matches = (0..n)
             .map(|i| Match {

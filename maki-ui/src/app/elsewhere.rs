@@ -15,15 +15,14 @@ use std::time::Duration;
 use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_acp::LinkState;
-use maki_agent::McpSnapshotReader;
 use maki_agent::permissions::PermissionManager;
 use maki_config::project::ProjectConfig;
 use maki_config::{PermissionsConfig, UiConfig};
 use maki_lua::{EventHandle, InputRulesReader, KeymapReader, LuaCommandReader};
 use maki_protocol::{
     BackgroundMode, CommittedMessage, ConfigChange, DraftWriters, ExcludedTools,
-    Mode as SessionMode, OpenSession, Policy, ProjectAnswers as ToldAnswers, QuestionMode,
-    Sequenced, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, StartConfig,
+    Mode as SessionMode, OpenSession, Policy, QuestionMode, Sequenced, SessionConfig, SessionEvent,
+    SessionId, SessionTotals, SessionView, StartConfig,
 };
 use maki_providers::model::FastSupport;
 use maki_providers::models_cache::ModelList;
@@ -37,7 +36,7 @@ use maki_storage::input_history::InputHistory;
 use maki_storage::sessions::{StoredWriters, THINKING_OFF};
 use tokio::sync::watch;
 
-use super::host_lists::{HostLists, provider_names};
+use super::host_lists::provider_names;
 use super::plan_form::Implement;
 use super::session::{FORK_EMPTY_MSG, turn_writers};
 use super::session_events::{counters, subsidised};
@@ -46,10 +45,9 @@ use crate::AppSession;
 use crate::agent::{Resync, Unanswered};
 use crate::chat::ChatEventResult;
 use crate::components::command::{BUILTIN_COMMANDS, ParsedCommand};
-use crate::components::input::{COMMAND_PREFIX, Draft};
+use crate::components::input::Draft;
 use crate::components::keybindings::key;
 use crate::components::model_picker::ModelPickerAction;
-use crate::components::permission_prompt::ProjectAnswers;
 use crate::components::rewind_picker::RewindEntry;
 #[cfg(test)]
 use crate::components::scrollbar::ScrollOwner;
@@ -103,7 +101,6 @@ pub(crate) struct Elsewhere {
     next: Option<Next>,
     /// The next session starts with the plan of this one.
     first: Option<Implement>,
-    pub(super) lists: HostLists,
 }
 
 /// The host opens the session this tab goes to, which takes a round trip at least. What
@@ -143,15 +140,6 @@ fn reason(why: &str) -> &str {
     let of_ssh = why.strip_prefix(SSH_PREFIX);
     let last = of_ssh.and_then(|why| why.rsplit_once(REASON_SEPARATOR));
     last.map_or(why, |(_, last)| last)
-}
-
-/// Where the host puts a project answer, by its own word. Trusting its folder is not on
-/// the wire, so the prompt must not suggest it.
-pub(super) fn project_answers(told: &ToldAnswers) -> ProjectAnswers {
-    match told {
-        ToldAnswers::Saved => ProjectAnswers::Saved,
-        ToldAnswers::SessionUntilTrusted | ToldAnswers::SessionOnly => ProjectAnswers::SessionOnly,
-    }
 }
 
 /// What a tab opens a session of another host with. A result starts a run by itself, as in
@@ -281,7 +269,6 @@ impl App {
             storage,
             Arc::clone(&models),
             Arc::default(),
-            McpSnapshotReader::empty(),
             LuaCommandReader::empty(),
             KeymapReader::empty(),
             InputRulesReader::empty(),
@@ -289,7 +276,6 @@ impl App {
             ui_config,
             history,
             Arc::new(permissions),
-            Arc::from([]),
             EventHandle::detached(),
         );
         app.permission_prompt.name_host(&host);
@@ -306,7 +292,6 @@ impl App {
             is_over: false,
             next: None,
             first: None,
-            lists: HostLists::default(),
         });
         #[cfg(test)]
         {
@@ -359,7 +344,6 @@ impl App {
             | SessionEvent::Title { .. }
             | SessionEvent::Cwd { .. }
             | SessionEvent::Config { .. }
-            | SessionEvent::Commands { .. }
             | SessionEvent::Models { .. } => elsewhere.is_stale = true,
             _ => {}
         }
@@ -393,8 +377,6 @@ impl App {
         {
             elsewhere.models.store(Some(Arc::new(model_list(view))));
         }
-        self.command_palette
-            .offer(&view.commands, &self.input_box.buffer);
         let messages = view.root.transcript.iter().map(message_of);
         let session = Arc::make_mut(&mut self.state.session);
         session.replace_messages(messages.collect());
@@ -637,16 +619,6 @@ impl App {
         next.submits
     }
 
-    /// Whether `line` is a slash command that a plugin of the host runs.
-    pub(super) fn is_host_command(&self, line: &str) -> bool {
-        let line = line.trim_start().strip_prefix(COMMAND_PREFIX);
-        let Some(name) = line.and_then(|line| line.split_whitespace().next()) else {
-            return false;
-        };
-        let mut told = self.view.commands.iter();
-        told.any(|told| told.plugin && told.name.eq_ignore_ascii_case(name))
-    }
-
     /// The host counts what subagents spend only with the next turn of the session itself,
     /// so the tab adds a `turn` of theirs until then.
     pub(super) fn show_child_spend(&mut self, turn: &SessionTotals) {
@@ -680,21 +652,10 @@ impl App {
         vec![]
     }
 
-    /// What a command does on a tab of another host. `None` for one that does the same on
-    /// any tab.
+    /// What a command the host does not offer does on a tab of another host. `None` for one
+    /// that does the same on any tab.
     pub(super) fn execute_elsewhere(&mut self, cmd: &ParsedCommand) -> Option<Vec<Action>> {
         self.elsewhere.as_ref()?;
-        let is_offered = self.command_palette.is_offered(&cmd.name);
-        if is_offered && self.is_over() {
-            self.flash(self.why_over().into());
-            return Some(vec![]);
-        }
-        if is_offered && self.is_host_command(&cmd.name) {
-            return Some(self.run_on_host(cmd.line()));
-        }
-        if is_offered {
-            return None;
-        }
         let mut builtins = BUILTIN_COMMANDS.iter();
         let builtin = builtins.find(|builtin| builtin.name == cmd.name);
         let reach = builtin.map_or(Reach::NotYet, |builtin| builtin.reach);

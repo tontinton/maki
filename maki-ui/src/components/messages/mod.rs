@@ -45,8 +45,8 @@ use super::streaming_content::StreamingContent;
 use super::thinking;
 use maki_agent::types::append_annotation;
 use maki_agent::{BufferSnapshot, ImageSource, InstructionBlock, NO_FILES_FOUND, ToolOutput};
-use maki_lua::{ChatItem, ChatItemStatus, Documents, LuaCommandInfo, WinView};
-use maki_protocol::{ToolBodyPatch, splice_lines};
+use maki_lua::{ChatItem, ChatItemStatus, Documents, WinView};
+use maki_protocol::{CommandInfo, ToolBodyPatch, splice_lines};
 use maki_storage::id::MakiId;
 
 use ratatui::Frame;
@@ -985,7 +985,7 @@ impl MessagesPanel {
         area: Rect,
         has_selection: bool,
         images_visible: bool,
-        lua_commands: &[LuaCommandInfo],
+        commands: &[CommandInfo],
     ) {
         self.viewport_height = area.height;
         let width = area.width.saturating_sub(1);
@@ -1009,8 +1009,10 @@ impl MessagesPanel {
         self.cache.truncate(self.live_start);
         if self.show_idle_splash() {
             let accent = self.accent.resolve();
+            let of_plugins = commands.iter().filter(|command| command.plugin);
+            let of_plugins: Vec<&str> = of_plugins.map(|command| &*command.name).collect();
             self.idle_splash
-                .render(area, frame.buffer_mut(), accent, lua_commands);
+                .render(area, frame.buffer_mut(), accent, &of_plugins);
             return;
         }
 

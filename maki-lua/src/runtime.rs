@@ -6299,8 +6299,8 @@ pub fn spawn(
     let ui_action_tx = (interaction != Interaction::None).then_some(ui_action_tx);
     let ui_waker = UiWaker::default();
     let ui_waker_thread = ui_waker.clone();
-    let (command_writer, command_reader) = LuaCommandWriter::new();
     let (keymap_writer, keymap_reader) = KeymapWriter::new();
+    let (command_writer, command_reader) = LuaCommandWriter::new(keymap_writer.changed.clone());
     let (hint_writer, hint_reader) = HintWriter::new(keymap_writer.changed.clone());
     let (input_rule_store, input_rules_reader) = InputRuleStore::new();
     let key_lint = KeyLint::default();

@@ -24,8 +24,9 @@ use maki_agent::{
     ToolOutputLines,
 };
 use maki_config::ModelPolicy;
+use maki_config::project::TrustState;
 use maki_lua::EventHandle;
-use maki_protocol::{Mode, ProjectAnswers, SessionConfig, SessionId, Subscriber, Subscription};
+use maki_protocol::{Mode, SessionApi, SessionConfig, SessionId, Subscriber, Subscription};
 use maki_providers::model::Model;
 use maki_providers::models_cache::{ModelList, fetch_all_models_cached};
 use maki_providers::provider::Provider;
@@ -58,6 +59,7 @@ use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
 use crate::services::models::ModelCatalog;
 use crate::services::quota::{self, Quotas};
+use crate::services::trust;
 
 const TWO_RECORDERS: &str = "a session has two open recorders";
 
@@ -68,6 +70,8 @@ pub struct AttachedStack {
     pub tool_output_lines: ToolOutputLines,
     /// Each session a tab takes gets a fork, so its rules stay its own.
     pub permissions: Arc<PermissionManager>,
+    /// How the user answered for the folder, which says where a project answer lands.
+    pub trust: TrustState,
     /// One set of servers for every session, which the host stops.
     pub mcp: Option<McpHandle>,
     /// Which MCP config files could not be read, for people.
@@ -128,7 +132,7 @@ pub struct Attached {
 
 /// A host its frontend attaches sessions to, with the stack they run on.
 pub struct AttachingHost {
-    host: LocalHost,
+    host: Arc<LocalHost>,
     stack: AttachedStack,
     /// What the sessions tell and plugins read, as [`Self::fetch_models`] finds it.
     models: watch::Sender<ModelCatalog>,
@@ -158,7 +162,7 @@ impl AttachingHost {
             .mcp
             .clone()
             .map(|mcp| AbortOnDrop(tokio::spawn(authenticate_mcp(mcp))));
-        let host = LocalHost::new(params);
+        let host = Arc::new(LocalHost::new(params));
         // So they hear of a removal also while no tab is open.
         host.registry.rules.enter(&stack.permissions);
         Self {
@@ -211,11 +215,7 @@ impl AttachingHost {
         let host = &self.host;
         let stack = &self.stack;
         let session = SessionId(session_ref.to_string());
-        let project_answers = if permissions.project_is_trusted() {
-            ProjectAnswers::Saved
-        } else {
-            ProjectAnswers::SessionOnly
-        };
+        let project_answers = trust::project_answers(&stack.trust);
         let (mode, start_mode) = start_mode(config.mode, &host.params.storage);
         let defaults = SessionDefaults {
             fast: config.fast,
@@ -413,6 +413,11 @@ impl AttachingHost {
         &self.host
     }
 
+    /// What of the host is of no session, as any client asks for it.
+    pub fn shared_api(&self) -> Arc<dyn SessionApi> {
+        Arc::clone(&self.host) as _
+    }
+
     /// `observer` hears all that each session attached from here on says, ahead of its
     /// host, and what comes too late for that.
     #[cfg(any(test, feature = "testing"))]
@@ -449,11 +454,6 @@ impl AttachingHost {
             on_update(list, warning);
         };
         fetch_all_models_cached(&self.stack.model_policy, tell).await;
-    }
-
-    /// See [`AttachedStack::commands`].
-    pub fn commands(&self) -> &Arc<[CustomCommand]> {
-        &self.stack.commands
     }
 
     pub fn mcp_reader(&self) -> McpSnapshotReader {
@@ -721,6 +721,7 @@ enabled = false
             config: AgentConfig::default(),
             tool_output_lines: ToolOutputLines::default(),
             permissions: Arc::clone(&permissions),
+            trust: TrustState::Inert,
             mcp,
             mcp_error: Some(BAD_CONFIG.into()),
             timeouts: Timeouts::default(),

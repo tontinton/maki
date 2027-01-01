@@ -105,7 +105,7 @@ struct Call {
 pub(super) struct Windows {
     lua: LuaHost,
     readers: Readers,
-    /// Plugins changed their keys or hints.
+    /// Plugins changed their keys, hints or commands.
     published: watch::Receiver<()>,
     chat: MakiId,
     /// Who told the size of its terminal, and so draws what plugins show.
@@ -924,6 +924,8 @@ mod tests {
     const MAKES: &str = "/makes";
     const STARTS: &str = "/starts";
     const DELETES: &str = "/deletes";
+    const REGISTERS: &str = "/registers";
+    const NEWCOMER: &str = "newcomer";
     const HEARD: &str = "/heard";
     const PROMPTS: &str = "/prompts";
     /// It says for no command how many arguments it takes, so for none.
@@ -1043,6 +1045,12 @@ maki.api.register_command({
 maki.api.register_command({
   name = "/prompts",
   handler = function() answered(maki.session.prompt("go")) end,
+})
+maki.api.register_command({
+  name = "/registers",
+  handler = function()
+    maki.api.register_command({ name = "/newcomer", handler = function() end })
+  end,
 })
 maki.api.register_command({
   name = "/echoes",
@@ -2192,6 +2200,21 @@ maki.api.register_command({
             seen.any(|told| matches!(told.event, SessionEvent::SessionEnded { .. }))
         })
         .await;
+    }
+
+    /// The palette of a client knows no other commands than these.
+    #[tokio::test]
+    async fn a_command_that_a_plugin_registers_later_is_offered() {
+        let rig = Rig::new(Vec::new(), true).await;
+        let mut watch = rig.drawing().await;
+        let me = watch.id.clone();
+        let is_offered = |watch: &Watch| {
+            let mut commands = watch.view.commands.iter();
+            commands.any(|command| command.name == NEWCOMER)
+        };
+        assert!(!is_offered(&watch));
+        assert_eq!(rig.ui(&me, run(REGISTERS)).await, Ok(CommandAck::Accepted));
+        until(&mut watch, is_offered).await;
     }
 
     #[tokio::test]

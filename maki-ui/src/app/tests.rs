@@ -12,11 +12,10 @@ use crate::chat::{
 };
 use crate::components::btw_modal::BtwEvent;
 use crate::components::command::{BUILTIN_COMMANDS, PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
-use crate::components::file_picker::UNREADABLE_DIR_MSG;
 use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
 use crate::components::messages::{ClickOutcome, ScrollPos};
-use crate::components::permission_prompt::{Asker, ProjectAnswers};
+use crate::components::permission_prompt::Asker;
 use crate::components::plan_form::builtin_menu;
 use crate::components::rewind_picker::RewindEntry;
 use crate::components::scrollbar::ScrollOwner;
@@ -34,18 +33,15 @@ use crate::selection::{RowPos, SelectableZone, SelectionState, SelectionZone};
 use crate::text_buffer::{Decoration, EDIT_CONFLICT_ERR, INPUT_REPLACED_ERR, Mark};
 use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
-use maki_agent::command::{CommandScope, CustomCommand};
-use maki_agent::mcp::USAGE_PREFIX;
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, PermissionManager};
 use maki_agent::pick::PickList;
 use maki_agent::session::tool_use_ids;
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{
     BackgroundNotice, CallRecord, Cutter, DoneReason, EndReason, HistorySnapshot, ImageMediaType,
-    ImageSource, McpPromptArg, McpPromptInfo, McpSnapshot, McpSnapshotReader, RunOrigin, RunTotals,
-    SessionControl, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, SteerKind, SubagentInfo,
-    TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
-    result_notice,
+    ImageSource, RunOrigin, RunTotals, SessionControl, SharedBuf, SnapshotLine, SnapshotSpan,
+    SpanStyle, SteerKind, SubagentInfo, TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput,
+    ToolStartEvent, TurnCompleteEvent, result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
@@ -64,9 +60,9 @@ use maki_lua::{
     WinCommand,
 };
 use maki_protocol::{
-    Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CommandKey, CommittedMessage, Cursor,
-    CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, MessageId, Mode as SessionMode,
-    PermissionAsk, PlanAct, PlanOffer, ProjectAnswers as HostProjectAnswers, Question, QueueItemId,
+    Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CommandInfo, CommandKey, CommittedMessage,
+    Cursor, CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, MessageId,
+    Mode as SessionMode, PermissionAsk, PlanAct, PlanOffer, ProjectAnswers, Question, QueueItemId,
     RunCause, RunId, RunOutcome, Seq, Sequenced, SessionEvent, SessionTotals, SessionView,
     ShellEnd, ShellUpdate, SubagentEnd, SubagentStatus, TaskOwner, ToolCallId,
     ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
@@ -132,7 +128,6 @@ const QUEUED_PROMPT: &str = "and then";
 const LAST_QUEUED_PROMPT: &str = "one more";
 const NOTICE_REPLY: &str = "the build is green";
 const STEERED_TEXT: &str = "rewritten by a plugin";
-const MISSING_DIR: &str = "gone";
 const RESUMED_PROMPT: &str = "carry me over";
 const SONNET_SPEC: &str = "anthropic/claude-sonnet-4-5";
 const OPUS_SPEC: &str = "anthropic/claude-opus-4-8";
@@ -190,8 +185,7 @@ const OTHER_SESSION_ID: &str = "11111111-1111-1111-1111-111111111111";
 const EDIT_PLUGIN: &str = "completion";
 const CD_TARGET_DIR: &str = "other";
 const CD_TARGET_PROMPT: &str = "typed in the other project";
-const CUSTOM_COMMAND_NAME: &str = "fix";
-const CUSTOM_COMMAND_CONTENT: &str = "Fix $ARGUMENTS";
+const CUSTOM_COMMAND: &str = "/user:fix";
 const CUSTOM_COMMAND_TURN: &str = "/user:fix the tests";
 const RUNNING_PLUGIN: &str = "runner";
 const RUNNING_PLUGIN_COMMAND: &str = "/runit";
@@ -243,7 +237,6 @@ fn build_app_with_session(
         dir,
         Arc::new(ArcSwapOption::empty()),
         Arc::default(),
-        McpSnapshotReader::empty(),
         lua_commands,
         KeymapReader::empty(),
         InputRulesReader::empty(),
@@ -251,7 +244,6 @@ fn build_app_with_session(
         UiConfig::default(),
         InputHistory::default(),
         permissions,
-        Arc::from([]),
         maki_lua::EventHandle::disconnected_for_test(),
     );
     app.alone.claimed = Some(claimed);
@@ -1096,23 +1088,23 @@ fn type_slash(app: &mut App) {
     app.update(Msg::Key(key(KeyCode::Char('/'))));
 }
 
+fn offer(app: &mut App, name: &str, plugin: bool) {
+    app.view.commands.push(CommandInfo {
+        name: name.trim_start_matches('/').to_owned(),
+        description: String::new(),
+        hint: Some(String::new()),
+        plugin,
+    });
+    app.offer_commands();
+}
+
 #[test]
-fn late_lua_command_owes_one_frame_for_an_unmatched_query() {
-    let mut app = app_without_splash();
-    let (writer, reader) = maki_lua::test_support::lua_command_writer_pair();
-    app.command_palette = CommandPalette::new(Arc::from([]), McpSnapshotReader::empty(), reader);
+fn a_command_that_comes_late_shows_for_an_unmatched_query() {
+    let mut app = test_app();
     app.input_box.buffer.set_value(RUNNING_PLUGIN_COMMAND);
     assert!(!palette_open(&mut app));
 
-    assert_owes_one_frame(&mut app, || {
-        writer.publish(vec![LuaCommandInfo {
-            name: RUNNING_PLUGIN_COMMAND.into(),
-            description: String::new().into(),
-            plugin: RUNNING_PLUGIN.into(),
-            reach: only(Permission::Run),
-            max_args: 0,
-        }]);
-    });
+    offer(&mut app, RUNNING_PLUGIN_COMMAND, true);
     assert!(palette_open(&mut app));
 }
 
@@ -4200,8 +4192,7 @@ fn an_input_edit_is_refused_while_an_overlay_is_up() {
     let mut app = test_app();
     app.input_box.set_input("hello");
 
-    let tmp = TempDir::new().unwrap();
-    app.file_picker.open(&tmp.path().to_string_lossy());
+    assert!(app.open_files());
     let planned = planned_edit(&app, 0, 5, "bye");
     let err = apply_edit(&mut app, planned).unwrap_err();
     assert_eq!(err, INPUT_NOT_LIVE_ERR);
@@ -4243,29 +4234,6 @@ fn editor_text_keeps_its_tabs() {
     let mut app = test_app();
     app.input_box.set_input(EDITED);
     assert_eq!(app.input_snapshot()["text"], serde_json::json!(EDITED));
-}
-
-/// When the picker gives up on a directory it cannot list, the flash is the
-/// only trace the user gets. Forwarding it moved from `view` into `tick`, and
-/// dropping that hop closes the picker with no explanation at all. The loop
-/// ends the moment the walker thread answers; the deadline only turns a
-/// missing hop into a failure instead of a hang.
-#[test]
-fn tick_forwards_the_file_picker_flash_to_the_status_bar() {
-    let tmp = TempDir::new().unwrap();
-    let mut app = test_app();
-    app.file_picker
-        .open(&tmp.path().join(MISSING_DIR).to_string_lossy());
-
-    let deadline = Instant::now() + WALK_TIMEOUT;
-    while app.status_bar.flash_text().is_none() {
-        assert!(Instant::now() < deadline, "the picker never flashed");
-        let _ = app.tick();
-        std::thread::yield_now();
-    }
-
-    assert_eq!(app.status_bar.flash_text(), Some(UNREADABLE_DIR_MSG));
-    assert!(!app.file_picker.is_open());
 }
 
 /// A waiting tool draws a spinner, which changes once per `SPINNER_FRAME`.
@@ -6047,23 +6015,8 @@ fn only_these(permissions: &[Permission]) -> PluginReach {
     ))
 }
 
-fn custom_command() -> CustomCommand {
-    CustomCommand {
-        name: CUSTOM_COMMAND_NAME.into(),
-        description: String::new(),
-        content: CUSTOM_COMMAND_CONTENT.into(),
-        scope: CommandScope::User,
-        accepts_args: true,
-        argument_hint: None,
-    }
-}
-
 fn with_custom_command(app: &mut App) {
-    app.command_palette = CommandPalette::new(
-        Arc::from([custom_command()]),
-        McpSnapshotReader::empty(),
-        LuaCommandReader::empty(),
-    );
+    offer(app, CUSTOM_COMMAND, false);
 }
 
 /// A model turn needs `agent`, a prompt also `session_write`, and another
@@ -6075,17 +6028,16 @@ fn with_custom_command(app: &mut App) {
 #[test_case(RUNNING_PLUGIN_COMMAND, &[Permission::Run] ; "plugin_command")]
 fn run_cmdline_needs_what_the_command_reaches(cmdline: &str, needed: &[Permission]) {
     let mut app = test_app();
-    app.command_palette = CommandPalette::new(
-        Arc::from([custom_command()]),
-        McpSnapshotReader::empty(),
-        LuaCommandReader::from_commands(vec![LuaCommandInfo {
-            name: RUNNING_PLUGIN_COMMAND.into(),
-            description: String::new().into(),
-            plugin: RUNNING_PLUGIN.into(),
-            reach: only(Permission::Run),
-            max_args: 0,
-        }]),
-    );
+    let runner = LuaCommandInfo {
+        name: RUNNING_PLUGIN_COMMAND.into(),
+        description: String::new().into(),
+        plugin: RUNNING_PLUGIN.into(),
+        reach: only(Permission::Run),
+        max_args: 0,
+    };
+    app.command_palette = CommandPalette::new(LuaCommandReader::from_commands(vec![runner]));
+    with_custom_command(&mut app);
+    offer(&mut app, RUNNING_PLUGIN_COMMAND, true);
 
     let command = cmdline.split_whitespace().next().unwrap();
     for &permission in needed {
@@ -6569,7 +6521,7 @@ fn permission_ask(call: &str, tool: &str) -> PermissionAsk {
         raw_input: Value::Null,
         scopes: vec!["ls".into()],
         reason: None,
-        project_answers: HostProjectAnswers::Saved,
+        project_answers: ProjectAnswers::Saved,
     }
 }
 
@@ -9502,7 +9454,7 @@ const MCP_PROMPT: &str = "srv:review";
 const MCP_PROMPT_TURN: &str = "/srv:review x";
 
 fn with_mcp_prompt(app: &mut App) {
-    offer_mcp_prompt(app, false);
+    offer(app, MCP_PROMPT, false);
 }
 
 /// The host expands it, for a tab of this machine too. The bubble is there at once, or it
@@ -9520,18 +9472,6 @@ fn a_command_goes_to_the_host_as_it_was_typed(offer: fn(&mut App), line: &str) {
     assert_eq!(app.queue.text_messages(), [line]);
 }
 
-/// The host would refuse it, and its bubble would have to go again.
-#[test]
-fn an_mcp_prompt_that_lacks_an_argument_is_not_sent() {
-    let mut app = test_app();
-    offer_mcp_prompt(&mut app, true);
-    let actions = app.execute_command(cmd(&format!("/{MCP_PROMPT}")));
-    assert!(actions.is_empty());
-    assert_eq!(app.status, Status::Idle);
-    let told = app.flash_text().unwrap_or_default();
-    assert!(told.starts_with(USAGE_PREFIX), "{told}");
-}
-
 /// The bare line would go to the model otherwise.
 #[test_case(with_custom_command, true ; "its_file_is_there")]
 #[test_case(|_| (), false ; "its_file_is_gone")]
@@ -9540,28 +9480,6 @@ fn a_restored_custom_command_goes_out_again_or_is_given_back(offer: fn(&mut App)
     offer(&mut app);
     let restored = app.restored_prompt(CUSTOM_COMMAND_TURN);
     assert_eq!(restored.is_some(), is_there);
-}
-
-fn offer_mcp_prompt(app: &mut App, required: bool) {
-    app.command_palette = CommandPalette::new(
-        Arc::from([]),
-        McpSnapshotReader::from_snapshot(McpSnapshot {
-            infos: vec![],
-            prompts: vec![McpPromptInfo {
-                display_name: MCP_PROMPT.into(),
-                qualified_name: MCP_PROMPT.replace(':', "/"),
-                description: String::new(),
-                arguments: vec![McpPromptArg {
-                    name: "target".into(),
-                    description: String::new(),
-                    required,
-                }],
-            }],
-            pids: vec![],
-            generation: 0,
-        }),
-        LuaCommandReader::empty(),
-    );
 }
 
 /// Every user turn was sent by the user or by a plugin that could start
@@ -14121,7 +14039,7 @@ const OWNER_SUBAGENT_QUEUE: &str = "the session queue has no focus left to hold 
 const OWNER_NOT_CLOSED: &str = "closing every overlay leaves the owner's overlay open";
 
 fn open_file_picker(app: &mut App) {
-    app.file_picker.open(env!("CARGO_MANIFEST_DIR"));
+    assert!(app.open_files());
 }
 
 fn open_host_form(app: &mut App) {

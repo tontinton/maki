@@ -806,11 +806,8 @@ impl App {
     /// host would send the bare line to the model. The file has only the text, so what rode
     /// along, like the output of a `!cmd`, is gone.
     pub(super) fn restored_prompt(&self, text: &str) -> Option<QueuedInput> {
-        let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-        let is_there = match self.command_palette.find_mcp_prompt(name) {
-            Some(prompt) => prompt.resolve(args).is_ok(),
-            None => !is_command(name) || self.command_palette.is_expanded(name),
-        };
+        let name = text.split(char::is_whitespace).next().unwrap_or_default();
+        let is_there = !is_command(name) || self.command_palette.is_expanded(name);
         is_there.then(|| {
             self.waiting_prompt(QueuedMessage {
                 text: text.to_owned(),

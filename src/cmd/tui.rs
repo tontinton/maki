@@ -198,6 +198,7 @@ async fn run_ui(
                     trust.project_config.clone(),
                     stack.plugin_host.plugin_rules(),
                 )),
+                trust: trust.state.clone(),
                 mcp,
                 mcp_error: (!mcp_errors.is_empty()).then(|| mcp_errors.to_string()),
                 timeouts: stack.timeouts(),

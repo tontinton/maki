@@ -1609,7 +1609,7 @@ mod tests {
 
     #[test]
     fn command_writer_reader_pair_works() {
-        let (writer, reader) = LuaCommandWriter::new();
+        let (writer, reader) = LuaCommandWriter::new(Default::default());
         let snap = reader.load();
         assert_eq!(snap.commands.len(), 0);
 
@@ -1733,7 +1733,7 @@ mod tests {
 
     #[test]
     fn command_reader_generation_increments_on_publish() {
-        let (writer, reader) = LuaCommandWriter::new();
+        let (writer, reader) = LuaCommandWriter::new(Default::default());
         assert_eq!(reader.load().generation, 0);
         writer.publish(vec![]);
         assert!(reader.load().generation > 0);
