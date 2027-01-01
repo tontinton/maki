@@ -40,6 +40,7 @@ use maki_agent::{
 use maki_config::project::{self, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{MAX_SERVER_NAME_LEN, ModelPolicy, ProjectConfig, TrustConfig};
 use maki_providers::model::Model;
+use maki_providers::models_cache::current_fingerprint;
 use maki_providers::provider::{available_model_specs, fetch_all_models};
 use maki_providers::settle_session;
 use maki_storage::StateDir;
@@ -65,8 +66,9 @@ const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
 const RESTORED_FAST: bool = false;
 /// From JSON-RPC's range for application errors. A session another maki holds
 /// is not an internal error (`-32603`), nothing broke here, and the message
-/// already says which session and why.
-const SESSION_BUSY_CODE: i32 = -32000;
+/// already says which session and why. `-32000` is ACP's `auth_required`, so
+/// with that one a client would offer a login here.
+const SESSION_BUSY_CODE: i32 = -32001;
 const CWD_UNUSABLE: &str = "session cwd is not a usable folder";
 
 /// Ids come from here and are never reused, so a late answer for a closed
@@ -122,6 +124,11 @@ struct SessionState {
 }
 
 struct Server {
+    /// For the discovery after a login. Weak, so one in flight cannot keep the
+    /// loop alive once stdin closes.
+    in_tx: WeakUnboundedSender<Incoming>,
+    /// The logins the last discovery saw.
+    discovered_with: String,
     out_tx: UnboundedSender<Value>,
     model_specs: Vec<String>,
     client_elicits_form: bool,
@@ -212,10 +219,14 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     });
 
     let (in_tx, mut in_rx) = unbounded_channel::<Incoming>();
+    // Read before the discovery, so a login in between only costs another one.
+    let discovered_with = current_fingerprint().await;
     // Weak, so a discovery still in flight cannot keep the loop alive once stdin closes.
     discover_models(Arc::clone(&stack.model_policy), in_tx.downgrade());
     let relay = Relay::new(child_env, out_tx.clone(), relay_sink(in_tx.downgrade()));
     let mut server = Server {
+        in_tx: in_tx.downgrade(),
+        discovered_with,
         out_tx,
         model_specs: available_model_specs(&stack.model_policy),
         client_elicits_form: false,
@@ -357,18 +368,21 @@ async fn handle_request(
 ) {
     let result = match method {
         "initialize" => {
-            srv.client_elicits_form = parse_params::<InitializeRequest>(raw)
-                .is_ok_and(|req| elicitation::supports_form(&req.client_capabilities));
+            let client = parse_params::<InitializeRequest>(raw)
+                .map(|req| req.client_capabilities)
+                .unwrap_or_default();
+            srv.client_elicits_form = elicitation::supports_form(&client);
             srv.relay.remember_initialize(raw);
             Ok(AgentResponse::InitializeResponse(
-                methods::initialize_response(),
+                methods::initialize_response(&client),
             ))
         }
         "session/new" | "session/load" => match route_open(srv, raw, settings) {
             Ok(Route::Here) => {
-                let opened = match method {
-                    "session/new" => new_session(srv, raw, settings).await,
-                    _ => load_session(srv, raw, settings).await,
+                let opened = match (start_model(srv).await, method) {
+                    (Ok(model), "session/new") => new_session(srv, raw, settings, model).await,
+                    (Ok(model), _) => load_session(srv, raw, settings, model).await,
+                    (Err(e), _) => Err(e),
                 };
                 return answer_open(srv, id, opened);
             }
@@ -494,18 +508,49 @@ async fn discover_custom_commands(enabled: bool, cwd: PathBuf) -> Arc<[CustomCom
     }
 }
 
+/// After a login, the model list from before it misses the new provider. Some
+/// providers only list their models over the wire, so those need a discovery.
+async fn start_model(srv: &mut Server) -> Result<Model, AcpError> {
+    let model = (srv.stack.find_model)().await.map_err(|missing| {
+        warn!(reason = %missing.reason, "no model to start a session on");
+        failure(missing.login_helps, missing.reason)
+    })?;
+    refresh_models(srv, available_model_specs(&srv.stack.model_policy));
+    let logins = current_fingerprint().await;
+    if srv.discovered_with != logins {
+        srv.discovered_with = logins;
+        discover_models(Arc::clone(&srv.stack.model_policy), srv.in_tx.clone());
+    }
+    Ok(model)
+}
+
+/// `auth_required` is what makes a client offer the login. The reason goes in
+/// `message`, because clients do not show `data`.
+fn failure(login_helps: bool, reason: String) -> AcpError {
+    let mut error = if login_helps {
+        AcpError::auth_required()
+    } else {
+        AcpError::internal_error()
+    };
+    error.message = reason;
+    error
+}
+
 async fn new_session(
     srv: &mut Server,
     raw: &Value,
     settings: &Settings,
+    model: Model,
 ) -> Result<Opened, AcpError> {
     let req: NewSessionRequest = parse_params(raw)?;
     let project_config = session_project_config(srv, settings, &req.cwd);
     let mcp = start_mcp(&req.cwd, &req.mcp_servers, project_config.clone()).await;
     let claim = SessionClaim::fresh(&settings.storage);
+    let spec = model.spec();
     let sid = start_session(
         srv,
         settings,
+        model,
         req.cwd,
         Resumed::empty(SessionRef::from(claim.id())),
         claim,
@@ -516,7 +561,6 @@ async fn new_session(
     )
     .await;
     maki_otel::emit::session_started(maki_otel::emit::START_FRESH, Some(sid.0.as_ref()));
-    let spec = srv.stack.model.spec();
     let resp = methods::new_session_response(&sid.0)
         .config_options(vec![methods::model_config_option(&spec, &srv.model_specs)]);
     Ok(Opened {
@@ -529,6 +573,7 @@ async fn load_session(
     srv: &mut Server,
     raw: &Value,
     settings: &Settings,
+    model: Model,
 ) -> Result<Opened, AcpError> {
     let req: LoadSessionRequest = parse_params(raw)?;
     let session_ref: SessionRef = req
@@ -552,7 +597,7 @@ async fn load_session(
     // (which may cost 10x more or less). Later turns add their own exact cost.
     let recorded_model = Model::from_spec_or_warm_catalog(&restored.model)
         .await
-        .unwrap_or_else(|_| srv.stack.model.clone());
+        .unwrap_or_else(|_| model.clone());
     // Settling writes today's estimate into entries that never recorded a cost.
     // The run saves this session back, so we settle a copy and keep that
     // estimate off disk.
@@ -563,9 +608,11 @@ async fn load_session(
         &recorded_model,
         RESTORED_FAST,
     );
+    let spec = model.spec();
     let sid = start_session(
         srv,
         settings,
+        model,
         req.cwd,
         Resumed::stored(session_ref, restored),
         claim,
@@ -576,7 +623,6 @@ async fn load_session(
     )
     .await;
     maki_otel::emit::session_started(maki_otel::emit::START_RESUME, Some(sid.0.as_ref()));
-    let spec = srv.stack.model.spec();
     let resp = methods::load_session_response()
         .config_options(vec![methods::model_config_option(&spec, &srv.model_specs)]);
     Ok(Opened {
@@ -669,6 +715,7 @@ fn iso_from_epoch(secs: u64) -> Option<String> {
 async fn start_session(
     srv: &mut Server,
     settings: &Settings,
+    model: Model,
     cwd: PathBuf,
     resumed: Resumed,
     claim: SessionClaim,
@@ -697,8 +744,9 @@ async fn start_session(
     }
     let (session_stop, stop) = SessionStop::new(resumed.id.id());
     let stack = &srv.stack;
+    let current_model = model.spec();
     let (handle, events) = headless::spawn_interactive(InteractiveParams {
-        model: stack.model.clone(),
+        model,
         registry: Arc::clone(ToolRegistry::global_arc()),
         config: stack.config.clone(),
         permissions_config,
@@ -755,7 +803,7 @@ async fn start_session(
         commands,
         commands_watch: None,
         current_mode: AgentMode::Build,
-        current_model: srv.stack.model.spec(),
+        current_model,
         pending,
         claim,
     };
@@ -1386,16 +1434,7 @@ fn start_event_pump(
                     cost.settle(totals.cost);
                     if answers_prompt {
                         if let Some(id) = finish_turn(&pending) {
-                            let mut error = if auth {
-                                AcpError::auth_required()
-                            } else {
-                                AcpError::internal_error()
-                            };
-                            // Clients show `message`, not `data`.
-                            if !auth {
-                                error.message.clone_from(&message);
-                            }
-                            let error = error.data(Value::String(message));
+                            let error = failure(auth, message.clone()).data(Value::String(message));
                             send(&out_tx, Response::<AgentResponse>::new(id, Err(error)));
                         }
                         continue;
@@ -1529,8 +1568,8 @@ mod tests {
     use tokio_util::task::AbortOnDropHandle;
 
     use super::*;
-    use crate::SessionEndHook;
     use crate::router::test_support::{FakeChild, event_channel, fake_spawner};
+    use crate::{NoModel, SessionEndHook};
 
     const ANSWERED_ID: i64 = 1001;
     const UNKNOWN_ID: i64 = 1002;
@@ -1826,7 +1865,10 @@ mod tests {
 
     fn test_stack() -> ProjectStack {
         ProjectStack {
-            model: Model::from_spec(SELECTED_SPEC).expect("a shipped model"),
+            find_model: Box::new(|| {
+                let model = Model::from_spec(SELECTED_SPEC).expect("a shipped model");
+                Box::pin(future::ready(Ok(model)))
+            }),
             config: AgentConfig::default(),
             timeouts: Timeouts::default(),
             prompt_slots: Arc::default(),
@@ -1854,6 +1896,8 @@ mod tests {
             let (spawner, spawned_rx) = fake_spawner();
             let srv = Server {
                 relay: Relay::with_spawner(spawner, out_tx.clone(), sink),
+                in_tx: unbounded_channel().0.downgrade(),
+                discovered_with: String::new(),
                 out_tx,
                 model_specs: Vec::new(),
                 client_elicits_form: false,
@@ -1985,18 +2029,41 @@ mod tests {
         };
         let (mut srv, _answer_rx, _out_rx) = test_server();
         let running = only_sid(&srv);
+        let model = Model::from_spec(SELECTED_SPEC).unwrap();
 
-        let result = load_session(&mut srv, &load_request(target), &settings(storage)).await;
+        let request = load_request(target);
+        let result = load_session(&mut srv, &request, &settings(storage), model).await;
 
         let Err(error) = result else {
             panic!("{FAILED_LOAD_KEEPS_SESSION}");
         };
         assert_eq!(error.code, code);
+        assert_ne!(error.code, ErrorCode::AuthRequired, "no login fixes this");
         assert_eq!(
             srv.sessions.keys().collect::<Vec<_>>(),
             [&running],
             "{FAILED_LOAD_KEEPS_SESSION}"
         );
+    }
+
+    /// A client goes by the code alone, and shows nothing but the message.
+    #[test_case(true, ErrorCode::AuthRequired ; "a_login_helps")]
+    #[test_case(false, ErrorCode::InternalError ; "it_does_not")]
+    #[tokio::test]
+    async fn a_missing_model_offers_the_login_only_if(login_helps: bool, code: ErrorCode) {
+        let (mut srv, ..) = test_server();
+        srv.stack.find_model = Box::new(move || {
+            let reason = TURN_ERROR.to_owned();
+            Box::pin(future::ready(Err(NoModel {
+                reason,
+                login_helps,
+            })))
+        });
+
+        let error = start_model(&mut srv).await.unwrap_err();
+
+        assert_eq!(error.code, code);
+        assert_eq!(error.message, TURN_ERROR);
     }
 
     fn pending(srv: &Server) -> &PendingState {
@@ -2586,8 +2653,7 @@ mod tests {
         assert_eq!(answer["id"], PROMPT_ID);
         assert_eq!(answer["error"]["code"], i32::from(expected.code));
         assert_eq!(answer["error"]["data"], TURN_ERROR);
-        let shows_cause = answer["error"]["message"] == TURN_ERROR;
-        assert_eq!(shows_cause, !auth);
+        assert_eq!(answer["error"]["message"], TURN_ERROR);
     }
 
     /// A cached input holds the whole file a `write` is about to lay down, and

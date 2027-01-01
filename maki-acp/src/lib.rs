@@ -28,10 +28,21 @@ use maki_storage::id::MakiId;
 pub type SessionEndHook =
     Arc<dyn Fn(MakiId, SessionEndReason) -> BoxFuture<'static, ()> + Send + Sync>;
 
+pub type FindModel = Box<dyn Fn() -> BoxFuture<'static, Result<Model, NoModel>> + Send + Sync>;
+
+/// Why a session has nothing to start on. The client shows the reason.
+pub struct NoModel {
+    pub reason: String,
+    /// Offer the login only for what it can fix, or the client asks forever.
+    pub login_helps: bool,
+}
+
 /// What the launch folder's plugin host, `init.lua` and model give every
 /// session this process runs.
 pub struct ProjectStack {
-    pub model: Model,
+    /// Picks what a session starts on, again for each one. A login runs in a
+    /// process of its own, and not every editor restarts this one after it.
+    pub find_model: FindModel,
     pub config: AgentConfig,
     pub timeouts: Timeouts,
     pub prompt_slots: Arc<ResolvedPrompts>,

@@ -19,7 +19,7 @@ use tracing::{debug, warn};
 
 use crate::provider::{ModelBatch, ProviderStatus, build_registry, fetch_built, provider_of};
 use crate::providers::custom;
-use crate::spec::ProviderRegistry;
+use crate::spec::{Owner, ProviderRegistry};
 
 const CACHE_FILE: &str = "discovered-models.json";
 
@@ -28,6 +28,8 @@ const CACHE_FILE: &str = "discovered-models.json";
 /// has since retired. Live discovery corrects the list seconds later either
 /// way, which is why this is generous rather than tight.
 const MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+const PLUGIN_LOGIN: &str = "plugin login";
 
 #[derive(Serialize, Deserialize, Default)]
 struct ModelsCache {
@@ -118,12 +120,7 @@ fn cache_path() -> Option<PathBuf> {
 /// the cache would miss every time.
 fn resolved_providers<'a>(built: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut slugs: Vec<String> = built.into_iter().map(str::to_string).collect();
-    slugs.extend(
-        custom::declared_model_specs()
-            .iter()
-            .filter_map(|spec| spec.split_once('/'))
-            .map(|(slug, _)| slug.to_string()),
-    );
+    slugs.extend(custom::declared_slugs());
     slugs.sort();
     slugs.dedup();
     slugs
@@ -147,6 +144,11 @@ fn account_identity(dir: &StateDir, slug: &str) -> Option<String> {
     }
     if let Some(creds) = maki_storage::auth::load_provider_credentials(dir, slug) {
         return Some(creds.api_key);
+    }
+    // A plugin keeps whatever it likes from its own login, so all there is to
+    // read is that somebody logged in.
+    if maki_storage::auth::load_plugin_auth(dir, slug).is_some() {
+        return Some(PLUGIN_LOGIN.to_string());
     }
     let env = ProviderRegistry::get(slug)?.api_key_env;
     std::env::var(env).ok().filter(|key| !key.is_empty())
@@ -179,8 +181,17 @@ fn fingerprint<'a>(built: impl IntoIterator<Item = &'a str>) -> String {
             let identity = dir.as_ref().and_then(|d| account_identity(d, &slug));
             (slug, identity)
         })
+        // OpenCode builds without a key while the catalog is cold and may not
+        // once it is warm, so only a key says that somebody logged in.
+        .filter(|(slug, identity)| identity.is_some() || !matches!(Owner::of(slug), Owner::Catalog))
         .collect();
     digest(&entries)
+}
+
+/// The [`fingerprint`] right now. It changes with a login, so a process that
+/// outlives one can tell that its last discovery missed something.
+pub async fn current_fingerprint() -> String {
+    blocking(|| fingerprint(build_registry().iter().map(|(spec, _)| spec.slug))).await
 }
 
 async fn load_from(path: &Path) -> Option<ModelsCache> {
@@ -293,7 +304,9 @@ pub async fn fetch_all_models_cached(
 #[cfg(test)]
 mod tests {
     use maki_config::providers::ProvidersConfig;
-    use maki_storage::auth::{ProviderCredentials, save_provider_credentials};
+    use maki_storage::auth::{
+        PluginAuthData, ProviderCredentials, save_plugin_auth, save_provider_credentials,
+    };
     use test_case::test_case;
 
     use super::*;
@@ -302,7 +315,9 @@ mod tests {
     const FINGERPRINT: &str = "fingerprint-a";
     const NOW: u64 = 1_700_000_000_000;
     const DECLARED_SLUG: &str = "declared";
-    const DECLARED_DEF: &str = r#"{"protocol":"openai","models":[{"id":"a"},{"id":"b"}]}"#;
+    const DECLARED_DEF: &str = r#"{"protocol":"openai","discover_models":true}"#;
+    const HOOKED_SLUG: &str = "hooked";
+    const KEYLESS_CATALOG_SLUG: &str = "opencode-go";
     const ZAI_KEY: (&str, &str) = ("zai", "zai-key");
     const OPENAI_KEY: (&str, &str) = ("openai", "openai-key");
 
@@ -431,6 +446,7 @@ mod tests {
             };
             save_provider_credentials(&dir, slug, &creds).unwrap();
         }
+        save_plugin_auth(&dir, HOOKED_SLUG, &PluginAuthData::new()).unwrap();
         let mut config = ProvidersConfig::default();
         config.upsert(
             DECLARED_SLUG.to_string(),
@@ -440,9 +456,10 @@ mod tests {
 
         let identified = |(slug, key): (&str, &str)| (slug.to_string(), Some(key.to_string()));
         assert_eq!(
-            fingerprint([ZAI_KEY.0, OPENAI_KEY.0]),
+            fingerprint([ZAI_KEY.0, HOOKED_SLUG, KEYLESS_CATALOG_SLUG, OPENAI_KEY.0]),
             digest(&[
                 (DECLARED_SLUG.to_string(), None),
+                identified((HOOKED_SLUG, PLUGIN_LOGIN)),
                 identified(OPENAI_KEY),
                 identified(ZAI_KEY),
             ])

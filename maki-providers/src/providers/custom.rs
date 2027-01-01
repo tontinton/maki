@@ -326,6 +326,15 @@ fn fill<T>(stated: &mut Option<T>, discovered: Option<T>) -> FactSource {
     }
 }
 
+/// Every custom provider, also one that declares no models and leaves them to
+/// discovery.
+pub(crate) fn declared_slugs() -> Vec<String> {
+    custom_entries(&ProvidersConfig::load_or_default())
+        .into_iter()
+        .map(|(slug, _)| slug.clone())
+        .collect()
+}
+
 /// Specs declared statically in `providers.toml` (no HTTP).
 pub fn declared_model_specs() -> Vec<String> {
     declared_specs_from(&ProvidersConfig::load())
