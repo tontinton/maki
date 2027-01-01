@@ -3691,7 +3691,7 @@ fn rendered_buffer(app: &mut App) -> Buffer {
     draw_sized(app, RENDERED_WIDTH, RENDERED_HEIGHT).1
 }
 
-fn rendered(app: &mut App) -> String {
+pub(crate) fn rendered(app: &mut App) -> String {
     buffer_text(&rendered_buffer(app))
 }
 
@@ -6465,6 +6465,81 @@ fn open_editor(plan: PlanState, expect_flash: bool) {
         assert!(matches!(&actions[..], [Action::OpenEditor(p)] if p == &expected));
         assert!(!app.plan_form.is_visible());
     }
+}
+
+#[test]
+fn alt_p_toggles_tool_calls_twice() {
+    let mut app = test_app();
+    let actions = app.update(Msg::Key(kb::TOGGLE_TOOLS.to_key_event()));
+    assert!(actions.is_empty());
+    assert_eq!(app.status_bar.flash_text().unwrap(), FLASH_TOOLS_HIDDEN);
+    let actions = app.update(Msg::Key(kb::TOGGLE_TOOLS.to_key_event()));
+    assert!(actions.is_empty());
+    assert_eq!(app.status_bar.flash_text().unwrap(), FLASH_TOOLS_SHOWN);
+}
+
+#[test]
+fn toggling_tool_calls_applies_to_every_chat_and_new_chats() {
+    let (mut app, _) = app_with_moved_call();
+    app.focus_task(MOVED_ID).unwrap();
+    assert!(app.chats.len() > 1);
+    app.update(Msg::Key(kb::TOGGLE_TOOLS.to_key_event()));
+    assert!(!app.ui_config.show_tools);
+    for chat in &app.chats {
+        assert!(!chat.show_tools(), "a chat kept showing tools");
+    }
+
+    let new_chat = app.new_chat(None, "later".into());
+    assert!(
+        !new_chat.show_tools(),
+        "a new chat started from the old value"
+    );
+
+    app.update(Msg::Key(kb::TOGGLE_TOOLS.to_key_event()));
+    assert!(app.ui_config.show_tools);
+    for chat in &app.chats {
+        assert!(chat.show_tools(), "a chat stayed hidden");
+    }
+}
+
+#[test]
+fn alt_p_toggles_tool_calls() {
+    let mut app = test_app();
+    let key = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT);
+    let actions = app.update(Msg::Key(key));
+    assert!(actions.is_empty());
+    assert_eq!(app.status_bar.flash_text().unwrap(), FLASH_TOOLS_HIDDEN);
+}
+
+#[test]
+fn alt_p_composed_as_pi_also_toggles_tool_calls() {
+    let mut app = test_app();
+    let key = KeyEvent::new(KeyCode::Char('π'), KeyModifiers::NONE);
+    let actions = app.update(Msg::Key(key));
+    assert!(actions.is_empty());
+    assert_eq!(app.status_bar.flash_text().unwrap(), FLASH_TOOLS_HIDDEN);
+}
+
+#[test]
+fn ctrl_pi_does_not_toggle_tool_calls() {
+    let mut app = test_app();
+    let key = KeyEvent::new(KeyCode::Char('π'), KeyModifiers::CONTROL);
+    app.update(Msg::Key(key));
+    assert!(
+        app.ui_config.show_tools,
+        "ctrl+π must stay text, not fold the tool calls"
+    );
+}
+
+#[test]
+fn ctrl_o_does_not_toggle_tool_calls() {
+    let mut app = test_app();
+    let key = KeyEvent::new(KeyCode::Char('O'), KeyModifiers::CONTROL);
+    app.update(Msg::Key(key));
+    assert!(
+        app.ui_config.show_tools,
+        "ctrl+o must not fold the tool calls"
+    );
 }
 
 #[test]

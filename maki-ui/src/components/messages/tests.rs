@@ -2,7 +2,7 @@ use super::segment::{self, GUTTER_COLS};
 use super::*;
 use crate::chat::{DONE_TEXT, ERROR_TEXT};
 use crate::components::scrollbar::SCROLLBAR_THUMB;
-use crate::components::tool_display::{BACKGROUND_INDICATOR, TOOL_INDICATOR};
+use crate::components::tool_display::{BACKGROUND_INDICATOR, HIDDEN_EDIT_HINT, TOOL_INDICATOR};
 use crate::markdown::{EXPAND_HINT, TRUNCATION_PREFIX};
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{DocPos, Selection, SelectionZone};
@@ -150,6 +150,20 @@ fn done(id: &str) -> ToolDoneEvent {
     }
 }
 
+fn diff_done(id: &str) -> ToolDoneEvent {
+    ToolDoneEvent {
+        id: id.into(),
+        tool: "edit".into(),
+        output: Arc::new(ToolOutput::Diff {
+            path: "src/main.rs".into(),
+            before: "old".into(),
+            after: "new".into(),
+            summary: "edited src/main.rs".into(),
+        }),
+        ..done(id)
+    }
+}
+
 fn finish_with_live_buf(
     panel: &mut MessagesPanel,
     id: &str,
@@ -168,6 +182,549 @@ fn finish_with_live_buf(
         ..done(id)
     });
     buf
+}
+
+#[test]
+fn hidden_tools_fold_non_edit_calls_and_keep_every_edit_visible() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "please edit".into()));
+    panel.tool_start(start("t1", "read"));
+    panel.tool_done(done("t1"));
+    panel.tool_start(start("t2", "grep"));
+    panel.tool_done(done("t2"));
+    panel.tool_start(start("t3", "edit"));
+    panel.tool_done(diff_done("t3"));
+    panel.tool_start(start("t4", "edit"));
+    panel.tool_done(diff_done("t4"));
+    panel.push(DisplayMessage::new(DisplayRole::Assistant, "done".into()));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("please edit"));
+    assert!(text.contains("done"));
+    assert!(
+        text.contains("2 tool calls"),
+        "the read/grep before the edits fold: {text}"
+    );
+    assert!(!text.contains("read>"), "hidden read painted: {text}");
+    assert!(!text.contains("grep>"), "hidden grep painted: {text}");
+    assert!(text.contains("t3"), "every edit must stay visible: {text}");
+    assert!(text.contains("t4"), "every edit must stay visible: {text}");
+    assert_eq!(panel.cache.find_by_tool_id("t1"), None);
+    assert_eq!(panel.cache.find_by_tool_id("t2"), None);
+    assert!(panel.cache.find_by_tool_id("t3").is_some());
+    assert!(panel.cache.find_by_tool_id("t4").is_some());
+
+    panel.set_show_tools(true);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(panel.show_tools());
+    assert!(panel.cache.find_by_tool_id("t1").is_some());
+    assert!(text.contains("read>"), "tool header missing: {text}");
+    assert!(!text.contains("2 tool calls"), "cluster gone: {text}");
+}
+
+#[test]
+fn hidden_latest_turn_edit_shows_only_its_header_until_clicked() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "edit it".into()));
+    panel.tool_start(start("ed", "edit"));
+    panel.tool_done(diff_done("ed"));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("edit>"), "edit header stays: {text}");
+    assert!(!text.contains("new"), "edit body folds: {text}");
+    assert!(
+        text.contains(HIDDEN_EDIT_HINT),
+        "edit offers the click hint: {text}"
+    );
+
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    let row = text
+        .lines()
+        .position(|l| l.contains("edit>"))
+        .expect("edit row") as u16;
+    assert_eq!(panel.handle_click(row, 0, area), ClickOutcome::Handled);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("new"), "clicking opens the diff: {text}");
+}
+
+#[test]
+fn hidden_next_batch_folds_the_call_that_was_latest() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "look".into()));
+    let ids = ["c0", "c1", "c2", "c3", "c4"];
+    let batches: [&[&str]; 3] = [&ids[0..2], &ids[2..4], &ids[4..5]];
+    for batch in batches {
+        for id in batch {
+            panel.tool_pending((*id).into(), BASH_TOOL_NAME);
+        }
+        let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        for id in batch {
+            panel.tool_start(start(id, BASH_TOOL_NAME));
+        }
+        let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        for id in batch {
+            panel.tool_done(done(id));
+        }
+        let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    }
+    let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    assert!(text.contains("4 tool calls"), "earlier calls fold: {text}");
+    for id in &ids[..4] {
+        assert!(
+            panel.cache.find_by_tool_id(id).is_none(),
+            "{id} stays: {text}"
+        );
+    }
+    assert!(
+        panel.cache.find_by_tool_id(ids[4]).is_some(),
+        "last stays: {text}"
+    );
+}
+
+#[test]
+fn hidden_parallel_batches_mark_only_the_final_call_visible() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "look".into()));
+    let mut ids = vec![];
+    for batch in 0..3 {
+        let a = format!("a{batch}");
+        let b = format!("b{batch}");
+        panel.tool_start(start(&a, BASH_TOOL_NAME));
+        panel.tool_start(start(&b, BASH_TOOL_NAME));
+        let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        panel.tool_done(done(&a));
+        panel.tool_done(done(&b));
+        let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        ids.push(a);
+        ids.push(b);
+    }
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    eprintln!("{text}");
+    assert!(text.contains("5 tool calls"), "all but final fold: {text}");
+    for id in &ids[..ids.len() - 1] {
+        assert_eq!(
+            panel.cache.find_by_tool_id(id),
+            None,
+            "{id} should fold: {text}"
+        );
+    }
+    let last = ids.last().unwrap();
+    assert!(
+        panel.cache.find_by_tool_id(last).is_some(),
+        "last call shows: {text}"
+    );
+}
+
+#[test]
+fn hidden_keeps_only_the_final_call_of_a_parallel_batch_visible() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "look".into()));
+    for id in ["b1", "b2", "b3", "b4", "b5"] {
+        panel.tool_start(start(id, BASH_TOOL_NAME));
+        panel.tool_done(done(id));
+    }
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("4 tool calls"), "earlier batch folds: {text}");
+    assert_eq!(panel.cache.find_by_tool_id("b1"), None);
+    assert_eq!(panel.cache.find_by_tool_id("b2"), None);
+    assert_eq!(panel.cache.find_by_tool_id("b3"), None);
+    assert_eq!(panel.cache.find_by_tool_id("b4"), None);
+    assert!(panel.cache.find_by_tool_id("b5").is_some());
+}
+
+#[test]
+fn hidden_latest_turn_call_shows_only_its_header_until_clicked() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "look".into()));
+    let mut ev = start("t1", "read");
+    ev.raw_input = Some(serde_json::json!({ "path": "src/lib.rs" }));
+    panel.tool_start(ev);
+    panel.tool_snapshot(
+        "t1",
+        BufferSnapshot::from_arc(Arc::new(vec![snap_line("fn main() {}")])),
+        None,
+    );
+    panel.tool_done(done("t1"));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("read>"), "latest call header stays: {text}");
+    assert!(!text.contains("fn main"), "latest call body folds: {text}");
+    assert!(
+        text.contains(HIDDEN_EDIT_HINT),
+        "latest call offers the click hint: {text}"
+    );
+
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    let row = text
+        .lines()
+        .position(|l| l.contains("read>"))
+        .expect("read row") as u16;
+    assert_eq!(panel.handle_click(row, 0, area), ClickOutcome::Handled);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("fn main"), "clicking opens the body: {text}");
+}
+
+#[test]
+fn hidden_running_call_stays_visible_then_folds_on_done() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("bash>"),
+        "running call must stay visible: {text}"
+    );
+    assert!(
+        !text.contains("tool call"),
+        "running call must not be summarised: {text}"
+    );
+
+    panel.tool_done(done("t1"));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("bash>"),
+        "the latest call of the turn stays visible once done: {text}"
+    );
+    assert!(
+        !text.contains("tool call"),
+        "a single latest call is no cluster: {text}"
+    );
+}
+
+#[test]
+fn hidden_running_call_folds_only_when_another_call_follows() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.tool_done(done("t1"));
+    panel.tool_start(start("t2", BASH_TOOL_NAME));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(
+        !text.contains("tool call"),
+        "a single finished call takes no row: {text}"
+    );
+    assert!(text.contains("bash>"), "the running call stays: {text}");
+}
+
+#[test]
+fn hidden_running_call_shows_only_its_header_until_clicked() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    let mut ev = start("t1", BASH_TOOL_NAME);
+    ev.raw_input = Some(serde_json::json!({ "command": "true" }));
+    panel.tool_start(ev);
+    panel.tool_snapshot(
+        "t1",
+        BufferSnapshot::from_arc(Arc::new(vec![snap_line("live body")])),
+        None,
+    );
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("bash>"), "running header stays: {text}");
+    assert!(!text.contains("live body"), "body folds: {text}");
+    assert!(
+        text.contains(HIDDEN_EDIT_HINT),
+        "running row offers the click hint: {text}"
+    );
+
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(panel.handle_click(0, 0, area), ClickOutcome::Handled);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("live body"),
+        "clicking opens the body: {text}"
+    );
+
+    assert_eq!(panel.handle_click(0, 0, area), ClickOutcome::Handled);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(
+        !text.contains("live body"),
+        "clicking folds it back: {text}"
+    );
+}
+
+#[test]
+fn hidden_keeps_user_shell_lines_visible_and_folds_errors() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.tool_done(ToolDoneEvent {
+        is_error: true,
+        ..done("t1")
+    });
+    panel.tool_start(start("t2", BASH_TOOL_NAME));
+    panel.tool_done(ToolDoneEvent {
+        is_error: true,
+        ..done("t2")
+    });
+    panel.tool_start(start("shell-0", BASH_TOOL_NAME));
+    panel.tool_done(done("shell-0"));
+    panel.tool_start(start("shell-1", BASH_TOOL_NAME));
+    panel.tool_done(ToolDoneEvent {
+        is_error: true,
+        ..done("shell-1")
+    });
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(
+        panel.cache.find_by_tool_id("shell-0").is_some()
+            && panel.cache.find_by_tool_id("shell-1").is_some(),
+        "every user shell line must stay visible: {text}"
+    );
+    assert_eq!(
+        panel.cache.find_by_tool_id("t1"),
+        None,
+        "an error call folds like any other: {text}"
+    );
+    assert_eq!(panel.cache.find_by_tool_id("t2"), None);
+    assert!(!text.contains("t1"), "folded error painted: {text}");
+    assert!(
+        text.contains("2 tool calls"),
+        "both errors fold into one summary: {text}"
+    );
+}
+
+const TOOL_BG_THEME: &str = r##"
+[palette]
+background = "#000000"
+surface = "#1d2021"
+[ui]
+tool_bg = { bg = "surface" }
+"##;
+
+#[test]
+fn tool_cluster_summary_uses_the_theme_background_not_tool_bg() {
+    crate::theme::set(Theme::from_toml(TOOL_BG_THEME).unwrap());
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::Assistant, "hi".into()));
+    panel.tool_start(start("t1", "read"));
+    panel.tool_done(done("t1"));
+    panel.tool_start(start("t2", "read"));
+    panel.tool_done(done("t2"));
+    panel.tool_start(start("t3", "read"));
+    panel.tool_done(done("t3"));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let buf = terminal.backend().buffer();
+    let summary = row_of(&terminal, "2 tool calls");
+    let prose = row_of(&terminal, "hi");
+    assert_eq!(
+        buf.cell((VIEW_WIDTH - 2, summary)).unwrap().bg,
+        buf.cell((VIEW_WIDTH - 2, prose)).unwrap().bg,
+        "the summary row must keep the plain theme background"
+    );
+}
+
+#[test]
+fn tool_cluster_rewraps_after_resize() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    for id in ["t1", "t2", "t3", "t4"] {
+        panel.tool_start(start(id, "read"));
+        panel.tool_done(done(id));
+    }
+    let wide = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(buffer_text(&wide).contains("3 tool calls"));
+    let narrow = render(&mut panel, 24, VIEW_HEIGHT);
+    assert!(buffer_text(&narrow).contains("3 tool calls"));
+}
+
+#[test]
+fn clicking_a_tool_cluster_expands_its_calls() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    for id in ["t1", "t2", "t3", "t4"] {
+        panel.tool_start(start(id, "read"));
+        panel.tool_done(done(id));
+    }
+    let panel_txt = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&panel_txt);
+    assert!(text.contains("3 tool calls"), "summary missing: {text}");
+    assert!(text.contains("t4"), "the latest call stays visible: {text}");
+    assert!(!text.contains("t1"), "folded calls hidden: {text}");
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(panel.handle_click(0, 0, area), ClickOutcome::Handled);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("3 tool calls"), "summary stays: {text}");
+    assert!(text.contains("t1"), "expanded call missing: {text}");
+    assert_eq!(panel.handle_click(0, 0, area), ClickOutcome::Handled);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(!buffer_text(&terminal).contains("t1"));
+}
+
+#[test]
+fn expanding_a_cluster_near_the_bottom_stays_pinned_and_expands_downward() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    for i in 0..40 {
+        panel.push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            format!("msg {i:02}"),
+        ));
+    }
+    for id in ["t1", "t2", "t3", "t4"] {
+        panel.tool_start(start(id, "read"));
+        panel.tool_done(done(id));
+    }
+    panel.push(DisplayMessage::new(DisplayRole::Assistant, "tail".into()));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("3 tool calls"), "summary missing: {text}");
+    assert!(panel.auto_scroll(), "should be pinned at the bottom");
+
+    let cluster_row = text
+        .lines()
+        .position(|l| l.contains("3 tool calls"))
+        .expect("cluster summary row") as u16;
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(
+        panel.handle_click(cluster_row, 0, area),
+        ClickOutcome::Handled
+    );
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("read>"), "expanded calls missing: {text}");
+    let expanded_row = text
+        .lines()
+        .position(|l| l.contains("3 tool calls"))
+        .expect("cluster summary row");
+    assert_eq!(
+        expanded_row,
+        usize::from(cluster_row.saturating_sub(CLUSTER_SCROLL_UP_ROWS)),
+        "the summary row must scroll up so the expansion is visible: {text}"
+    );
+    assert!(
+        text.lines()
+            .skip(expanded_row + 1)
+            .any(|l| l.contains("read>")),
+        "expanded calls must show below the summary: {text}"
+    );
+}
+
+#[test]
+fn expanding_an_earlier_cluster_does_not_scroll() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "first".into()));
+    for id in ["a1", "a2", "a3"] {
+        panel.tool_start(start(id, "read"));
+        panel.tool_done(done(id));
+    }
+    panel.push(DisplayMessage::new(DisplayRole::User, "second".into()));
+    for id in ["b1", "b2", "b3"] {
+        panel.tool_start(start(id, "read"));
+        panel.tool_done(done(id));
+    }
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    let earlier = text
+        .lines()
+        .position(|l| l.contains("2 tool calls"))
+        .expect("earlier cluster") as u16;
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(
+        panel.handle_click(earlier, 0, area),
+        ClickOutcome::Handled
+    );
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert_eq!(
+        text.lines().position(|l| l.contains("2 tool calls")),
+        Some(usize::from(earlier)),
+        "an earlier cluster must stay where it was clicked: {text}"
+    );
 }
 
 #[test_case(false, ToolStatus::Success ; "success_updates_start_to_success")]
@@ -2271,7 +2828,13 @@ fn live_snapshot_uses_panel_generation() {
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_snapshot("t1", rendered_snapshot(), None);
 
-    assert_eq!(panel.snapshot_gen_of("t1"), Some(0), "{LIVE_PANEL_GEN_MSG}");
+    // The panel stamps its own generation, which is the process-wide counter:
+    // another test having switched themes only moves the number, not the rule.
+    assert_eq!(
+        panel.snapshot_gen_of("t1"),
+        Some(theme::generation()),
+        "{LIVE_PANEL_GEN_MSG}"
+    );
 }
 
 #[test]
@@ -3688,4 +4251,578 @@ fn reveal_types_while_running_and_stops_once_done() {
 
     panel.tool_done(done(REVEAL_TOOL));
     assert_eq!(panel.cadence(), Cadence::IDLE);
+}
+
+#[test]
+fn toggling_tools_keeps_the_message_under_the_viewport() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    for i in 0..30 {
+        panel.push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            format!("message {i:02}"),
+        ));
+        panel.tool_start(start(&format!("t{i}"), BASH_TOOL_NAME));
+        panel.tool_done(done(&format!("t{i}")));
+    }
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let anchor_seg = panel
+        .cache
+        .segments()
+        .iter()
+        .position(|seg| {
+            seg.msg_index.is_some_and(|index| {
+                index > 20 && panel.messages[index].role == DisplayRole::Assistant
+            })
+        })
+        .expect("an assistant segment to anchor on");
+    panel.scroll_to_segment(anchor_seg);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let anchor_msg = panel
+        .cache
+        .get(panel.scroll_pos().seg)
+        .and_then(|seg| seg.msg_index)
+        .expect("the anchor must be on a message");
+    assert!(!panel.auto_scroll());
+
+    panel.set_show_tools(false);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let moved = panel.doc_pos_at(0, 0);
+    assert_eq!(
+        panel.cache.get(moved.seg).and_then(|seg| seg.msg_index),
+        Some(anchor_msg),
+        "hiding tool rows moved the reader to another message"
+    );
+
+    panel.set_show_tools(true);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let back = panel.doc_pos_at(0, 0);
+    assert_eq!(
+        panel.cache.get(back.seg).and_then(|seg| seg.msg_index),
+        Some(anchor_msg),
+        "showing tool rows moved the reader to another message"
+    );
+}
+
+#[test]
+fn hidden_tools_restore_when_their_rows_come_back() {
+    let (eh, probe) = maki_lua::test_support::probed_event_handle();
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        eh,
+    );
+    panel.set_restore_channel(Some(test_event_sender()));
+    let mut ev = start("t1", BASH_TOOL_NAME);
+    ev.raw_input = Some(serde_json::json!({ "command": "true" }));
+    panel.tool_start(ev);
+    panel.tool_done(done("t1"));
+    panel.load_messages(panel.messages.clone());
+
+    panel.request_restores();
+    assert_eq!(
+        drain_restore_ids(&probe),
+        vec!["t1".to_owned()],
+        "a hidden tool's body must still be prepared while it is off screen"
+    );
+    assert_eq!(panel.cache.find_by_tool_id("t1"), None);
+
+    panel.set_show_tools(true);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(panel.cache.find_by_tool_id("t1").is_some());
+}
+
+#[test]
+fn hidden_edits_render_collapsed_even_after_being_expanded_while_tools_shown() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.push(DisplayMessage::new(DisplayRole::User, "please edit".into()));
+    panel.tool_start(start("ed", "edit"));
+    let before: String = (0..30).map(|i| format!("old {i}\n")).collect();
+    let after: String = (0..30).map(|i| format!("new {i}\n")).collect();
+    panel.tool_done(ToolDoneEvent {
+        id: "ed".into(),
+        tool: "edit".into(),
+        output: Arc::new(ToolOutput::Diff {
+            path: "src/main.rs".into(),
+            before,
+            after,
+            summary: "edited src/main.rs".into(),
+        }),
+        ..done("ed")
+    });
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("+ new ") && !text.contains(TRUNCATION_PREFIX),
+        "a diff is not capped: {text}"
+    );
+
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    panel.set_show_tools(false);
+    assert!(!panel.show_tools());
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let hidden = buffer_text(&terminal);
+    assert!(
+        !hidden.contains(TRUNCATION_PREFIX),
+        "no diff body: {hidden}"
+    );
+    assert!(!hidden.contains("old 0"), "no diff body: {hidden}");
+    assert!(hidden.contains("edit>"), "header stays: {hidden}");
+    assert!(
+        hidden.contains(HIDDEN_EDIT_HINT),
+        "hidden edit offers the click hint: {hidden}"
+    );
+
+    let row = hidden
+        .lines()
+        .position(|l| l.contains("edit>"))
+        .expect("edit row") as u16;
+    assert_eq!(panel.handle_click(row, 0, area), ClickOutcome::Handled);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let reopened = buffer_text(&terminal);
+    assert!(
+        reopened.contains("+ new ") || reopened.contains("- old "),
+        "clicking the hidden edit shows its diff: {reopened}"
+    );
+    assert!(
+        !reopened.contains(HIDDEN_EDIT_HINT),
+        "hint goes once the diff is open: {reopened}"
+    );
+
+    panel.scroll_to_top();
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let reopened = buffer_text(&terminal);
+    let row = reopened
+        .lines()
+        .position(|l| l.contains("edit>"))
+        .expect("edit row") as u16;
+    assert_eq!(panel.handle_click(row, 0, area), ClickOutcome::Handled);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let closed = buffer_text(&terminal);
+    assert!(
+        !closed.contains("+ new ") && !closed.contains("- old "),
+        "clicking folds it back: {closed}"
+    );
+    assert!(
+        closed.contains(HIDDEN_EDIT_HINT),
+        "hint returns when folded: {closed}"
+    );
+}
+
+#[test]
+fn hidden_keeps_edits_in_every_turn_and_folds_finished_errors() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "first turn".into()));
+    panel.tool_start(start("e1", BASH_TOOL_NAME));
+    panel.tool_done(ToolDoneEvent {
+        is_error: true,
+        ..done("e1")
+    });
+    panel.tool_start(start("ed1", "edit"));
+    panel.tool_done(diff_done("ed1"));
+    panel.tool_start(start("shell-0", BASH_TOOL_NAME));
+    panel.tool_done(done("shell-0"));
+
+    panel.push(DisplayMessage::new(DisplayRole::User, "second turn".into()));
+    panel.tool_start(start("e2", BASH_TOOL_NAME));
+    panel.tool_done(ToolDoneEvent {
+        is_error: true,
+        ..done("e2")
+    });
+    panel.tool_start(start("ed2", "edit"));
+    panel.tool_done(diff_done("ed2"));
+    panel.tool_start(start("shell-1", BASH_TOOL_NAME));
+    panel.tool_done(done("shell-1"));
+
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(panel.cache.find_by_tool_id("e1"), None);
+    assert_eq!(
+        panel.cache.find_by_tool_id("e2"),
+        None,
+        "a finished error call folds unless it is the latest call of the turn"
+    );
+    assert!(panel.cache.find_by_tool_id("ed1").is_some());
+    assert!(panel.cache.find_by_tool_id("shell-0").is_some());
+    assert!(panel.cache.find_by_tool_id("ed2").is_some());
+    assert!(panel.cache.find_by_tool_id("shell-1").is_some());
+}
+
+#[test]
+fn clicking_a_blank_row_outside_an_expanded_cluster_does_nothing() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::Assistant, "before".into()));
+    for id in ["t1", "t2", "t3", "t4"] {
+        panel.tool_start(start(id, "read"));
+        panel.tool_done(done(id));
+    }
+    panel.push(DisplayMessage::new(DisplayRole::Assistant, "after".into()));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    let summary_row = buffer_text(&terminal)
+        .lines()
+        .position(|l| l.contains("3 tool calls"))
+        .expect("summary") as u16;
+    assert_eq!(
+        panel.handle_click(summary_row, 0, area),
+        ClickOutcome::Handled
+    );
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("read>"), "expanded missing: {text}");
+    let after_row = text.lines().position(|l| l.contains("after")).unwrap() as u16;
+    assert_eq!(
+        panel.handle_click(after_row + 1, 0, area),
+        ClickOutcome::None
+    );
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(
+        buffer_text(&terminal).contains("read>"),
+        "outside blank folded the cluster"
+    );
+}
+
+#[test]
+fn hidden_shows_only_the_last_call_of_the_current_turn_apart_from_edits() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "first".into()));
+    for id in ["a1", "a2"] {
+        panel.tool_start(start(id, "read"));
+        panel.tool_done(done(id));
+    }
+    panel.push(DisplayMessage::new(DisplayRole::User, "second".into()));
+    for id in ["b1", "b2", "b3"] {
+        panel.tool_start(start(id, "read"));
+        panel.tool_done(done(id));
+    }
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert_eq!(
+        text.matches("2 tool calls").count(),
+        2,
+        "each turn's earlier calls fold: {text}"
+    );
+    assert_eq!(panel.cache.find_by_tool_id("a1"), None);
+    assert_eq!(panel.cache.find_by_tool_id("a2"), None);
+    assert_eq!(panel.cache.find_by_tool_id("b1"), None);
+    assert_eq!(panel.cache.find_by_tool_id("b2"), None);
+    assert!(panel.cache.find_by_tool_id("b3").is_some());
+    assert!(text.contains("b3"), "last call of the turn shows: {text}");
+}
+
+#[test]
+fn hidden_folds_a_failed_edit_with_the_other_calls() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "edit it".into()));
+    panel.tool_start(start("bad", "edit"));
+    panel.tool_done(ToolDoneEvent {
+        is_error: true,
+        ..diff_done("bad")
+    });
+    panel.tool_start(start("ok", "edit"));
+    panel.tool_done(diff_done("ok"));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(
+        !text.contains("tool call"),
+        "a single failed edit takes no row: {text}"
+    );
+    assert_eq!(panel.cache.find_by_tool_id("bad"), None);
+    assert!(
+        panel.cache.find_by_tool_id("ok").is_some(),
+        "the edit that landed stays"
+    );
+}
+
+#[test]
+fn clicking_a_blank_row_inside_an_expanded_cluster_folds_it() {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    for id in ["t1", "t2", "t3", "t4"] {
+        panel.tool_start(start(id, "read"));
+        panel.tool_done(done(id));
+    }
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(panel.handle_click(0, 0, area), ClickOutcome::Handled);
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(text.contains("read>"), "expanded missing: {text}");
+    let blank_row = (0..VIEW_HEIGHT)
+        .find(|&y| {
+            let line = text.lines().nth(usize::from(y)).unwrap_or("");
+            !line.contains("read>") && line.trim().is_empty()
+        })
+        .expect("blank row inside the expanded cluster");
+    assert_eq!(
+        panel.handle_click(blank_row, 0, area),
+        ClickOutcome::Handled
+    );
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(!text.contains("t1"), "blank click folds: {text}");
+    assert!(text.contains("3 tool calls"), "summary back: {text}");
+}
+
+fn hidden_panel() -> MessagesPanel {
+    MessagesPanel::new(
+        UiConfig {
+            show_tools: false,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    )
+}
+
+#[test]
+fn a_new_user_message_folds_the_previous_turns_latest_call() {
+    let mut panel = hidden_panel();
+    panel.tool_start(start("t1", "read"));
+    panel.tool_done(done("t1"));
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(
+        panel.cache.find_by_tool_id("t1").is_some(),
+        "the latest call of the turn stays on screen"
+    );
+
+    panel.push(DisplayMessage::new(DisplayRole::User, "next".into()));
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(
+        panel.cache.find_by_tool_id("t1").is_none(),
+        "a new user message folds the call that stopped being latest"
+    );
+    assert!(
+        text.contains("1 tool call"),
+        "an earlier turn's lone call becomes a summary: {text}"
+    );
+}
+
+#[test]
+fn a_backgrounded_latest_call_keeps_its_body() {
+    let mut panel = hidden_panel();
+    let mut ev = start("t1", BASH_TOOL_NAME);
+    ev.raw_input = Some(serde_json::json!({ "command": "true" }));
+    panel.tool_start(ev);
+    panel.set_tool_background(
+        "t1",
+        BackgroundBadge {
+            id: "t1".into(),
+            started_at: None,
+            outcome: None,
+        },
+    );
+    let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let text = buffer_text(&terminal);
+    assert!(
+        !text.contains(HIDDEN_EDIT_HINT),
+        "a moved call opens in its task tab, so it must not offer expand: {text}"
+    );
+    assert!(
+        text.contains("click to open"),
+        "the row keeps the task-tab hint: {text}"
+    );
+}
+
+#[test]
+fn a_hidden_latest_call_draws_neither_its_image_nor_its_instructions() {
+    let mut panel = hidden_panel();
+    panel.tool_start(start("t1", "read"));
+    panel.tool_done(done_with_instructions("t1"));
+    panel
+        .tool_msg_mut("t1")
+        .unwrap()
+        .images
+        .push(ImageSource::new(
+            ImageMediaType::Png,
+            Arc::from(UNDECODABLE_IMAGE),
+        ));
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    let seg = panel.cache.find_by_tool_id("t1").expect("latest stays");
+    assert!(
+        panel.cache.get(seg).unwrap().images.is_empty(),
+        "a header-only row draws no image"
+    );
+    let inst = segment::instruction_id("t1");
+    let inst_seg = panel.cache.find_by_tool_id(&inst).expect("slot reserved");
+    assert!(
+        panel.cache.get(inst_seg).unwrap().lines().is_empty(),
+        "a header-only row draws no instructions"
+    );
+
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(panel.handle_click(0, 0, area), ClickOutcome::Handled);
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(
+        !panel.cache.get(inst_seg).unwrap().lines().is_empty(),
+        "opening the row paints the instructions"
+    );
+    assert_eq!(panel.handle_click(0, 0, area), ClickOutcome::Handled);
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(
+        panel.cache.get(inst_seg).unwrap().lines().is_empty(),
+        "folding the row clears the instructions"
+    );
+    assert!(
+        panel
+            .cache
+            .get(inst_seg)
+            .unwrap()
+            .pending_highlight()
+            .is_none(),
+        "folding drops the highlight the expand asked for"
+    );
+}
+
+#[test]
+fn a_second_cache_drop_keeps_the_first_scroll_anchor() {
+    let mut panel = hidden_panel();
+    for id in ["t1", "t2", "t3", "t4", "t5", "t6"] {
+        panel.tool_start(start(id, "read"));
+        panel.tool_done(done(id));
+    }
+    let _ = render(&mut panel, VIEW_WIDTH, 6);
+    panel.scroll_to_top();
+    let parked = panel.scroll_pos();
+    let _ = render(&mut panel, VIEW_WIDTH, 6);
+
+    panel.tool_pending("t7".into(), "read");
+    panel.push(DisplayMessage::new(DisplayRole::User, "next".into()));
+    let _ = render(&mut panel, VIEW_WIDTH, 6);
+    assert_eq!(
+        panel.scroll_pos().seg,
+        parked.seg,
+        "the second drop must not throw away the anchor the first one saved"
+    );
+}
+
+#[test]
+fn a_snapshot_of_a_folded_call_does_not_rebuild_the_transcript() {
+    let mut panel = hidden_panel();
+    panel.push(DisplayMessage::new(DisplayRole::User, "go".into()));
+    panel.tool_start(start("old", "read"));
+    panel.tool_done(done("old"));
+    panel.tool_start(start("latest", "read"));
+    panel.tool_done(done("latest"));
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let before = panel.cache.len();
+
+    panel.tool_snapshot(
+        "old",
+        BufferSnapshot::from_arc(Arc::new(vec![snap_line("stale")])),
+        None,
+    );
+    assert_eq!(
+        panel.cache.len(),
+        before,
+        "a folded call's snapshot changes nothing on screen"
+    );
+}
+
+/// A call the current turn never drew a row for has no segment to rewind to.
+/// Cutting the cache at its end instead redraws the cluster behind the row
+/// that is still on screen.
+#[test]
+fn a_new_turn_does_not_redraw_a_call_that_never_had_a_row() {
+    let mut panel = hidden_panel();
+    panel.push(DisplayMessage::new(DisplayRole::User, "go".into()));
+    panel.tool_start(start("t1", "read"));
+    panel.tool_done(done("t1"));
+    panel.tool_start(start("t2", BASH_TOOL_NAME));
+    panel.tool_done(done("t2"));
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    panel.push(DisplayMessage::new(DisplayRole::User, "next".into()));
+    let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    let summaries = text.matches("tool call").count();
+    assert_eq!(
+        summaries, 1,
+        "the folded calls appear once, not behind the old row: {text}"
+    );
+    assert!(
+        panel.cache.find_by_tool_id("t2").is_none(),
+        "the old row is gone"
+    );
+}
+
+/// The blank row in front of a folded call belongs to it. Leaving it makes
+/// the rebuild push another, so the summary sits two rows below the user.
+#[test]
+fn folding_a_lone_call_keeps_a_single_blank_row() {
+    let mut panel = hidden_panel();
+    panel.push(DisplayMessage::new(DisplayRole::User, "go".into()));
+    panel.tool_start(start("t1", "read"));
+    panel.tool_done(done("t1"));
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    panel.push(DisplayMessage::new(DisplayRole::User, "next".into()));
+    let text = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    let gap = text
+        .lines()
+        .skip_while(|line| !line.contains("go"))
+        .skip(1)
+        .take_while(|line| line.trim().is_empty())
+        .count();
+    assert_eq!(
+        gap, 1,
+        "one blank row between the user and the summary:\n{text}"
+    );
+}
+
+/// The row a finished call holds stays taken until the next call replaces it.
+/// Folding it the moment it ends, then opening a new row for the next call,
+/// makes the transcript jump down and back up between the two frames.
+#[test]
+fn a_finished_call_keeps_its_row_until_the_next_one_lands() {
+    let mut panel = hidden_panel();
+    panel.push(DisplayMessage::new(DisplayRole::User, "go".into()));
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    let running = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    let running_rows = running.lines().filter(|l| !l.trim().is_empty()).count();
+
+    panel.tool_done(done("t1"));
+    let finished = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    let finished_rows = finished.lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(
+        finished_rows, running_rows,
+        "finishing the call must not shrink the transcript:\n{finished}"
+    );
+
+    panel.tool_start(start("t2", BASH_TOOL_NAME));
+    let next = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    let next_rows = next.lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(
+        next_rows, running_rows,
+        "the next call replaces the finished row instead of stacking:\n{next}"
+    );
 }

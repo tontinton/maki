@@ -39,6 +39,7 @@ pub struct RenderCtx<'a> {
 pub const TOOL_INDICATOR: &str = "● ";
 pub const BACKGROUND_INDICATOR: &str = "↗ ";
 pub const MOVABLE_HINT: &str = "ctrl+b background";
+pub const HIDDEN_EDIT_HINT: &str = "click to expand";
 const BACKGROUND_LABEL: &str = "background";
 const BACKGROUND_CLICK_HINT: &str = "click to open";
 const BACKGROUND_DONE_LABEL: &str = "done";
@@ -1010,6 +1011,44 @@ pub fn build_instructions_lines(
         blocks: blocks.to_vec(),
     });
     b.finish(Instant::now(), None, Some(output))
+}
+
+pub const TOOL_CLUSTER_COLLAPSED_MARK: &str = " ▸";
+pub const TOOL_CLUSTER_EXPANDED_MARK: &str = " ▾";
+
+pub fn tool_cluster_label(count: usize) -> String {
+    if count == 1 {
+        "1 tool call".into()
+    } else {
+        format!("{count} tool calls")
+    }
+}
+
+pub fn build_tool_cluster_lines(
+    count: usize,
+    width: u16,
+    expanded: bool,
+    timestamp: Option<&str>,
+) -> Vec<Line<'static>> {
+    let mark = if expanded {
+        TOOL_CLUSTER_EXPANDED_MARK
+    } else {
+        TOOL_CLUSTER_COLLAPSED_MARK
+    };
+    let hint = if expanded {
+        None
+    } else {
+        Some("click to expand")
+    };
+    let mut line = Line::from(vec![
+        Span::styled(
+            format!("{}{}", TOOL_INDICATOR, tool_cluster_label(count)),
+            theme::current().tool_dim,
+        ),
+        Span::styled(mark, theme::current().tool_dim),
+    ]);
+    append_right_info(&mut line, hint, None, timestamp, width);
+    vec![line]
 }
 
 #[cfg(test)]

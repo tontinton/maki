@@ -732,6 +732,15 @@ impl Chat {
         self.messages_panel.background_badges()
     }
 
+    pub fn set_show_tools(&mut self, show: bool) {
+        self.messages_panel.set_show_tools(show);
+    }
+
+    #[cfg(test)]
+    pub fn show_tools(&self) -> bool {
+        self.messages_panel.show_tools()
+    }
+
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
         self.running_calls.clear();
         self.messages_panel.load_messages(msgs);

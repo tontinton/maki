@@ -838,6 +838,7 @@ pub struct UiFileConfig {
     pub mouse_scroll_lines: Option<u32>,
     pub thinking_lines: Option<ThinkingLines>,
     pub transparent_background: Option<bool>,
+    pub show_tools: Option<bool>,
     pub theme: Option<ThemePair>,
     pub clock_format: Option<ClockFormat>,
     #[merge(nested_option)]
@@ -1547,6 +1548,12 @@ pub struct UiConfig {
     )]
     pub transparent_background: bool,
 
+    #[config(
+        default = true,
+        desc = "When true (default), show every tool call in the transcript. When false, collapse call rows into a clickable \"N tool calls\" summary; `!` shell commands, running calls, the newest call of the latest turn and every edit that did not fail stay visible as their header line only (click to expand), with no diff body. A failed edit folds into the summary"
+    )]
+    pub show_tools: bool,
+
     #[config(default = ClockFormat::System, ty = "String", default_doc = "system", desc = "Clock format for timestamps: \"12h\", \"24h\", or \"system\" (follow the OS preference, 24h when unknown)")]
     pub clock_format: ClockFormat,
 
@@ -1579,6 +1586,7 @@ impl UiConfig {
                 .thinking_lines
                 .unwrap_or(ThinkingLines::Tail(DEFAULT_THINKING_LINES)),
             transparent_background: f.transparent_background.unwrap_or(false),
+            show_tools: f.show_tools.unwrap_or(true),
             clock_format: f.clock_format.unwrap_or_default(),
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
@@ -5426,6 +5434,19 @@ mod tests {
 
         let raw: RawConfig = toml::from_str("[ui]\ntransparent_background = true\n").unwrap();
         assert_eq!(raw.ui.transparent_background, Some(true));
+    }
+
+    #[test]
+    fn show_tools_deserializes_false() {
+        let raw: RawConfig = toml::from_str("[ui]\nshow_tools = false\n").unwrap();
+        assert!(!raw.ui.show_tools.unwrap());
+    }
+
+    #[test]
+    fn show_tools_missing_defaults_true() {
+        let raw: RawConfig = toml::from_str("").unwrap();
+        let config = raw.into_config(&[]).unwrap();
+        assert!(config.ui.show_tools);
     }
 
     #[test]

@@ -77,6 +77,7 @@ All fields are optional. A typo in a field name is an error at startup.
 | `max_input_lines` | u32 | `20` | 1 | Maximum visible input lines |
 | `thinking_lines` | integer | `3` | - | Collapse model reasoning to its header and last N lines. Click to toggle. 0 shows only the header, -1 never collapses |
 | `transparent_background` | bool | `false` | - | Show your terminal's background instead of the theme's |
+| `show_tools` | bool | `true` | - | When true (default), show every tool call in the transcript. When false, collapse call rows into a clickable "N tool calls" summary; `!` shell commands, running calls, the newest call of the latest turn and every edit that did not fail stay visible as their header line only (click to expand), with no diff body. A failed edit folds into the summary |
 | `clock_format` | String | `system` | - | Clock format for timestamps: "12h", "24h", or "system" (follow the OS preference, 24h when unknown) |
 
 ### `ui.theme`

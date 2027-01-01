@@ -85,6 +85,11 @@ pub(super) struct Segment {
     /// What a click can expand. On thinking, `output` means it is drawn
     /// collapsed: the click answers what the reader sees, not the config.
     pub truncation: SectionFlags,
+    /// Group of hidden-print tool calls a summary row stands for, keyed by the
+    /// first message index in the group. Exercises only in the hidden mode.
+    pub tool_cluster: Option<usize>,
+    /// How many calls the summary stands for.
+    pub cluster_size: usize,
     cached_height: Cell<Option<CachedHeight>>,
     pending_highlight: Option<u64>,
     highlight_range: Option<(usize, usize)>,
@@ -120,6 +125,16 @@ impl Segment {
             lines: vec![Line::default()],
             ..Self::default()
         }
+    }
+
+    /// The blank row pushed in front of a message. A rewind that drops the
+    /// message has to drop this too, or the rebuild pushes a second one.
+    pub fn is_spacer(&self) -> bool {
+        self.msg_index.is_none()
+            && self.tool_id.is_none()
+            && self.tool_cluster.is_none()
+            && self.lines.len() == 1
+            && self.lines[0].spans.is_empty()
     }
 
     pub fn with_lines(lines: Vec<Line<'static>>, msg_index: Option<usize>) -> Self {
@@ -381,6 +396,11 @@ impl Segment {
         }
     }
 
+    #[cfg(test)]
+    pub fn pending_highlight(&self) -> Option<u64> {
+        self.pending_highlight
+    }
+
     pub fn matches_pending_highlight(&self, id: u64) -> bool {
         self.pending_highlight == Some(id)
     }
@@ -494,6 +514,14 @@ impl SegmentCache {
 
     pub fn truncate(&mut self, len: usize) {
         self.segments.truncate(len);
+    }
+
+    /// Drops every segment from `seg` on and rewinds the built-message count,
+    /// so the next rebuild redraws those messages and leaves the earlier
+    /// segments, and the indexes held into them, where they are.
+    pub fn rewind_to(&mut self, seg: usize, msg_count: usize) {
+        self.segments.truncate(seg);
+        self.msg_count = msg_count;
     }
 
     /// Books the spacer and instruction slots a tool fills in later, when its
