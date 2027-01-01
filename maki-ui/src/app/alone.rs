@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::mem;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,13 +11,12 @@ use maki_agent::{
     AgentEvent, AgentInput, AgentMode, Delivery, Envelope, HistorySnapshot, InputSource,
     SessionControl, SessionDefaults, SessionMailbox, SessionSpend, SharedMessages, SubagentInfo,
 };
-use maki_lua::SessionEndReason;
 use maki_protocol::{
     CommittedMessage, ConfigChange, DraftWriters, MessageId, Mode, PlanAct, PlanOffer, PromptInput,
     QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent, SessionView, SpentOn,
     ToolCallId,
 };
-use maki_providers::{Message, Model, ThinkingConfig};
+use maki_providers::{Message, ThinkingConfig};
 use maki_server::persist::{Recorder, Recording};
 use maki_server::projection::{Projected, changed_inboxes, spent_by_model};
 use maki_server::stored_message_id;
@@ -26,20 +24,20 @@ use maki_server::testing::stored_view;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionClaim, StoredThinking, StoredWriters};
 
-use super::plugin_picker::PluginPicker;
-use super::session_state::SessionState;
-use super::{App, FLASH_NO_PLAN, MAIN_CHAT, Mode as TabMode, PlanState, agent_events};
+use super::{App, FLASH_NO_PLAN, MAIN_CHAT, Mode as TabMode, PlanState};
+use crate::AppSession;
 use crate::agent::{Resync, Told};
+use crate::chat::Chat;
 use crate::components::Action;
 use crate::components::host_forms::HostForms;
-use crate::{AppSession, OpenSession};
 
 /// What stands in for the host.
 #[derive(Default)]
 pub(crate) struct Alone {
-    /// The right to write the session, and whether its file has it, until its recorder opens.
-    pub(super) claimed: Option<(SessionClaim, bool)>,
-    /// What the agent published, as the recorder reads it.
+    saved: Recorder,
+    /// What the agent publishes, if the test has one.
+    pub(super) published: Option<SharedMessages>,
+    /// The same, as the recorder reads it.
     transcript: SharedMessages,
     /// The inbox of each subagent, by the call that opened it, until its session closes.
     inboxes: HashMap<String, Arc<SessionControl>>,
@@ -63,116 +61,10 @@ impl Alone {
 }
 
 impl App {
-    /// Whether the queue leads to a host. Between a swap and its attach it still leads to the
-    /// session before, which must hear nothing of this one.
-    pub(super) fn has_host(&self) -> bool {
-        match &self.mailbox {
-            Some(_) => self.live_mailbox().is_some(),
-            None => self.alone.is_hosted,
-        }
-    }
-
-    /// An attached tab is on a session its host stores with `saved`.
-    pub(crate) fn show_saved(&mut self, saved: Recorder) {
-        self.saved = saved;
-        self.alone.is_hosted = true;
-        self.refresh();
-        // A test can put a tab on a session it did not open.
-        self.state.id = self.state.session.id;
-    }
-
-    /// Draws a session as the host of an attached tab opened it.
-    pub(crate) fn show_opened(&mut self, told: Resync) {
-        self.resync(Resync {
-            attached: false,
-            ..told
-        });
-        // The host measures the context only with the next turn.
-        self.set_context_size(MAIN_CHAT, self.state.context_size);
-        self.restore_draft();
-    }
-
-    /// Whether the session an attached tab starts on has something to bring back. One without
-    /// a message still has what waited in it, a draft or prompts no run took.
-    pub(crate) fn has_something_to_restore(&self) -> bool {
-        self.has_content() || !self.view.draft.is_empty() || !self.stored_queue().is_empty()
-    }
-
-    /// Resume of an attached tab, whose agent has the history already.
-    pub(crate) fn restore_resumed_session(&mut self) {
-        self.open_alone();
-        self.flush_restored_queue();
-        for w in self.state.warnings.drain(..) {
-            self.status_bar.flash(w);
-        }
-    }
-
-    /// The mailbox of the session on screen. `None` until an agent serves it,
-    /// which includes the gap between a session swap and its attach, so no
-    /// session reads another's receipts.
-    pub(super) fn live_mailbox(&self) -> Option<&SessionMailbox> {
-        self.mailbox
-            .as_ref()
-            .filter(|mailbox| mailbox.session_id() == self.state.id)
-    }
-
-    /// The calls of the session that an agent of an attached tab still owes an answer.
-    pub(super) fn owed_calls(&self) -> Vec<String> {
-        let mailbox = self.live_mailbox();
-        mailbox.map(SessionMailbox::unsettled).unwrap_or_default()
-    }
-
-    /// The host of an attached tab may hear of an Esc late.
-    pub(super) fn cancel_wake(&self, stops_wake: bool) {
-        match self.live_mailbox() {
-            Some(mailbox) if stops_wake => mailbox.drop_due(),
-            Some(mailbox) => mailbox.end_wake(),
-            None => {}
-        }
-    }
-
-    /// Nothing fires for the session any more. Returns it, for its `SessionEnd`, which has
-    /// to be the last that plugins hear.
-    pub(crate) fn silence_plugins(&mut self) -> MakiId {
-        mem::take(&mut self.plugins).silence();
-        self.state.id
-    }
-
-    /// What an attached tab knows better than the host as it leaves.
-    pub(super) fn leave_attached(&mut self) {
-        let shared = self.queue.leave_session();
-        let mut leaving = shared.map(|shared| shared.left()).unwrap_or_default();
-        // Only once the host takes nothing more, or it could claim the wake again.
-        if let Some(mailbox) = self.live_mailbox() {
-            mailbox.give_back_wake();
-        }
-        leaving.draft = Some(self.kept().draft);
-        // Of a session whose agent died, whose queue the panel has no more.
-        leaving
-            .waiting
-            .extend(self.recoverable_queue.iter().cloned());
-        // The host may never get to some, or its agent died before.
-        leaving.forgotten = self.deleted_tasks.iter().cloned().collect();
-        self.saved.leave(leaving);
-    }
-
-    /// What the subagents spent that no host tells of. One whose process went before it had a
-    /// chat has nothing to open, and only the file knows its cost.
-    pub(super) fn untold_cost(&self) -> f64 {
-        let is_told = |id: &str| {
-            let mut told = self.view.subagents.values();
-            told.any(|subagent| subagent.origin.parent_tool_call.0 == id)
-        };
-        let stored = self.saved.session();
-        let kept = stored.iter().flat_map(|stored| stored.subagents());
-        let untold = kept.filter(|kept| !is_told(&kept.tool_use_id));
-        untold.filter_map(|kept| kept.cost).sum()
-    }
-
     /// Reads back what the host stored, into the session tests look at.
     pub(crate) fn refresh(&mut self) {
         self.keep_alone();
-        if let Some(session) = self.saved.session() {
+        if let Some(session) = self.alone.saved.session() {
             self.state.session = session;
         }
     }
@@ -185,13 +77,13 @@ impl App {
         if self.alone.is_hosted {
             return;
         }
-        if is_touched || self.saved.session().is_none() {
+        if is_touched || self.alone.saved.session().is_none() {
             self.record_alone();
         }
         if is_touched {
             self.view.root.transcript = committed(&self.state.session);
         }
-        let published = self.shared_history.as_ref().map(|it| it.load_full());
+        let published = self.alone.published.as_ref().map(|it| it.load_full());
         let news = published.filter(|it| !Arc::ptr_eq(it, &self.alone.transcript.load()));
         if let Some(news) = news {
             self.view.root.transcript = committed_by(self.state.id, &news.messages);
@@ -204,7 +96,7 @@ impl App {
         if self.alone.is_hosted {
             return;
         }
-        let mailbox = self.live_mailbox().cloned();
+        let mailbox = SessionMailbox::open(self.state.id).ok();
         let queued_end = |call: &str| mailbox.as_ref()?.queued_end(call);
         let mut view = stored_view(&self.state.session, queued_end);
         let meta = &self.state.session.meta;
@@ -214,26 +106,26 @@ impl App {
         view.spend = self.spend_saved();
         // The files and servers they come from are not the session's.
         view.commands.clone_from(&self.view.commands);
-        self.show_opened(Resync {
+        self.resync(Resync {
             view: Box::new(view),
             run: None,
-            attached: true,
+            attached: false,
             missed_end: false,
             rewind_taken: None,
         });
+        // The host measures the context only with the next turn.
+        self.set_context_size(MAIN_CHAT, self.state.context_size);
+        self.restore_draft();
     }
 
     fn record_alone(&mut self) {
         let session = &mut self.state.session;
         let id = session.id;
         name_messages(session);
-        let had = self.saved.session().filter(|had| had.id == id);
-        let had = had.and_then(|_| self.saved.take());
-        let had = had.map(|taken| (taken.claim, false));
-        let claimed = had.or_else(|| self.alone.claimed.take().filter(|it| it.0.id() == id));
-        let acquire = || SessionClaim::acquire(id, &self.storage).ok();
-        let claimed = claimed.or_else(|| Some((acquire()?, false)));
-        let Some((claim, is_on_disk)) = claimed else {
+        let had = self.alone.saved.session().filter(|had| had.id == id);
+        let had = had.and_then(|_| self.alone.saved.take());
+        let had = had.map(|taken| taken.claim);
+        let Some(claim) = had.or_else(|| SessionClaim::acquire(id, &self.storage).ok()) else {
             return;
         };
         self.alone.transcript.store(Arc::new(HistorySnapshot {
@@ -246,81 +138,26 @@ impl App {
             restores_rights: true,
             claim,
             stored: Some(Arc::clone(session)),
-            is_on_disk,
+            is_on_disk: false,
             cwd: session.cwd.clone().into(),
             model: self.state.model.clone(),
             transcript: Arc::clone(&self.alone.transcript),
-            mailbox: self
-                .mailbox
-                .clone()
-                .unwrap_or_else(|| SessionMailbox::register(id)),
+            mailbox: SessionMailbox::register(id),
             permissions: Arc::clone(&self.permissions),
             spend: SessionSpend::default(),
             writer: Arc::downgrade(&self.storage_writer),
         });
         saved.frontend_leads();
-        self.saved = saved;
+        self.alone.saved = saved;
     }
 
-    /// Takes another session into the tab.
-    pub(super) fn apply_loaded_session(&mut self, mut open: OpenSession, model: &Model) {
-        self.leave();
-        self.saved = Recorder::default();
-        let is_another = open.session.id != self.state.id;
-        if is_another {
-            let ended = self.silence_plugins();
-            let handle = &self.lua_event_handle;
-            handle.end_session(ended, SessionEndReason::Load);
-        }
-        self.permissions = Arc::new(self.permissions.fork());
-        self.apply_stored_permissions(&open.session.meta);
-        self.state = SessionState::from_session(&mut open.session, model, &self.storage);
-        for w in self.state.warnings.drain(..) {
-            self.status_bar.flash(w);
-        }
-        self.reset_ui_chrome_of(is_another);
-        self.start_view();
-        self.shared_history = None;
-        self.pending_rewind = None;
-        self.open_alone();
-    }
-
+    /// A plugin task of the session stays if it is still running.
     pub(super) fn reset_ui_chrome(&mut self) {
-        self.reset_ui_chrome_of(false);
-    }
-
-    /// A plugin task of the session stays if it is still running, but not in another one.
-    fn reset_ui_chrome_of(&mut self, is_another: bool) {
-        self.reset_ui_chrome_keeping(|chat| !is_another && chat.is_live_plugin_task());
+        self.reset_ui_chrome_keeping(Chat::is_live_plugin_task);
         self.close_all_overlays();
         self.host_forms = HostForms::default();
         self.queue.clear();
         self.sent_lines.clear();
-    }
-
-    /// The fold of the session just swapped in starts here.
-    pub(super) fn start_view(&mut self) {
-        self.view = SessionView::default();
-        self.host_windows.leave(&mut self.float_mgr);
-        self.plugin_picker = PluginPicker::default();
-        self.projection = agent_events::projection();
-        self.root_cut = false;
-        self.is_deleted = false;
-    }
-
-    /// The session with the right to write it, for a host that takes it over.
-    pub(crate) fn claim_alone(&mut self) -> OpenSession {
-        let taken = self.saved.take().map(|taken| taken.claim);
-        let kept = self.alone.claimed.take().map(|(claim, _)| claim);
-        let id = self.state.session.id;
-        let claim = taken.or(kept).filter(|claim| claim.id() == id);
-        OpenSession {
-            session: AppSession::clone(&self.state.session),
-            claim: claim.unwrap_or_else(|| {
-                SessionClaim::acquire(id, &self.storage).expect("nobody else has the session")
-            }),
-            is_on_disk: false,
-        }
     }
 
     /// The step of a host after something happened: the session has all the tab says, and
@@ -332,8 +169,8 @@ impl App {
         self.keep_alone();
         let is_cutting = self.pending_rewind.is_some();
         self.store_subagents();
-        self.saved.checkpoint(&self.told_alone(), is_cutting);
-        self.saved.save_now();
+        self.alone.saved.checkpoint(&self.told_alone(), is_cutting);
+        self.alone.saved.save_now();
         self.refresh();
     }
 
@@ -369,12 +206,12 @@ impl App {
             _ => {}
         }
         if !self.alone.is_hosted {
-            self.saved.record(event, subagent, &self.view);
+            self.alone.saved.record(event, subagent, &self.view);
         }
     }
 
     fn spend_saved(&self) -> Vec<SpentOn> {
-        let saved = self.saved.session();
+        let saved = self.alone.saved.session();
         spent_by_model(saved.as_ref().unwrap_or(&self.state.session))
     }
 
@@ -436,10 +273,9 @@ impl App {
         self.follow(Told { event, run: None }, |_| {});
     }
 
-    /// The one thing of plan mode that a tab does itself whose session was not opened by a
-    /// request.
+    /// The file a host names as the tab goes to plan mode.
     pub(super) fn name_plan_alone(&mut self) {
-        if !self.alone.is_hosted || self.mailbox.is_some() {
+        if !self.alone.is_hosted {
             self.state.plan.allocate_path(&self.storage);
         }
     }
@@ -512,7 +348,7 @@ impl App {
         let deleted = self.deleted_tasks.iter().map(|id| ToolCallId(id.clone()));
         let forgotten: Vec<_> = deleted.collect();
         for call in forgotten {
-            self.saved.forget(&call.0);
+            self.alone.saved.forget(&call.0);
             let event = SessionEvent::TaskForgotten { call, part: None };
             self.view.apply(&Sequenced {
                 seq: Seq(0),
@@ -522,7 +358,7 @@ impl App {
             });
         }
         for subagent in self.view.subagents.values() {
-            self.saved.keep_subagent(subagent, &self.view);
+            self.alone.saved.keep_subagent(subagent, &self.view);
         }
     }
 
@@ -542,7 +378,7 @@ impl App {
         let committed = committed(&session);
         let names = committed.iter().map(|committed| &committed.id.0);
         let keep = names.take_while(|name| **name != at).count();
-        if let Some(mailbox) = &self.mailbox {
+        if let Ok(mailbox) = SessionMailbox::open(self.state.id) {
             let (kept, cut) = session.messages().split_at(keep);
             match keep {
                 0 => mailbox.forget_every_call(),
@@ -564,7 +400,7 @@ impl App {
             run_id,
         };
         self.hear(envelope, |_| {});
-        self.saved.delete_emptied();
+        self.alone.saved.delete_emptied();
     }
 }
 

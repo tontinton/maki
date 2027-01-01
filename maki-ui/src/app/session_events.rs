@@ -223,16 +223,6 @@ impl App {
         self.state.update_model(&model);
     }
 
-    /// Whether the tab was told of every run end that plugins heard of, which is ahead
-    /// of the stream. A handler that submits a prompt meets a tab that still reads as
-    /// streaming until then. A catch-up from the fold tells every run again, so none is
-    /// ever missed.
-    #[cfg(test)]
-    pub(crate) fn knows_what_plugins_heard(&self) -> bool {
-        let open = usize::from(self.open_run().is_some());
-        self.view.root.runs.len() - open >= self.plugins.runs_ended()
-    }
-
     /// Reads what an event does not say itself before the fold replaces it: the
     /// prompt behind a queued item, and what the call that ends here left.
     fn about_to_replace(&mut self, told: &Sequenced) -> Option<EndOutput> {
@@ -298,8 +288,6 @@ impl App {
         let children = self.view.children.values();
         let theirs: Vec<_> = children.map(|child| billed(&child.totals)).collect();
         let costs = theirs.iter().map(|theirs| theirs.cost);
-        #[cfg(test)]
-        let costs = costs.chain([Some(self.untold_cost())]);
         let cost = own_cost(spent.cost, costs);
         let listed = theirs.iter().map(|theirs| theirs.subsidised_list_cost);
         let list_cost = own_cost(spent.subsidised_list_cost, listed);
@@ -1343,12 +1331,30 @@ mod tests {
         assert_eq!(app.status, Status::Idle);
     }
 
-    /// The next attempt says the reply from its start.
-    #[test]
-    fn a_retry_takes_back_the_half_reply() {
+    fn noticed() -> AgentEvent {
+        AgentEvent::Notice {
+            text: PROMPT.into(),
+        }
+    }
+
+    fn thought() -> AgentEvent {
+        AgentEvent::ThinkingDelta {
+            text: STALE_TEXT.into(),
+        }
+    }
+
+    /// The next attempt says the reply from its start. What came in between stays, and so does
+    /// the reply before.
+    #[test_case(vec![text(STALE_TEXT)], &[] ; "as_it_streams")]
+    #[test_case(vec![text(STALE_TEXT), noticed(), text(STALE_TEXT)], &[PROMPT] ; "around_a_notice")]
+    #[test_case(vec![thought(), text(STALE_TEXT)], &[] ; "behind_a_thought")]
+    #[test_case(vec![text(NEXT_PROMPT), committed(Role::Assistant, vec![said(NEXT_PROMPT)]), noticed(), text(STALE_TEXT)], &[NEXT_PROMPT, PROMPT] ; "behind_another_reply")]
+    fn a_retry_takes_back_the_half_reply(ahead: Vec<AgentEvent>, left: &[&str]) {
         let mut app = streaming_app();
         let run = app.run_id;
-        from_run(&mut app, run, text(STALE_TEXT));
+        for event in ahead {
+            from_run(&mut app, run, event);
+        }
         let retry = AgentEvent::Retry {
             attempt: 1,
             message: OVERLOADED.into(),
@@ -1360,7 +1366,7 @@ mod tests {
         from_run(&mut app, run, text(REPLY));
         assert!(app.retry_info.is_none(), "the run got past the failure");
         from_run(&mut app, run, done());
-        assert_eq!(rows(&app.chats[MAIN_CHAT]), [REPLY]);
+        assert_eq!(rows(&app.chats[MAIN_CHAT]), [left, &[REPLY]].concat());
     }
 
     /// The cut run is still talking when the tab rebuilds what is left.
@@ -1418,7 +1424,8 @@ mod tests {
         let stored = STORED.billed(Some(STORED_COST));
         let session = app.state.session_mut();
         session.add_model_usage(MODEL, "", stored);
-        app.start_view();
+        app.refresh();
+        app.open_alone();
         from_run(&mut app, 1, tool_start(CALL, SLOW_TOOL));
 
         from_subagent(&mut app, CALL, turn());

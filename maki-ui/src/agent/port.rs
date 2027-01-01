@@ -4,29 +4,18 @@ use std::collections::HashSet;
 
 use maki_protocol::{ApiError, Command, CommandAck, CommandKey, ResumePoint, Subscription};
 use maki_providers::provider::BoxFuture;
-#[cfg(test)]
-use maki_server::LocalSession;
 
 pub(crate) type Acked = Result<CommandAck, ApiError>;
 
-/// What a tab asks of its session. What only a session of this process can do has
-/// a default that does nothing.
+/// What a tab asks of its session. What has a default is about a host that goes away, which
+/// most tests have no need of.
 pub(crate) trait SessionPort: Send + Sync {
     /// Takes its place in line before this returns, so commands act in the order
-    /// posted. In this process the run in flight has it by then too. The future is only
-    /// the answer, and dropping it takes nothing back.
+    /// posted. The future is only the answer, and dropping it takes nothing back.
     ///
     /// [`ApiError::Transport`] says that the command got lost on the way, or with a host
     /// that restarted. Then it comes behind all the next one told.
     fn post(&self, key: CommandKey, command: Command) -> BoxFuture<'static, Acked>;
-
-    /// [`Self::post`] for several at once, in one step where that is possible.
-    fn post_all(&self, posts: Vec<(CommandKey, Command)>) -> Vec<BoxFuture<'static, Acked>> {
-        let posts = posts.into_iter();
-        posts
-            .map(|(key, command)| self.post(key, command))
-            .collect()
-    }
 
     /// The tab goes and posts no prompt any more.
     fn leave(&self);
@@ -39,8 +28,7 @@ pub(crate) trait SessionPort: Send + Sync {
     /// tab called [`Self::restarted`].
     fn resubscribe(&self, resume: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>>;
 
-    /// What was posted and never went out, so no host has seen it. A session of this process
-    /// has all at once.
+    /// What was posted and never went out, so no host has seen it.
     fn unsent(&self) -> HashSet<CommandKey> {
         HashSet::new()
     }
@@ -48,30 +36,8 @@ pub(crate) trait SessionPort: Send + Sync {
     /// The tab read all that the host which restarted has. What it posted goes out
     /// now, but for the prompts that went to the last host, which the tab names in `again` if
     /// it wants them still. Those go out oldest first, ahead of what is [`Self::unsent`].
-    /// Returns their answers to come, in their order. No session of this process outlives its
-    /// host.
+    /// Returns their answers to come, in their order.
     fn restarted(&self, _again: Vec<(CommandKey, Command)>) -> Vec<BoxFuture<'static, Acked>> {
         Vec::new()
-    }
-}
-
-/// Of a tab that the model of the tabs attached.
-#[cfg(test)]
-impl SessionPort for LocalSession {
-    fn post(&self, key: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
-        Box::pin(self.post(key, command))
-    }
-
-    fn post_all(&self, posts: Vec<(CommandKey, Command)>) -> Vec<BoxFuture<'static, Acked>> {
-        let acks = self.post_all(posts).into_iter();
-        acks.map(|ack| Box::pin(ack) as _).collect()
-    }
-
-    fn leave(&self) {
-        self.withdraw();
-    }
-
-    fn resubscribe(&self, resume: ResumePoint) -> BoxFuture<'_, Result<Subscription, ApiError>> {
-        Box::pin(self.resubscribe(resume))
     }
 }

@@ -38,8 +38,6 @@ pub(crate) struct SessionState {
     catalog_model: Model,
     pub mode: Mode,
     pub plan: PlanState,
-    #[cfg(test)]
-    pub warnings: Vec<String>,
     /// The word of the host, under what the tab changed since.
     pub(crate) asked: Asked,
     /// What the model makes of the level in `asked`.
@@ -53,9 +51,6 @@ pub(crate) struct SessionState {
     #[cfg(test)]
     is_touched: bool,
 }
-
-#[cfg(test)]
-const PLAN_FILE_MISSING_WARNING: &str = "Plan file was deleted \u{2014} started a new plan";
 
 impl Asked {
     /// A level this build cannot read is none.
@@ -92,9 +87,6 @@ impl SessionState {
             _ => Mode::Build,
         };
 
-        #[cfg(test)]
-        let mut warnings = Vec::new();
-
         let mut plan = match &session.meta.plan_path {
             Some(p) if Path::new(p).exists() => {
                 if session.meta.plan_written {
@@ -106,12 +98,7 @@ impl SessionState {
                     PlanState::Drafting(PathBuf::from(p))
                 }
             }
-            Some(_) => {
-                #[cfg(test)]
-                warnings.push(PLAN_FILE_MISSING_WARNING.into());
-                PlanState::None
-            }
-            None => PlanState::None,
+            Some(_) | None => PlanState::None,
         };
 
         if mode == Mode::Plan {
@@ -147,8 +134,6 @@ impl SessionState {
             context_size,
             mode,
             plan,
-            #[cfg(test)]
-            warnings,
             #[cfg(test)]
             is_touched: false,
         }
@@ -304,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_mode_with_missing_file_allocates_new_path_and_warns() {
+    fn plan_mode_with_missing_file_allocates_new_path() {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let mut session =
@@ -313,8 +298,6 @@ mod tests {
         assert_eq!(state.mode, Mode::Plan);
         let path = state.plan.path().expect("plan path should be allocated");
         assert_ne!(path, Path::new("/nonexistent/plan.md"));
-        assert_eq!(state.warnings.len(), 1);
-        assert_eq!(state.warnings[0], PLAN_FILE_MISSING_WARNING);
     }
 
     #[test]

@@ -2,13 +2,16 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
 
+use futures::FutureExt;
 use maki_server::testing::sessions::{Held, block, copy_dir, log_in, state_dir, tear, unblock};
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use tempfile::TempDir;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::task::yield_now;
 
 use crate::AppSession;
 use crate::app::tests::enter_runtime;
@@ -38,6 +41,15 @@ impl Disk {
             writer: Arc::new(writer),
             state,
             blocked: None,
+        }
+    }
+
+    /// The writer wrote all it was given. It works elsewhere, and if all here only waited for
+    /// it, the clock would run on to whatever comes next.
+    pub(super) async fn flush(&self) {
+        let mut flushed = pin!(self.writer.flush());
+        while flushed.as_mut().now_or_never().is_none() {
+            yield_now().await;
         }
     }
 

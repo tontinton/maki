@@ -23,7 +23,7 @@ use maki_server::testing::sessions::{
     Censor, Checked, WORK, end_work, ensure, next_name, pick, queue_fault, trace,
 };
 use maki_storage::id::MakiId;
-use tokio::task::{JoinHandle, yield_now};
+use tokio::task::{JoinHandle, unconstrained, yield_now};
 use tokio::time::sleep;
 
 use super::Step::{
@@ -136,10 +136,12 @@ impl Phone {
     /// Reads what reached it by now. A stream the host dropped starts over
     /// from the fold.
     pub(super) async fn look(&mut self) -> &SessionView {
-        for _ in 0..MAX_ROUNDS {
-            match self.subscription.events.next().now_or_never() {
+        let mut rounds = 0..MAX_ROUNDS;
+        loop {
+            // Or tokio says that nothing is there after the first hundred or so.
+            match unconstrained(self.subscription.events.next()).now_or_never() {
                 Some(Some(told)) => self.view.apply(&told),
-                Some(None) => {
+                Some(None) if rounds.next().is_some() => {
                     let request = phone_request(&self.session, Some(self.subscription.id.clone()));
                     let Ok(again) = self.host.subscribe(request).await else {
                         break;
@@ -147,7 +149,7 @@ impl Phone {
                     self.subscription = again;
                     self.view = SessionView::default();
                 }
-                None => break,
+                _ => break,
             }
         }
         &self.view
@@ -406,7 +408,8 @@ struct News {
 
 pub(super) struct Desk {
     pub(super) id: MakiId,
-    pub(super) app: App,
+    /// In a box, or each move of it takes more of the stack than a test has to spare.
+    pub(super) app: Box<App>,
     /// `None` once the user left the session.
     pub(super) tab: Option<RemoteTab>,
     pub(super) queue: TabQueue,
@@ -426,6 +429,8 @@ pub(super) struct Desk {
     /// Items and runs some client meant to stop.
     stopped_items: HashSet<QueueItemId>,
     pub(super) stopped_runs: HashSet<RunId>,
+    /// Somebody stopped whatever the host had by then.
+    stopped_all: bool,
     /// Those of them the tab no longer follows, since Esc or its rewind.
     pub(super) left_items: HashSet<QueueItemId>,
     pub(super) left_runs: HashSet<RunId>,
@@ -453,6 +458,8 @@ pub(super) struct Desk {
     /// The user stopped the run a result was about to start, and no other result waits
     /// since. The host may have started it by then, or never hear of that.
     left_wake: bool,
+    /// An agent of a process before goes on, and no host knows what it still has to say.
+    pub(super) has_ghosts: bool,
     /// Its host heard that the user is at a form.
     pub(super) is_held: bool,
     /// The other session the user asked the host for.
@@ -462,7 +469,7 @@ pub(super) struct Desk {
 
 impl Desk {
     pub(super) fn new(
-        (app, tab): (App, RemoteTab),
+        (app, tab): (Box<App>, RemoteTab),
         phone: Phone,
         (script, censor): (&Script, &Censor),
         is_far: bool,
@@ -483,6 +490,7 @@ impl Desk {
             phone_items: Vec::new(),
             stopped_items: HashSet::new(),
             stopped_runs: HashSet::new(),
+            stopped_all: false,
             left_items: HashSet::new(),
             left_runs: HashSet::new(),
             said_in: HashMap::new(),
@@ -498,6 +506,7 @@ impl Desk {
             is_reordered: false,
             has_rested: false,
             left_wake: false,
+            has_ghosts: false,
             is_held: false,
             asked: None,
             failed: None,
@@ -621,6 +630,7 @@ impl Desk {
 
     /// All sent so far may stop: a client cancelled all, or cut the session.
     fn note_stop(&mut self, fate: Fate) {
+        self.stopped_all = true;
         for prompt in &mut self.prompts {
             self.stopped_items.extend(prompt.items.iter().cloned());
             prompt.doom(fate);
@@ -883,7 +893,7 @@ impl Desk {
                 }
             }
             HostUpdate::CutElsewhere => news.redraws = true,
-            HostUpdate::Rewound { .. }
+            HostUpdate::Rewound
             | HostUpdate::RewindSkipped { .. }
             | HostUpdate::RewindLost { .. } => {
                 news.redraws = !matches!(update, HostUpdate::RewindSkipped { .. });
@@ -910,7 +920,7 @@ impl Desk {
                 cause: RunCause::Wake,
                 ..
             } => {
-                if !mem::take(&mut self.left_wake) && self.has_rested {
+                if !mem::take(&mut self.left_wake) && self.has_rested && !self.has_ghosts {
                     self.fail(IDLE_AHEAD_OF_A_WAKE.into());
                 }
                 if self.is_held {
@@ -1176,7 +1186,8 @@ impl Desk {
             }
             // A stop of what else was there hits the run of a result that nobody saw yet, and
             // one from far away what it finds there.
-            let is_woken = record.cause == RunCause::Wake && !self.stopped_items.is_empty();
+            let has_stopped = self.rewound || self.stopped_all || !self.stopped_items.is_empty();
+            let is_woken = record.cause == RunCause::Wake && has_stopped;
             let is_own = items.iter().any(|item| self.known.contains(item));
             let is_meant = is_woken
                 || self.is_far && self.rewound && !is_own

@@ -14,7 +14,7 @@ use maki_agent::permissions::PermissionManager;
 use maki_agent::{CancelToken, SessionEndReason, SessionMailbox};
 use maki_otel::emit::START_FRESH;
 use maki_protocol::{SameProcess, StartConfig};
-use maki_server::persist::{Draft, StorageWriter};
+use maki_server::persist::StorageWriter;
 use maki_server::services::mcp::{McpStartup, SharedMcp};
 use maki_server::services::models::Models;
 use maki_server::{
@@ -425,6 +425,7 @@ mod tests {
         SessionInfo, SessionView, Subscriber,
     };
     use maki_providers::Message;
+    use maki_server::persist::Draft;
     use maki_server::testing::sessions::{block, log_in};
     use maki_server::testing::{ScriptedProvider, ScriptedStack, Watch};
     use maki_storage::sessions::SessionClaim;

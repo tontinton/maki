@@ -155,7 +155,7 @@ impl Process {
         &mut self,
         request: OpenSession,
         disk: &Disk,
-    ) -> Result<(App, RemoteTab, Phone), ApiError> {
+    ) -> Result<(Box<App>, RemoteTab, Phone), ApiError> {
         let host = Arc::clone(&self.host);
         let opens = async move {
             let info = host.open(request).await?;
@@ -168,7 +168,7 @@ impl Process {
         let (cwd, tab, view, phone) = self.served(opens).await?;
         let (storage, writer) = (disk.storage.clone(), Arc::clone(&disk.writer));
         let client = own_client(storage, writer, self.handle.clone());
-        let app = tab.app(&cwd, view, client);
+        let app = Box::new(tab.app(&cwd, view, client));
         tab.queue.read_permission_rules();
         Ok((app, tab, phone))
     }
@@ -271,6 +271,17 @@ impl Tab {
         }));
     }
 
+    /// What he wanted of it goes along with `/new` and with a tab that has no message. A yolo
+    /// does only once the tab heard the rules, as one of them could be a deny.
+    fn handed_on(&self) -> Wanted {
+        let has_rules = self.desk.app.told().permission_rules.is_some();
+        let wanted = self.wanted().without_a_file();
+        Wanted {
+            yolo: wanted.yolo && has_rules,
+            ..wanted
+        }
+    }
+
     /// What the user sent and nobody took back.
     pub(super) fn unsaid(&self) -> Vec<String> {
         let sent = self.desk.prompts.iter().filter(|prompt| prompt.is_sent());
@@ -289,7 +300,9 @@ impl Tab {
 impl World {
     async fn open(&mut self, request: OpenSession, wanted: Wanted) -> Result<Tab, String> {
         let on = (&mut self.process, &self.disk, &mut self.overheard);
-        open_tab(on, request, wanted).await
+        let mut tab = Box::pin(open_tab(on, request, wanted)).await?;
+        tab.desk.has_ghosts = self.was_hung;
+        Ok(tab)
     }
 
     fn is_idle(&self) -> bool {
@@ -312,7 +325,7 @@ impl World {
         self.tab.is_touched |= !desk.app.kept().draft.text.is_empty();
         desk.type_command(NEW_COMMAND);
         let request = desk.asked.take().ok_or(ASKED_FOR_NONE)?;
-        let wanted = self.tab.wanted().without_a_file();
+        let wanted = self.tab.handed_on();
         let next = self.open(*request, wanted).await?;
         let is_idle = self.is_idle();
         self.go_to(next, is_idle);
@@ -355,7 +368,7 @@ impl World {
     pub(super) async fn until_ended(&mut self, id: MakiId) -> Checked {
         for _ in 0..MAX_ROUNDS {
             if !self.process.has_open(id).await? {
-                self.disk.writer.flush().await;
+                self.disk.flush().await;
                 return Ok(());
             }
             sleep(A_ROUND).await;
@@ -374,14 +387,16 @@ impl World {
         let (mut left, mut tabs) = (Vec::new(), Vec::new());
         for tab in self.tabs_mut().filter(|tab| tab.is_open()) {
             let desk = &mut tab.desk;
-            desk.queue.sync_hold(true);
+            let tab = desk.take_tab();
+            tab.host_ends();
+            tab.queue.sync_hold(true);
             desk.app.stay();
             left.push(desk.app.tab_left());
             desk.app.leave();
-            tabs.push(desk.take_tab().part());
+            tabs.push(tab.leave());
         }
-        let parted = join_all(tabs).await.into_iter();
-        let unsent = parted.flat_map(|Left { notes, .. }| notes).collect();
+        let gone = join_all(tabs).await.into_iter();
+        let unsent = gone.flat_map(|Left { notes, .. }| notes).collect();
         let live = self.tabs().filter(|tab| tab.sealed.is_none());
         live.for_each(|tab| stop_moved(tab.desk.id));
         let host = Arc::clone(&self.process.host);
@@ -408,7 +423,7 @@ impl World {
     /// What the process lets go of is all the world knows.
     async fn quit(&mut self, end: End, plugins: SessionEndReason) -> Result<Gone, String> {
         let gone = self.shut_down(end, plugins).await?;
-        self.disk.writer.flush().await;
+        self.disk.flush().await;
         let hears_all = end == End::InTime && self.feed == Feed::Kept;
         for tab in self.tabs_mut().filter(|tab| tab.sealed.is_none()) {
             // The other client of one that the user left is gone.
@@ -440,6 +455,13 @@ impl World {
             for stored in stored.collect::<Vec<_>>() {
                 self.overheard.is_back(&stored);
             }
+        }
+        // Of what the user left nobody hands on what no disk took, so the writer has to get it
+        // done.
+        let mut left_behind = self.others.iter().filter(|tab| tab.leaving.is_some());
+        if left_behind.any(|tab| self.disk.writer.owes(tab.desk.id)) {
+            self.disk.unblock();
+            self.disk.flush().await;
         }
         // The next process can open what the user left, while what still runs here goes on.
         let disk = &self.disk;
@@ -480,7 +502,7 @@ impl World {
         let is_it = |tab: &&Tab| tab.desk.id == id && tab.leaving.is_none();
         let before = self.tabs().find(is_it);
         let (wanted, unsaid) = before
-            .map(|tab| (tab.wanted().without_a_file(), tab.unsaid()))
+            .map(|tab| (tab.handed_on(), tab.unsaid()))
             .ok_or(OF_NO_TAB)?;
         let refused = self.process.censor.dropped();
         let mut unsaid = unsaid.iter().filter(|text| !refused.contains(*text));
@@ -519,13 +541,15 @@ impl World {
         let is_due = cut.is_none() && self.disk.is_well();
         if is_due {
             sleep(GAP + A_TICK).await;
-            self.disk.writer.flush().await;
+            self.disk.flush().await;
         }
         let file = self.disk.file(id);
         let opened = self.tab.opened.as_deref();
         let disk = self.disk.crashed(id, cut, opened.unwrap_or_default());
-        // The tab may not have heard of a drop by then. One that comes later than this is no
+        // The host stores the transcript, which is ahead of what the agent says of it. The tab
+        // may not have heard of a drop by then either. One that comes later than this is no
         // reason for a prompt to be missing on that disk.
+        sleep(A_TICK).await;
         while self.tap() {}
         let refused = self.process.censor.dropped();
         for (tab, sent) in self.tabs().zip(&sent).filter(|_| is_due) {

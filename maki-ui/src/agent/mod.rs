@@ -6,215 +6,17 @@ mod remote;
 mod settings;
 pub(crate) mod shared_queue;
 
-#[cfg(test)]
-use std::env;
-#[cfg(test)]
-use std::mem;
-#[cfg(test)]
-use std::panic::resume_unwind;
-#[cfg(test)]
-use std::sync::Arc;
-#[cfg(test)]
-use std::time::Duration;
-
-#[cfg(test)]
-use arc_swap::ArcSwap;
-#[cfg(test)]
-use futures::FutureExt;
-#[cfg(test)]
-use futures::future::maybe_done;
-#[cfg(test)]
-use maki_agent::agent::publish_live_history;
-#[cfg(test)]
-use maki_agent::channel::try_recv;
-#[cfg(test)]
-use maki_agent::headless::Connector;
-#[cfg(test)]
-use maki_agent::permissions::PermissionManager;
-#[cfg(test)]
-use maki_agent::{CancelToken, CancelTrigger, HistorySnapshot, SessionMailbox, SharedMessages};
-#[cfg(test)]
-use maki_lua::EventHandle;
 use maki_protocol::{AskKinds, ClientInfo, ClientKind, Subscriber};
-#[cfg(test)]
-use maki_protocol::{ConfigChange, SessionConfig, UiAnswer, UiCallId, UiInput};
-#[cfg(test)]
-use maki_providers::Model;
-#[cfg(test)]
-use maki_server::persist::Recorder;
-#[cfg(test)]
-use maki_server::{AttachRequest, Attached, AttachingHost, PluginFeed};
-#[cfg(test)]
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-#[cfg(test)]
-use tokio_util::task::AbortOnDropHandle;
-#[cfg(test)]
-use tracing::{info, warn};
 
-#[cfg(test)]
-use crate::OpenSession;
 use crate::app::App;
 
-#[cfg(test)]
-use self::host::TabHost;
 pub(crate) use self::host::{HostUpdate, NotTaken, Resync, Told};
 pub(crate) use self::remote::{Left, RemoteTab, Unanswered};
-#[cfg(test)]
-use self::settings::Said;
 pub(crate) use self::settings::{DRAFT_GAP, Kept, apply_change};
 pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
 
 const CLIENT_NAME: &str = "maki";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// What every session a tab attaches shares. The host owns the stack they
-/// run on, so another session takes these as they are. Only the model of the tabs still
-/// attaches any, like all behind `#[cfg(test)]` here.
-#[cfg(test)]
-#[derive(Clone)]
-pub(crate) struct AgentDeps {
-    pub(crate) host: Arc<AttachingHost>,
-    /// What the tab's sessions connect their models through, `None` for the
-    /// providers the process registered.
-    pub(crate) connector: Option<Arc<dyn Connector>>,
-}
-
-/// What a tab starts its session on: the session with the right to write it, and the
-/// settings the tab shows. The host takes all of it over from there.
-#[cfg(test)]
-pub(crate) struct TabStart {
-    pub(crate) open: OpenSession,
-    /// As the catalog has it, before the session's cap.
-    pub(crate) model: Model,
-    pub(crate) config: SessionConfig,
-    pub(crate) permissions: Arc<PermissionManager>,
-}
-
-#[cfg(test)]
-impl TabStart {
-    pub(crate) fn of(app: &App, open: OpenSession) -> Self {
-        Self {
-            open,
-            model: app.state.catalog_model().clone(),
-            config: app.session_config(),
-            permissions: Arc::clone(&app.permissions),
-        }
-    }
-}
-
-/// The tab's session on the host. What the tab asks of it (`queue`) goes
-/// out per session, so an old one can never take new input, and what it says
-/// comes on `host_rx`, so the tab hears no other.
-#[cfg(test)]
-pub(crate) struct TabSession {
-    /// All the host tells the tab, in order: every event of the session, and
-    /// right behind it what the tab has to do about it.
-    pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
-    pub(crate) history: SharedMessages,
-    pub(crate) deps: AgentDeps,
-    /// The tab's intents for the host: prompts, removals, rewinds and Esc,
-    /// which is a watermark on the tab's run ids, and its settings.
-    pub(crate) queue: TabQueue,
-    /// Ends the session, which Esc never does. Dropping it does too.
-    teardown: CancelTrigger,
-    mailbox: SessionMailbox,
-    /// The session as the host stores it.
-    saved: Recorder,
-    plugins: PluginFeed,
-    task: AbortOnDropHandle<()>,
-    /// The tasks of the sessions the tab left. Each ends once its host wrote how the
-    /// session ended.
-    leaving: Vec<AbortOnDropHandle<()>>,
-}
-
-#[cfg(test)]
-impl TabSession {
-    /// Only the tab's host task lives here, see [`AgentDeps`].
-    pub(crate) fn open(start: TabStart, lua_handle: EventHandle, deps: AgentDeps) -> Self {
-        attach_session(start, lua_handle, deps)
-    }
-
-    pub(crate) fn apply_to_app(&self, app: &mut App) {
-        app.mailbox = Some(self.mailbox.clone());
-        app.shared_history = Some(Arc::clone(&self.history));
-        app.show_saved(self.saved.clone());
-        app.plugins = self.plugins.clone();
-        app.queue.set_shared(self.queue.clone());
-    }
-
-    /// Draws the session as its host opened it, right behind [`Self::apply_to_app`].
-    pub(crate) fn show_opened(&mut self, app: &mut App) {
-        if let Ok(HostUpdate::Resync(told)) = try_recv(&mut self.host_rx) {
-            app.show_opened(told);
-        }
-    }
-
-    /// Another session or shutdown: this session is done, whatever it was
-    /// in the middle of. What is still queued stays queued for the session
-    /// file, see [`TabQueue::close`]. The host stores the session as it ends,
-    /// and only then does its task end.
-    pub(crate) fn cancel_all(&self) {
-        self.queue.close();
-        self.teardown.handle().fire();
-    }
-
-    pub(crate) fn mailbox(&self) -> &SessionMailbox {
-        &self.mailbox
-    }
-
-    /// The tab took another session, which runs on the host from here on, on the app's settings,
-    /// permissions and Lua handle, and the one it had ends. It goes with `SessionTab::attach`,
-    /// which nobody calls any more.
-    pub(crate) fn attach_for(&mut self, asked: Option<UiCallId>, open: OpenSession, app: &mut App) {
-        // The session before takes nothing more. Its runs stay below those of the next, so an
-        // Esc meant for that one covers nothing here. Both live here so no caller can swap
-        // without them.
-        self.queue.close();
-        app.run_id = app.queue_run() + 1;
-        let new = attach_session(
-            TabStart::of(app, open),
-            app.lua_event_handle.clone(),
-            self.deps.clone(),
-        );
-        let old = mem::replace(self, new);
-        // Repoint the app at the new queue before the restored items go in,
-        // so they land where the new host serves them.
-        self.apply_to_app(app);
-        self.show_opened(app);
-        app.flush_restored_queue();
-        if let Some(call) = asked {
-            let answer = UiAnswer::Done;
-            old.queue.tell_ui(UiInput::Reply { call, answer });
-        }
-        old.cancel_all();
-        let Self { task, leaving, .. } = old;
-        self.leaving = leaving;
-        self.leaving.push(task);
-    }
-
-    pub(crate) fn is_finished(&self) -> bool {
-        self.task.is_finished()
-    }
-
-    /// Hand back the host task, dropping every channel so the runtime can
-    /// wind down. What the tab left before and still writes is waited for too.
-    pub(crate) fn into_task(self) -> AbortOnDropHandle<()> {
-        let Self { task, leaving, .. } = self;
-        AbortOnDropHandle::new(tokio::spawn(async move {
-            let ended = task.await;
-            for left in leaving {
-                if let Err(error) = left.await {
-                    warn!(%error, "the host task of a session the tab left failed");
-                }
-            }
-            if let Err(error) = ended
-                && error.is_panic()
-            {
-                resume_unwind(error.into_panic());
-            }
-        }))
-    }
-}
 
 impl TabQueue {
     /// The tab shows the host's settings under its own changes the host has
@@ -227,102 +29,6 @@ impl TabQueue {
             app.show_config(&shown);
             self.adopted_plan(app.kept().plan);
         }
-    }
-}
-
-/// Wait for every agent task under one shared timeout, not one per task. A
-/// task that panicked was logged when it did, and the shutdown after this
-/// still has to run, so it only ends its own wait.
-#[cfg(test)]
-pub(crate) async fn join_all(tasks: Vec<AbortOnDropHandle<()>>, timeout: Duration) {
-    info!(
-        count = tasks.len(),
-        "waiting for agents to finish (timeout {timeout:?})"
-    );
-    let joined = tokio::time::timeout(timeout, async {
-        for task in tasks {
-            if let Err(error) = task.await {
-                warn!(%error, "agent task failed");
-            }
-        }
-    })
-    .await;
-    if joined.is_err() {
-        warn!("agents did not finish within {timeout:?}, forcing shutdown");
-    }
-}
-
-/// The tab's session, attached to the host, and the task that serves the
-/// tab from it. The mirror and the mailbox are in place before this
-/// returns, so nobody reads a session that is not there yet.
-#[cfg(test)]
-fn attach_session(start: TabStart, lua_handle: EventHandle, deps: AgentDeps) -> TabSession {
-    let TabStart {
-        open:
-            OpenSession {
-                session,
-                claim,
-                is_on_disk,
-            },
-        model,
-        config,
-        permissions,
-    } = start;
-    let id = claim.id();
-    let said = Said::starting(&session.meta).holding_wakes();
-    // Seeded empty, as the host publishes the real snapshot before any handle
-    // escapes.
-    let mirror: SharedMessages = Arc::new(ArcSwap::from_pointee(HistorySnapshot::default()));
-    publish_live_history(id, &mirror);
-    let mailbox = SessionMailbox::register(id);
-    let (teardown, stop) = CancelToken::new();
-    let Attached {
-        session,
-        events,
-        saved,
-        plugins,
-    } = deps.host.attach(AttachRequest {
-        claim,
-        stored: Arc::new(session),
-        is_on_disk,
-        model,
-        config: config.clone(),
-        permissions,
-        connector: deps.connector.clone(),
-        mailbox: mailbox.clone(),
-        mirror: Arc::clone(&mirror),
-        plugins: lua_handle,
-        stop,
-        cwd: env::current_dir().unwrap_or_default(),
-        subscriber: tui_subscriber(),
-    });
-    let session = Arc::new(session);
-    let (queue, queue_feed, posted) = shared_queue::queue(Some(shared_queue::Start {
-        host: Arc::clone(&session) as _,
-        config,
-        said,
-    }));
-    let (updates, host_rx) = unbounded_channel();
-    let host = TabHost::new(saved.clone(), (queue_feed, posted), updates);
-    let mut serving = Box::pin(maybe_done(async move {
-        host.serve(session, events).await;
-    }));
-    // The host has its catch-up ready, so the first step reads all of it, and the tab has the
-    // session ahead of its first frame, see [`TabSession::show_opened`].
-    let _ = (&mut serving).now_or_never();
-    let task = AbortOnDropHandle::new(tokio::spawn(serving));
-
-    TabSession {
-        host_rx,
-        history: mirror,
-        deps,
-        queue,
-        teardown,
-        mailbox,
-        saved,
-        plugins,
-        task,
-        leaving: Vec::new(),
     }
 }
 
@@ -353,60 +59,56 @@ pub(crate) mod tests {
 
     use std::cell::Cell;
     use std::collections::VecDeque;
-    use std::panic::panic_any;
-    use std::sync::Mutex;
+    use std::env;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
-    use std::time::Instant;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use crossterm::event::KeyCode;
     use futures::StreamExt;
+    use maki_agent::channel::try_recv;
     use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
     use maki_agent::permissions::LOGIN_RETRY;
     use maki_agent::{
-        AgentConfig, AgentEvent, AgentSeed, BufferSnapshot, Envelope, HostPrompt, SessionControl,
-        SubagentInfo, ToolOutputLines,
+        AgentEvent, AgentSeed, BufferSnapshot, Envelope, SessionControl, SessionMailbox,
+        SubagentInfo,
     };
-    use maki_config::SessionDefaults;
-    use maki_config::project::TrustState;
     use maki_lua::agent_autocmd::HostEvent;
     use maki_lua::test_support::{
         BundledLoad, load_source_as_bundled, runtime, wait_next, wait_reply,
     };
-    use maki_lua::{MoveOutcome, UiAction};
+    use maki_lua::{EventHandle, MoveOutcome, UiAction};
     use maki_protocol::{
-        Ask, CancelTarget, Command, Cursor, CursorSide, Image, MessageId, Mode as SessionMode,
-        OpenSession, PromptInput, QueuedWork, QuotaState, RunCause, SessionApi, SessionEvent,
-        SessionView, SubscriptionId, ToolCallId,
+        Ask, CancelTarget, Command, ConfigChange, Cursor, CursorSide, Image, MessageId,
+        Mode as SessionMode, OpenSession, PromptInput, QueuedWork, QuotaState, RunCause,
+        SessionApi, SessionEvent, SessionView, SubscriptionId, ToolCallId,
     };
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
-        AgentError, ContentBlock, ImageMediaType, ImageSource, Message, ModelInfo, ProviderEvent,
-        RequestOptions, StreamResponse, Timeouts, TokenUsage,
+        AgentError, ContentBlock, ImageMediaType, ImageSource, Message, Model, ModelInfo,
+        ProviderEvent, RequestOptions, StreamResponse, TokenUsage,
     };
-    use maki_server::{AttachedStack, HostParams, HostSettings, LocalHost};
-    use maki_storage::StateDir;
+    use maki_server::{HostSettings, LocalHost};
     use maki_storage::id::{MakiId, SessionRef};
-    use maki_storage::sessions::StoredEffect;
+    use maki_storage::sessions::{SessionClaim, StoredEffect};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
-    use tokio::sync::mpsc::UnboundedSender;
-    use tokio::sync::oneshot;
-    use tokio::task::yield_now;
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
     use tokio::time::timeout;
 
     use self::harness::{CWD, Hosted, Step, World, answer, call};
     use super::model::{KNOWN_MODEL, new_session, phone_request, resume};
     use super::shared_queue::{QueuedInput, Work, mint_key};
     use super::*;
+    use crate::AppSession;
     use crate::app::mode::PlanState;
     use crate::app::tasks::TaskStatus;
     use crate::app::tests::{
         MOVED_ID, RESEARCH_NAME, SLOW_TOOL, WORK_BESIDE, cancel_app, drawn_chats, enter_runtime,
-        moved_done, store_work_beside, subagent_info, test_app, test_permissions, tool_start,
-        whole_tasks,
+        moved_done, store_work_beside, subagent_info, test_app, tool_start, whole_tasks,
     };
     use crate::app::{AUTH_EXPIRED_MSG, Mode, Msg, Notification, QueuedMessage, SubmitOutcome};
     use crate::chat::Chat;
@@ -415,10 +117,8 @@ pub(crate) mod tests {
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{Action, DisplayRole, ExitRequest, Status, key};
     use crate::event_loop::{RunNotificationState, SessionStatus, follow_host};
-    use crate::{AppSession, OpenSession as StoredTab};
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
-    const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
     const PROBE_TEXT: &str = "probe-through-old-sender";
     const RESTORED_TEXT: &str = "restored-queued-message";
     const RESUMED_HISTORY_TEXT: &str = "resumed-conversation";
@@ -520,7 +220,6 @@ maki.api.register_tool({
     const ALLOW_ONCE_KEY: char = 'y';
     const HEARD_LATE: &str = "a session said something behind its end";
     const NOT_ANSWERED: &str = "the user's answer never reached the subagent";
-    const AGENT_PANIC: &str = "agent loop panicked";
     const OTHER_TAB_MOVED: &str = "a switch in one tab must not move another tab's model";
     const SWITCH_IN_FLIGHT: &str = "a switch posted mid-flight must still land on the next turn";
     const HOST_SILENT: &str = "the host never told what the test waits for";
@@ -612,32 +311,6 @@ maki.api.register_tool({
 
         fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
             Box::pin(async { Ok(Vec::new()) })
-        }
-    }
-
-    /// For the tabs the event loop still attaches. Spawns the host's tasks, so it needs a
-    /// runtime.
-    pub(crate) fn test_deps() -> AgentDeps {
-        deps_on(HostParams::attached(StateDir::from_path(env::temp_dir())))
-    }
-
-    pub(crate) fn deps_on(params: HostParams) -> AgentDeps {
-        let stack = AttachedStack {
-            config: AgentConfig::default(),
-            tool_output_lines: ToolOutputLines::default(),
-            permissions: test_permissions(false),
-            trust: TrustState::Inert,
-            mcp: None,
-            mcp_error: None,
-            timeouts: Timeouts::default(),
-            model_policy: Arc::default(),
-            defaults: SessionDefaults::default(),
-            host_prompt: HostPrompt::default(),
-            commands: Arc::default(),
-        };
-        AgentDeps {
-            host: Arc::new(AttachingHost::new(params, stack)),
-            connector: None,
         }
     }
 
@@ -1006,8 +679,10 @@ maki.api.register_tool({
         };
         let said = told_until(&mut world.handles, is_over);
 
+        // The host counts its runs by itself.
+        let run_id = shimmed.run_id;
         while let Ok(envelope) = try_recv(&mut world.handles.said) {
-            shimmed.hear(envelope, |_| {});
+            shimmed.hear(Envelope { run_id, ..envelope }, |_| {});
         }
         let _ = shimmed.tick();
         let _ = take(&mut hosted, &world.handles, said);
@@ -1707,10 +1382,19 @@ maki.api.register_tool({
         let elsewhere = TempDir::new().unwrap();
         let folder = elsewhere.path().canonicalize().unwrap();
         app.set_mode(Mode::Plan);
-        app.set_title(NAMED.into());
+        let title = NAMED.to_owned();
+        handles.tab.queue.stop(Command::SetTitle { title });
         type_line(&mut app, &format!("/cd {}", folder.display()));
         app.update(Msg::Paste(DRAFT.into()));
         app.sync_host();
+        let is_named = |event: &SessionEvent| {
+            let SessionEvent::Config { config } = event else {
+                return false;
+            };
+            matches!(&config.mode, SessionMode::Plan { path: Some(_) })
+        };
+        let said = told_until(&mut handles, |update| is_told(update, is_named));
+        take(&mut app, &handles, said);
 
         let mut phone = Phone::attach(&handles);
         assert_eq!(phone.view.draft, DRAFT);
@@ -1847,13 +1531,14 @@ maki.api.register_tool({
         old.push_message(answer(FIRST_ANSWER).message);
         store_work_beside(&mut old);
         let id = old.id;
-        let stored = StoredTab::claimed(old, &handles.storage());
-        stored.claim.persist(&stored.session).unwrap();
-        drop(stored);
+        let claim = SessionClaim::acquire(id, &handles.storage()).unwrap();
+        claim.persist(&old).unwrap();
+        drop(claim);
 
         let opened = handles.beside(resume(id));
-        let mut app = opened.app();
-        app.set_title(NAMED.into());
+        let app = opened.app();
+        let title = NAMED.to_owned();
+        opened.tab.queue.stop(Command::SetTitle { title });
         app.sync_host();
 
         let session = opened.shut_down();
@@ -2016,59 +1701,10 @@ maki.api.register_tool({
             config.mode = Some(SessionMode::Plan { path: None });
         }
         let planning = stub().beside(request);
+        planning.seed();
         assert_eq!(
             AgentSeed::background_write_block(planning.tab.session()).as_deref(),
             Some(BACKGROUND_PLAN_WRITE_DENIED)
         );
-    }
-
-    #[tokio::test]
-    async fn join_all_returns_when_all_tasks_complete() {
-        join_all(Vec::new(), LONG_TIMEOUT).await;
-        join_all(
-            (0..3)
-                .map(|_| AbortOnDropHandle::new(tokio::spawn(async {})))
-                .collect(),
-            LONG_TIMEOUT,
-        )
-        .await;
-    }
-
-    #[test_case(0 ; "panicking_first")]
-    #[test_case(2 ; "panicking_last")]
-    #[tokio::test]
-    async fn join_all_waits_past_a_panicked_task(panic_at: usize) {
-        let (done_tx, mut done_rx) = oneshot::channel();
-        let mut tasks = vec![
-            AbortOnDropHandle::new(tokio::spawn(async {})),
-            AbortOnDropHandle::new(tokio::spawn(async move {
-                yield_now().await;
-                let _ = done_tx.send(());
-            })),
-        ];
-        tasks.insert(
-            panic_at,
-            AbortOnDropHandle::new(tokio::spawn(async { panic_any(AGENT_PANIC) })),
-        );
-        let start = Instant::now();
-
-        join_all(tasks, LONG_TIMEOUT).await;
-
-        assert!(start.elapsed() < LONG_TIMEOUT);
-        assert_eq!(done_rx.try_recv(), Ok(()));
-    }
-
-    #[tokio::test]
-    async fn join_all_stuck_task_returns_after_shared_timeout() {
-        let start = Instant::now();
-        join_all(
-            vec![
-                AbortOnDropHandle::new(tokio::spawn(async {})),
-                AbortOnDropHandle::new(tokio::spawn(std::future::pending::<()>())),
-            ],
-            SHORT_TIMEOUT,
-        )
-        .await;
-        assert!(start.elapsed() >= SHORT_TIMEOUT);
     }
 }

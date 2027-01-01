@@ -203,6 +203,7 @@ impl Seat {
     async fn at(pipes: Arc<Pipes>, session: &SessionId, cwd: &Path) -> Self {
         let laptop = Laptop::new();
         let (app, tab, remote) = open_tab(pipes, session, cwd, &laptop).await;
+        tab.queue.read_permission_rules();
         Self {
             app,
             tab,
@@ -230,6 +231,7 @@ impl Seat {
         let (tab, view) = opened.expect(NOT_OPENED);
         let laptop = Laptop::new();
         let app = tab.app(cwd, view, laptop.client(link.state()));
+        tab.queue.read_permission_rules();
         Self {
             app,
             tab,
@@ -464,6 +466,7 @@ fn a_plan_of_the_host_opens_the_form(is_far: bool) {
         let mut there = Seat::beside(&world).await;
         world.tab.desk.app.set_mode(Mode::Plan);
         world.tab.want(|wanted| wanted.mode = StoredMode::Plan);
+        world.catch_up(A_MOMENT).await?;
         let path = world.tab.desk.app.state.plan.path().expect(NO_PLAN);
         fs::write(path, PLAN).expect(NO_PLAN);
         for step in [Type, Rest, Finish, Rest] {

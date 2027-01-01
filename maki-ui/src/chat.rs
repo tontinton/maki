@@ -251,7 +251,10 @@ impl Chat {
     /// and the bubble of a queued item.
     pub fn draw(&mut self, event: &SessionEvent) -> ChatEventResult {
         match event {
-            SessionEvent::RunStarted { .. } => self.idle = false,
+            SessionEvent::RunStarted { .. } => {
+                self.idle = false;
+                self.messages_panel.reply_ended();
+            }
             SessionEvent::RunEnded { outcome, .. } => {
                 self.idle = self.plugin.is_some();
                 self.messages_panel.flush();
@@ -370,7 +373,10 @@ impl Chat {
     /// made calls.
     fn committed(&mut self, message: &Message) {
         match message.role {
-            Role::Assistant => self.reply_images(message),
+            Role::Assistant => {
+                self.messages_panel.reply_ended();
+                self.reply_images(message);
+            }
             Role::User => {
                 self.results_committed(message);
                 self.prompt_images(message);

@@ -8,8 +8,6 @@
 use std::collections::HashMap;
 use std::future::{pending, ready};
 use std::mem;
-#[cfg(test)]
-use std::sync::Arc;
 
 use futures::future::{Fuse, FusedFuture};
 use futures::stream::FuturesUnordered;
@@ -25,12 +23,7 @@ use maki_protocol::{
 };
 use maki_providers::Role;
 use maki_providers::provider::BoxFuture;
-use maki_server::persist::Recorder;
-#[cfg(test)]
-use maki_server::{LocalSession, WRITER_DRAIN};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-#[cfg(test)]
-use tokio::time::timeout;
 use tokio::time::{Instant, sleep_until};
 
 use super::port::{Acked, SessionPort};
@@ -117,9 +110,8 @@ pub(crate) enum HostUpdate {
     /// A side question of this tab, see [`super::TabQueue::btw`].
     Btw { id: BtwId, update: BtwUpdate },
     /// The host cut the session for the tab's rewind and every client
-    /// heard of it. What the rest measures, `None` for a session whose file is on
-    /// another host, which tells it right behind the cut.
-    Rewound { context_size: Option<u32> },
+    /// heard of it. What the rest measures it tells right behind the cut.
+    Rewound,
     /// The host took the tab's rewind. Its word of the cut follows, unless a
     /// catch-up swallowed it.
     RewindTaken(CommandKey),
@@ -313,8 +305,6 @@ fn merge(held: &mut Sequenced, next: &mut Sequenced) -> bool {
 }
 
 pub(super) struct TabHost {
-    /// An attached session as its host stores it. Sealed for any other.
-    saved: Recorder,
     queue: QueueFeed,
     posted: UnboundedReceiver<Posted>,
     /// Pipelined, so the stream is read while the host answers.
@@ -347,26 +337,11 @@ pub(super) struct TabHost {
 }
 
 impl TabHost {
-    /// For a session that the model of the tabs attached.
-    #[cfg(test)]
     pub(super) fn new(
-        saved: Recorder,
-        queue: (QueueFeed, UnboundedReceiver<Posted>),
-        updates: UnboundedSender<HostUpdate>,
-    ) -> Self {
-        Self {
-            saved,
-            ..Self::remote(queue, updates)
-        }
-    }
-
-    /// For a session its host stores by itself.
-    pub(super) fn remote(
         (queue, posted): (QueueFeed, UnboundedReceiver<Posted>),
         updates: UnboundedSender<HostUpdate>,
     ) -> Self {
         Self {
-            saved: Recorder::default(),
             queue,
             posted,
             acks: FuturesUnordered::new(),
@@ -381,20 +356,6 @@ impl TabHost {
             catch_up: Some(CatchUp::attaching()),
             bodies: LiveBodies::default(),
             rewind_taken: None,
-        }
-    }
-
-    /// Serves a session of this process until it ended, which only teardown does: Esc
-    /// ends a run, never the session.
-    ///
-    /// The session is on disk once it ended. One whose host died without a word
-    /// is stored here instead.
-    #[cfg(test)]
-    pub(super) async fn serve(mut self, session: Arc<LocalSession>, subscription: Subscription) {
-        let ended = self.listen(&*session, subscription).await;
-        self.saved.close();
-        if let Some(flushed) = self.saved.flush().filter(|_| !ended) {
-            let _ = timeout(WRITER_DRAIN, flushed).await;
         }
     }
 
@@ -868,21 +829,12 @@ impl TabHost {
             SessionEvent::Config { config } => {
                 let note = self.changed_elsewhere(by, config);
                 self.queue.announced(config.clone());
-                if let Mode::Plan { path } = &config.mode {
-                    self.queue.heard_plan(path.as_deref(), false);
-                }
                 self.config = Some(config.clone());
                 Some(HostUpdate::Config { note })
             }
-            SessionEvent::PlanFile { path, shown } => {
-                self.queue.heard_plan(path.as_deref(), *shown);
-                None
-            }
             event @ (SessionEvent::HistoryReset { .. } | SessionEvent::Notice { .. }) => {
                 let own = (self.own.as_slice(), self.replaying);
-                // The host measured the cut before it told of it.
-                let left = || self.saved.context_size();
-                rewind_outcome(own, by, event, left).or_else(|| {
+                rewind_outcome(own, by, event).or_else(|| {
                     let cut = matches!(event, SessionEvent::HistoryReset { messages, .. } if messages.is_empty());
                     (cut && !self.replaying).then_some(HostUpdate::CutElsewhere)
                 })
@@ -1043,13 +995,10 @@ impl TabHost {
                 _ => is_lost.then(|| lost(ANSWER, &message)),
             },
             Asked::Stop => is_lost.then(|| lost(STOP, &message)),
-            Asked::Cwd => {
-                self.saved.folder_refused();
-                match error {
-                    ApiError::Ended { .. } => None,
-                    _ => Some(HostUpdate::Refused { message }),
-                }
-            }
+            Asked::Cwd => match error {
+                ApiError::Ended { .. } => None,
+                _ => Some(HostUpdate::Refused { message }),
+            },
         };
         if let Some(update) = update {
             self.tell(update);
@@ -1163,14 +1112,13 @@ fn other_client<'a>(
 }
 
 /// How the tab's own live rewind ended, from what the host said of it to
-/// `by`: cut, measuring `context_size`, or skipped. `own` is the tab's
+/// `by`: cut or skipped. `own` is the tab's
 /// subscriptions and whether its stream still replays: a replayed rewind
 /// happened before the tab looked, and another client's is that client's.
 fn rewind_outcome(
     (own, replaying): (&[SubscriptionId], bool),
     by: Option<&SubscriptionId>,
     event: &SessionEvent,
-    context_size: impl FnOnce() -> Option<u32>,
 ) -> Option<HostUpdate> {
     if replaying || !by.is_some_and(|by| own.contains(by)) {
         return None;
@@ -1178,9 +1126,7 @@ fn rewind_outcome(
     match event {
         // Only a cut sends no messages.
         SessionEvent::HistoryReset { messages, .. } if messages.is_empty() => {
-            Some(HostUpdate::Rewound {
-                context_size: context_size(),
-            })
+            Some(HostUpdate::Rewound)
         }
         // The one notice a command of the tab causes: a rewind the agent
         // skipped, which no reset follows.
@@ -1270,7 +1216,6 @@ mod tests {
     const OWN: &str = "sub-own";
     const OTHER: &str = "sub-other";
     const KEPT: &str = "m-kept";
-    const MEASURED: u32 = 4321;
     const SKIPPED: &str = "the rewind was skipped";
     const GONE: &str = "sub-gone";
     const PHONE: &str = "phone";
@@ -1480,8 +1425,8 @@ mod tests {
         }
     }
 
-    /// The tab hears only of its own rewind as it happens: the cut and what
-    /// the rest measures, or why it was skipped, which no reset follows.
+    /// The tab hears only of its own rewind as it happens: the cut, or why it was
+    /// skipped, which no reset follows.
     #[test_case(Some(OWN), false, cut(Some(KEPT)), Heard::Cut ; "its_cut")]
     #[test_case(Some(OWN), false, cut(None), Heard::Cut ; "its_cut_to_nothing")]
     #[test_case(Some(OWN), false, skipped(), Heard::Skipped ; "its_skip")]
@@ -1498,18 +1443,10 @@ mod tests {
         let own = SubscriptionId(OWN.into());
         let by = by.map(|by| SubscriptionId(by.into()));
 
-        let heard = rewind_outcome(
-            (slice::from_ref(&own), replaying),
-            by.as_ref(),
-            &event,
-            || Some(MEASURED),
-        );
+        let heard = rewind_outcome((slice::from_ref(&own), replaying), by.as_ref(), &event);
 
         let heard = match heard {
-            Some(HostUpdate::Rewound { context_size }) => {
-                assert_eq!(context_size, Some(MEASURED));
-                Heard::Cut
-            }
+            Some(HostUpdate::Rewound) => Heard::Cut,
             Some(HostUpdate::RewindSkipped { message }) => {
                 assert_eq!(message, SKIPPED);
                 Heard::Skipped
@@ -1622,7 +1559,7 @@ mod tests {
         fn new() -> Self {
             let (queue, feed, posted) = shared_queue::queue(None);
             let (tell, updates) = unbounded_channel();
-            let mut host = TabHost::remote((feed, posted), tell);
+            let mut host = TabHost::new((feed, posted), tell);
             host.own.push(SubscriptionId(OWN.into()));
             host.catch_up = None;
             let mut app = test_app();
@@ -2060,6 +1997,6 @@ mod tests {
         let cuts: Vec<HostUpdate> = updates
             .filter(|update| !matches!(update, HostUpdate::Session(_)))
             .collect();
-        assert!(matches!(cuts[..], [HostUpdate::Rewound { .. }]));
+        assert!(matches!(cuts[..], [HostUpdate::Rewound]));
     }
 }

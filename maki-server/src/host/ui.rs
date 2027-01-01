@@ -898,8 +898,9 @@ mod tests {
     use maki_protocol::{
         AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, ConfigChange,
         ExcludedTools, ListFilter, Mode, OpenPick, OpenSession, PlanAct, Policy, PromptInput,
-        QuestionMode, SessionApi, SessionId, StartConfig, Subscriber, feature,
+        QuestionMode, RunOutcome, SessionApi, SessionId, StartConfig, Subscriber, feature,
     };
+    use maki_providers::Role;
     use maki_providers::test_support::isolated_home;
     use maki_storage::StateDir;
     use serde_json::json;
@@ -934,6 +935,17 @@ mod tests {
     const NEWCOMER: &str = "newcomer";
     const HEARD: &str = "/heard";
     const PROMPTS: &str = "/prompts";
+    const GOADER: &str = "goader";
+    const GOADED: &str = "and now the docs";
+    const GOADS: &str = r#"
+local is_sent = false
+maki.api.create_autocmd("TurnEnd", { callback = function(ev)
+  if not is_sent then
+    is_sent = true
+    assert(maki.session.prompt("and now the docs", { session = ev.data.session_id }))
+  end
+end })
+"#;
     /// It says for no command how many arguments it takes, so for none.
     const ECHOES: &str = "/echoes a  b";
     const ECHOED: &str = "a  b";
@@ -1733,6 +1745,25 @@ maki.api.register_command({
         });
         let by = queued.and_then(|item| item.by.as_ref());
         assert!(by.is_some_and(SubscriptionId::is_plugins));
+    }
+
+    /// Its handler hears of the end ahead of all clients, as the host still has the run open.
+    #[tokio::test]
+    async fn a_prompt_a_plugin_sends_as_a_turn_ends_runs_next() {
+        let rig = Rig::new(vec![Turn::Text(REPLY), Turn::Text(REPLY)], true).await;
+        rig.plugins.load_source(GOADER, GOADS).unwrap();
+        let mut watch = rig.watch().await;
+        let sent = rig.send(&watch.id, CommandKey(mint()), prompt());
+        sent.await.unwrap();
+        for _ in 0..2 {
+            let ended = time::timeout(HANG_GUARD, watch.run_ended()).await;
+            let (outcome, _) = ended.expect(HUNG);
+            assert!(matches!(outcome, RunOutcome::Done { .. }));
+        }
+        let transcript = watch.view.root.transcript.iter().map(|told| &told.message);
+        let prompts = transcript.filter(|message| message.role == Role::User);
+        let said = prompts.filter_map(|message| message.user_text());
+        assert_eq!(said.collect::<Vec<_>>(), [REPLY, GOADED]);
     }
 
     /// As a hook or a timer asks.

@@ -20,7 +20,7 @@ const CRATES: &[(&str, usize)] = &[
     ("maki-otel", 1),
     ("maki-protocol", 36),
     ("maki-providers", 24),
-    ("maki-server", 7),
+    ("maki-server", 6),
     ("maki-storage", 21),
 ];
 

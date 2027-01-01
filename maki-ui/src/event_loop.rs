@@ -49,10 +49,6 @@ use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
-#[cfg(test)]
-use crate::OpenSession;
-#[cfg(test)]
-use crate::agent::TabSession;
 use crate::agent::{HostUpdate, Left, RemoteTab, TabQueue};
 use crate::app::next::STAYED_MSG;
 use crate::app::plugin_calls::EditedCopy;
@@ -90,10 +86,6 @@ const SESSIONS_ON_LATEST: &str = "latest";
 const PACK_PREPARING: &str = "Checking packages...";
 const PACK_BUSY_ERR: &str = "a package command is already running";
 const PACK_PANIC_ERR: &str = "the package command stopped unexpectedly";
-/// How long what plugins ask for waits for a tab that is behind what they heard. That
-/// takes a moment, but a host that hangs must not hold up the plugins of every tab.
-#[cfg(test)]
-const PLUGINS_WAIT: Duration = Duration::from_secs(1);
 const FORKED_MSG: &str = "Forked, {key} to switch back";
 const OPENING_MSG: &str = "Opening a session...";
 const BACK_ON: &str = "Back on";
@@ -528,6 +520,7 @@ impl Tab {
             ..
         } = self;
         if ends {
+            end.host_ends();
             end.queue.sync_hold(true);
         }
         let is_over = app.is_over();
@@ -536,88 +529,13 @@ impl Tab {
         app.leave();
         let draft = tab.draft.text.clone();
         let heard = async move {
-            let left = match ends {
-                true => end.part().await,
-                false => end.leave().await,
-            };
-            let Left { notes, is_told } = left;
+            let Left { notes, is_told } = end.leave().await;
             let shown = unsent.into_iter().filter(|_| is_over);
             let draft = Some(draft).filter(|draft| !is_told && !draft.is_empty());
             let draft = draft.map(|draft| format!("{UNSENT_DRAFT}: {draft}"));
             shown.chain(notes).chain(draft).collect()
         };
         (tab, heard)
-    }
-}
-
-/// A tab whose session its host attached. Only the model of the tabs still has them, and all of
-/// this goes as that opens its tabs by a request.
-#[cfg(test)]
-pub(crate) struct SessionTab {
-    pub(crate) app: App,
-    session: TabSession,
-    pub(crate) notifications: RunNotificationState,
-    /// Since when it is behind what plugins heard, see [`Self::holds_plugins_up`].
-    behind_since: Option<Instant>,
-}
-
-#[cfg(test)]
-impl SessionTab {
-    pub(crate) fn new(app: App, session: TabSession) -> Self {
-        Self {
-            app,
-            session,
-            notifications: RunNotificationState::default(),
-            behind_since: None,
-        }
-    }
-
-    pub(crate) fn session(&self) -> &TabSession {
-        &self.session
-    }
-
-    pub(crate) fn session_mut(&mut self) -> &mut TabSession {
-        &mut self.session
-    }
-
-    /// Plugins hear of a run end before the tab does. Whatever their handlers ask for waits
-    /// until then, so a `TurnEnd` handler that submits a prompt meets an idle tab, and one
-    /// that reads the session finds the turn in it.
-    pub(crate) fn holds_plugins_up(&mut self, now: Instant) -> bool {
-        let is_over = self.session.is_finished() && self.session.host_rx.is_empty();
-        if is_over || self.app.knows_what_plugins_heard() {
-            self.behind_since = None;
-            return false;
-        }
-        let behind_since = *self.behind_since.get_or_insert(now);
-        now.duration_since(behind_since) < PLUGINS_WAIT
-    }
-
-    pub(crate) fn follow(&mut self, update: HostUpdate) -> Vec<Action> {
-        let queue = &self.session.queue;
-        follow_host(&mut self.app, queue, &mut self.notifications, update)
-    }
-
-    pub(crate) fn send(&mut self, message: QueuedMessage) {
-        self.notifications.restart(&mut self.app);
-        self.app.send_started(message);
-    }
-
-    pub(crate) fn cancel(&mut self, run_id: u64) {
-        self.notifications.reset();
-        self.session.queue.cancel_through(run_id);
-    }
-
-    pub(crate) fn queue_compact(&mut self, instructions: Option<String>) {
-        self.notifications.restart(&mut self.app);
-        self.app.queue_compact(instructions);
-    }
-
-    /// The tab swapped another session in, which the host runs from here. See
-    /// [`TabSession::attach_for`] for `asked`.
-    pub(crate) fn attach(&mut self, open: OpenSession, asked: Option<UiCallId>) {
-        self.notifications.restart(&mut self.app);
-        self.session.attach_for(asked, open, &mut self.app);
     }
 }
 
@@ -667,9 +585,9 @@ pub(crate) fn follow_host(
                 queue.cancel_btw(id);
             }
         }
-        HostUpdate::Rewound { context_size } => {
+        HostUpdate::Rewound => {
             notifications.restart(app);
-            return app.rewound(context_size.unwrap_or(app.state.context_size));
+            return app.rewound(app.state.context_size);
         }
         HostUpdate::RewindTaken(key) => app.settle_rewind(Some(&key)),
         HostUpdate::RewindSkipped { message } => app.rewind_skipped(message),

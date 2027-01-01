@@ -36,8 +36,6 @@ pub(crate) struct Said {
     draft: Draft,
     plan: Option<PlanFile>,
     drafted_at: Option<Instant>,
-    /// The host has yet to say that it knows `plan`.
-    is_plan_unheard: bool,
     holds_wakes: bool,
 }
 
@@ -54,18 +52,7 @@ impl Said {
                 shown: meta.plan_written,
             }),
             drafted_at: None,
-            is_plan_unheard: false,
             holds_wakes: false,
-        }
-    }
-
-    /// To a host that holds wakes until the tab says that it need not, see
-    /// [`AttachingHost::attach`](maki_server::AttachingHost::attach).
-    #[cfg(test)]
-    pub(super) fn holding_wakes(self) -> Self {
-        Self {
-            holds_wakes: true,
-            ..self
         }
     }
 
@@ -81,7 +68,6 @@ impl Said {
                 shown: plan.as_ref().is_some_and(|plan| plan.shown),
             });
             self.plan = plan;
-            self.is_plan_unheard = true;
         }
         let weight = Duration::from_millis((self.draft.text.len() / DRAFT_BYTES_PER_MS) as u64);
         let may_go = |at: Instant| {
@@ -118,39 +104,19 @@ impl Said {
                 path: path.to_path_buf(),
                 shown: false,
             });
-            self.is_plan_unheard = true;
         }
-    }
-
-    /// The host said that its plan file is `path`. A change of the mode says one too, which
-    /// can be ahead of what the tab said behind it.
-    pub(super) fn heard_plan(&mut self, path: Option<&Path>, shown: bool) {
-        let plan = self.plan.as_ref();
-        let is_same = plan.map(|plan| plan.path.as_path()) == path
-            && plan.is_none_or(|plan| shown || !plan.shown);
-        self.is_plan_unheard &= !is_same;
-    }
-
-    /// See [`Leaving::plan`](maki_server::persist::Leaving::plan).
-    #[cfg(test)]
-    pub(super) fn unheard_plan(&self) -> Option<Option<PlanFile>> {
-        self.is_plan_unheard.then(|| self.plan.clone())
     }
 
     /// The tab took `plan` over from the host's plan mode, so it need not go back.
     pub(super) fn adopted_plan(&mut self, plan: Option<PlanFile>) {
-        self.is_plan_unheard &= self.plan == plan;
         self.plan = plan;
     }
 }
 
-/// A change the tab sent that the host has yet to answer.
+/// A change the tab sent that the host neither shows nor answered yet.
 struct Pending {
     change: ConfigChange,
     key: CommandKey,
-    /// What the host announced has it, or looks like it. That can be older than the change,
-    /// so only the answer tells what the host got to.
-    is_shown: bool,
 }
 
 pub(super) struct Settings {
@@ -175,15 +141,13 @@ impl Settings {
         self.pending.push(Pending {
             change: change.clone(),
             key: key.clone(),
-            is_shown: false,
         });
     }
 
     /// The host's settings, whoever changed them.
     pub(super) fn announced(&mut self, config: SessionConfig) {
-        for pending in &mut self.pending {
-            pending.is_shown |= shows(&config, &pending.change);
-        }
+        self.pending
+            .retain(|pending| !shows(&config, &pending.change));
         self.host = config;
     }
 
@@ -192,28 +156,15 @@ impl Settings {
     /// answers, so an accepted one is in `host` already. `false` when the host
     /// showed it before, or the tab changed the setting again.
     pub(super) fn settled(&mut self, key: &CommandKey) -> bool {
-        let settled = self.pending.extract_if(.., |pending| pending.key == *key);
-        settled.fold(false, |moves, pending| moves | !pending.is_shown)
-    }
-
-    /// The changes the host has yet to answer.
-    #[cfg(test)]
-    pub(super) fn unheard(&self) -> Vec<ConfigChange> {
-        let pending = self.pending.iter();
-        pending.map(|pending| pending.change.clone()).collect()
-    }
-
-    /// The host has yet to say what goes with the model the user picked.
-    #[cfg(test)]
-    pub(super) fn is_switching(&self) -> bool {
-        let mut unshown = self.pending.iter().filter(|pending| !pending.is_shown);
-        unshown.any(|pending| matches!(pending.change, ConfigChange::Model { .. }))
+        let before = self.pending.len();
+        self.pending.retain(|pending| pending.key != *key);
+        self.pending.len() < before
     }
 
     /// What the tab shows: the host's settings under its pending changes.
     pub(super) fn shown(&self) -> SessionConfig {
         let mut shown = self.host.clone();
-        for pending in self.pending.iter().filter(|pending| !pending.is_shown) {
+        for pending in &self.pending {
             apply_change(&mut shown, &pending.change);
         }
         shown
@@ -392,28 +343,6 @@ mod tests {
         assert_eq!(said.news(kept(DRAFT), DRAFT_GAP), [gone]);
     }
 
-    /// A tab that leaves says what its host may not have got to, and nothing it heard of,
-    /// or it would undo what another client set since.
-    #[test]
-    fn a_plan_is_unheard_until_the_host_says_it() {
-        let mut said = started();
-        assert_eq!(said.unheard_plan(), None);
-        let plan = || PlanFile {
-            path: PLAN.into(),
-            shown: true,
-        };
-        let kept = Kept {
-            plan: Some(plan()),
-            ..kept("")
-        };
-        said.news(kept, DRAFT_GAP);
-        said.heard_plan(Some(PLAN.as_ref()), false);
-        said.adopted_plan(Some(plan()));
-        assert_eq!(said.unheard_plan(), Some(Some(plan())));
-        said.heard_plan(Some(PLAN.as_ref()), true);
-        assert_eq!(said.unheard_plan(), None);
-    }
-
     /// Another client's change lands while the tab's own is on its way, and
     /// the tab keeps showing both.
     #[test]
@@ -447,22 +376,6 @@ mod tests {
             ..start()
         });
         assert_eq!(settings.shown(), start());
-        assert_eq!(settings.unheard(), [fast(false)]);
-    }
-
-    /// The level that goes with the model comes with the word of the host.
-    #[test]
-    fn a_switch_lasts_until_the_host_shows_the_model() {
-        let mut settings = Settings::new(start());
-        settings.sent(&fast(true), &key(FIRST));
-        assert!(!settings.is_switching());
-        settings.sent(&model(MODEL_B), &key(SECOND));
-        assert!(settings.is_switching());
-        settings.announced(SessionConfig {
-            model: MODEL_B.into(),
-            ..start()
-        });
-        assert!(!settings.is_switching());
     }
 
     /// A refusal takes back only what it refused, to what the host has now,
@@ -488,20 +401,6 @@ mod tests {
                 ..start()
             }
         );
-    }
-
-    /// The user changes his mind twice while the host is behind. That it starts out as the
-    /// last wish says is no answer.
-    #[test]
-    fn an_older_announcement_answers_no_change() {
-        let mut settings = Settings::new(start());
-        settings.sent(&fast(true), &key(FIRST));
-        settings.sent(&fast(false), &key(SECOND));
-        settings.announced(start());
-        settings.settled(&key(FIRST));
-        assert_eq!(settings.unheard(), [fast(false)]);
-        settings.settled(&key(SECOND));
-        assert_eq!(settings.unheard(), []);
     }
 
     /// The host showing the change ends it, so a later change from another

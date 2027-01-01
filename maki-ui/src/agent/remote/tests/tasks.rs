@@ -198,7 +198,7 @@ async fn a_message_the_host_refused_waits_no_more() {
     });
     let mut app = there.app;
     let (updates, mut heard) = unbounded_channel();
-    let mut tab = TabHost::remote((there.feed, there.posted), updates);
+    let mut tab = TabHost::new((there.feed, there.posted), updates);
     tab.settle(false).await;
     let Ok(HostUpdate::SubagentAnswered {
         child,

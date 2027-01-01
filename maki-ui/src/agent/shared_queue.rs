@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -22,8 +22,6 @@ use maki_protocol::{
     SessionId, SessionView, ShellId, SubscriptionId, ToolCallId, UiInput,
 };
 use maki_providers::provider::BoxFuture;
-#[cfg(test)]
-use maki_server::persist::Leaving;
 use maki_server::persist::Waiting;
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -386,21 +384,6 @@ impl Entries {
         rows
     }
 
-    /// The part of [`Leaving`] that is about prompts.
-    #[cfg(test)]
-    fn left(&self) -> Leaving {
-        let again = self.resend.iter();
-        let again = again.filter(|(item, _)| !self.taken_back.contains(item));
-        Leaving {
-            taken_back: self.taken_back.clone(),
-            waiting: again
-                .filter_map(|(item, queued)| Some((item.clone(), queued.prompt()?)))
-                .collect(),
-            sent: self.waiting().filter_map(Entry::as_waiting).collect(),
-            ..Leaving::default()
-        }
-    }
-
     /// The host has `items`.
     fn host_has(&mut self, items: &[QueueItemId]) {
         for entry in &mut self.sent {
@@ -462,6 +445,10 @@ impl Entries {
     /// it covers that a newer run holds stays the run's, and one still
     /// queued drops without cutting a newer run, which may have taken it.
     /// Nothing of another client stops that the user has not seen run.
+    ///
+    /// The newest goes first and the run last. The host takes them one by one, and the run can
+    /// end between two of them. It then starts all that still waits as one run, and the cancel
+    /// of an old prompt in there would cut the newer ones too.
     fn cancel_through(&mut self, run_id: u64) -> Vec<Command> {
         let shown = self.shown.take();
         self.first_live = self.first_live.max(run_id.saturating_add(1));
@@ -488,14 +475,14 @@ impl Entries {
                 run: open.run.clone(),
             },
         });
-        let queued = covered.into_iter().filter(|item| !self.runs(item));
+        let queued = covered.into_iter().rev().filter(|item| !self.runs(item));
         let queued = queued.map(|item| match is_newer {
             true => Command::QueueRemove { item },
             false => Command::Cancel {
                 target: CancelTarget::Item { item },
             },
         });
-        cut.into_iter().chain(queued).collect()
+        queued.chain(cut).collect()
     }
 }
 
@@ -593,31 +580,6 @@ impl TabQueue {
         Some(item)
     }
 
-    /// [`Self::push`] for several at once. The host queues all of them in one
-    /// step, so no save of its has only some.
-    pub(crate) fn push_all(&self, queued: Vec<QueuedInput>) -> Vec<Option<QueueItemId>> {
-        let mut posts = Vec::with_capacity(queued.len());
-        let mut entries = self.shared.entries();
-        let list = |queued: QueuedInput| {
-            let key = mint_key();
-            let command = queued.command();
-            let item = entries.list(&key, queued)?;
-            posts.push((key, command));
-            Some(item)
-        };
-        let items: Vec<_> = queued.into_iter().map(list).collect();
-        if let Some(host) = self.shared.host().filter(|_| !posts.is_empty()) {
-            let sent = items.iter().flatten().cloned();
-            for (item, ack) in sent.zip(host.post_all(posts)) {
-                let _ = self.posted.send(Posted {
-                    asked: Asked::Item(item),
-                    ack,
-                });
-            }
-        }
-        items
-    }
-
     /// The user takes `item` back, his own or that of another client.
     pub(crate) fn remove(&self, item: &QueueItemId) {
         {
@@ -656,18 +618,6 @@ impl TabQueue {
         if let Some(host) = self.shared.host() {
             host.leave();
         }
-    }
-
-    /// What the tab knows better than the host of what it sent, once it
-    /// [closed](Self::close) the session. Only of use to an attached one.
-    #[cfg(test)]
-    pub(crate) fn left(&self) -> Leaving {
-        let mut left = self.shared.entries().left();
-        if let Some(settings) = self.shared.settings() {
-            left.changes = settings.unheard();
-        }
-        left.plan = self.shared.said().and_then(|said| said.unheard_plan());
-        left
     }
 
     /// Whether the tab sent what the host lists as sent by `by`.
@@ -738,7 +688,7 @@ impl TabQueue {
     /// that ended leaves the live one alone.
     pub(crate) fn cancel_through(&self, run_id: u64) {
         let commands = self.shared.entries().cancel_through(run_id);
-        self.stop_together(commands);
+        commands.into_iter().for_each(|command| self.stop(command));
     }
 
     /// Stops the run a result is about to start. Nobody can name that one yet, so the host
@@ -847,21 +797,6 @@ impl TabQueue {
         self.ask(mint_key(), command, Asked::Stop);
     }
 
-    /// [`Self::stop`] for several, which the host takes in one step where that is possible.
-    /// One by one, the run that the first cuts can end before the next one comes. The host
-    /// then starts what waited behind it as one run, and a cancel of an old prompt in there
-    /// cuts the newer ones too.
-    fn stop_together(&self, commands: Vec<Command>) {
-        let Some(host) = self.shared.host().filter(|_| !commands.is_empty()) else {
-            return;
-        };
-        let posts = commands.into_iter().map(|command| (mint_key(), command));
-        for ack in host.post_all(posts.collect()) {
-            let asked = Asked::Stop;
-            let _ = self.posted.send(Posted { asked, ack });
-        }
-    }
-
     /// For a command the tab shows as done already: its refusal comes back
     /// as what it undoes, see [`super::HostUpdate`].
     fn ask(&self, key: CommandKey, command: Command, asked: Asked) {
@@ -929,11 +864,6 @@ impl TabQueue {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_title(&self, title: String) {
-        self.post(Command::SetTitle { title });
-    }
-
     pub(crate) fn set_cwd(&self, cwd: PathBuf) {
         self.ask(mint_key(), Command::SetCwd { cwd }, Asked::Cwd);
     }
@@ -946,13 +876,6 @@ impl TabQueue {
     /// The host's settings under the tab's changes it has not shown yet.
     pub(crate) fn shown_config(&self) -> Option<SessionConfig> {
         self.shared.settings().map(|settings| settings.shown())
-    }
-
-    /// See [`Settings::is_switching`].
-    #[cfg(test)]
-    pub(crate) fn is_switching(&self) -> bool {
-        let settings = self.shared.settings();
-        settings.is_some_and(|settings| settings.is_switching())
     }
 
     /// Has the host act on the plan, see [`super::HostUpdate::PlanTaken`].
@@ -1118,13 +1041,6 @@ impl QueueFeed {
     pub(super) fn announced(&self, config: SessionConfig) {
         if let Some(mut settings) = self.shared.settings() {
             settings.announced(config);
-        }
-    }
-
-    /// See [`Said::heard_plan`].
-    pub(super) fn heard_plan(&self, path: Option<&Path>, shown: bool) {
-        if let Some(mut said) = self.shared.said() {
-            said.heard_plan(path, shown);
         }
     }
 
@@ -1383,7 +1299,7 @@ mod tests {
     const RUN_ID: u64 = 4;
     const SESSION: &str = "session-stopping";
     const LATE_ESC_CUT: &str = "an Esc cut a run newer than its line";
-    const ESC_IN_PARTS: &str = "a run can end between two commands of one Esc";
+    const RUN_ENDS_FIRST: &str = "a run can end between two commands of one Esc";
     const NOT_KEPT_ONCE: &str = "a message that never ran is kept queued exactly once";
 
     fn message(text: &str, run_id: u64, displayed: bool) -> QueuedInput {
@@ -1433,7 +1349,6 @@ mod tests {
             tab.push(message(text, RUN_ID, false));
         }
         assert_eq!(tab.text_messages(), [FIRST]);
-        assert_eq!(left(&tab), [FIRST]);
     }
 
     fn answered(feed: &QueueFeed, item: &QueueItemId) {
@@ -1507,7 +1422,9 @@ mod tests {
         feed.run_started(run.clone(), RunCause::Prompt { items });
         feed.run_ended(&run);
 
-        assert_eq!(left(&tab), kept);
+        let again = tab.take_resend().into_iter();
+        let again = again.map(|(_, queued)| queued.prompt().unwrap());
+        assert_eq!(again.collect::<Vec<_>>(), kept);
     }
 
     #[test]
@@ -1561,21 +1478,11 @@ mod tests {
         feed.queued(&posted);
 
         tx.close();
-        assert_eq!(left(&tx), [FIRST]);
+        assert_eq!(tx.text_messages(), [FIRST]);
         feed.dropped(&posted[0], &reason);
         assert!(tx.push(message(SECOND, 0, false)).is_none());
 
-        assert_eq!(left(&tx), kept);
-    }
-
-    /// The host stored it as it ended, so it has to hear that nobody wants it.
-    #[test]
-    fn a_prompt_taken_back_from_a_dead_session_is_named() {
-        let (tab, feed) = detached();
-        let item = tab.push(message(FIRST, RUN_ID, false)).unwrap();
-        feed.dropped(&item, &DropReason::SessionEnded);
-        tab.remove(&item);
-        assert_eq!(tab.left().taken_back, HashSet::from([item]));
+        assert_eq!(tx.text_messages(), kept);
     }
 
     /// A run ends drained once nothing the tab queued is left, and it goes by
@@ -1656,22 +1563,14 @@ mod tests {
         assert_eq!(commands, [Command::QueueRemove { item }], "{LATE_ESC_CUT}");
     }
 
-    /// Takes note of what the host gets in one step.
+    /// Takes note of what the host gets.
     #[derive(Default)]
-    struct Steps(Mutex<Vec<Vec<Command>>>);
+    struct Takes(Mutex<Vec<Command>>);
 
-    impl SessionPort for Steps {
+    impl SessionPort for Takes {
         fn post(&self, _: CommandKey, command: Command) -> BoxFuture<'static, Acked> {
-            self.0.lock().unwrap().push(vec![command]);
+            self.0.lock().unwrap().push(command);
             Box::pin(pending())
-        }
-
-        fn post_all(&self, posts: Vec<(CommandKey, Command)>) -> Vec<BoxFuture<'static, Acked>> {
-            let commands: Vec<_> = posts.into_iter().map(|(_, command)| command).collect();
-            let answer = |_: &Command| -> BoxFuture<'static, Acked> { Box::pin(pending()) };
-            let answers = commands.iter().map(answer).collect();
-            self.0.lock().unwrap().push(commands);
-            answers
         }
 
         fn leave(&self) {}
@@ -1681,13 +1580,13 @@ mod tests {
         }
     }
 
-    /// Between two steps the cut run could end, and the covered prompt would go out in one
-    /// run with the newer one. Its cancel would then cut both.
+    /// Between two commands the cut run could end, and a covered prompt that still waits would
+    /// go out in one run with the newer one. Its cancel would then cut both.
     #[test_case(true ; "of_a_run_the_tab_knows")]
     #[test_case(false ; "of_a_run_the_tab_has_yet_to_hear_of")]
-    fn an_esc_reaches_the_host_in_one_step(is_heard: bool) {
-        let steps = Arc::new(Steps::default());
-        let (tab, feed, _posted) = hosted(Arc::clone(&steps) as _);
+    fn an_esc_stops_what_waits_ahead_of_the_run(is_heard: bool) {
+        let takes = Arc::new(Takes::default());
+        let (tab, feed, _posted) = hosted(Arc::clone(&takes) as _);
         let running = tab.push(message(FIRST, RUN_ID, true)).unwrap();
         let covered = tab.push(message(SECOND, RUN_ID, false)).unwrap();
         tab.push(message(THIRD, RUN_ID + 1, false));
@@ -1695,7 +1594,7 @@ mod tests {
         if is_heard {
             started(&feed, &run, &running);
         }
-        steps.0.lock().unwrap().clear();
+        takes.0.lock().unwrap().clear();
 
         tab.cancel_through(RUN_ID);
 
@@ -1703,16 +1602,16 @@ mod tests {
             true => CancelTarget::Run { run },
             false => CancelTarget::Item { item: running },
         };
-        let targets = [cut, CancelTarget::Item { item: covered }];
-        let esc = targets.map(|target| Command::Cancel { target }).to_vec();
-        assert_eq!(*steps.0.lock().unwrap(), [esc], "{ESC_IN_PARTS}");
+        let targets = [CancelTarget::Item { item: covered }, cut];
+        let esc = targets.map(|target| Command::Cancel { target });
+        assert_eq!(*takes.0.lock().unwrap(), esc, "{RUN_ENDS_FIRST}");
     }
 
     /// Also as it goes out again to a host that restarted.
     #[test]
     fn a_prompt_goes_out_as_typed_with_its_pictures() {
-        let steps = Arc::new(Steps::default());
-        let (tab, feed, _posted) = hosted(Arc::clone(&steps) as _);
+        let takes = Arc::new(Takes::default());
+        let (tab, feed, _posted) = hosted(Arc::clone(&takes) as _);
         let picture = ImageSource::new(ImageMediaType::Png, Arc::from(SECOND));
         let input = PromptInput {
             text: COMMAND_LINE.into(),
@@ -1729,7 +1628,7 @@ mod tests {
         });
 
         let sent = vec![Command::Prompt { input }];
-        assert_eq!(steps.0.lock().unwrap().concat(), sent);
+        assert_eq!(*takes.0.lock().unwrap(), sent);
         let again = feed.unlisted().into_iter().map(|(_, command)| command);
         assert_eq!(again.collect::<Vec<_>>(), sent);
     }
@@ -1781,7 +1680,7 @@ mod tests {
             feed.refused(&posted[0], &ended);
         }
 
-        assert_eq!(left(&tx), [FIRST], "{NOT_KEPT_ONCE}");
+        assert_eq!(tx.text_messages(), [FIRST], "{NOT_KEPT_ONCE}");
     }
 
     fn texts(sent: Vec<(CommandKey, Command)>) -> Vec<String> {
@@ -1894,16 +1793,13 @@ mod tests {
     }
 
     /// The task of the tab asks what went out to the last host while the user types.
-    #[test_case(|tab, queued| tab.push(queued) ; "alone")]
-    #[test_case(|tab, queued| tab.push_all(vec![queued]).remove(0) ; "with_others")]
-    fn a_prompt_that_waits_never_passes_for_one_that_went_out(
-        push: fn(&TabQueue, QueuedInput) -> Option<QueueItemId>,
-    ) {
+    #[test]
+    fn a_prompt_that_waits_never_passes_for_one_that_went_out() {
         let away = Arc::new(Away::default());
         let (tab, feed, _posted) = hosted(Arc::clone(&away) as _);
         assert!(away.tab.set(Arc::downgrade(&tab.shared)).is_ok());
 
-        assert!(push(&tab, message(FIRST, RUN_ID, false)).is_some());
+        assert!(tab.push(message(FIRST, RUN_ID, false)).is_some());
         assert_eq!(tab.text_messages(), [FIRST]);
         assert!(feed.unlisted().is_empty(), "{NOT_SENT}");
     }
@@ -1934,36 +1830,6 @@ mod tests {
         feed.run_started(run.clone(), RunCause::Prompt { items });
     }
 
-    fn ended(feed: &QueueFeed, run: &RunId, _item: &QueueItemId) {
-        feed.run_ended(run);
-    }
-
-    /// The host may have handed the prompt to a run just then, and may never hear what
-    /// that did with it.
-    #[test_case(removed_by_the_user, &[], true ; "removed_by_the_user")]
-    #[test_case(removed_by_the_user, &[started], true ; "removed_as_its_run_started")]
-    #[test_case(removed_by_the_user, &[started, ended], true ; "removed_as_its_run_ended")]
-    #[test_case(cut_by_esc, &[], true ; "cut_by_esc")]
-    #[test_case(cut_by_esc, &[started], true ; "cut_as_its_run_started")]
-    #[test_case(cut_by_esc, &[started, ended], true ; "cut_as_its_run_ended")]
-    #[test_case(untouched, &[], false ; "untouched")]
-    #[test_case(untouched, &[started], false ; "untouched_as_its_run_started")]
-    fn what_the_user_took_back_is_told_as_the_tab_leaves(
-        act: fn(&TabQueue, &QueueFeed, &QueueItemId),
-        heard: &[fn(&QueueFeed, &RunId, &QueueItemId)],
-        is_back: bool,
-    ) {
-        let (tab, feed) = detached();
-        let item = tab.push(message(FIRST, RUN_ID, false)).unwrap();
-        feed.queued(slice::from_ref(&item));
-        act(&tab, &feed, &item);
-        let run = run();
-        for hear in heard {
-            hear(&feed, &run, &item);
-        }
-        assert_eq!(tab.left().taken_back.contains(&item), is_back);
-    }
-
     /// Nobody took back what waited as the agent died, and the tab may have been the only
     /// one to know of it.
     #[test_case(false ; "in_the_panel")]
@@ -1974,22 +1840,7 @@ mod tests {
         feed.dropped(&item, &DropReason::SessionEnded);
         let recovered = tab.recover();
 
-        let Leaving {
-            sent, taken_back, ..
-        } = tab.left();
-        assert_eq!([recovered, sent].concat(), [(item, FIRST.to_owned())]);
-        assert!(taken_back.is_empty());
-    }
-
-    /// The prompts that would go out again, each once.
-    fn left(tab: &TabQueue) -> Vec<String> {
-        let Leaving { waiting, sent, .. } = tab.left();
-        let mut left: Vec<Waiting> = Vec::new();
-        for prompt in waiting.into_iter().chain(sent) {
-            if left.iter().all(|(item, _)| *item != prompt.0) {
-                left.push(prompt);
-            }
-        }
-        left.into_iter().map(|(_, text)| text).collect()
+        let kept = recovered.into_iter().map(|(item, _)| item);
+        assert_eq!(kept.chain(tab.items()).collect::<Vec<_>>(), [item]);
     }
 }

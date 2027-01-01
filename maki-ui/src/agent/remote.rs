@@ -244,7 +244,7 @@ impl RemoteTab {
             said: said(&view),
         }));
         let (updates, host_rx) = unbounded_channel();
-        let tab = TabHost::remote((feed, posted), updates);
+        let tab = TabHost::new((feed, posted), updates);
         let task = tokio::spawn(serve(tab, Arc::clone(&port), subscription));
         let tab = Self {
             session: id,
@@ -287,12 +287,13 @@ impl RemoteTab {
         self.port.over.get().map(String::as_str)
     }
 
-    /// [`Self::leave`] for a host that ends next. It only loses sight of its client. One that
-    /// it knows to have left holds no wakes any more, and a session that nobody is on ends by
+    /// The host ends next, so as the tab leaves it only loses sight of its client. One that it
+    /// knows to have left holds no wakes any more, and a session that nobody is on ends by
     /// itself, for another reason than its host.
-    pub(crate) async fn part(self) -> Left {
+    ///
+    /// Comes ahead of [`App::leave`], as the tab is on its way from there on.
+    pub(crate) fn host_ends(&self) {
         self.port.host_ends.store(true, Ordering::Relaxed);
-        self.leave().await
     }
 
     /// The session goes on without the tab. Waits a moment for what was posted to get
@@ -1942,7 +1943,7 @@ mod tests {
         let call = ToolCallId(CALL.into());
         assert_eq!(there.posts(), [Command::Background { call }]);
         let (updates, _heard) = unbounded_channel();
-        let mut tab = TabHost::remote((there.feed, there.posted), updates);
+        let mut tab = TabHost::new((there.feed, there.posted), updates);
         tab.settle(false).await;
         let _ = there.app.tick();
         assert_eq!(there.app.flash_text(), Some(told));

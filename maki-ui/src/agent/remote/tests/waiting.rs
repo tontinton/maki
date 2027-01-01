@@ -165,7 +165,7 @@ fn esc_stops_what_a_plugin_has_waiting_and_nothing_of_another_client() {
 
     let run = RunId(TAKEN.into());
     let item = QueueItemId(LAST.into());
-    let targets = [CancelTarget::Run { run }, CancelTarget::Item { item }];
+    let targets = [CancelTarget::Item { item }, CancelTarget::Run { run }];
     let stops = targets.map(|target| Command::Cancel { target });
     let posts = there.posts().into_iter();
     let posts = posts.filter(|post| matches!(post, Command::Cancel { .. }));

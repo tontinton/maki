@@ -251,19 +251,6 @@ impl HostWindows {
         self.host = Some(Arc::clone(host));
     }
 
-    /// The tab goes to another session, whose host knows nothing of it yet.
-    #[cfg(test)]
-    pub(super) fn leave(&mut self, floats: &mut FloatManager) {
-        for window in &self.windows {
-            floats.close(window.id);
-        }
-        let _ = floats.take_events();
-        *self = Self {
-            host: self.host.take(),
-            ..Self::default()
-        };
-    }
-
     fn open(
         &mut self,
         told: &OpenWindow,

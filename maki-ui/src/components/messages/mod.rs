@@ -136,6 +136,11 @@ pub struct MessagesPanel {
     /// Where the streaming segments start. `view` drops and rebuilds them
     /// every frame, so they always sit at the end of the cache.
     live_start: usize,
+    /// The rows of the reply on its way that no longer stream, as something came in between. A
+    /// retry says all of it again.
+    half_said: Vec<usize>,
+    /// A message committed what still streams.
+    is_said: bool,
 }
 
 impl MessagesPanel {
@@ -185,6 +190,8 @@ impl MessagesPanel {
             prompt_progress: None,
             task_id: None,
             live_start: 0,
+            half_said: Vec::new(),
+            is_said: false,
         }
     }
 
@@ -275,16 +282,30 @@ impl MessagesPanel {
         self.pending_restores.clear();
         self.highlight_segment = None;
         self.live_thinking_expanded = false;
+        self.half_said.clear();
     }
 
     pub fn remove_bubble(&mut self, text: &str) {
-        let mut newest_first = self.messages.iter().rev();
         let is_bubble = |row: &DisplayMessage| row.role == DisplayRole::User && row.text == text;
-        if let Some(behind) = newest_first.position(is_bubble) {
-            self.messages.remove(self.messages.len() - 1 - behind);
-            self.cache.clear();
-            self.highlight_segment = None;
+        if let Some(index) = self.messages.iter().rposition(is_bubble) {
+            self.remove(index);
+            for row in self.half_said.iter_mut().filter(|row| **row > index) {
+                *row -= 1;
+            }
         }
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.messages.remove(index);
+        self.cache.clear();
+        self.highlight_segment = None;
+    }
+
+    /// A message has the reply that was on its way, so what is drawn of it stays. A run that is
+    /// cut commits none, and the next one starts behind what it left.
+    pub fn reply_ended(&mut self) {
+        self.half_said.clear();
+        self.is_said = !(self.streaming_thinking.is_empty() && self.streaming_text.is_empty());
     }
 
     pub fn thinking_delta(&mut self, text: &str) {
@@ -549,6 +570,9 @@ impl MessagesPanel {
         self.streaming_thinking.clear();
         self.streaming_text.clear();
         self.live_thinking_expanded = false;
+        for row in mem::take(&mut self.half_said).into_iter().rev() {
+            self.remove(row);
+        }
         self.cancel_in_progress();
     }
 
@@ -702,10 +726,16 @@ impl MessagesPanel {
         self.flush_thinking();
         self.prompt_progress = None;
         if !self.streaming_text.is_empty() {
-            self.messages.push(DisplayMessage::new(
-                DisplayRole::Assistant,
-                self.streaming_text.take_all(),
-            ));
+            let text = self.streaming_text.take_all();
+            self.push_streamed(DisplayMessage::new(DisplayRole::Assistant, text));
+        }
+        self.is_said = false;
+    }
+
+    fn push_streamed(&mut self, row: DisplayMessage) {
+        let index = self.push(row);
+        if !self.is_said {
+            self.half_said.push(index);
         }
     }
 
@@ -1305,7 +1335,7 @@ impl MessagesPanel {
         let mut msg =
             DisplayMessage::new(DisplayRole::Thinking, self.streaming_thinking.take_all());
         msg.thinking_expanded = mem::take(&mut self.live_thinking_expanded);
-        self.messages.push(msg);
+        self.push_streamed(msg);
     }
 
     fn try_toggle_live_thinking(&mut self, pos: ScrollPos) -> bool {

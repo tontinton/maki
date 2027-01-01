@@ -145,8 +145,6 @@ impl App {
     /// session. The host stores it at once and may still work on it for a while.
     pub(crate) fn leave(&mut self) {
         self.sync_host_now();
-        #[cfg(test)]
-        self.leave_attached();
         self.queue.leave_session();
     }
 
@@ -266,19 +264,8 @@ impl App {
         }
     }
 
-    /// Names the session, which every reader sees at once. The host then tells it to all. It
-    /// does so itself for `/rename`.
-    #[cfg(test)]
-    pub(crate) fn set_title(&mut self, title: String) {
-        self.saved.rename(title.clone());
-        self.refresh();
-        self.queue.set_title(title);
-    }
-
-    /// The folder, which every reader sees at once as well.
+    /// The folder, which the tab shows at once.
     pub(super) fn set_cwd(&mut self, cwd: PathBuf) {
-        #[cfg(test)]
-        self.saved.move_to(cwd.to_string_lossy().into_owned());
         self.state.cwd.clone_from(&cwd);
         self.queue.set_cwd(cwd);
     }
@@ -495,8 +482,6 @@ impl App {
     fn every_call(&self) -> HashSet<String> {
         let told = self.view.root.calls.keys();
         let mut calls: HashSet<String> = told.map(|call| call.0.clone()).collect();
-        #[cfg(test)]
-        calls.extend(self.owed_calls());
         let of_a_call = self.chats.iter().filter(|chat| {
             chat.called_in.is_none()
                 && (chat.plugin.is_none() || chat.parent.is_some() || chat.backs_moved_call)

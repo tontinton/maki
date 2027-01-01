@@ -24,17 +24,16 @@ use maki_server::testing::sessions::{
     work_as_plugins_do, work_ignores_stops,
 };
 use maki_storage::paths::canonicalize_clean;
-use maki_storage::sessions::StoredMode;
 use serde_json::Value;
 use tokio::task::{JoinHandle, yield_now};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use super::Step::{
     self, Allow, Behind, BlockDisk, Cd, Crash, Deafen, ForgetTask, Goads, Hear, HearAll,
     HungReload, Load, New, Pass, PickThinking, Ponders, Reload, Rename, Rest, ShowPlan, Tap,
     TypeInPlanMode, UnblockDisk, Wait, Yolo,
 };
-use super::desk::{A_WHILE, Desk, MAX_ROUNDS, NEVER_WOKEN, chat_words, open_run, words_of};
+use super::desk::{A_TICK, A_WHILE, Desk, MAX_ROUNDS, NEVER_WOKEN, chat_words, open_run, words_of};
 use super::disk::Disk;
 use super::overheard::Overheard;
 use super::process::{End, Process, new_session, open_tab};
@@ -211,23 +210,37 @@ impl Tab {
             }
         }
         self.desk.pass();
+        self.note_draft();
+    }
+
+    /// Each prompt tells the host what is in the box.
+    fn note_draft(&mut self) {
         let draft = self.desk.app.kept().draft.text;
         if self.drafts.last() != Some(&draft) {
             self.drafts.push(draft);
         }
     }
 
-    /// The user has a plan in the file offered, and goes back to build mode.
-    fn show_plan(&mut self) {
-        self.has_planned = true;
-        let app = &mut self.desk.app;
-        app.set_mode(Mode::Plan);
-        if let Some(path) = app.state.plan.path() {
-            let _ = fs::write(path, format!("{PLAN}{}", next_name()));
+    /// The user changes the mode, which a host that hangs may be the last thing to hear of.
+    fn set_mode(&mut self, mode: Mode) {
+        self.has_planned |= mode == Mode::Plan;
+        self.desk.app.set_mode(mode);
+        self.want(|wanted| wanted.mode = mode.into());
+    }
+
+    /// The user has a plan in the file offered, and goes back to build mode. The host names
+    /// the file, and no agent writes one before. One that hangs names none.
+    async fn show_plan(&mut self) {
+        self.set_mode(Mode::Plan);
+        let named = timeout(A_TICK * 2, async {
+            sleep(A_TICK).await;
+            self.desk.phone.look().await.plan_file.clone()
+        });
+        if let Ok(Some(plan)) = named.await {
+            let _ = fs::write(plan.path, format!("{PLAN}{}", next_name()));
         }
-        app.run_builtin(BuiltinAction::PlanToggle);
-        app.set_mode(Mode::Build);
-        self.want(|wanted| wanted.mode = StoredMode::Build);
+        self.desk.app.run_builtin(BuiltinAction::PlanToggle);
+        self.set_mode(Mode::Build);
     }
 
     /// The user allows a tool for the session, as the answer to an ask does, or takes that
@@ -342,23 +355,22 @@ impl World {
         }
         match step {
             TypeInPlanMode => {
-                tab.has_planned = true;
-                tab.desk.app.set_mode(Mode::Plan);
+                tab.set_mode(Mode::Plan);
                 tab.type_prompt();
-                tab.desk.app.set_mode(Mode::Build);
-                tab.want(|wanted| wanted.mode = StoredMode::Build);
+                tab.set_mode(Mode::Build);
             }
-            New => self.start_new().await?,
-            Load(nth) => self.load(nth).await?,
-            Reload => self.reload(End::InTime).await?,
-            HungReload => self.reload(End::Hung).await?,
-            Crash(cut) => self.crash(cut).await?,
+            // In boxes, as the stack of a test holds the largest of them in each step.
+            New => Box::pin(self.start_new()).await?,
+            Load(nth) => Box::pin(self.load(nth)).await?,
+            Reload => Box::pin(self.reload(End::InTime)).await?,
+            HungReload => Box::pin(self.reload(End::Hung)).await?,
+            Crash(cut) => Box::pin(self.crash(cut)).await?,
             BlockDisk => self.disk.block(tab.desk.id),
             UnblockDisk => self.disk.unblock(),
             Rename => {
                 let title = format!("{TITLE}{}", next_name());
                 tab.want(|wanted| wanted.title = Some(title.clone()));
-                tab.desk.app.set_title(title);
+                tab.desk.queue.stop(Command::SetTitle { title });
             }
             Allow(nth) => tab.toggle_rule(nth).await,
             Yolo => {
@@ -390,7 +402,7 @@ impl World {
                 tab.desk.type_command(&command);
                 tab.want(|wanted| wanted.cwd = folder.to_string_lossy().into_owned());
             }
-            ShowPlan => tab.show_plan(),
+            ShowPlan => tab.show_plan().await,
             ForgetTask(nth) => {
                 let app = &tab.desk.app;
                 let told = app.told();
@@ -429,7 +441,7 @@ impl World {
                 self.pass();
             }
             Pass => self.pass(),
-            Rest => self.rest().await?,
+            Rest => Box::pin(self.rest()).await?,
             _ => {
                 let before = tab.desk.rewinds;
                 tab.desk.take(step).await?;
@@ -438,6 +450,7 @@ impl World {
                 }
             }
         }
+        self.tab.note_draft();
         Ok(())
     }
 
@@ -451,7 +464,7 @@ impl World {
             };
         }
         self.catch_up(GAP + GAP).await?;
-        self.disk.writer.flush().await;
+        self.disk.flush().await;
         for tab in self.tabs().filter(|tab| tab.is_open()) {
             // A cut that waits for work which ignores its stop holds the wake too.
             let app = &tab.desk.app;

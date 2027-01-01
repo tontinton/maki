@@ -57,77 +57,15 @@ use color_eyre::eyre::eyre;
 use futures::future::{join_all, try_join_all};
 use maki_lua::PackPlan;
 use maki_protocol::{SessionInfo, StartConfig};
-#[cfg(test)]
-use maki_server::persist::Taken;
 // The host's writer, under the name the tabs have always used for it.
 use maki_server::persist::{self as storage_writer, Draft};
-#[cfg(test)]
-use maki_storage::StateDir;
 use maki_storage::id::MakiId;
-#[cfg(test)]
-use maki_storage::sessions::{SessionClaim, SessionError};
 
 use self::event_loop::{EventLoop, FirstTab};
 
 /// The tabs keep their own name, but the type is the same one the drivers
 /// persist, by construction rather than by coincidence.
 pub use maki_agent::session::StoredSession as AppSession;
-
-/// A session for a tab to attach, with the right to write it. Only the model of the tabs still
-/// hands over whole sessions. Any other tab has its host open one.
-#[cfg(test)]
-pub(crate) struct OpenSession {
-    pub session: AppSession,
-    pub claim: SessionClaim,
-    /// Whether its file has the session as it is. If not, the host writes it as the tab
-    /// opens it.
-    pub is_on_disk: bool,
-}
-
-#[cfg(test)]
-impl From<Taken> for OpenSession {
-    fn from(taken: Taken) -> Self {
-        Self {
-            session: Arc::unwrap_or_clone(taken.session),
-            claim: taken.claim,
-            is_on_disk: taken.is_on_disk,
-        }
-    }
-}
-
-#[cfg(test)]
-impl OpenSession {
-    pub fn fresh(model_spec: &str, cwd: &str, storage: &StateDir) -> Self {
-        let claim = SessionClaim::fresh(storage);
-        let mut session = AppSession::new(model_spec, cwd);
-        session.id = claim.id();
-        Self {
-            session,
-            claim,
-            is_on_disk: false,
-        }
-    }
-
-    pub fn load(id: MakiId, storage: &StateDir) -> Result<Self, SessionError> {
-        let (session, claim) = AppSession::claim_and_load(id, storage)?;
-        Ok(Self {
-            session,
-            claim,
-            is_on_disk: true,
-        })
-    }
-
-    /// For sessions a test built by hand. Production code claims before it
-    /// reads, see [`Self::load`].
-    pub(crate) fn claimed(session: AppSession, storage: &StateDir) -> Self {
-        let claim = SessionClaim::acquire(session.id, storage).expect("a session no test holds");
-        Self {
-            session,
-            claim,
-            is_on_disk: false,
-        }
-    }
-}
 
 /// A session its host opened under [`tab_policy`], for a tab to show.
 pub struct OpenedTab {

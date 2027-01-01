@@ -70,7 +70,7 @@ impl Wanted {
         }
     }
 
-    /// What of it goes along with `/new` and with a tab that has no message.
+    /// What of it is no matter of the one session.
     pub(super) fn without_a_file(&self) -> Self {
         Self {
             title: None,

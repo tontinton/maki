@@ -34,6 +34,8 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::runtime::EnterGuard;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::yield_now;
+use tokio::time::timeout;
 
 use crate::AppSession;
 use crate::agent::model::new_session;
@@ -406,10 +408,25 @@ impl Hosted {
         SessionMailbox::open(self.tab.session()).expect(NOT_LIVE)
     }
 
+    /// What the agent of the session gives to others that start from it. It comes up behind
+    /// the session.
+    pub(super) fn seed(&self) -> Arc<AgentSeed> {
+        let lives = async {
+            loop {
+                if let Some(seed) = AgentSeed::live(self.tab.session()) {
+                    return seed;
+                }
+                yield_now().await;
+            }
+        };
+        runtime()
+            .block_on(async { timeout(WAIT, lives).await })
+            .expect(NOT_LIVE)
+    }
+
     /// Where the agent of the session speaks, as Lua keeps it.
     pub(super) fn stream(&self) -> EventSender {
-        let seed = AgentSeed::live(self.tab.session()).expect(NOT_LIVE);
-        seed.events.clone()
+        self.seed().events.clone()
     }
 
     /// The host answered all that the tab sent so far. Only then can the run in flight take a

@@ -103,17 +103,6 @@ impl MessageQueue {
         true
     }
 
-    /// See [`TabQueue::push_all`].
-    fn send_all(&mut self, queued: Vec<QueuedInput>) {
-        let Some(shared) = &self.shared else {
-            return;
-        };
-        let items = shared.push_all(queued.clone());
-        let sent = items.into_iter().zip(queued);
-        let sent = sent.filter_map(|(item, queued)| Some(InFlight::of(item?, queued)));
-        self.in_flight.extend(sent);
-    }
-
     /// Whether the tab sent `queued`.
     pub(super) fn is_own(&self, queued: &HostItem) -> bool {
         let shared = self.shared.as_ref();
@@ -479,13 +468,6 @@ impl MessageQueue {
         self.shared.as_ref().map_or(vec![], |s| s.text_messages())
     }
 
-    #[cfg(test)]
-    pub(super) fn set_title(&self, title: String) {
-        if let Some(shared) = &self.shared {
-            shared.set_title(title);
-        }
-    }
-
     pub(crate) fn set_cwd(&self, cwd: PathBuf) {
         if let Some(shared) = &self.shared {
             shared.set_cwd(cwd);
@@ -494,10 +476,10 @@ impl MessageQueue {
 
     /// What is queued stays that of the session the tab leaves, see [`TabQueue::close`]. The
     /// next one brings a queue of its own.
-    pub(super) fn leave_session(&mut self) -> Option<TabQueue> {
-        let shared = self.shared.take()?;
-        shared.close();
-        Some(shared)
+    pub(super) fn leave_session(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            shared.close();
+        }
     }
 
     /// See [`TabQueue::read_permission_rules`].
@@ -780,18 +762,10 @@ impl App {
     /// The way to the host. `None` once the tab left the session.
     pub(super) fn attached_queue(&self) -> Option<&TabQueue> {
         #[cfg(test)]
-        if !self.has_host() {
+        if !self.alone.is_hosted {
             return None;
         }
         self.queue.shared.as_ref()
-    }
-
-    /// What waited in the file of an attached session. The host leaves that to the tab and tells
-    /// no event of it, so it comes from the recorder until the tab took it.
-    #[cfg(test)]
-    pub(super) fn stored_queue(&self) -> Vec<String> {
-        let stored = self.saved.session();
-        stored.map_or_else(Vec::new, |stored| stored.meta.queued_messages.clone())
     }
 
     /// Sends `texts`, which waited as the last process let go of the session.
@@ -802,7 +776,9 @@ impl App {
         let waiting = self.restored(texts);
         // The box goes first, or the host would hold them behind the draft still.
         self.sync_host_within(Duration::ZERO);
-        self.queue.send_all(waiting);
+        for prompt in waiting {
+            self.queue.send(prompt);
+        }
     }
 
     /// What of `texts` can go out again. The rest goes back to the input.
@@ -815,22 +791,6 @@ impl App {
             }
         }
         waiting
-    }
-
-    /// Push restored queue items only here, once `attach` swapped the shared queue. Earlier
-    /// they would fill one that is about to die.
-    #[cfg(test)]
-    pub(crate) fn flush_restored_queue(&mut self) {
-        // The live queue owns the text from here on.
-        self.recoverable_queue.clear();
-        let stored = self.stored_queue();
-        let waiting = self.restored(&stored);
-        if waiting.is_empty() && !stored.is_empty() {
-            self.saved.queue_to_draft(self.kept().draft);
-        }
-        // The host holds wakes until the next pass, so all of it runs ahead of a result.
-        self.sync_host_within(DRAFT_GAP);
-        self.queue.send_all(waiting);
     }
 
     /// A stored prompt goes the way a typed one goes, so the host expands a command in it

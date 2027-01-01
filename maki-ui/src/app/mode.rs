@@ -342,17 +342,6 @@ impl App {
         }
     }
 
-    /// Whether the tab has yet to show the level its host puts with the model the user
-    /// picked last.
-    #[cfg(test)]
-    pub(crate) fn is_switching(&self) -> bool {
-        self.attached_queue().is_some_and(|queue| {
-            let shown = queue.shown_config();
-            let is_behind = shown.is_some_and(|it| it.thinking != self.state.asked.thinking);
-            queue.is_switching() || is_behind
-        })
-    }
-
     pub(super) fn mode_label(&self) -> (Cow<'static, str>, Style) {
         let label: Cow<'static, str> = if self.is_bash_input() {
             "[BASH]".into()

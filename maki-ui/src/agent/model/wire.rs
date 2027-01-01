@@ -210,7 +210,7 @@ impl Wire {
             pipes,
             host,
             session,
-            tab: Desk::new((app, tab), phone, (&script, &censor), true),
+            tab: Desk::new((Box::new(app), tab), phone, (&script, &censor), true),
             picked: None,
             restarted: false,
             was_stored: false,

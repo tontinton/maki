@@ -138,7 +138,7 @@ use self::Step::{
     Yolo,
 };
 pub(super) use self::desk::phone_request;
-use self::desk::{DRAFT_KEY, NEVER_WOKEN, WOKEN_UNDER_A_HOLD, open_run, words_of};
+use self::desk::{DRAFT_KEY, NEVER_WOKEN, PHONE_DRAFT, WOKEN_UNDER_A_HOLD, open_run, words_of};
 pub(super) use self::process::{KNOWN_MODEL, new_session, resume};
 use self::world::World;
 use super::HostUpdate;
@@ -385,7 +385,7 @@ fn outline(update: &HostUpdate) -> String {
         ),
         HostUpdate::Drained { run_id } => format!("drained {run_id:?}"),
         HostUpdate::ItemGone { item, note } => format!("gone {item:?} {note:?}"),
-        HostUpdate::Rewound { .. } => "rewound".into(),
+        HostUpdate::Rewound => "rewound".into(),
         HostUpdate::CutElsewhere => "cut elsewhere".into(),
         _ => "other".into(),
     }
@@ -830,16 +830,21 @@ fn what_the_user_said_last_is_stored(steps: &[Step]) {
 #[test_case(&[Type, Rest, Finish, Rest, Draft, Reload] ; "a_reload")]
 #[test_case(&[Draft, Reload] ; "a_reload_without_a_message")]
 #[test_case(&[Type, Rest, Finish, Rest, Draft, Rest, Crash(None)] ; "the_next_process")]
-#[test_case(&[Type, Rest, Finish, Rest, Draft, Rest, New, Load(0)] ; "a_load")]
+#[test_case(&[Type, Rest, Finish, Rest, PhoneDraft, Rest, New, Load(0)] ; "a_load")]
 fn a_tab_opens_with_the_stored_draft_in_the_input(steps: &[Step]) {
     let checked = play_until(Feed::Kept, SOME_TAILS[0], steps, async |mut world| {
-        let draft = DRAFT_KEY.to_string();
+        // `/new` takes the place of what the user himself had in the box.
+        let draft = match steps.contains(&PhoneDraft) {
+            true => PHONE_DRAFT.to_owned(),
+            false => DRAFT_KEY.to_string(),
+        };
         world.take(Rest).await?;
-        let drafts = world.tab.desk.phone.drafts().await;
-        ensure(
-            !drafts.is_empty() && drafts.iter().all(|it| *it == draft),
-            || format!("the host was told the drafts {drafts:?}"),
-        )
+        let phone = &world.tab.desk.phone;
+        let mut drafts = phone.drafts().await;
+        drafts.push(phone.fold().await.draft);
+        ensure(drafts.iter().all(|it| *it == draft), || {
+            format!("the host was told the drafts {drafts:?}")
+        })
     });
     assert_eq!(checked, Ok(()), "{}", traced());
 }

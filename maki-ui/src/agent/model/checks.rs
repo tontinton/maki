@@ -85,14 +85,14 @@ fn is_in_turn(queued: &[String]) -> bool {
 }
 
 /// `may_be_ahead` if the host may know more of the plan by now than the tab had heard as it
-/// left: that there is one, and that it is offered.
+/// left: that there is one, that it is offered, and in place of one nobody saw the next.
 fn check_plan(meta: &SessionMeta, plan: Option<&PlanFile>, may_be_ahead: bool) -> Checked {
     let kept = meta.plan_path.as_ref().map(|path| PlanFile {
         path: path.into(),
         shown: meta.plan_written,
     });
     let is_ahead = |kept: &PlanFile| {
-        plan.is_none_or(|plan| plan.path == kept.path && (kept.shown || !plan.shown))
+        plan.is_none_or(|plan| !plan.shown || plan.path == kept.path && kept.shown)
     };
     check!(
         kept.as_ref() == plan || may_be_ahead && kept.as_ref().is_some_and(is_ahead),
@@ -274,7 +274,7 @@ impl World {
                 self.tab.desk.check_let_go()?;
                 // The run of the next prompt would fill a session a gap emptied.
                 let view = self.tab.desk.phone.fold().await;
-                self.disk.writer.flush().await;
+                self.disk.flush().await;
                 self.check_emptied(&self.tab, &view)?;
                 self.tab.type_prompt();
                 self.note_sent();
@@ -301,7 +301,7 @@ impl World {
         }
         // Each tab hears who came.
         self.catch_up(GAP + A_TICK).await?;
-        self.disk.writer.flush().await;
+        self.disk.flush().await;
         let script = self.process.script.clone();
         let open = self.tabs_mut().filter(|tab| tab.is_open());
         for (tab, fresh) in open.zip(&mut fresh) {
@@ -350,7 +350,7 @@ impl World {
         // One that a cut took before its host heard of the delete keeps its tab.
         let is_forgotten = |id: &str| told.is_forgotten(&ToolCallId(id.to_owned()), None);
         let mut tasks = app.task_states();
-        let back = tasks.find(|task| is_forgotten(&task.id));
+        let back = tasks.find(|task| is_forgotten(task.id));
         check!(back.is_none(), "{DELETED_IS_LISTED}");
         tab.wanted().check_told(told)?;
         let Some(stored) = self.disk.document(id) else {
@@ -534,6 +534,10 @@ impl World {
             "{LOST_DRAFT}: {:?} is {draft:?}",
             tab.drafts
         );
+        if self.is_as_opened(tab) && !self.overheard.is_changed(stored.id) {
+            // What only the open repaired is no reason to write.
+            return Ok(());
+        }
         self.overheard.check_hung(stored, tab.rested)
     }
 }
