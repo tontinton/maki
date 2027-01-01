@@ -198,7 +198,7 @@ impl LocalHost {
                 let mailbox = runtime.mailbox().clone();
                 let queued_end = move |call: &str| mailbox.queued_end(call);
                 let budget = (!self.params.is_tui).then_some(settings.earlier_bytes);
-                earlier::told(settled, &history, &registry, queued_end, budget).await
+                earlier::told(settled, &history, &registry, queued_end, budget)
             }
             None => Vec::new(),
         };

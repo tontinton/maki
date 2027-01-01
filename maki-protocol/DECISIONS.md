@@ -2075,7 +2075,7 @@ of a live one: a `ToolCall` with its output for each call of the transcript, and
 its `Subagent`, its chat as a `HistoryReset`, its calls and a `Usage` with what it cost. They come
 behind the transcript and ahead of the first client, the newest first, up to
 `HostSettings::earlier_bytes` on the wire (2 MiB). The own host of a TUI has no limit, as its
-clients are all in its process. They share the outputs, and no plugin is asked for a name before a row is on screen.
+clients are all in its process. They share the outputs.
 
 This extends decisions 11, 21 and 31. Nothing on the wire is new.
 
@@ -2106,12 +2106,13 @@ no subagent at all. The TUI reads those from the file, which no remote client ca
   the plugin draws next, so an unfolded row is unfolded for every client. It is no `UiInput`: that is
   about windows, which only `maki host` has and only a client with a `Screen` gets.
 - **A tab of the same process** opens by the same events. No wire carries them, so there is no
-  budget, and the plugins are asked for a header with the row and not at the open.
+  budget.
 - **What the file does not have** is left out: how long a call ran, who allowed it, the parts of a
   moved call and the note its plugin gave its result. A subagent that failed says why, and of any other the
   file knows only that it ended. One whose process went first is `Cancelled` and has no `ended_at`.
-- **Names.** The host asks the plugins for the headers of the newest 200 calls, as a live call does,
-  for half a second in all. Any other call goes by its tool, and a client has its input.
+- **Names.** No open waits for a plugin. The host asks for the headers of the newest 200 calls that
+  moved, as `/tasks` lists those before anybody saw a row of them. Any other call goes by its tool
+  until a client asks for its row, and the client has its input.
 - **Images.** A call whose image its message names has none itself, or each client would get it twice.
 - **Ids.** A subagent gets a new `child` in each process, since the file keeps none. Its
   `parent_tool_call` is the same.

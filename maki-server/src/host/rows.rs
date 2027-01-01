@@ -16,10 +16,14 @@ use maki_protocol::{
 use maki_storage::id::SessionRef;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use super::earlier::NAMED_CALLS;
 use crate::lua::LuaHost;
 use crate::persist::Recorder;
 use crate::projection::{Projected, header_line, is_open, saturate};
+
+/// The calls that moved whose plugins are asked to name them as a session opens. Any older one
+/// goes by its tool until its row is seen: all plugins share one thread, which thousands of
+/// names would keep busy.
+const NAMED_CALLS: usize = 200;
 
 /// The row a client asks for, see [`Command::DrawCall`].
 ///

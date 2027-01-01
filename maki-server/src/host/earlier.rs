@@ -8,9 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::iter::once;
 use std::sync::Arc;
-use std::time::Duration;
 
-use futures::future::join_all;
 use maki_agent::diff::{DiffLine, compute_hunks};
 use maki_agent::session::StoredSession;
 use maki_agent::tools::ToolRegistry;
@@ -27,109 +25,40 @@ use maki_providers::{ContentBlock, Message};
 use maki_storage::sessions::StoredSubagent;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::time::timeout;
 
 use super::log::wire_bytes;
 #[cfg(any(test, feature = "testing"))]
 use super::opened_history;
 use super::{MS_PER_SECOND, mint};
-use crate::projection::{MovedEnd, Projected, TOP_LEVEL_DEPTH, header_line, named, settled_call};
+use crate::projection::{MovedEnd, Projected, TOP_LEVEL_DEPTH, named, settled_call};
 
 /// What is left of a [`Budget`] once it counts as used up, one part in so many. A larger
 /// output that does not fit is left out, and the smaller ones behind it still go.
 const LAST_PART: usize = 8;
-/// The calls their plugins are asked to name, a few screens of rows. Any older one goes by
-/// its tool: all plugins share one thread, which thousands of names would keep busy.
-pub(super) const NAMED_CALLS: usize = 200;
-/// How long that may take, so a plugin that hangs does not hold up the open.
-const HEADERS_WAIT: Duration = Duration::from_millis(500);
 
 /// The newest calls and subagents of `stored` that fit into `budget` bytes on the wire,
 /// each subagent ahead of its chat. `history` is the transcript as the clients get it,
-/// which goes to them first, the tools of `registry` name their calls, and `queued_end`
-/// knows how a moved call ended whose result still waits for a run.
+/// which goes to them first, `registry` has the tools, and `queued_end` knows how a moved
+/// call ended whose result still waits for a run.
 ///
-/// Without a budget all of them, for clients in this process. They share the outputs, and
-/// the plugins are asked about a row once that is on screen, or see [`Rows::ask_moved`].
+/// Without a budget all of them, for clients in this process, which share the outputs. Plugins
+/// are asked about a row once that is on a screen, or see [`Rows::ask_moved`].
 ///
 /// [`Rows::ask_moved`]: super::rows::Rows::ask_moved
-pub(super) async fn told(
+pub(super) fn told(
     stored: &StoredSession,
     history: &[Message],
     registry: &ToolRegistry,
     queued_end: impl Fn(&str) -> Option<TaskEnd>,
     budget: Option<usize>,
 ) -> Vec<Projected> {
-    let Some(budget) = budget else {
-        return tell(stored, history, registry, queued_end, None);
-    };
-    if budget == 0 {
-        return Vec::new();
-    }
-    let budget = Budget {
-        left: budget,
-        least: budget / LAST_PART,
-    };
-    let mut told = tell(stored, history, registry, queued_end, Some(budget));
-    let calls = told.iter_mut().filter_map(|told| match &mut told.event {
-        SessionEvent::ToolCall { call } => Some(call),
-        _ => None,
-    });
-    // All at once, or each would wait for a plugin's thread by itself.
-    let newest = calls.take(NAMED_CALLS);
-    let named = join_all(newest.map(|call| name(call, registry)));
-    let _ = timeout(HEADERS_WAIT, named).await;
-    told
-}
-
-/// What a client has of `stored` as its host opened it, for tests that have no host.
-#[cfg(any(test, feature = "testing"))]
-pub fn stored_view(
-    stored: &StoredSession,
-    queued_end: impl Fn(&str) -> Option<TaskEnd>,
-) -> SessionView {
-    let history = opened_history(stored.messages().to_vec(), stored.id);
-    let earlier = tell(stored, &history, ToolRegistry::global(), queued_end, None);
-    let reset = SessionEvent::HistoryReset {
-        keep_through: None,
-        messages: committed(history),
-    };
-    let reset = Projected {
-        origin: None,
-        event: reset,
-    };
-    let mut view = SessionView::default();
-    for Projected { origin, event } in once(reset).chain(earlier) {
-        view.apply(&Sequenced {
-            seq: Seq(0),
-            origin,
-            by: None,
-            event,
-        });
-    }
-    view
-}
-
-/// `messages` under the names their clients know them by.
-pub(super) fn committed(messages: Vec<Message>) -> Vec<CommittedMessage> {
-    let named = |mut message| CommittedMessage {
-        id: named(&mut message, || MessageId(mint())),
-        message: message.into(),
-    };
-    messages.into_iter().map(named).collect()
-}
-
-fn tell(
-    stored: &StoredSession,
-    history: &[Message],
-    registry: &ToolRegistry,
-    queued_end: impl Fn(&str) -> Option<TaskEnd>,
-    budget: Option<Budget>,
-) -> Vec<Projected> {
     let mut teller = Teller {
         stored,
         registry,
-        budget,
+        budget: budget.map(|left| Budget {
+            left,
+            least: left / LAST_PART,
+        }),
     };
     let pending = &stored.meta.pending_background;
     let owed = |id: &str| {
@@ -159,15 +88,41 @@ fn tell(
     told
 }
 
-/// Gives `call` the header its plugin has for it, once that answers.
-async fn name(call: &mut ToolCall, registry: &ToolRegistry) {
-    let input = call.raw_input.as_deref();
-    let Some(asked) = input.and_then(|input| registry.start_header(&call.tool, input)) else {
-        return;
+/// What a client has of `stored` as its host opened it, for tests that have no host.
+#[cfg(any(test, feature = "testing"))]
+pub fn stored_view(
+    stored: &StoredSession,
+    queued_end: impl Fn(&str) -> Option<TaskEnd>,
+) -> SessionView {
+    let history = opened_history(stored.messages().to_vec(), stored.id);
+    let earlier = told(stored, &history, ToolRegistry::global(), queued_end, None);
+    let reset = SessionEvent::HistoryReset {
+        keep_through: None,
+        messages: committed(history),
     };
-    let (summary, styled, _) = asked.await.into_parts();
-    call.summary = Some(summary);
-    call.header = styled.as_ref().and_then(header_line);
+    let reset = Projected {
+        origin: None,
+        event: reset,
+    };
+    let mut view = SessionView::default();
+    for Projected { origin, event } in once(reset).chain(earlier) {
+        view.apply(&Sequenced {
+            seq: Seq(0),
+            origin,
+            by: None,
+            event,
+        });
+    }
+    view
+}
+
+/// `messages` under the names their clients know them by.
+pub(super) fn committed(messages: Vec<Message>) -> Vec<CommittedMessage> {
+    let named = |mut message| CommittedMessage {
+        id: named(&mut message, || MessageId(mint())),
+        message: message.into(),
+    };
+    messages.into_iter().map(named).collect()
 }
 
 /// Where in a transcript something happened: the message, and the block of it.
@@ -579,7 +534,7 @@ fn leave_out_image(call: &mut ToolCall) {
 mod tests {
     use std::borrow::Cow;
     use std::fs;
-    use std::future::{pending, ready};
+    use std::future::ready;
     use std::ops::RangeInclusive;
     use std::path::PathBuf;
 
@@ -604,7 +559,6 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
-    use tokio::time::Instant;
 
     use super::*;
     use crate::host::{DEFAULT_EARLIER_BYTES, HostParams, HostSettings, LocalHost, session_ref};
@@ -1358,11 +1312,9 @@ maki.api.register_tool({
         assert_eq!(drawn(&mut client, &mut view, CALL, open).await, folded);
     }
 
-    /// A plugin's tool, whose header comes from its own thread, or never.
+    /// A plugin's tool, whose header comes from its own thread.
     #[derive(Clone, Copy)]
-    struct Plugin {
-        answers: bool,
-    }
+    struct Plugin;
 
     impl Tool for Plugin {
         fn name(&self) -> &str {
@@ -1384,15 +1336,9 @@ maki.api.register_tool({
 
     impl ToolInvocation for Plugin {
         fn start_header(&self) -> HeaderFuture {
-            let answers = self.answers;
             HeaderFuture::Pending {
                 fallback: Arc::from(TOOL),
-                fut: Box::pin(async move {
-                    if !answers {
-                        pending::<()>().await;
-                    }
-                    HeaderResult::plain(HEADER.into())
-                }),
+                fut: Box::pin(ready(HeaderResult::plain(HEADER.into()))),
             }
         }
 
@@ -1401,56 +1347,25 @@ maki.api.register_tool({
         }
     }
 
-    /// The newest are, and all share one wait, so a plugin that hangs holds up no open for long.
-    #[test_case(true, HEADER ; "by_its_plugin")]
-    #[test_case(false, TOOL ; "by_its_tool_when_the_plugin_hangs")]
-    #[tokio::test(start_paused = true)]
-    async fn a_call_of_an_earlier_turn_is_named(answers: bool, name: &str) {
-        let registry = ToolRegistry::new();
-        let source = ToolSource {
-            plugin: Arc::from(TOOL),
-        };
-        registry
-            .register(Arc::new(Plugin { answers }), source)
-            .unwrap();
-        let stored = many(NAMED_CALLS + 1, None, 0);
-        let before = Instant::now();
-
-        let told = told(
-            &stored,
-            stored.messages(),
-            &registry,
-            |_| None,
-            Some(usize::MAX),
-        )
-        .await;
-
-        assert!(before.elapsed() <= 2 * HEADERS_WAIT);
-        let names = told.iter().map(|told| match &told.event {
-            SessionEvent::ToolCall { call } => call.summary.as_deref().unwrap(),
-            other => panic!("{other:?}"),
-        });
-        let expected = [vec![name; NAMED_CALLS], vec![TOOL]].concat();
-        assert_eq!(names.collect::<Vec<_>>(), expected);
-    }
-
     /// `/tasks` lists those before anybody saw their rows. Any other call is named once its
     /// row is seen.
+    #[test_case(true ; "on_the_host_of_a_tui")]
+    #[test_case(false ; "on_one_that_serves_a_wire")]
     #[tokio::test]
-    async fn without_a_budget_a_call_that_moved_is_named_at_once() {
+    async fn a_call_that_moved_is_named_at_once(is_tui: bool) {
         let registry = ToolRegistry::new();
         let source = ToolSource {
             plugin: Arc::from(TOOL),
         };
         registry
-            .register(Arc::new(Plugin { answers: true }), source)
+            .register(Arc::new(Plugin), source)
             .unwrap();
         let state = TempDir::new().unwrap();
         let storage = StateDir::from_path(state.path().to_path_buf());
         let provider = ScriptedProvider::new(Vec::new());
         let stack = ScriptedStack::with_registry(provider, Arc::new(registry));
         let host = LocalHost::new(HostParams {
-            is_tui: true,
+            is_tui,
             ..HostParams::new(Arc::new(stack), storage)
         });
         let ids = [CALL, MOVED];
@@ -1467,6 +1382,7 @@ maki.api.register_tool({
             receipts: vec![MOVED.into()],
             ..Message::default()
         });
+        stored.insert_tool_output(CALL.into(), Arc::new(plain(SAID)));
         let rig = Rig::on(Arc::new(host), state, stored).await;
 
         let (mut client, mut view) = rig.attach().await;
