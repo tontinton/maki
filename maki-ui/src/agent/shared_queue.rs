@@ -15,12 +15,11 @@ use maki_agent::ImageSource;
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
-    DropReason, Image, PermissionAnswer, PermissionRule, PlanAct, PromptInput,
+    Draft, DropReason, Image, PermissionAnswer, PermissionRule, PlanAct, PromptInput,
     QueueItem as HostItem, QueueItemId, QueuedWork, RunCause, RunId, RunRecord, SessionConfig,
-    SessionId, SessionView, ShellId, SubscriptionId, ToolCallId, UiInput,
+    SessionId, SessionView, ShellId, SubscriptionId, ToolCallId, UiInput, Waiting,
 };
 use maki_providers::provider::BoxFuture;
-use maki_server::persist::{Draft, Waiting};
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;

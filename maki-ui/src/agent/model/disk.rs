@@ -6,6 +6,7 @@ use std::pin::pin;
 use std::sync::Arc;
 
 use futures::FutureExt;
+use maki_server::persist::StorageWriter;
 use maki_server::testing::sessions::{Held, block, copy_dir, log_in, state_dir, tear, unblock};
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
@@ -15,7 +16,6 @@ use tokio::task::yield_now;
 
 use crate::AppSession;
 use crate::app::tests::enter_runtime;
-use crate::storage_writer::StorageWriter;
 
 pub(super) struct Disk {
     pub(super) storage: StateDir,

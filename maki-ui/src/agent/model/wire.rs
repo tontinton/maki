@@ -45,11 +45,11 @@ use maki_server::testing::sessions::{
 };
 use maki_server::{HostParams, HostSettings, LocalHost};
 use maki_storage::StateDir;
+use maki_storage::state_writer::StateWriter;
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, any, prop_oneof};
 use tempfile::TempDir;
 use test_case::test_case;
-use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::watch;
 use tokio::time::sleep;
 
@@ -77,7 +77,6 @@ use crate::app::tests::enter_runtime;
 use crate::app::{App, Client, QueuedMessage, session};
 use crate::event_loop::open_again;
 use crate::reopen::Lives;
-use crate::storage_writer::StorageWriter;
 use crate::{AppSession, TabLeft};
 
 const CASES: u32 = 100;
@@ -583,7 +582,7 @@ fn known_model() -> StartConfig {
 /// The machine of the user, which runs no session.
 pub(super) struct Laptop {
     storage: StateDir,
-    writer: Arc<StorageWriter>,
+    writer: StateWriter,
     dir: TempDir,
 }
 
@@ -593,7 +592,7 @@ impl Laptop {
         let _elsewhere = enter_runtime();
         let storage = StateDir::from_path(dir.path().to_path_buf());
         Self {
-            writer: Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0)),
+            writer: StateWriter::new(storage.clone()),
             storage,
             dir,
         }
@@ -605,7 +604,7 @@ impl Laptop {
             own_host: None,
             link,
             storage: self.storage.clone(),
-            storage_writer: Arc::clone(&self.writer),
+            state_writer: self.writer.clone(),
             ui_config: UiConfig::default(),
             input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
             picker_memory: Arc::default(),
@@ -613,7 +612,7 @@ impl Laptop {
     }
 
     pub(super) async fn check(&self) -> Checked {
-        let _ = self.writer.flush().await;
+        self.writer.flush().await;
         let left = fs::read_dir(self.dir.path()).map_err(|error| error.to_string())?;
         let left: Vec<_> = left.flatten().map(|entry| entry.file_name()).collect();
         ensure(left.is_empty(), || format!("{LEFT_BEHIND}: {left:?}"))

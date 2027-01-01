@@ -552,6 +552,7 @@ mod tests {
     use maki_storage::StateDir;
     use maki_storage::input_history::InputHistory;
     use maki_storage::sessions::{DEFAULT_TITLE, Effort, StoredThinking};
+    use maki_storage::state_writer::StateWriter;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::Value;
@@ -574,7 +575,6 @@ mod tests {
     use crate::components::{
         Action, ActionDiscriminants, DisplayRole, ExitRequest, Needs, Status, buffer_text, key,
     };
-    use crate::storage_writer::StorageWriter;
 
     mod mcp;
     mod pickers;
@@ -738,11 +738,10 @@ mod tests {
             let _runtime = enter_runtime();
             let host = Arc::new(host);
             let storage = StateDir::from_path(laptop.path().to_path_buf());
-            let writer = StorageWriter::new(storage.clone(), unbounded_channel().0);
             let link = watch::channel(LinkState::Up).0;
             let client = Client {
+                state_writer: StateWriter::new(storage.clone()),
                 storage,
-                storage_writer: Arc::new(writer),
                 ui_config: UiConfig::default(),
                 input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
                 picker_memory: Arc::default(),

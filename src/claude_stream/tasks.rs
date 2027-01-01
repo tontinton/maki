@@ -10,11 +10,11 @@
 //! Each task is announced once and ended once, whatever comes after.
 
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use maki_agent::EndReason;
 use maki_protocol::{SessionId, Subagent, SubagentEnd, SubagentStatus};
 use maki_providers::Message;
+use maki_storage::now_millis;
 use serde::Serialize;
 
 /// Claude Code's `task_type` for a subagent.
@@ -119,7 +119,7 @@ impl Task {
         TaskUsage {
             total_tokens: self.total_tokens,
             tool_uses: self.tool_uses,
-            duration_ms: epoch_ms().saturating_sub(self.started_at),
+            duration_ms: now_millis().saturating_sub(self.started_at),
         }
     }
 
@@ -242,14 +242,6 @@ fn verdict(end: &SubagentEnd) -> (TaskStatus, String) {
     (status, end.summary.clone().unwrap_or_default())
 }
 
-fn epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use maki_protocol::{Origin, ToolCallId};
@@ -294,7 +286,7 @@ mod tests {
             model: None,
             parent_call: None,
             options: None,
-            started_at: epoch_ms(),
+            started_at: now_millis(),
             context_tokens: None,
             ended: ended.cloned(),
             plugin: None,

@@ -8,9 +8,10 @@ use color_eyre::Result;
 #[cfg(not(unix))]
 use color_eyre::eyre::bail;
 use color_eyre::eyre::{Context, eyre};
-use futures::future::try_join_all;
+use futures::future::{join, try_join_all};
 
 use maki_agent::permissions::PermissionManager;
+use maki_agent::session::StoredSession;
 use maki_agent::{CancelToken, SessionEndReason, SessionMailbox};
 use maki_otel::emit::START_FRESH;
 use maki_protocol::{SameProcess, StartConfig};
@@ -22,11 +23,11 @@ use maki_server::{
 };
 use maki_storage::id::MakiId;
 use maki_storage::sessions::SAVE_FAILED;
+use maki_storage::state_writer::StateWriter;
 use maki_storage::{StateDir, eprintln};
-use maki_ui::{
-    AppSession, EventLoopParams, Exit, LeftUi, OpenedTab, OwnHost, PluginEnds, TabLeft, TypedAhead,
-};
+use maki_ui::{EventLoopParams, Exit, LeftUi, OpenedTab, OwnHost, PluginEnds, TabLeft, TypedAhead};
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::time::timeout;
 
 use crate::FAILURE_EXIT_CODE;
 #[cfg(unix)]
@@ -225,6 +226,7 @@ async fn run_rounds(
         launch.storage.clone(),
         unbounded_channel().0,
     ));
+    let state_writer = StateWriter::new(launch.storage.clone());
     let mut pick_session = matches!(launch.cli.resume, Some(None));
     let mut reloaded: Option<Reloaded> = None;
 
@@ -321,7 +323,8 @@ async fn run_rounds(
                         .chain(stack.config.permissions.faults.iter().cloned())
                         .reduce(|shown, next| format!("{shown}\n\n{next}")),
                     storage: launch.storage.clone(),
-                    storage_writer: Arc::clone(&storage_writer),
+                    state_writer: state_writer.clone(),
+                    on_started: |id| setup::report_session_start(START_FRESH, Some(id)),
                     ui_config: stack.config.ui.clone(),
                     input_history_size: stack.config.storage.input_history_size,
                     max_log_bytes: stack.config.storage.max_log_bytes,
@@ -341,7 +344,7 @@ async fn run_rounds(
         } = end_host(&host, &factory.mcp, goes_on).await;
         drop(host);
         if !goes_on {
-            finish_writes(&storage_writer).await;
+            finish_writes(&storage_writer, &state_writer).await;
         }
         let LeftUi {
             mut tabs,
@@ -397,7 +400,7 @@ async fn run_rounds(
         let rebuilt = until_stopped(stop, rebuilding).await;
         if rebuilt.is_err() {
             // There is no next round to write what no disk took yet.
-            finish_writes(&storage_writer).await;
+            finish_writes(&storage_writer, &state_writer).await;
         }
         let (new_stack, new_warnings, pack_report) = rebuilt?;
         stack = new_stack;
@@ -427,8 +430,10 @@ async fn until_stopped<T>(stop: &CancelToken, work: impl Future<Output = Result<
 }
 
 /// The last writes of the process, and what never got to a disk.
-async fn finish_writes(writer: &StorageWriter) {
-    for unsaved in writer.shutdown(QUIT_WAIT).await {
+async fn finish_writes(sessions: &StorageWriter, state: &StateWriter) {
+    let sessions = sessions.shutdown(QUIT_WAIT);
+    let (unsaved, _) = join(sessions, timeout(QUIT_WAIT, state.flush())).await;
+    for unsaved in unsaved {
         eprintln!("{SAVE_FAILED}{unsaved}");
     }
 }
@@ -452,20 +457,18 @@ async fn end_host(host: &LocalHost, mcp: &SharedMcp, goes_on: bool) -> Shutdown 
 /// The session of the tab on screen, if a later maki can go on with it.
 fn resumable(tab: Option<&TabLeft>, storage: &StateDir) -> Option<MakiId> {
     let id = tab.filter(|tab| tab.is_worth_a_return)?.id;
-    AppSession::exists(id, storage).then_some(id)
+    StoredSession::exists(id, storage).then_some(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
-    use maki_agent::session::StoredSession;
     use maki_protocol::{
-        AskKinds, ClientInfo, ClientKind, Mode as SessionMode, OpenSession, SessionApi, SessionId,
-        SessionInfo, SessionView, Subscriber,
+        AskKinds, ClientInfo, ClientKind, Draft, Mode as SessionMode, OpenSession, SessionApi,
+        SessionId, SessionInfo, SessionView, Subscriber,
     };
     use maki_providers::Message;
-    use maki_server::persist::Draft;
     use maki_server::testing::sessions::{block, log_in};
     use maki_server::testing::{ScriptedProvider, ScriptedStack, Watch};
     use maki_storage::sessions::SessionClaim;
@@ -543,8 +546,8 @@ mod tests {
             self.dir.path().to_string_lossy().into_owned()
         }
 
-        fn session(&self) -> AppSession {
-            let mut stored = AppSession::new(STORED_SPEC, &self.cwd());
+        fn session(&self) -> StoredSession {
+            let mut stored = StoredSession::new(STORED_SPEC, &self.cwd());
             stored.push_message(Message::user(STORED_MESSAGE.to_owned()));
             stored.meta.queued_messages = vec![QUEUED_PROMPT.to_owned()];
             stored
@@ -715,7 +718,10 @@ mod tests {
         assert_eq!(ids(&tabs), [id.to_string()]);
         let view = seen(&host, &tabs[0].session).await;
         assert_eq!(view.root.transcript.len(), 1, "{LOST}");
-        assert!(!AppSession::exists(id, &process.storage), "{NOT_BLOCKED}");
+        assert!(
+            !StoredSession::exists(id, &process.storage),
+            "{NOT_BLOCKED}"
+        );
     }
 
     /// Nobody holds it while the UI is away.

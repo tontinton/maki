@@ -25,20 +25,20 @@ use maki_agent::{
     owe_cut_answers,
 };
 use maki_protocol::{
-    CommittedMessage, Mode, PlanFile, QueueItem, QueueItemId, QueuedWork, SessionConfig,
+    CommittedMessage, Draft, Mode, PlanFile, QueueItem, QueueItemId, QueuedWork, SessionConfig,
     SessionEvent, SessionId, SessionView, Subagent, SubagentStatus, ToolCallId, ToolStatus,
+    Waiting,
 };
 use maki_providers::{ContentBlock, Message, Model, Role, TokenUsage, add_cost, model_cost};
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{
     HistorySnapshot, SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking,
-    StoredWriters,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::Instant;
 use tracing::warn;
 
-use super::held::Held;
+use super::held::{Held, store_draft, stored_draft};
 use super::{
     StorageWriter, lock, measured, remove_calls, rules_to_stored, session_has_content,
     spared_tasks, unnamed_tasks,
@@ -83,38 +83,6 @@ pub struct Recording {
     pub permissions: Arc<PermissionManager>,
     pub spend: SessionSpend,
     pub writer: Arc<StorageWriter>,
-}
-
-/// A prompt that did not run yet, by the id its message will have.
-pub type Waiting = (QueueItemId, String);
-
-/// The text in the input box and who else wrote it.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Draft {
-    pub text: String,
-    pub writers: Option<StoredWriters>,
-}
-
-impl Draft {
-    pub(crate) fn load(meta: &SessionMeta) -> Self {
-        Self {
-            text: meta.input_draft.clone().unwrap_or_default(),
-            writers: meta.input_draft_writers,
-        }
-    }
-
-    pub(crate) fn told(self) -> SessionEvent {
-        SessionEvent::Draft {
-            text: self.text,
-            writers: self.writers,
-        }
-    }
-
-    /// A box nobody wrote in is no draft.
-    pub fn store(&self, meta: &mut SessionMeta) {
-        meta.input_draft = Some(&self.text).filter(|text| !text.is_empty()).cloned();
-        meta.input_draft_writers = self.writers;
-    }
 }
 
 /// Says whether a session still has a recorder without holding on to its claim.
@@ -345,7 +313,7 @@ impl Recorder {
                 matches!(mode, Mode::Plan { path: Some(named) } if named.as_path() != Path::new(plan))
             };
             let is_left = meta.plan_path.as_ref().is_some_and(is_left);
-            let draft = record.held.whole().unwrap_or_else(|| Draft::load(meta));
+            let draft = record.held.whole().unwrap_or_else(|| stored_draft(meta));
             let draft = Some(draft).filter(|draft| !draft.text.is_empty());
             let plan = plan_of(meta).filter(|_| !is_left);
             let title = record.title().cloned();
@@ -355,7 +323,8 @@ impl Recorder {
                 call: ToolCallId(call.clone()),
                 part: None,
             });
-            let told = [title, draft.map(Draft::told), plan];
+            let draft = draft.map(|Draft { text, writers }| SessionEvent::Draft { text, writers });
+            let told = [title, draft, plan];
             told.into_iter().flatten().chain(forgotten).collect()
         })
         .unwrap_or_default()
@@ -926,14 +895,14 @@ impl Record {
 
     fn settle_draft(&self, meta: &mut SessionMeta, told: &SessionView) {
         if !self.held.prompts.is_empty() {
-            self.held.draft.store(meta);
+            store_draft(&self.held.draft, meta);
             return;
         }
         let draft = Draft {
             text: told.draft.clone(),
             writers: told.draft_writers,
         };
-        draft.store(meta);
+        store_draft(&draft, meta);
     }
 
     fn spent(&self) -> TokenUsage {
@@ -1163,11 +1132,12 @@ mod tests {
     use maki_providers::{ContextGauge, ImageMediaType, ModelPricing};
     use maki_storage::StateDir;
     use maki_storage::frame::StoredFrame;
-    use maki_storage::sessions::{Effort, SESSIONS_DIR, SealedBy, StoredEffect, StoredRule};
+    use maki_storage::sessions::{
+        Effort, SESSIONS_DIR, SealedBy, StoredEffect, StoredRule, StoredWriters,
+    };
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
-    use tokio::sync::oneshot;
     use tokio::time::{sleep, sleep_until};
 
     use super::*;
@@ -1615,11 +1585,7 @@ mod tests {
         /// What was sent to the writer by now is on disk, but for what it holds
         /// back.
         async fn written(&self) {
-            let (done, reached) = oneshot::channel();
-            self.writer.persist(move |_| {
-                let _ = done.send(());
-            });
-            reached.await.unwrap();
+            self.writer.reached().await;
         }
 
         fn load(&self) -> StoredSession {

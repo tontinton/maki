@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use maki_config::ModelPolicy;
-use maki_storage::{StateDir, blocking};
+use maki_storage::{StateDir, blocking, now_millis};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
@@ -259,7 +259,7 @@ pub async fn fetch_all_models_cached(
     })
     .await;
     let replayed = match &path {
-        Some(path) => replay(path, policy, &fingerprint, maki_storage::auth::now_millis()).await,
+        Some(path) => replay(path, policy, &fingerprint, now_millis()).await,
         None => Vec::new(),
     };
     let mut listing = Listing {
@@ -279,13 +279,7 @@ pub async fn fetch_all_models_cached(
     .await;
 
     if let Some(path) = path {
-        store_discovery(
-            path,
-            &listing,
-            fingerprint,
-            maki_storage::auth::now_millis(),
-        )
-        .await;
+        store_discovery(path, &listing, fingerprint, now_millis()).await;
     }
     on_update(listing.finish(), None);
 }

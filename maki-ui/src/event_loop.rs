@@ -29,9 +29,9 @@ use maki_config::{ModelPolicy, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{InputMode, InputRequest, Key, PackCommand, PackPreparation, UiAction, UiReply};
 use maki_protocol::{
-    ApiError, CompactionStage, ConfigChange, HostLink, LinkState, OpenSession as HostedSession,
-    RunCause, RunOutcome, SessionApi, SessionEvent, SessionId, SessionInfo, SessionView,
-    StartConfig, UiAnswer, UiCallId,
+    ApiError, CompactionStage, ConfigChange, Draft, HostLink, LinkState,
+    OpenSession as HostedSession, RunCause, RunOutcome, SessionApi, SessionEvent, SessionId,
+    SessionInfo, SessionView, StartConfig, UiAnswer, UiCallId,
 };
 use maki_providers::model_registry;
 use maki_providers::provider::login_model;
@@ -39,6 +39,7 @@ use maki_providers::{Model, ModelError, ModelTier, Role};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, MakiIdParseError};
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
+use maki_storage::state_writer::StateWriter;
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -72,7 +73,6 @@ use crate::reopen::{Lives, renew};
 use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
 use crate::{Exit, InputLeft, LeftUi, OpenedTab, TabLeft};
 
-use crate::storage_writer::{Draft, StorageWriter};
 use crate::terminal::{
     self, BlockedKind, ProgramResumeReporter, ProgramState, ProgramStatusReporter, cursor_style,
 };
@@ -144,7 +144,10 @@ pub struct EventLoopParams {
     pub startup_alert: Option<String>,
     /// Of this machine, for what is of no session, like the theme.
     pub storage: StateDir,
-    pub storage_writer: Arc<StorageWriter>,
+    /// The next UI of this process gets the same one, so what they write lands in order.
+    pub state_writer: StateWriter,
+    /// Hears the id of each session the user starts here.
+    pub on_started: fn(&str),
     pub ui_config: UiConfig,
     pub input_history_size: usize,
     /// Caps stderr.log, where the TUI sends fd 2.
@@ -754,7 +757,7 @@ impl SpawnCtx {
         let memory = &self.client.picker_memory;
         memory.record_recent(&spec, &own.model_policy);
         let picked = model.clone();
-        self.client.storage_writer.persist(move |dir| {
+        self.client.state_writer.persist(move |dir| {
             persist_model(dir, &picked);
             push_recent(dir, &spec);
         });
@@ -803,6 +806,7 @@ pub(crate) struct EventLoop<'t> {
     /// The sessions the tabs left, each until its host heard of that. They end with what the
     /// user has to hear.
     left: Vec<JoinHandle<Vec<String>>>,
+    on_started: fn(&str),
     /// Quits as the user does.
     stop: CancelToken,
 }
@@ -1148,7 +1152,8 @@ impl<'t> EventLoop<'t> {
             startup_notice,
             startup_alert,
             storage,
-            storage_writer,
+            state_writer,
+            on_started,
             ui_config,
             input_history_size,
             max_log_bytes: _,
@@ -1170,7 +1175,7 @@ impl<'t> EventLoop<'t> {
         let ctx = SpawnCtx {
             client: Client {
                 storage,
-                storage_writer,
+                state_writer,
                 ui_config,
                 input_history_size,
                 picker_memory: Arc::new(picker_memory.unwrap_or_default()),
@@ -1247,6 +1252,7 @@ impl<'t> EventLoop<'t> {
             renewal: None,
             cwd_lost: false,
             left: Vec::new(),
+            on_started,
             stop,
         })
     }
@@ -2252,7 +2258,7 @@ impl<'t> EventLoop<'t> {
     fn persist_tiers(&self, overrides: BTreeMap<ModelTier, String>) {
         self.ctx
             .client
-            .storage_writer
+            .state_writer
             .persist(move |dir| model_registry::persist_overrides(dir, &overrides));
     }
 }
@@ -2362,7 +2368,7 @@ impl EventLoop<'_> {
         }
         if place != Place::Picked {
             let id = app.state.id.to_string();
-            maki_otel::emit::session_started(maki_otel::emit::START_FRESH, Some(&id));
+            (self.on_started)(&id);
         }
         self.dispatch(at, actions);
     }
@@ -2535,10 +2541,10 @@ mod tests {
     use maki_lua::{EventHandle, SessionEndReason};
     use maki_protocol::{
         CommittedMessage, DoneReason, EndReason, Failure, FailureKind, ListFilter, MessageId,
-        RunId, SameProcess, Seq, Sequenced, SessionTotals, SubscriptionId,
+        RunId, SameProcess, Seq, Sequenced, SessionTotals, SubscriptionId, TEXT_GAP,
     };
     use maki_providers::{ImageMediaType, Message};
-    use maki_server::persist::TEXT_GAP;
+    use maki_server::persist::StorageWriter;
     use maki_server::testing::{EXCLUDED_MODEL, ScriptedProvider, ScriptedStack, Turn};
     use maki_server::{HostParams, HostSettings, LocalHost};
     use maki_storage::input_history::InputHistory;
@@ -2975,6 +2981,7 @@ mod tests {
     struct Rig {
         ctx: SpawnCtx,
         host: Arc<LocalHost>,
+        writer: Arc<StorageWriter>,
         provider: ScriptedProvider,
         dir: TempDir,
     }
@@ -3000,7 +3007,7 @@ mod tests {
                 ..HostParams::new(Arc::new(stack), storage.clone())
             }));
             let ctx = SpawnCtx {
-                client: own_client(storage, writer, EventHandle::detached()),
+                client: own_client(storage, EventHandle::detached()),
                 api: Arc::clone(&host) as _,
                 way: Arc::new(SameProcess),
                 is_away: false,
@@ -3008,6 +3015,7 @@ mod tests {
             Self {
                 ctx,
                 host,
+                writer,
                 provider,
                 dir,
             }
@@ -3082,7 +3090,7 @@ mod tests {
         async fn end_host(&self) {
             let ended = self.host.shutdown(SessionEndReason::Shutdown, LOGIN_GUARD);
             assert!(ended.await.all_ended, "{NOT_ENDED}");
-            let _ = self.ctx.client.storage_writer.flush().await;
+            let _ = self.writer.flush().await;
         }
 
         /// Until the tab knows that its host ended.
@@ -3514,10 +3522,10 @@ mod tests {
             assert_eq!(model.as_deref().map_err(|_| ()), picked);
             let Client {
                 storage,
-                storage_writer,
+                state_writer,
                 ..
             } = &rig.ctx.client;
-            let _ = storage_writer.flush().await;
+            state_writer.flush().await;
             let kept = is_kept.then(|| spec.to_owned());
             assert_eq!(read_model(storage), kept);
             assert_eq!(read_recents(storage), Vec::from_iter(kept));

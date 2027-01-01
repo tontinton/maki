@@ -1,7 +1,7 @@
 use std::ops::Not;
 use std::path::PathBuf;
 
-use maki_providers::{ImageMediaType, ImageSource};
+use maki_providers::{ImageMediaType, ImageSource, Message};
 use maki_storage::sessions::StoredWriters;
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +9,10 @@ use crate::ask::AskAnswer;
 use crate::event::PermissionRule;
 use crate::ids::{AskId, BtwId, MessageId, QueueItemId, RunId, SessionId, ShellId, ToolCallId};
 use crate::ui::UiInput;
+
+/// Behind each text of an input box that holds several. The last one keeps apart what is typed
+/// next.
+pub const TEXT_GAP: &str = "\n\n";
 
 /// An intent. The host answers with events, never by mutating client state.
 /// The events a command causes carry its sender in `Sequenced::by`. A host
@@ -204,6 +208,13 @@ pub enum PlanAct {
     Edit,
 }
 
+/// The text in the input box and who else wrote it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Draft {
+    pub text: String,
+    pub writers: Option<StoredWriters>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PromptInput {
     /// Plain text, a leading slash command included.
@@ -250,6 +261,14 @@ pub enum CursorSide {
     Before,
     /// The history up to and including the message.
     After,
+}
+
+/// How many of `messages` a fork that names no cursor keeps, each read as
+/// `message` reads it: all of them, or those ahead of a call that still waits
+/// for its result.
+pub fn last_cut<T>(messages: &[T], message: impl Fn(&T) -> &Message) -> usize {
+    let is_whole = |held: &T| !message(held).has_tool_calls();
+    messages.iter().rposition(is_whole).map_or(0, |at| at + 1)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

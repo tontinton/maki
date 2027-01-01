@@ -6,7 +6,8 @@ use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use maki_acp::router::{plain_line, quoted};
+use maki_acp::router::quoted;
+use maki_protocol::plain_line;
 use maki_storage::paths::expand_tilde;
 use thiserror::Error;
 

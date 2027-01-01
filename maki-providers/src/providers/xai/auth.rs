@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::str;
 use std::time::{Duration, Instant};
 
-use maki_storage::auth::{OAuthTokens, delete_tokens, load_tokens, now_millis, save_tokens};
-use maki_storage::{StateDir, println};
+use maki_storage::auth::{OAuthTokens, delete_tokens, load_tokens, save_tokens};
+use maki_storage::{StateDir, now_millis, println};
 use serde::Deserialize;
 use tokio::time::sleep;
 use tracing::{debug, error, warn};

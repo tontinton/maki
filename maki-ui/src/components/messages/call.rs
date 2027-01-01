@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use maki_agent::types::{ALLOWED_BY, ANNOTATION_SEP, append_annotation};
 use maki_agent::{BufferSnapshot, ToolInput, ToolOutput};
 use maki_protocol::{ShellRun, Subagent, ToolCall, ToolStatus as WireStatus};
-use maki_server::clock::now_ms;
+use maki_storage::now_millis;
 use serde_json::Value;
 
 use crate::app::shell::{SHELL_TOOL, shell_code};
@@ -130,7 +130,7 @@ fn badge(call: &ToolCall) -> Option<BackgroundBadge> {
     let started_at = call
         .moved_at?
         .saturating_sub(call.duration_ms.unwrap_or_default());
-    let since_start = Duration::from_millis(now_ms().saturating_sub(started_at));
+    let since_start = Duration::from_millis(now_millis().saturating_sub(started_at));
     let now = Instant::now();
     Some(BackgroundBadge {
         id: call.id.0.clone(),

@@ -3,11 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use maki_storage::StateDir;
 use maki_storage::auth::{
     McpAuthData, OAuthTokens, delete_mcp_auth, load_mcp_auth_async, lock_mcp_auth_async,
-    now_millis, save_mcp_auth,
+    save_mcp_auth,
 };
+use maki_storage::{StateDir, now_millis};
 use oauth2::basic::BasicTokenType;
 use oauth2::{AccessToken, RefreshToken, TokenResponse};
 use rmcp::transport::auth::{CredentialRefreshGuard, OAuthTokenResponse, VendorExtraTokenFields};

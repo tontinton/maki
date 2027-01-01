@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use maki_protocol::{
     ApiError, ListFilter, LiveState, Mode, OpenSession, RejectCode, SessionApi, SessionId,
-    SessionInfo, SessionSummary, StartConfig, TrustGrant,
+    SessionInfo, SessionSummary, StartConfig, TrustGrant, plain_line,
 };
 use tokio::time::Instant;
 
@@ -207,10 +207,9 @@ mod tests {
 
     use async_trait::async_trait;
     use maki_protocol::{
-        Command, CommandAck, CommandKey, HostInfo, SameProcess, SessionTotals, SubscribeRequest,
-        Subscription, SubscriptionId,
+        Command, CommandAck, CommandKey, Draft, HostInfo, SameProcess, SessionTotals,
+        SubscribeRequest, Subscription, SubscriptionId,
     };
-    use maki_server::persist::Draft;
     use maki_storage::id::MakiId;
     use test_case::test_case;
     use tokio::time::{sleep, timeout};

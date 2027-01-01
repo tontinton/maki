@@ -10,8 +10,7 @@
 use std::mem;
 use std::time::Duration;
 
-use maki_protocol::{Command, CommandKey, ConfigChange, SessionConfig, SessionView};
-use maki_server::persist::Draft;
+use maki_protocol::{Command, CommandKey, ConfigChange, Draft, SessionConfig, SessionView};
 use tokio::time::Instant;
 
 /// The shortest gap between two drafts, so a fast typist costs a few events a

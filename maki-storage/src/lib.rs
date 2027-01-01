@@ -16,6 +16,7 @@ pub mod output;
 pub mod paths;
 pub mod plans;
 pub mod sessions;
+pub mod state_writer;
 pub mod stdin;
 pub mod theme;
 pub mod trusted_folders;
@@ -215,6 +216,13 @@ pub fn now_epoch() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+pub fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 /// Runs one blocking job, disk work or a terminal prompt, on the blocking

@@ -11,17 +11,27 @@ const NEW_NAME: &str = "only asks where the host is. Do without it, or list it f
 
 /// Our crates in `[dependencies]`, and how many product files name each.
 const CRATES: &[(&str, usize)] = &[
-    ("maki-acp", 1),
-    ("maki-agent", 35),
+    ("maki-agent", 34),
     ("maki-config", 19),
     ("maki-highlight", 8),
-    ("maki-lua", 34),
+    ("maki-lua", 33),
     ("maki-markdown", 6),
-    ("maki-otel", 1),
-    ("maki-protocol", 38),
+    ("maki-protocol", 40),
     ("maki-providers", 24),
-    ("maki-server", 6),
     ("maki-storage", 21),
+];
+
+/// What it takes to run or to store a session, and how many product files name each. Only a host
+/// does either, and maki-server is no dependency. The one file is the login picker, which signs
+/// in on this machine.
+const OF_A_HOST: &[(&str, usize)] = &[
+    ("StoredSession", 0),
+    ("AppSession", 0),
+    ("SessionClaim", 0),
+    ("SessionMailbox", 0),
+    ("PermissionManager", 0),
+    ("AgentEvent", 0),
+    ("maki_storage::auth", 1),
 ];
 
 /// How often product code tells a host in this process from another one: by what it shares
@@ -53,6 +63,10 @@ fn product(source: &str) -> String {
         }
         let indent = &line[..line.len() - code.len()];
         let item = lines.find(|line| !line.trim_start().starts_with(['#', '/']));
+        // Nothing comes behind the tests, and the scripts in them can end like an item.
+        if item.is_some_and(|item| item.contains("mod ") && item.ends_with('{')) {
+            break;
+        }
         if item.is_some_and(|item| !item.ends_with([';', ',', '}'])) {
             let mut ends = lines.by_ref().filter_map(|line| line.strip_prefix(indent));
             assert!(ends.any(|end| ITEM_ENDS.contains(&end)), "endless {item:?}");
@@ -97,6 +111,10 @@ fn count(code: &str, name: &str) -> usize {
     found.filter(|(at, _)| is_whole(*at)).count()
 }
 
+fn files_with(files: &[String], name: &str) -> usize {
+    files.iter().filter(|code| count(code, name) > 0).count()
+}
+
 fn check(table: &[(&str, usize)], count: impl Fn(&str) -> usize) {
     let differs = table.iter().filter_map(|(name, listed)| {
         let now = count(name);
@@ -122,10 +140,13 @@ fn the_ui_names_no_more_logic_than_before() {
     assert_eq!(named, listed, "{OTHER_CRATES}");
 
     let files = product_files();
-    check(CRATES, |name| {
-        let name = name.replace('-', "_");
-        files.iter().filter(|code| count(code, &name) > 0).count()
-    });
+    check(CRATES, |name| files_with(&files, &name.replace('-', "_")));
+}
+
+#[test]
+fn the_ui_can_neither_run_nor_store_a_session() {
+    let files = product_files();
+    check(OF_A_HOST, |name| files_with(&files, name));
 }
 
 #[test]

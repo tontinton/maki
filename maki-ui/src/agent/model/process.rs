@@ -164,8 +164,7 @@ impl Process {
             Ok::<_, ApiError>((info.cwd, tab, view, phone))
         };
         let (cwd, tab, view, phone) = self.served(opens).await?;
-        let (storage, writer) = (disk.storage.clone(), Arc::clone(&disk.writer));
-        let client = own_client(storage, writer, self.handle.clone());
+        let client = own_client(disk.storage.clone(), self.handle.clone());
         let app = Box::new(tab.app(&cwd, view, client));
         tab.queue.read_permission_rules();
         Ok((app, tab, phone))

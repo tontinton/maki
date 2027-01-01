@@ -561,6 +561,9 @@ pub struct QueueItem {
     pub work: QueuedWork,
 }
 
+/// A prompt that did not run yet, by the id its message will have.
+pub type Waiting = (QueueItemId, String);
+
 /// A message that waits for a subagent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Unread {

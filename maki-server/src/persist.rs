@@ -22,9 +22,6 @@
 //! does not wait for a disk that hangs, and what one writer still had to do could land on top
 //! of what the next one wrote.
 //!
-//! Other state files have no session to coalesce under, so they ride the
-//! wake itself as one-off jobs and land in the order they were queued.
-//!
 //! The [`Recorder`] is what writes the sessions of every host, those of a TUI's
 //! tabs too. As a session ends it stores what the loop added while it stopped,
 //! and the host waits for the disk before it lets go of the session.
@@ -55,13 +52,12 @@ use tracing::{error, warn};
 
 use crate::clock::until;
 
-pub use held::TEXT_GAP;
 #[cfg(any(test, feature = "testing"))]
 pub use held::{hold_queued_prompts, runs_on_enter};
 #[cfg(any(test, feature = "testing"))]
 pub use recorder::GAP;
 pub(crate) use recorder::WeakRecorder;
-pub use recorder::{Draft, Recorder, Recording, Unpriced, Waiting};
+pub use recorder::{Recorder, Recording, Unpriced};
 
 pub(crate) const SAVE_FAILED_PREFIX: &str = "Session save failed";
 pub(crate) const SAVE_RECOVERED: &str = "Session save recovered";
@@ -80,8 +76,6 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 type SharedQueue = Arc<Mutex<Queue>>;
 
 type DeleteCallback = Box<dyn FnOnce(Result<(), SessionError>) + Send>;
-
-type Job = Box<dyn FnOnce(&StateDir) + Send>;
 
 /// A session with the right to write it.
 type Unsaved = (Arc<StoredSession>, SessionClaim);
@@ -139,7 +133,9 @@ enum Wake {
     Stop(oneshot::Sender<Vec<MakiId>>),
     /// Something may go once the disk had its rest.
     Offer,
-    Run(Job),
+    /// The writer got here, for a test that waits for that.
+    #[cfg(test)]
+    Reached(oneshot::Sender<()>),
 }
 
 #[derive(Default)]
@@ -252,9 +248,10 @@ impl StorageWriter {
                         offered = Some(writer.rests_until);
                         continue;
                     }
-                    Wake::Run(job) => {
-                        let dir = writer.dir.clone();
-                        blocking(move || job(&dir)).await;
+                    #[cfg(test)]
+                    Wake::Reached(told) => {
+                        // By the pool as a write, so the paused clock stands still meanwhile.
+                        let _ = blocking(move || told.send(())).await;
                         continue;
                     }
                     Wake::Offer | Wake::Write => None,
@@ -342,12 +339,6 @@ impl StorageWriter {
                 }
             }
         }
-    }
-
-    /// Runs `job` on the writer task after every job queued before it, and
-    /// before [`Self::shutdown`] returns.
-    pub fn persist(&self, job: impl FnOnce(&StateDir) + Send + 'static) {
-        let _ = self.wake.send(Wake::Run(Box::new(job)));
     }
 
     /// The sessions with a save still on its way to the disk.
@@ -748,7 +739,6 @@ mod tests {
 
     use maki_agent::ToolOutput;
     use maki_providers::Message;
-    use maki_storage::model::{persist_model, push_recent, read_model, read_recents};
     use maki_storage::sessions::{ARCHIVE_DIR, SESSIONS_DIR};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -758,8 +748,6 @@ mod tests {
 
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
     const MODEL: &str = "test-model";
-    const FIRST_PICK: &str = "test/first";
-    const SECOND_PICK: &str = "test/second";
     const CWD: &str = "/tmp/writer";
     const MSG_PREFIX: &str = "msg-";
     const RESUMED_MSG: &str = "resumed";
@@ -810,6 +798,14 @@ mod tests {
         fn send(&self, session: Arc<StoredSession>, claim: SessionClaim) {
             self.offer(session, claim);
             self.hurry();
+        }
+
+        /// The writer got to everything asked of it by now, and did what it does not
+        /// hold back.
+        pub(super) async fn reached(&self) {
+            let (told, reached) = oneshot::channel();
+            let _ = self.wake.send(Wake::Reached(told));
+            reached.await.expect(WRITER_GONE);
         }
     }
 
@@ -886,7 +882,7 @@ mod tests {
         let (_, release) = hold(writer, dir).await;
         time::advance(held).await;
         drop(release);
-        written(writer).await;
+        writer.reached().await;
     }
 
     /// The disk is at a write until the sender drops. Returns whose it is too.
@@ -923,16 +919,6 @@ mod tests {
         answer
     }
 
-    /// The writer got to everything asked of it by now, and did what it does not
-    /// hold back.
-    async fn written(writer: &StorageWriter) {
-        let (done, reached) = oneshot::channel();
-        writer.persist(move |_| {
-            let _ = done.send(());
-        });
-        reached.await.expect(WRITER_GONE);
-    }
-
     fn with_a_message(dir: &StateDir) -> (Arc<StoredSession>, SessionClaim) {
         let (mut session, claim) = fresh(dir);
         session.push_message(user_message(0));
@@ -956,10 +942,10 @@ mod tests {
         }
 
         time::sleep(rest - A_MOMENT).await;
-        written(&writer).await;
+        writer.reached().await;
         assert!(!ids.iter().any(stored), "{RESTED}");
         time::sleep(A_MOMENT * 2).await;
-        written(&writer).await;
+        writer.reached().await;
         assert!(ids.iter().all(stored), "{RESTED}");
     }
 
@@ -991,7 +977,7 @@ mod tests {
             Urgent::Hurry => writer.hurry(),
             Urgent::Flush => assert!(writer.flush().await.is_empty()),
         }
-        written(&writer).await;
+        writer.reached().await;
         assert!(StoredSession::exists(id, &dir), "{URGENT}");
         assert_eq!(asked.elapsed(), Duration::ZERO, "{URGENT}");
     }
@@ -1013,11 +999,11 @@ mod tests {
         assert!(warning.starts_with(SAVE_FAILED_PREFIX), "{warning}");
 
         time::sleep(outage).await;
-        written(&writer).await;
+        writer.reached().await;
         assert!(warn_rx.is_empty());
         std::fs::remove_dir(blocker).unwrap();
         time::sleep(wait + A_MOMENT).await;
-        written(&writer).await;
+        writer.reached().await;
 
         assert_eq!(warn_rx.try_recv().unwrap(), SAVE_RECOVERED);
         assert!(StoredSession::exists(id, &dir));
@@ -1084,11 +1070,11 @@ mod tests {
             time::sleep(step).await;
             let (sound, claim) = with_a_message(&dir);
             writer.send(sound, claim);
-            written(&writer).await;
+            writer.reached().await;
             assert_eq!(StoredSession::exists(id, &dir), is_newer, "{NOT_DUE}");
         }
         time::sleep(step + A_MOMENT).await;
-        written(&writer).await;
+        writer.reached().await;
         assert!(StoredSession::exists(id, &dir), "{NOT_DUE}");
     }
 
@@ -1110,7 +1096,7 @@ mod tests {
         let (session, claim) = with_a_message(&dir);
         let id = session.id;
         writer.offer(session, claim);
-        written(&writer).await;
+        writer.reached().await;
 
         assert!(StoredSession::exists(id, &dir), "{RESTED}");
     }
@@ -1166,22 +1152,6 @@ mod tests {
         assert_eq!(StoredSession::exists(id, &dir), is_open, "{SAVE_LOST}");
         assert!(writer.flush().await.is_empty(), "{SAVE_LOST}");
         drop(owner);
-    }
-
-    #[tokio::test]
-    async fn persist_jobs_land_in_order_before_shutdown_returns() {
-        let (_tmp, dir) = state_dir();
-        let (writer, _warn_rx) = writer(&dir);
-        for spec in [FIRST_PICK, SECOND_PICK] {
-            writer.persist(move |dir| {
-                persist_model(dir, spec);
-                push_recent(dir, spec);
-            });
-        }
-        drain(writer).await;
-
-        assert_eq!(read_model(&dir).as_deref(), Some(SECOND_PICK));
-        assert_eq!(read_recents(&dir), [SECOND_PICK, FIRST_PICK]);
     }
 
     #[tokio::test]

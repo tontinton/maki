@@ -7,9 +7,9 @@ use maki_providers::{
     CompactionMark, ContentBlock, ContextGauge, EMPTY_RESPONSE_MARKER, Message, Model,
     RequestOptions, Role, estimate_message_tokens,
 };
-use maki_storage::auth::now_millis;
 use maki_storage::frame::{LiveFacts, StoredFrame};
 use maki_storage::id::MakiId;
+use maki_storage::now_millis;
 use maki_storage::sessions::{SessionTools, TitleSource, next_epoch};
 use serde_json::Value;
 use strum::Display;

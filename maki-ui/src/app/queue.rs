@@ -8,9 +8,8 @@ use std::time::Duration;
 use maki_agent::ImageSource;
 use maki_protocol::{
     Cursor, DoneReason, QueueItemId, QueuedWork, RunCause, RunId, RunOutcome, RunRecord, SessionId,
-    SessionView, Unread,
+    SessionView, Unread, Waiting,
 };
-use maki_server::persist::Waiting;
 
 use super::{Action, App, Status};
 

@@ -58,16 +58,14 @@ use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use futures::future::{join_all, try_join_all};
 use maki_lua::PackPlan;
-use maki_protocol::{SessionInfo, StartConfig};
-// The host's writer, under the name the tabs have always used for it.
-use maki_server::persist::{self as storage_writer, Draft};
+use maki_protocol::{Draft, SessionInfo, StartConfig};
 use maki_storage::id::MakiId;
 
 use self::event_loop::{EventLoop, FirstTab};
 
-/// The tabs keep their own name, but the type is the same one the drivers
-/// persist, by construction rather than by coincidence.
-pub use maki_agent::session::StoredSession as AppSession;
+/// What a host stores, for tests to look at.
+#[cfg(test)]
+use maki_agent::session::StoredSession as AppSession;
 
 /// A session its host opened under [`tab_policy`], for a tab to show.
 pub struct OpenedTab {

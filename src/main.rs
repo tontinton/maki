@@ -23,13 +23,13 @@ use std::time::Duration;
 
 use clap::Parser;
 use color_eyre::eyre::Context;
+use maki_protocol::plain_text;
 use maki_storage::output::{self, UNWRITTEN};
 use maki_storage::usage;
 use tokio::time::timeout;
 use tracing::warn;
 
 use cli::Cli;
-use maki_acp::router::plain_text;
 
 /// Every tool maki starts would inherit this secret, and could use it to leave
 /// the terminal a command to run after a restart (OSC 7577).

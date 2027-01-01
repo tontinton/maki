@@ -24,12 +24,12 @@ use maki_protocol::{
     SessionView, ShellRun, ShellUpdate, Subscriber, Subscription, SubscriptionId, ThreadView,
     ToolBodyPatch, UiEvent, UiLists, moves_tasks,
 };
+use maki_storage::now_millis;
 use serde::Serialize;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
 use tokio::time::Instant;
 
 use super::{HostSettings, mint};
-use crate::clock::now_ms;
 
 /// Each feed keeps one slot free for `SessionEnded`, so the end reaches
 /// even a subscriber whose feed is otherwise full.
@@ -114,7 +114,7 @@ impl EventLog {
             feed_capacity: settings.feed_capacity,
             rebind_grace: settings.rebind_grace,
             gone,
-            updated_at: now_ms(),
+            updated_at: now_millis(),
             have_tasks_moved: false,
         }
     }
@@ -169,7 +169,7 @@ impl EventLog {
     ) {
         self.head = Seq(self.head.0 + 1);
         if !matches!(event, SessionEvent::Ui(_) | SessionEvent::Location(_)) {
-            self.updated_at = now_ms();
+            self.updated_at = now_millis();
         }
         let sequenced = Arc::new(Sequenced {
             seq: self.head,

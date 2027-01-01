@@ -41,7 +41,7 @@ use crate::AppSession;
 use crate::agent::model::new_session;
 use crate::agent::shared_queue::{QueuedInput, Work};
 use crate::agent::{HostUpdate, QueuedMessage, RemoteTab};
-use crate::app::tests::{enter_runtime, own_client, test_writer};
+use crate::app::tests::{enter_runtime, own_client};
 use crate::app::{App, Msg};
 use crate::components::key;
 
@@ -398,8 +398,7 @@ impl Hosted {
 
     /// The app of the tab as it opens.
     pub(super) fn app(&self) -> App {
-        let writer = Arc::new(test_writer(self.storage()));
-        let client = own_client(self.storage(), writer, EventHandle::disconnected_for_test());
+        let client = own_client(self.storage(), EventHandle::disconnected_for_test());
         self.tab.app(Path::new(CWD), self.view.clone(), client)
     }
 

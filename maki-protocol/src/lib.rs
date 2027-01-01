@@ -16,6 +16,7 @@ mod command;
 mod event;
 mod ids;
 pub mod outbox;
+mod plain;
 mod session;
 mod tasks;
 #[cfg(any(test, feature = "testing"))]
@@ -28,7 +29,8 @@ pub use ask::{
     Question, QuestionOption,
 };
 pub use command::{
-    CancelTarget, Command, ConfigChange, Cursor, CursorSide, Image, Mode, PlanAct, PromptInput,
+    CancelTarget, Command, ConfigChange, Cursor, CursorSide, Draft, Image, Mode, PlanAct,
+    PromptInput, TEXT_GAP, last_cut,
 };
 pub use event::{
     AttachedClient, BackgroundTask, BtwUpdate, ChunkKind, CommandInfo, CommittedMessage,
@@ -38,13 +40,14 @@ pub use event::{
     QuotaState, RuleEffect, RuleLayer, RunCause, RunOutcome, Sequenced, SessionConfig,
     SessionEvent, ShellEnd, ShellUpdate, SpentOn, SteerKind, Subagent, SubagentEnd,
     SubagentOptions, SubagentStatus, ToolBodyPatch, ToolCall, ToolInfo, ToolPart, ToolStatus,
-    Unread, splice_lines,
+    Unread, Waiting, splice_lines,
 };
 pub use ids::{
     AskId, BtwId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId,
     SubscriptionId, ToolCallId, UiCallId, WinId,
 };
 pub use outbox::{HostLink, LinkState, Outbox, SameProcess, is_for_a_plugin, is_unanswered};
+pub use plain::{plain_line, plain_text};
 pub use session::{
     ApiError, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream, ExcludedTools,
     FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig,
@@ -1769,7 +1772,8 @@ mod tests {
     /// A type a `macro_rules!` declares at `$name` is named by each call of
     /// that macro, like the ids of `id!`.
     fn scan_wire_types(source: &str, types: &mut BTreeMap<String, Option<usize>>) {
-        let lines: Vec<&str> = source.lines().map(str::trim).collect();
+        let product = source.split(TESTS).next().unwrap_or_default();
+        let lines: Vec<&str> = product.lines().map(str::trim).collect();
         let mut type_macros = Vec::new();
         let mut current_macro = "";
         let mut attributes = String::new();
@@ -1867,8 +1871,7 @@ mod tests {
             .collect();
         let mut declared = BTreeMap::new();
         for source in FOREIGN_SOURCES {
-            let product = source.split(TESTS).next().unwrap_or_default();
-            scan_wire_types(product, &mut declared);
+            scan_wire_types(source, &mut declared);
         }
         declared.retain(|name, _| listed.contains_key(name));
         declared.append(&mut declared_wire_types());

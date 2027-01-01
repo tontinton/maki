@@ -9,12 +9,11 @@ use std::str::FromStr;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Report, eyre};
-use maki_acp::router::plain_line;
 use maki_agent::session::StoredSession;
 use maki_otel::emit::{START_CONTINUE, START_FRESH, START_RESUME};
 use maki_protocol::{
     ApiError, HostInfo, ListFilter, OpenSession as HostOpen, Policy, RejectCode, SessionApi,
-    SessionId, SessionInfo, StartConfig,
+    SessionId, SessionInfo, StartConfig, plain_line,
 };
 use maki_server::LocalHost;
 use maki_storage::StateDir;
@@ -376,12 +375,12 @@ mod tests {
     use async_trait::async_trait;
     use clap::Parser;
     use maki_protocol::{
-        BackgroundMode, Command, CommandAck, CommandKey, ExcludedTools, HostInfo, QuestionMode,
-        SessionSummary, SessionTotals, SubscribeRequest, Subscription, SubscriptionId,
+        BackgroundMode, Command, CommandAck, CommandKey, Draft, ExcludedTools, HostInfo,
+        QuestionMode, SessionSummary, SessionTotals, SubscribeRequest, Subscription,
+        SubscriptionId,
     };
     use maki_providers::{Message, TokenUsage};
     use maki_server::HostParams;
-    use maki_server::persist::Draft;
     use maki_server::testing::sessions::log_in;
     use maki_server::testing::{ScriptedProvider, ScriptedStack};
     use maki_storage::sessions::SessionClaim;

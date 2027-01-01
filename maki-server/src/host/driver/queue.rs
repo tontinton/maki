@@ -13,9 +13,9 @@ use maki_protocol::{
     SubscriptionId,
 };
 use maki_providers::{ImageSource, Role};
+use maki_storage::now_millis;
 
 use super::{Driver, source};
-use crate::clock::now_ms;
 use crate::host::{agent_mode, cut_at, ended, rejected};
 use crate::projection::Input;
 use crate::runtime::{JoinKey, SessionRuntime, Steering};
@@ -259,7 +259,7 @@ impl Driver {
                 totals: RunTotals::default(),
             },
             subagent: None,
-            at: now_ms(),
+            at: now_millis(),
         });
         self.publish_projected(projected, None);
     }

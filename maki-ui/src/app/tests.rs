@@ -72,7 +72,7 @@ use maki_providers::{
     ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, TaskAnswer,
     TaskSettled, ThinkingConfig, ThinkingSupport, TokenUsage,
 };
-use maki_server::persist::{hold_queued_prompts, runs_on_enter};
+use maki_server::persist::{StorageWriter, hold_queued_prompts, runs_on_enter};
 use maki_server::stored_message_id;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{
@@ -219,14 +219,11 @@ fn own_host(plugins: PluginEnds) -> Arc<OwnHost> {
 }
 
 /// What the tabs of a UI share whose host is in this process and fires its events by `events`.
-pub(crate) fn own_client(
-    storage: StateDir,
-    storage_writer: Arc<StorageWriter>,
-    events: EventHandle,
-) -> Client {
+pub(crate) fn own_client(storage: StateDir, events: EventHandle) -> Client {
+    let _runtime = enter_runtime();
     Client {
+        state_writer: StateWriter::new(storage.clone()),
         storage,
-        storage_writer,
         ui_config: UiConfig::default(),
         input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
         picker_memory: Arc::default(),
@@ -256,19 +253,19 @@ fn build_app_with_session(
     };
     let client = Client {
         own_host: Some(own_host(plugins)),
-        ..own_client(dir, writer, events)
+        ..own_client(dir, events)
     };
     let state = SessionState::from_session(&session, &model);
     let host = Arc::new(Takes::default());
     let (queue, ..) = queue_to(Arc::clone(&host) as _);
     let history = InputHistory::default();
     let mut app = App::new(state, client, queue, history, Arc::default());
-    app.alone = Some(Alone::new(host, session));
+    app.alone = Some(Alone::new(host, session, writer));
     app.refresh();
     app
 }
 
-pub(crate) fn test_writer(dir: StateDir) -> StorageWriter {
+fn test_writer(dir: StateDir) -> StorageWriter {
     let _runtime = enter_runtime();
     StorageWriter::new(dir, unbounded_channel().0)
 }

@@ -82,14 +82,14 @@ use maki_lua::{
 };
 use maki_protocol::{
     AskAnswer, AskId, BtwId, CommandKey, ConfigChange, Cursor, PlanAct, QueueItemId, SessionId,
-    SessionView, ShellId, ToolCallId,
+    SessionView, ShellId, ToolCallId, Waiting,
 };
 use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message};
 use maki_storage::StateDir;
 use maki_storage::input_history::InputHistory;
 use maki_storage::model::persist_expanded_providers;
+use maki_storage::state_writer::StateWriter;
 
-use crate::storage_writer::{StorageWriter, Waiting};
 use ratatui::layout::{Position, Rect};
 use strum::{EnumIter, IntoEnumIterator};
 use tokio::sync::oneshot;
@@ -682,8 +682,7 @@ pub struct App {
     next: Option<Next>,
     /// The next session starts with the plan of this one.
     first: Option<Implement>,
-    /// For what is of no session.
-    storage_writer: Arc<StorageWriter>,
+    state_writer: StateWriter,
     sent_lines: Vec<SentLine>,
     pub(crate) ui_config: UiConfig,
     pub(crate) lua_event_handle: EventHandle,
@@ -722,7 +721,7 @@ impl App {
     ) -> Self {
         let Client {
             storage,
-            storage_writer,
+            state_writer,
             ui_config,
             picker_memory,
             host,
@@ -808,7 +807,7 @@ impl App {
             own_host,
             next: None,
             first: None,
-            storage_writer,
+            state_writer,
             sent_lines: Vec::new(),
             ui_config,
             lua_event_handle,
@@ -1662,7 +1661,7 @@ impl App {
                 ModelPickerAction::Folded => {
                     if self.own_host.is_some() {
                         let slugs = self.model_picker.expanded_providers();
-                        self.storage_writer
+                        self.state_writer
                             .persist(move |dir| persist_expanded_providers(dir, &slugs));
                     }
                     vec![]

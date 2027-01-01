@@ -13,13 +13,12 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use maki_agent::Transcript;
 use maki_agent::agent::SessionExport;
-use maki_agent::session::store_new;
+use maki_agent::session::{StoredSession, store_new};
 use maki_protocol::LiveState;
 use maki_storage::id::MakiId;
 use maki_storage::paths;
 use maki_storage::sessions::{SessionClaim, SessionSummary};
 use maki_storage::{StateDir, eprintln, now_epoch, print, println};
-use maki_ui::AppSession;
 
 use crate::resume::parse_id;
 
@@ -76,10 +75,10 @@ struct Listed<'a> {
 
 pub fn list(global: bool, json: bool, storage: &StateDir, live: &LiveSessions) -> Result<()> {
     let summaries = if global {
-        AppSession::list_all(storage)
+        StoredSession::list_all(storage)
     } else {
         let cwd = env::current_dir().context("read current directory")?;
-        AppSession::list(&cwd.to_string_lossy(), storage)
+        StoredSession::list(&cwd.to_string_lossy(), storage)
     }
     .context("list sessions")?;
 
@@ -146,7 +145,7 @@ pub fn delete(session_id: &str, force: bool, storage: &StateDir) -> Result<()> {
     // Refusing to delete a session another maki is writing beats unlinking the
     // file it keeps appending to.
     let claim = SessionClaim::acquire(id, storage).context("claim session")?;
-    match AppSession::delete(&claim, storage) {
+    match StoredSession::delete(&claim, storage) {
         Ok(()) => println!("Deleted session {id}"),
         Err(e) if e.is_not_found() => bail!("session {session_id} not found"),
         Err(e) => return Err(e).context("delete session"),
@@ -183,7 +182,7 @@ pub fn import(file: Option<&Path>, storage: &StateDir) -> Result<()> {
 /// holds, and without resolving the model, so it works for one this machine
 /// cannot run. The flag says whether that session is held right now.
 fn export_json(id: MakiId, storage: &StateDir) -> Result<(String, bool)> {
-    let session = AppSession::read_only(id, storage).map_err(|e| {
+    let session = StoredSession::read_only(id, storage).map_err(|e| {
         if e.is_not_found() {
             eyre!("session {id} {NOT_FOUND}")
         } else {
@@ -203,7 +202,7 @@ fn import_from(mut reader: impl Read, cwd: &str, storage: &StateDir) -> Result<M
         .context("read transcript")?;
     let transcript: Transcript = serde_json::from_str(&document).context(INVALID_TRANSCRIPT)?;
     let session = transcript
-        .into_session(AppSession::new("", cwd))
+        .into_session(StoredSession::new("", cwd))
         .context(INVALID_TRANSCRIPT)?;
     store_new(session, storage).context("store session")
 }
@@ -393,7 +392,7 @@ mod tests {
     }
 
     fn seed(storage: &StateDir, messages: Vec<Message>) -> MakiId {
-        let mut session = AppSession::new(MODEL, ORIGIN_CWD);
+        let mut session = StoredSession::new(MODEL, ORIGIN_CWD);
         session.replace_messages(messages);
         store_new(session, storage).unwrap()
     }
@@ -431,11 +430,14 @@ mod tests {
 
         assert!(!live);
         assert_ne!(imported, origin);
-        let copy = AppSession::load(imported, &storage).unwrap();
+        let copy = StoredSession::load(imported, &storage).unwrap();
         assert_eq!(copy.cwd, IMPORT_CWD);
         assert_eq!(copy.messages(), [Message::user(PROMPT.into())]);
         assert_eq!(copy.model, MODEL);
-        assert_eq!(AppSession::load(origin, &storage).unwrap().cwd, ORIGIN_CWD);
+        assert_eq!(
+            StoredSession::load(origin, &storage).unwrap().cwd,
+            ORIGIN_CWD
+        );
     }
 
     #[test]
@@ -472,7 +474,7 @@ mod tests {
         if let Some(cause) = cause {
             assert!(error_chain(&error).contains(cause), "{error:?}");
         }
-        assert!(AppSession::list_all(&storage).unwrap().is_empty());
+        assert!(StoredSession::list_all(&storage).unwrap().is_empty());
     }
 
     #[test_case(r#"{"messages":[]}"# ; "empty messages")]
@@ -485,7 +487,7 @@ mod tests {
         let error = import_text(text, &storage).unwrap_err();
 
         assert!(error_chain(&error).contains(NOTHING_TO_STORE), "{error:?}");
-        assert!(AppSession::list_all(&storage).unwrap().is_empty());
+        assert!(StoredSession::list_all(&storage).unwrap().is_empty());
     }
 
     fn summary(title: &str, cwd: &str, updated_at: u64) -> SessionSummary {

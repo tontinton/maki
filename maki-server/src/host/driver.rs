@@ -32,8 +32,8 @@ use maki_protocol::{
 };
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, Message};
-use maki_storage::StateDir;
 use maki_storage::sessions::{StoredThinking, StoredWriters, normalize_title};
+use maki_storage::{StateDir, now_millis};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{self, AbortHandle};
@@ -61,7 +61,7 @@ use super::{
     with_plan_file,
 };
 use crate::asks::{AskRouter, RaisedQuestion, Waiter};
-use crate::clock::{epoch_ms, now_ms, until};
+use crate::clock::{epoch_ms, until};
 use crate::lua::LuaHost;
 use crate::persist::Recorder;
 use crate::projection::{self, Child, Input, Projected, Projection, changed_inboxes};
@@ -319,7 +319,7 @@ impl Driver {
                         self.events_ended = true;
                         self.recorder.ending();
                         self.give_back_wake();
-                        let cut = self.projection.finish(now_ms());
+                        let cut = self.projection.finish(now_millis());
                         self.publish_projected(cut, None);
                         self.fail_unstarted();
                         self.begin_finishing();
@@ -543,7 +543,7 @@ impl Driver {
         let projected = self.projection.project(Input::Agent {
             event,
             subagent: child,
-            at: now_ms(),
+            at: now_millis(),
         });
         self.publish_projected(projected, by.as_ref());
         if has_spent {

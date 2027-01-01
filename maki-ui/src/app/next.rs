@@ -5,7 +5,7 @@
 use std::mem;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use maki_protocol::QueueItemId;
+use maki_protocol::{QueueItemId, TEXT_GAP};
 
 use super::plan_form::Implement;
 use super::session::{turn_writers, unknown_writer};

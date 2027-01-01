@@ -13,14 +13,14 @@ use maki_lua::{
     InputEdit, InputRule, PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule, TextEdit,
 };
 use maki_protocol::{
-    ApiError, Command, CommandKey, HostLink, ResumePoint, SameProcess, Subscription,
+    ApiError, Command, CommandKey, Draft, HostLink, ResumePoint, SameProcess, Subscription,
 };
 use maki_providers::provider::BoxFuture;
 use maki_providers::{Model, ModelTier};
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
+use maki_storage::state_writer::StateWriter;
 use ratatui::layout::Rect;
-use tokio::sync::mpsc::unbounded_channel;
 
 use crate::agent::port::{Acked, SessionPort};
 use crate::agent::shared_queue::{Start, queue};
@@ -28,7 +28,6 @@ use crate::app::session_state::blank_config;
 use crate::app::{App, Client};
 use crate::components::streaming_content::StreamingContent;
 use crate::components::tool_display::{RoleStyle, assistant_style, thinking_style};
-use crate::storage_writer::{Draft, StorageWriter};
 use crate::text_buffer::{Decoration, Mark, RuleSet, VirtTextPos};
 
 const CWD: &str = "/tmp";
@@ -63,7 +62,7 @@ const INSTANT_REVEAL: u64 = 0;
 pub fn app(storage: StateDir) -> App {
     let model = Model::from_tier(PROVIDER, ModelTier::Medium).expect("provider has a default");
     let client = Client {
-        storage_writer: Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0)),
+        state_writer: StateWriter::new(storage.clone()),
         storage,
         ui_config: UiConfig::default(),
         input_history_size: DEFAULT_INPUT_HISTORY_SIZE,

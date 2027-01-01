@@ -13,12 +13,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent};
-use maki_acp::router::plain_line;
 use maki_agent::SnapshotLine;
 use maki_lua::{Border, Dimension, FloatConfig, InputMode, Key, PASTE, SLICE_WARN, TitlePos};
 use maki_protocol::{
     CommandKey, OpenPick, OpenWindow, PendingCall, SessionView, UiBinding, UiCallId, UiEvent,
-    UiInput, UiKey, WinId,
+    UiInput, UiKey, WinId, plain_line,
 };
 #[cfg(test)]
 use maki_protocol::{Seq, Sequenced, SessionEvent};

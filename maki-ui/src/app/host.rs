@@ -19,6 +19,7 @@ use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::input_history::InputHistory;
 use maki_storage::paths::project_root;
+use maki_storage::state_writer::StateWriter;
 use tokio::sync::watch;
 
 use super::session_state::SessionState;
@@ -28,7 +29,6 @@ use crate::chat::ChatEventResult;
 use crate::components::command::ParsedCommand;
 use crate::components::model_picker::PickerMemory;
 use crate::components::{Action, DisplayMessage, DisplayRole, Needs};
-use crate::storage_writer::StorageWriter;
 
 pub(crate) const NOT_HERE_MSG: &str = "not on a remote session yet";
 const OVER_MSG: &str = "this session is over, /new starts another";
@@ -87,7 +87,7 @@ impl PluginEnds {
 #[derive(Clone)]
 pub(crate) struct Client {
     pub(crate) storage: StateDir,
-    pub(crate) storage_writer: Arc<StorageWriter>,
+    pub(crate) state_writer: StateWriter,
     pub(crate) ui_config: UiConfig,
     pub(crate) input_history_size: usize,
     pub(crate) picker_memory: Arc<PickerMemory>,

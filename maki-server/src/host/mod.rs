@@ -51,11 +51,11 @@ use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_lua::UiAction;
 use maki_protocol::{
-    ApiError, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide, EndReason,
+    ApiError, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide, Draft, EndReason,
     FileSearch, FoundFiles, HostInfo, ListFilter, McpServerConfig, Mode, OpenSession, Policy,
     QuestionMode, RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo, SessionSummary,
     SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription, SubscriptionId,
-    TrustGrant, UiAnswer, UiAsk, UiCallId,
+    TrustGrant, UiAnswer, UiAsk, UiCallId, last_cut,
 };
 use maki_providers::Message;
 use maki_providers::model::Model;
@@ -82,7 +82,7 @@ pub use self::shutdown::{SHUTDOWN_LIMIT, Shutdown};
 pub use self::ui::PluginUi;
 use self::ui::{Readers, Windows};
 use crate::lua::LuaHost;
-use crate::persist::{Draft, StorageWriter, Unpriced, WeakRecorder, remove_calls, unnamed_tasks};
+use crate::persist::{StorageWriter, Unpriced, WeakRecorder, remove_calls, unnamed_tasks};
 use crate::runtime::Passing;
 use crate::services::mcp;
 use crate::services::models::Models;
@@ -1149,14 +1149,6 @@ fn fork_stored(
     }
     fork.save(&claim, storage).map_err(|e| internal(&e))?;
     Ok((fork, claim, cwd))
-}
-
-/// How many of `messages` a fork that names no cursor keeps, each read as
-/// `message` reads it: all of them, or those ahead of a call that still waits
-/// for its result.
-pub fn last_cut<T>(messages: &[T], message: impl Fn(&T) -> &Message) -> usize {
-    let is_whole = |held: &T| !message(held).has_tool_calls();
-    messages.iter().rposition(is_whole).map_or(0, |at| at + 1)
 }
 
 /// How many of `messages` a cut at `at` keeps, each read as `message`

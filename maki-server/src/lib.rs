@@ -16,7 +16,7 @@ pub mod testing;
 
 pub use host::{
     HostParams, HostSettings, LocalHost, PluginUi, SHUTDOWN_LIMIT, SessionFactory, SetupRequest,
-    Shutdown, WRITER_DRAIN, last_cut, stored_message_id, stored_title,
+    Shutdown, WRITER_DRAIN, stored_message_id, stored_title,
 };
 pub use lua::LuaHost;
 pub use runtime::background_after_input;

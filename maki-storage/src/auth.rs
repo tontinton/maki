@@ -6,14 +6,14 @@ use std::io::{BufReader, ErrorKind};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::lock::Lock;
-use crate::{PRIVATE_FILE_MODE, StateDir, StorageError, atomic_write_permissions};
+use crate::{PRIVATE_FILE_MODE, StateDir, StorageError, atomic_write_permissions, now_millis};
 
 const AUTH_DIR: &str = "auth";
 /// Plugin providers keep their credentials apart from everything else under
@@ -190,13 +190,6 @@ pub async fn lock_credentials_async(dir: &StateDir, slug: &str) -> CredentialLoc
     CredentialLock {
         _outermost: Some((claim, file)),
     }
-}
-
-pub fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 fn auth_path(dir: &StateDir, filename: &str) -> PathBuf {

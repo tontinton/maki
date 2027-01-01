@@ -15,13 +15,11 @@ use crate::text_buffer::Writers;
 use maki_agent::session::tool_use_ids;
 use maki_lua::{PluginPermissions, PluginReach};
 use maki_protocol::{
-    BackgroundMode, CommandKey, CommittedMessage, Cursor, CursorSide, ExcludedTools,
+    BackgroundMode, CommandKey, CommittedMessage, Cursor, CursorSide, Draft, ExcludedTools,
     Mode as SessionMode, OpenSession, PermissionRule, Policy, QuestionMode, RuleEffect, RuleLayer,
-    SessionConfig, SessionId, StartConfig,
+    SessionConfig, SessionId, StartConfig, last_cut,
 };
 use maki_providers::Message;
-use maki_server::last_cut;
-use maki_server::persist::Draft;
 use maki_storage::sessions::{DEFAULT_TITLE, StoredTokenUsage, StoredWriters};
 
 use crate::TabLeft;

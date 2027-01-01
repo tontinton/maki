@@ -16,13 +16,12 @@ pub(crate) use serve::serve;
 
 use maki_protocol::{
     ApiError, Command, CommandKey, LogEpoch, SessionId, SessionSummary, SubscribeRequest,
-    SubscriptionId,
+    SubscriptionId, plain_line,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::connection::{INVALID_PARAMS, METHOD_NOT_FOUND, RpcError};
-use crate::router::plain_line;
 
 /// The capability `_meta` key a maki peer selects the wire with, asked in
 /// `initialize` and answered by a host that serves it. Each side names its

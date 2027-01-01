@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
-use maki_storage::auth::now_millis;
+use maki_storage::now_millis;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 

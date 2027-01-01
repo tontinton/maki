@@ -20,8 +20,8 @@ use maki_protocol::{
     ToolStatus as WireStatus,
 };
 use maki_providers::ImageMediaType;
-use maki_server::clock::now_ms;
 use maki_server::projection::{Input, Projection};
+use maki_storage::now_millis;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 use std::collections::HashSet;
@@ -165,7 +165,7 @@ fn finished_with(id: &str, tool: &str, output: ToolOutput) -> ToolCall {
     let told = Projection::new(String::new, SessionTotals::default()).project(Input::Agent {
         event: AgentEvent::ToolDone(Box::new(done)),
         subagent: None,
-        at: now_ms(),
+        at: now_millis(),
     });
     let result = told.into_iter().find_map(|told| match told.event {
         SessionEvent::ToolCall { call } => Some(call),
@@ -2997,7 +2997,7 @@ fn receive_receipt(panel: &mut MessagesPanel, receipt: &str) {
     let moved = ToolCall {
         output: Some(Arc::new(ToolOutput::Plain(receipt.into()))),
         backgrounded: true,
-        moved_at: Some(now_ms()),
+        moved_at: Some(now_millis()),
         ..call(MOVABLE_ID, BASH_TOOL_NAME, WireStatus::Done)
     };
     show(panel, &moved);

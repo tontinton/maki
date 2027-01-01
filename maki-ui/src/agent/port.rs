@@ -28,7 +28,7 @@ pub(crate) mod tests {
     use std::future::pending;
     use std::sync::{Arc, Mutex};
 
-    use maki_server::persist::Draft;
+    use maki_protocol::Draft;
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;

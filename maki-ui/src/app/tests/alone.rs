@@ -22,14 +22,15 @@ use maki_protocol::{
     SessionTotals, SessionView, SpentOn, SteerKind, ToolCallId,
 };
 use maki_providers::{Message, Model, ThinkingConfig};
-use maki_server::clock::{epoch_ms, now_ms};
-use maki_server::persist::{Recorder, Recording};
+use maki_server::clock::epoch_ms;
+use maki_server::persist::{Recorder, Recording, StorageWriter};
 use maki_server::projection::{
     Child, Input, Projected, Projection, changed_inboxes, spent_by_model,
 };
 use maki_server::stored_message_id;
 use maki_server::testing::stored_view;
 use maki_storage::id::MakiId;
+use maki_storage::now_millis;
 use maki_storage::plans::new_plan_path;
 use maki_storage::sessions::{SessionClaim, StoredMode, StoredThinking};
 
@@ -53,6 +54,7 @@ pub(crate) struct Alone {
     session: Arc<AppSession>,
     /// A test changed it behind the back of the host.
     is_touched: bool,
+    writer: Arc<StorageWriter>,
     saved: Recorder,
     /// What the host stores the yolo of the session from.
     rights: Option<Arc<PermissionManager>>,
@@ -71,12 +73,17 @@ pub(crate) struct Alone {
 }
 
 impl Alone {
-    pub(in crate::app) fn new(host: Arc<Takes>, session: AppSession) -> Self {
+    pub(in crate::app) fn new(
+        host: Arc<Takes>,
+        session: AppSession,
+        writer: Arc<StorageWriter>,
+    ) -> Self {
         Self {
             host,
             projection: projection(),
             session: Arc::new(session),
             is_touched: false,
+            writer,
             saved: Recorder::default(),
             rights: None,
             claim: None,
@@ -143,7 +150,7 @@ pub(in crate::app) fn project(
     let input = Input::Agent {
         event,
         subagent: child,
-        at: now_ms(),
+        at: now_millis(),
     };
     let projected = projection.project(input).into_iter();
     projected.map(unnumbered).collect()
@@ -315,7 +322,7 @@ impl App {
             mailbox: SessionMailbox::register(id),
             permissions: rights,
             spend: SessionSpend::default(),
-            writer: Arc::clone(&self.storage_writer),
+            writer: Arc::clone(&alone.writer),
         });
         // The box of the tab has them.
         saved.let_go_of_held();

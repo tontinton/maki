@@ -3,12 +3,9 @@
 
 use std::iter;
 
+use maki_protocol::{Draft, TEXT_GAP};
 use maki_storage::sessions::{SessionMeta, StoredWriters};
 
-use super::Draft;
-
-/// Behind each text of the box. The last one keeps apart what is typed while maki starts.
-pub const TEXT_GAP: &str = "\n\n";
 const EXIT_WORD: &str = "exit";
 const RUN_PREFIXES: [char; 2] = ['/', '!'];
 
@@ -16,7 +13,7 @@ const RUN_PREFIXES: [char; 2] = ['/', '!'];
 #[cfg(any(test, feature = "testing"))]
 pub fn hold_queued_prompts(meta: &mut SessionMeta) {
     if let Some(whole) = Held::of(meta).whole() {
-        whole.store(meta);
+        store_draft(&whole, meta);
     }
     meta.queued_messages.clear();
 }
@@ -25,6 +22,19 @@ pub fn hold_queued_prompts(meta: &mut SessionMeta) {
 pub fn runs_on_enter(text: &str) -> bool {
     let text = text.trim();
     text == EXIT_WORD || text.starts_with(RUN_PREFIXES)
+}
+
+pub(super) fn stored_draft(meta: &SessionMeta) -> Draft {
+    Draft {
+        text: meta.input_draft.clone().unwrap_or_default(),
+        writers: meta.input_draft_writers,
+    }
+}
+
+/// A box nobody wrote in is no draft.
+pub(super) fn store_draft(draft: &Draft, meta: &mut SessionMeta) {
+    meta.input_draft = Some(&draft.text).filter(|text| !text.is_empty()).cloned();
+    meta.input_draft_writers = draft.writers;
 }
 
 #[derive(Default)]
@@ -43,7 +53,7 @@ impl Held {
             .cloned()
             .collect();
         // A prompt is on disk ahead of the news that the box it was typed in is empty.
-        let draft = Draft::load(meta);
+        let draft = stored_draft(meta);
         let is_sent = prompts.iter().any(|text| text.trim() == draft.text.trim());
         Self {
             draft: if is_sent { Draft::default() } else { draft },

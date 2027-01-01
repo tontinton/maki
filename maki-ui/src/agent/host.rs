@@ -16,7 +16,8 @@ use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, BtwId, BtwUpdate, CommandAck, CommandKey, DropReason, Mode, PlanAct, QueueItemId,
     ResumePoint, RunRecord, Seq, Sequenced, SessionConfig, SessionEvent, SessionId, SessionView,
-    ShellId, Subagent, Subscription, SubscriptionId, ToolBodyPatch, is_unanswered, splice_lines,
+    ShellId, Subagent, Subscription, SubscriptionId, ToolBodyPatch, Waiting, is_unanswered,
+    splice_lines,
 };
 use maki_providers::provider::BoxFuture;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};

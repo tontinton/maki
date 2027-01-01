@@ -21,16 +21,18 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared, try_join_all};
 use maki_acp::daemon::{self, HostDialer, Launcher, Place, canonical};
 use maki_acp::remote_host::{DialedReader, DialedWriter};
-use maki_acp::router::{plain_line, plain_text, quoted};
+use maki_acp::router::quoted;
 use maki_acp::{AttachParams, Dialer, RELAYED_ENV, RemoteHost};
 use maki_agent::child_guard::sigkill_process_group;
 use maki_agent::{CancelToken, UiWaker};
+use maki_otel::emit::START_FRESH;
 use maki_protocol::{
-    ApiError, LinkState, ListFilter, LiveState, SessionApi, SessionId, StartConfig,
+    ApiError, LinkState, ListFilter, LiveState, SessionApi, SessionId, StartConfig, plain_line,
+    plain_text,
 };
-use maki_server::persist::StorageWriter;
 use maki_storage::id::MakiId;
 use maki_storage::last_remote::{persist_last_remote, read_last_remote};
+use maki_storage::state_writer::StateWriter;
 use maki_storage::{StateDir, paths};
 use maki_ui::{EventLoopParams, Exit, LeftUi, TypedAhead};
 use rustix::process::{Pid, Signal, kill_process, setsid};
@@ -599,10 +601,9 @@ pub async fn tui(mut cli: Cli, target: Option<Target>) -> Result<()> {
                 break Ok(());
             }
         };
-        let writer = Arc::clone(&params.storage_writer);
+        let writer = params.state_writer.clone();
         let left = maki_ui::run(params, prompt.take(), typed_ahead(&rounds.target)).await;
-        // Of no session, which it would return.
-        let _ = writer.shutdown(QUIT_WAIT).await;
+        let _ = timeout(QUIT_WAIT, writer.flush()).await;
         match left.map(|left| rounds.follow(left)) {
             Ok(Ok(Exit::Redial(_))) => {}
             Ok(exit) => break exit.map(drop),
@@ -697,8 +698,6 @@ impl Rounds {
         let state = StateDir::resolve().context(NO_STATE_DIR)?;
         persist_last_remote(&state, &self.target.to_string());
         let ClientSettings { storage, ui, .. } = &client.settings;
-        // For what is of no session, as no file of one is here.
-        let writer = StorageWriter::new(state.clone(), unbounded_channel().0);
         Ok(EventLoopParams {
             link: Arc::clone(&host) as _,
             host,
@@ -719,8 +718,9 @@ impl Rounds {
             startup_alert: alerts
                 .into_iter()
                 .reduce(|shown, next| format!("{shown}\n\n{next}")),
+            state_writer: StateWriter::new(state.clone()),
             storage: state,
-            storage_writer: Arc::new(writer),
+            on_started: |id| setup::report_session_start(START_FRESH, Some(id)),
             ui_config: ui.clone(),
             input_history_size: storage.input_history_size,
             max_log_bytes: storage.max_log_bytes,
@@ -1242,9 +1242,8 @@ mod tests {
     use std::process::Command as StdCommand;
     use std::thread;
 
-    use maki_protocol::HostInfo;
+    use maki_protocol::{Draft, HostInfo};
     use maki_providers::test_support::isolated_home;
-    use maki_server::persist::Draft;
     use maki_ui::TabLeft;
     use rustix::process::getsid;
     use rustix::stdio::dup2_stderr;

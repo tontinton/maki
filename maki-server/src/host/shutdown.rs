@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use tracing::warn;
 
 use super::{LocalHost, Request, WRITER_DRAIN, request};
-use crate::persist::{Draft, Recorder};
+use crate::persist::Recorder;
 
 /// Room for a run to stop and then for the last write. `maki serve stop` and the relay
 /// of maki-acp kill a process 45 seconds after they asked it to end, so this has to stay
