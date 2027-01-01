@@ -2,11 +2,13 @@
 //! socket on the other end. It owns the process-wide state in `maki_otel`, so
 //! it lives in its own test binary.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
-use maki_config::TelemetryConfig;
 use maki_otel::metrics::SESSION_COUNT;
+use maki_otel::settings::{ENV_ENABLE, ENV_METRICS_EXPORTER};
+use opentelemetry_otlp::{
+    OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS, OTEL_EXPORTER_OTLP_PROTOCOL,
+};
 use serde_json::Value;
 
 mod support;
@@ -18,25 +20,23 @@ const PROTOCOL_HTTP_JSON: &str = "http/json";
 const SERVICE_NAME: &str = "maki-test";
 const HEADER_NAME: &str = "x-team";
 const HEADER_VALUE: &str = "core";
+const ENV_SERVICE_NAME: &str = "OTEL_SERVICE_NAME";
 
 #[test]
 fn a_session_count_reaches_the_collector() {
-    support::isolate_env();
-    let (endpoint, server) = support::serve_once();
-    let config = TelemetryConfig {
-        enabled: Some(true),
-        metrics_exporter: Some(EXPORTER_OTLP.to_string()),
-        protocol: Some(PROTOCOL_HTTP_JSON.to_string()),
-        endpoint: Some(endpoint),
-        service_name: Some(SERVICE_NAME.to_string()),
-        headers: Some(BTreeMap::from([(
-            HEADER_NAME.to_string(),
-            HEADER_VALUE.to_string(),
-        )])),
-        ..TelemetryConfig::default()
-    };
+    let (endpoint, listener) = support::bind();
+    let headers = format!("{HEADER_NAME}={HEADER_VALUE}");
+    support::set_env(&[
+        (ENV_ENABLE, "1"),
+        (ENV_METRICS_EXPORTER, EXPORTER_OTLP),
+        (OTEL_EXPORTER_OTLP_PROTOCOL, PROTOCOL_HTTP_JSON),
+        (OTEL_EXPORTER_OTLP_ENDPOINT, &endpoint),
+        (OTEL_EXPORTER_OTLP_HEADERS, &headers),
+        (ENV_SERVICE_NAME, SERVICE_NAME),
+    ]);
+    let server = support::serve_once(listener);
 
-    maki_otel::init(&config).expect("telemetry should start");
+    maki_otel::init().expect("telemetry should start");
     assert!(maki_otel::enabled());
 
     maki_otel::emit::session_started(maki_otel::emit::START_FRESH, None);

@@ -20,10 +20,10 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
-/// Clears the telemetry variables of the developer's shell, which would
+/// Replaces the telemetry variables of the developer's shell, which would
 /// otherwise change what a test checks or send its export elsewhere. Each
 /// test binary holds one test, which calls this before starting any thread.
-pub fn isolate_env() {
+pub fn set_env(vars: &[(&str, &str)]) {
     for (key, _) in env::vars_os() {
         if key
             .to_str()
@@ -32,19 +32,25 @@ pub fn isolate_env() {
             unsafe { env::remove_var(key) };
         }
     }
+    for (key, value) in vars {
+        unsafe { env::set_var(key, value) };
+    }
 }
 
-pub fn serve_once() -> (String, JoinHandle<Request>) {
+pub fn bind() -> (String, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let handle = std::thread::spawn(move || {
+    (endpoint, listener)
+}
+
+pub fn serve_once(listener: TcpListener) -> JoinHandle<Request> {
+    std::thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept");
         let request = read_request(&stream);
         (&stream).write_all(OK_RESPONSE).expect("write response");
         (&stream).flush().ok();
         request
-    });
-    (endpoint, handle)
+    })
 }
 
 fn read_request(stream: &TcpStream) -> Request {
