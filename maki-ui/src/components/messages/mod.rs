@@ -24,7 +24,7 @@ use super::{
 use crate::animation::spinner_str;
 use crate::components::keybindings::key;
 use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
-use crate::render_worker::RenderWorker;
+use crate::render_worker::{self, Body, BodyJob, Worker};
 use crate::selection::{DocPos, RowPos, Selection};
 use crate::splash::{ColorTransition, Splash};
 use crate::terminal_image;
@@ -61,6 +61,10 @@ const REFLOW_MARGIN_VIEWPORTS: u32 = 1;
 const IMAGE_KEEP_MARGIN_SEGMENTS: usize = 8;
 /// A click on transcript thinking expands or collapses it.
 const CLICKABLE: bool = true;
+/// A message body at least this long is laid out on the worker thread: a
+/// frame that painted it would hold the loop, and the input behind it, for as
+/// long as the markdown takes.
+const OFF_THREAD_BODY_BYTES: usize = 64 * 1024;
 const NOTICE_COLLAPSED_MARK: &str = " ▸";
 const NOTICE_EXPANDED_MARK: &str = " ▾";
 const NOTICE_DETAIL_DIM: f32 = 0.25;
@@ -94,7 +98,8 @@ pub struct MessagesPanel {
     viewport_height: u16,
     viewport_width: u16,
     cache: SegmentCache,
-    hl_worker: RenderWorker,
+    hl_worker: Worker<Vec<Line<'static>>>,
+    body_worker: Worker<Body>,
     image_picker: Option<Picker>,
     inline_images: bool,
     image_generation: u64,
@@ -164,7 +169,8 @@ impl MessagesPanel {
             viewport_height: 24,
             viewport_width: crossterm::terminal::size().map_or(80, |(w, _)| w.saturating_sub(1)),
             cache: SegmentCache::new(),
-            hl_worker: RenderWorker::new(),
+            hl_worker: Worker::new(),
+            body_worker: Worker::new(),
             image_picker: terminal_image::picker(ui_config.inline_images),
             inline_images: ui_config.inline_images,
             image_generation: terminal_image::generation(),
@@ -713,6 +719,14 @@ impl MessagesPanel {
         self.streaming_thinking.is_empty()
     }
 
+    pub(crate) fn pending_text_renders(&self) -> usize {
+        self.cache
+            .segments()
+            .iter()
+            .filter(|seg| seg.awaiting_highlight() || seg.awaiting_body())
+            .count()
+    }
+
     #[cfg(test)]
     pub fn tool_turn_usage(&self, tool_id: &str) -> Option<&str> {
         self.messages.iter().rev().find_map(|msg| match &msg.role {
@@ -968,7 +982,10 @@ impl MessagesPanel {
     /// running tool had to claim it was animating: it was the only way to keep
     /// them fed.
     pub fn tick(&mut self) -> Dirty {
-        let mut dirty = self.drain_highlights() | self.poll_live_bufs() | self.refresh_images();
+        let mut dirty = self.drain_highlights()
+            | self.drain_bodies()
+            | self.poll_live_bufs()
+            | self.refresh_images();
         if self.show_idle_splash() {
             dirty |= self.idle_splash.poll_update(update::latest_version());
         }
@@ -1198,14 +1215,17 @@ impl MessagesPanel {
                         .map(<[_]>::to_vec)
                 },
             );
-            let drawn_collapsed = collapsed.is_some();
-            let lines =
-                collapsed.unwrap_or_else(|| self.streaming_thinking.render_lines(width).to_vec());
-            self.push_live_segment(lines, drawn_collapsed);
+            match collapsed {
+                Some(lines) => self.push_live_segment(lines, true),
+                None => {
+                    let (lines, rows) = self.streaming_thinking.render_shared(width);
+                    self.push_shared_live_segment(lines, rows, width);
+                }
+            }
         }
         if !self.streaming_text.is_empty() {
-            let lines = self.streaming_text.render_lines(width).to_vec();
-            self.push_live_segment(lines, false);
+            let (lines, rows) = self.streaming_text.render_shared(width);
+            self.push_shared_live_segment(lines, rows, width);
         }
     }
 
@@ -1213,6 +1233,15 @@ impl MessagesPanel {
         self.cache.push_spacer_if_needed();
         let mut seg = Segment::with_lines(lines, None);
         seg.truncation.output = collapsed;
+        self.cache.push(seg);
+    }
+
+    /// A live body the stream cache painted: the lines stay shared with it and
+    /// its row count comes along, so a frame copies and measures nothing.
+    fn push_shared_live_segment(&mut self, lines: Arc<Vec<Line<'static>>>, rows: u16, width: u16) {
+        self.cache.push_spacer_if_needed();
+        let mut seg = Segment::with_shared_lines(lines, None);
+        seg.set_measured_height(width, rows);
         self.cache.push(seg);
     }
 
@@ -1602,16 +1631,39 @@ impl MessagesPanel {
         }
     }
 
+    /// Takes in the bodies the worker laid out and swaps them into the
+    /// segments that stood in for them. A result painted for another width or
+    /// palette is spliced in and left `stale`, so the next reflow repaints it.
+    fn drain_bodies(&mut self) -> Dirty {
+        let mut dirty = Dirty::NO;
+        let width = self.viewport_width;
+        let theme_gen = theme::generation();
+        while let Some((id, body)) = self.body_worker.try_recv() {
+            let Some(seg) = self
+                .cache
+                .segments_mut()
+                .iter_mut()
+                .find(|s| s.matches_pending_body(id))
+            else {
+                continue;
+            };
+            seg.set_rendered_body(body.lines, body.width, body.rows);
+            seg.stale = body.width != width || body.theme_gen != theme_gen;
+            dirty = Dirty::YES;
+        }
+        dirty
+    }
+
     fn drain_highlights(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
-        while let Some(result) = self.hl_worker.try_recv() {
+        while let Some((id, lines)) = self.hl_worker.try_recv() {
             if let Some(seg) = self
                 .cache
                 .segments_mut()
                 .iter_mut()
-                .find(|s| s.matches_pending_highlight(result.id))
+                .find(|s| s.matches_pending_highlight(id))
             {
-                seg.apply_highlight_result(result.lines);
+                seg.apply_highlight_result(lines);
                 dirty = Dirty::YES;
             }
         }
@@ -1657,6 +1709,36 @@ impl MessagesPanel {
         }
     }
 
+    /// The worker job for a body too long to lay out inside a frame, when
+    /// painting it is all [`message_view`] would do. `None` keeps the frame's
+    /// own render for short bodies and for the roles that draw more than
+    /// their markdown.
+    fn offloaded_body(&self, msg: &DisplayMessage) -> Option<BodyJob> {
+        let draws_full_markdown = match &msg.role {
+            DisplayRole::Assistant => true,
+            DisplayRole::Thinking => {
+                thinking::tail_rows(self.thinking_lines, msg.thinking_expanded).is_none()
+            }
+            _ => false,
+        };
+        if !draws_full_markdown
+            || msg.text.len() < OFF_THREAD_BODY_BYTES
+            || msg.task_end.is_some()
+            || msg.plan_path.is_some()
+            || !msg.images.is_empty()
+        {
+            return None;
+        }
+        let style = message_style(&msg.role);
+        Some(BodyJob {
+            text: msg.text.clone(),
+            prefix: message_label(msg, &style),
+            text_style: style.text_style,
+            prefix_style: style.label_style(),
+            width: self.viewport_width,
+        })
+    }
+
     fn rebuild_line_cache(&mut self) {
         if !self.cache.needs_rebuild(self.messages.len()) {
             return;
@@ -1684,6 +1766,13 @@ impl MessagesPanel {
                 if let Some(blocks) = blocks {
                     self.upsert_instruction_segment(&id, &blocks);
                 }
+            } else if let Some(job) = self.offloaded_body(msg) {
+                let label = Line::from(Span::styled(job.prefix.to_owned(), job.prefix_style));
+                let id = self.body_worker.send(move || render_worker::body(job));
+                self.cache.push_spacer_if_needed();
+                let mut seg = Segment::with_lines(vec![label], Some(i));
+                seg.set_pending_body(id);
+                self.cache.push(seg);
             } else {
                 let view = message_view(msg, self.thinking_lines, self.viewport_width);
                 self.cache.push_spacer_if_needed();
@@ -1780,6 +1869,11 @@ impl MessagesPanel {
             return;
         };
         seg.stale = false;
+        // The worker is already laying this body out; a stand-in has nothing
+        // to reflow.
+        if seg.awaiting_body() {
+            return;
+        }
         let Some(tid) = seg.tool_id.clone() else {
             self.reflow_text_segment(seg_idx, width);
             return;

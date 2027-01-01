@@ -359,6 +359,58 @@ fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Msg {
     })
 }
 
+const MOTION_DRAWS_NOTHING: &str = "a pointer move moves nothing on screen";
+const CLICK_READS_LATER: &str = "a middle click only starts a read that reports itself";
+const CLICK_DRAWS: &str = "a left click changes the selection or the cursor";
+const WHEEL_DRAWS: &str = "a wheel tick that moves nothing owes no frame";
+
+/// Only messages that move something on screen owe a repaint; the rest report
+/// what they land through the poller that takes it in.
+#[test_case(MouseEventKind::Moved, Dirty::NO ; "motion")]
+#[test_case(MouseEventKind::Down(MouseButton::Middle), Dirty::NO ; "clipboard_read")]
+#[test_case(MouseEventKind::Up(MouseButton::Right), Dirty::NO ; "unhandled_button")]
+#[test_case(MouseEventKind::Down(MouseButton::Left), Dirty::YES ; "left_down")]
+#[test_case(MouseEventKind::Drag(MouseButton::Left), Dirty::YES ; "left_drag")]
+#[test_case(MouseEventKind::Up(MouseButton::Left), Dirty::YES ; "left_up")]
+fn mouse_msg_dirties(kind: MouseEventKind, expected: Dirty) {
+    let app = test_app();
+    let reason = match expected {
+        Dirty::YES => CLICK_DRAWS,
+        Dirty::NO => MOTION_DRAWS_NOTHING,
+    };
+    assert_eq!(
+        app.msg_dirties(&mouse_event(kind, 4, 4)),
+        expected,
+        "{reason}"
+    );
+}
+
+#[test]
+fn scroll_and_paste_dirtiness() {
+    let app = test_app();
+    let scroll = |delta| Msg::Scroll {
+        column: 1,
+        row: 1,
+        delta,
+    };
+    assert_eq!(app.msg_dirties(&scroll(0)), Dirty::NO, "{WHEEL_DRAWS}");
+    assert_eq!(app.msg_dirties(&scroll(-3)), Dirty::YES, "{WHEEL_DRAWS}");
+    assert_eq!(
+        app.msg_dirties(&Msg::Paste("hi".into())),
+        Dirty::YES,
+        "{CLICK_DRAWS}"
+    );
+    assert_eq!(
+        app.msg_dirties(&mouse_event(
+            MouseEventKind::Down(MouseButton::Middle),
+            1,
+            1
+        )),
+        Dirty::NO,
+        "{CLICK_READS_LATER}"
+    );
+}
+
 pub(crate) fn agent_msg(event: AgentEvent) -> Msg {
     agent_msg_with_run_id(event, 1)
 }

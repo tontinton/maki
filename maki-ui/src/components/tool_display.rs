@@ -28,7 +28,7 @@ use maki_agent::{
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::render_worker::RenderWorker;
+use crate::render_worker::{self, Worker};
 
 pub struct RenderCtx<'a> {
     pub started_at: Instant,
@@ -216,9 +216,10 @@ impl HighlightRequest {
 }
 
 impl ToolLines {
-    pub fn send_highlight(&self, worker: &RenderWorker) -> Option<u64> {
+    pub fn send_highlight(&self, worker: &Worker<Vec<Line<'static>>>) -> Option<u64> {
         let hl = self.highlight.as_ref()?;
-        Some(worker.send(hl.input.clone(), hl.output.clone(), hl.limits))
+        let (input, output, limits) = (hl.input.clone(), hl.output.clone(), hl.limits);
+        Some(worker.send(move || render_worker::tool_lines(input, output, limits)))
     }
 }
 

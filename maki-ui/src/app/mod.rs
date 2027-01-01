@@ -64,7 +64,7 @@ use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::terminal::ctrl_h_is_backspace;
 use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
 use arc_swap::{ArcSwap, ArcSwapOption};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use maki_agent::permissions::{PermissionManager, TaggedAnswer};
 use maki_agent::{
     AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox,
@@ -1347,6 +1347,23 @@ impl App {
         match self.typeahead.defer(msg) {
             Some((msg, sight, turn)) => self.handle_msg(msg, sight, &turn),
             None => vec![],
+        }
+    }
+
+    /// Whether {msg} can change what the next frame draws. A middle click only
+    /// starts a clipboard read, a pointer move moves nothing, and a wheel tick
+    /// that adds up to zero scrolls nothing: what any of them lands reports
+    /// itself through the poller that takes it in.
+    pub(crate) fn msg_dirties(&self, msg: &Msg) -> Dirty {
+        match msg {
+            Msg::Mouse(event) => Dirty::from(matches!(
+                event.kind,
+                MouseEventKind::Down(MouseButton::Left)
+                    | MouseEventKind::Drag(MouseButton::Left)
+                    | MouseEventKind::Up(MouseButton::Left)
+            )),
+            Msg::Scroll { delta, .. } => Dirty::from(*delta != 0),
+            Msg::Key(_) | Msg::Paste(_) | Msg::Agent(_) => Dirty::YES,
         }
     }
 

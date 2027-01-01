@@ -83,5 +83,9 @@ harness = false
 name = "streaming"
 harness = false
 
+[[bench]]
+name = "frames"
+harness = false
+
 [lints]
 workspace = true

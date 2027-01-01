@@ -670,6 +670,39 @@ fn tick_drains_the_highlight_worker() {
     );
 }
 
+const BODY_LINE: &str = "a long line of thinking that fills a row\n";
+const BODY_STANDIN: &str = "a big body first shows its label, not a blocked frame";
+const BODY_LANDED: &str = "the worker's lines replace the stand-in";
+const BODY_WAITING: &str = "a big body stays with the worker until tick takes it in";
+
+/// A body too big to lay out inside a frame is painted on the worker: the
+/// frame that first sees it puts a stand-in up, and `tick` swaps the worked
+/// lines in when they land.
+#[test]
+fn big_body_is_laid_out_on_the_worker() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let lines = OFF_THREAD_BODY_BYTES / BODY_LINE.len() + 1;
+    panel.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        BODY_LINE.repeat(lines),
+    ));
+    rebuild(&mut panel);
+
+    let seg = panel.cache.get(0).expect("the message takes a segment");
+    assert!(seg.awaiting_body(), "{BODY_WAITING}");
+    assert!(seg.lines().len() <= 1, "{BODY_STANDIN}");
+
+    let deadline = Instant::now() + HIGHLIGHT_DEADLINE;
+    while panel.tick() == Dirty::NO {
+        assert!(Instant::now() < deadline, "{BODY_WAITING}");
+        std::thread::yield_now();
+    }
+
+    let seg = panel.cache.get(0).expect("the segment outlives the result");
+    assert!(!seg.awaiting_body(), "{BODY_LANDED}");
+    assert!(seg.lines().len() >= lines, "{BODY_LANDED}");
+}
+
 #[test]
 fn new_tool_after_in_place_update() {
     let mut panel = panel_with_tools(&[("t1", "bash")]);

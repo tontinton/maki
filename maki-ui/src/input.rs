@@ -6,9 +6,16 @@ use std::future::pending;
 use std::io;
 use std::time::Duration;
 
-use crossterm::event::{self, Event, EventStream};
+use crossterm::event::{self, Event, EventStream, MouseEventKind};
 use futures::StreamExt;
 use tracing::warn;
+
+/// Whether nothing on screen reads {event}: pointer motion is reported by the
+/// terminal whenever the mouse moves, and every handler ignores it, so it
+/// must not cost a message, a frame or the latency of either.
+pub(crate) fn is_ignored(event: &Event) -> bool {
+    matches!(event, Event::Mouse(m) if m.kind == MouseEventKind::Moved)
+}
 
 pub(crate) struct InputReader {
     /// `None` while paused, so no reader waits on the tty.

@@ -163,6 +163,64 @@ pub fn code_block_start(text: &str, offset: usize) -> usize {
     offset
 }
 
+/// Where the part of `text` that later text can still rewrite ends.
+///
+/// A streaming renderer paints everything before this offset once and keeps
+/// those lines: appending can never change them. What stays after it is the
+/// unfinished end of the document: a line without its newline, a code fence
+/// without its close, or a run of table-shaped rows that a separator row or
+/// one more row can still turn into a table. A cut only lands right after a
+/// complete, non-blank line.
+pub fn stable_prefix(text: &str) -> usize {
+    let mut cut = 0;
+    let mut pos = 0;
+    while let Some(nl) = text[pos..].find('\n') {
+        let rest = &text[pos..];
+        let line = &rest[..nl];
+        if line.starts_with("```")
+            && let Some(fence) = find_code_fence(rest)
+            && fence.before_end == 0
+        {
+            // Only the newline after the closing line makes it complete: the
+            // close itself would still take trailing text.
+            let after = pos + fence.block_end;
+            if !fence.closed || !text[after..].starts_with('\n') {
+                break;
+            }
+            pos = after + 1;
+            cut = pos;
+            continue;
+        }
+        if line.trim_start().starts_with('|') {
+            // [`split_normal_blocks`] reads a run of table-shaped rows as one
+            // table once a separator row turns up in it, and a line starting
+            // with a pipe joins the table while it ends the text.
+            let mut run_end = pos;
+            let ended = loop {
+                let Some(nl) = text[run_end..].find('\n') else {
+                    break false;
+                };
+                if !text[run_end..][..nl].trim_start().starts_with('|') {
+                    break true;
+                }
+                run_end += nl + 1;
+            };
+            if !ended {
+                break;
+            }
+            pos = run_end;
+            cut = run_end;
+            continue;
+        }
+        let line_end = pos + nl + 1;
+        if !line.is_empty() {
+            cut = line_end;
+        }
+        pos = line_end;
+    }
+    cut
+}
+
 /// Yields each fence with its base offset, because [`CodeFence`] positions
 /// count from where the search started, not from the start of the text.
 struct CodeFences<'a> {
@@ -432,6 +490,7 @@ struct CodeFence<'a> {
     lang: &'a str,
     code: &'a str,
     block_end: usize,
+    closed: bool,
 }
 
 fn find_code_fence(text: &str) -> Option<CodeFence<'_>> {
@@ -498,6 +557,7 @@ fn find_code_fence(text: &str) -> Option<CodeFence<'_>> {
             lang,
             code,
             block_end,
+            closed: close.is_some(),
         });
     }
     None
@@ -1164,6 +1224,19 @@ mod tests {
             panic!("expected Code")
         };
         assert_eq!(code, "foo\nbar");
+    }
+
+    #[test_case("one\ntwo" => 4 ; "a_partial_line_stays")]
+    #[test_case("one\n\n" => 4 ; "blanks_wait_for_the_next_line")]
+    #[test_case("one\n\n\ntwo\n" => 10 ; "blanks_between_paragraphs")]
+    #[test_case("one\n```rust\nfn x() {}\n" => 4 ; "an_open_fence_stays")]
+    #[test_case("one\n```\nx\n```\n" => 14 ; "a_closed_fence_commits")]
+    #[test_case("one\n```\nx\n```" => 4 ; "a_close_without_its_newline_stays")]
+    #[test_case("| A |\n| - |\n| 1 |\n" => 0 ; "a_table_at_the_end_stays")]
+    #[test_case("| A |\n| - |\n| 1 |\nafter\n" => 24 ; "a_terminated_table_commits")]
+    #[test_case("para\n| A |\n| - |\n| 1 |\n" => 5 ; "only_the_paragraph_before_a_table_commits")]
+    fn stable_prefix_stops_where_later_text_can_still_rewrite(text: &str) -> usize {
+        stable_prefix(text)
     }
 
     #[test]

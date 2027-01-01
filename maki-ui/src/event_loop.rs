@@ -86,7 +86,7 @@ use crate::components::model_picker::PickerMemory;
 use crate::components::usage_modal::{ProviderQuota, UsageFetchState};
 use crate::components::{Action, ExitRequest};
 use crate::decor_worker;
-use crate::input::InputReader;
+use crate::input::{self, InputReader};
 use crate::present::{Caret, present};
 use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
 use crate::{AppSession, OpenSession};
@@ -300,6 +300,67 @@ impl SessionStatus {
         match self {
             Self::NeedsInput(attention) => Some(attention),
             Self::Working | Self::Idle => None,
+        }
+    }
+}
+
+/// A read answers the plugin and moves nothing on screen; everything else a
+/// plugin asks of a session can open, close or change a tab.
+fn session_request_draws(req: &SessionRequest) -> Dirty {
+    match req {
+        SessionRequest::List
+        | SessionRequest::Live
+        | SessionRequest::Current
+        | SessionRequest::Read { .. } => Dirty::NO,
+        SessionRequest::New { .. }
+        | SessionRequest::Prompt { .. }
+        | SessionRequest::Focus { .. }
+        | SessionRequest::Delete { .. }
+        | SessionRequest::SetMode { .. }
+        | SessionRequest::SetTitle { .. } => Dirty::YES,
+    }
+}
+
+fn model_request_draws(req: &ModelRequest) -> Dirty {
+    match req {
+        ModelRequest::Get | ModelRequest::Available => Dirty::NO,
+        ModelRequest::Set { .. } => Dirty::YES,
+    }
+}
+
+fn task_request_draws(req: &TaskRequest) -> Dirty {
+    match req {
+        TaskRequest::List => Dirty::NO,
+        TaskRequest::Focus { .. } | TaskRequest::Remove { .. } | TaskRequest::Stop { .. } => {
+            Dirty::YES
+        }
+    }
+}
+
+fn input_request_draws(req: &InputRequest) -> Dirty {
+    match req {
+        InputRequest::Read => Dirty::NO,
+        InputRequest::Edit(_) | InputRequest::Decorate(_) | InputRequest::Submit(_) => Dirty::YES,
+    }
+}
+
+/// One raw terminal event, translated for the app.
+struct Translated {
+    msg: Option<Msg>,
+    /// Events drained while coalescing a burst, handed to the next pass.
+    leftover: Option<Event>,
+    /// A frame is owed even though no message was built.
+    dirty: Dirty,
+}
+
+/// The first event in a burst that is not ignored, dropping the ignored ones
+/// before it. The event that ends the burst comes back so it is handled next
+/// instead of lost.
+fn skip_ignored(mut next: impl FnMut() -> Option<Event>) -> Option<Event> {
+    loop {
+        let event = next()?;
+        if !input::is_ignored(&event) {
+            return Some(event);
         }
     }
 }
@@ -1281,15 +1342,17 @@ impl<'t> EventLoop<'t> {
                 paint_in
             };
             match self.next_wake(wait).await {
-                // Any event can change the screen, so paint after handling it
-                // rather than asking every handler to prove it did.
-                Some(wake) => {
-                    dirty = Dirty::YES;
-                    input_owed |= matches!(wake, Wake::Input(_));
-                    if let Err(e) = self.handle_wake(wake) {
-                        break Err(e);
+                // A wake only owes a frame when it changed what the frame
+                // draws: motion, a plugin's round-trip answer and a worker's
+                // completion are all handled without repainting, and what they
+                // land is reported by the pollers `tick` runs next.
+                Some(wake) => match self.handle_wake(wake) {
+                    Ok((owed, typed)) => {
+                        dirty |= owed;
+                        input_owed |= typed;
                     }
-                }
+                    Err(e) => break Err(e),
+                },
                 // Only the clock moved, so motion alone owes the frame. The
                 // cadence is the one from before the sleep, so motion that
                 // just stopped still gets a last paint to clear itself off
@@ -1340,23 +1403,56 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    fn handle_wake(&mut self, wake: Wake) -> Result<()> {
-        match wake {
-            Wake::Input(ev) => self.handle_input(ev),
-            Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
+    /// Reports whether the wake changed what the frame draws, and whether the
+    /// user typed into it: a keypress's frame skips the frame budget, while
+    /// motion, a round-trip answer or a worker's wake owes no frame at all
+    /// until a poller in `tick` reports what it landed.
+    fn handle_wake(&mut self, wake: Wake) -> Result<(Dirty, bool)> {
+        let dirty = match wake {
+            Wake::Input(ev) => return Ok(self.handle_input(ev)),
             Wake::Ui(action) => self.handle_ui_action(action),
-            Wake::PluginWindow | Wake::Decor => {}
-            Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
-            Wake::Shell(i, event) => self.sessions[i].app.handle_shell_event(event),
-            Wake::Warn(warning) => self.focused_app().flash(warning),
-            Wake::Pack(preparation) => self.finish_pack(*preparation),
-            Wake::SessionOpened(answer) => self.finish_open(answer),
-            Wake::LoggedIn(pick, Ok(spec)) => self.wait_for_slot(spec, Wanted::Pick(pick)),
-            Wake::LoggedIn(pick, Err(error)) => self.refuse_pick(pick.origin, error.to_string()),
-            Wake::ModelsDiscovered => self.rebuild_models(),
-            Wake::SlotBuilt(landed) => self.land_slot(landed),
-        }
-        Ok(())
+            // Nothing to handle: the tick after every wake takes in what the
+            // worker finished or the plugin wrote.
+            Wake::PluginWindow | Wake::Decor => Dirty::NO,
+            Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
+            Wake::Agent(i, envelope) => {
+                self.handle_agent(i, envelope);
+                Dirty::YES
+            }
+            Wake::Shell(i, event) => {
+                self.sessions[i].app.handle_shell_event(event);
+                Dirty::YES
+            }
+            Wake::Warn(warning) => {
+                self.focused_app().flash(warning);
+                Dirty::YES
+            }
+            Wake::Pack(preparation) => {
+                self.finish_pack(*preparation);
+                Dirty::YES
+            }
+            Wake::SessionOpened(answer) => {
+                self.finish_open(answer);
+                Dirty::YES
+            }
+            Wake::LoggedIn(pick, Ok(spec)) => {
+                self.wait_for_slot(spec, Wanted::Pick(pick));
+                Dirty::YES
+            }
+            Wake::LoggedIn(pick, Err(error)) => {
+                self.refuse_pick(pick.origin, error.to_string());
+                Dirty::YES
+            }
+            Wake::ModelsDiscovered => {
+                self.rebuild_models();
+                Dirty::YES
+            }
+            Wake::SlotBuilt(landed) => {
+                self.land_slot(landed);
+                Dirty::YES
+            }
+        };
+        Ok((dirty, false))
     }
 
     /// The one save trigger. A checkpoint writes only on a real change, so
@@ -1452,9 +1548,9 @@ impl<'t> EventLoop<'t> {
         for _ in 0..DRAIN_BUDGET {
             match self.pending_wake().await {
                 Some(wake) => {
-                    input |= matches!(wake, Wake::Input(_));
-                    self.handle_wake(wake)?;
-                    dirty = Dirty::YES;
+                    let (owed, typed) = self.handle_wake(wake)?;
+                    dirty |= owed;
+                    input |= typed;
                 }
                 None => break,
             }
@@ -1498,19 +1594,27 @@ impl<'t> EventLoop<'t> {
         Ok((dirty, input))
     }
 
-    fn handle_ui_action(&mut self, action: UiAction) {
+    /// Reports whether the action changed what the frame draws. A plugin's
+    /// reads and other round trips are answered without repainting: a status
+    /// plugin asking for the model list every few seconds must not owe a
+    /// frame for the answer it got.
+    fn handle_ui_action(&mut self, action: UiAction) -> Dirty {
         match action {
             UiAction::Flash(msg) => {
                 self.focused_app().flash(msg);
+                Dirty::YES
             }
             UiAction::SetWindowTitle(title) => {
                 if let Err(error) = terminal::set_window_title(&title) {
                     warn!(%error, "failed to set window title");
                 }
+                Dirty::NO
             }
             UiAction::OpenEditor { path, reply_tx } => {
                 let code = self.open_editor(self.focused, &path);
                 let _ = reply_tx.send(code);
+                // The editor owned the terminal; the screen is repainted whole.
+                Dirty::YES
             }
             UiAction::OpenWin {
                 session,
@@ -1523,24 +1627,35 @@ impl<'t> EventLoop<'t> {
                 let Some(idx) = self.tab_of(session) else {
                     debug!(session = ?session, "open_win for a session open in no tab, closed");
                     let _ = event_tx.send(WinEvent::Close);
-                    return;
+                    return Dirty::NO;
                 };
                 self.sessions[idx]
                     .app
                     .float_mgr
                     .open(buf, config, focus, event_tx, cmd_rx);
+                Dirty::YES
             }
             UiAction::Session { req, reply_tx } => {
+                let view = session_request_draws(&req);
                 self.handle_session_request(req, reply_tx);
+                view
             }
-            UiAction::ExportSession { id, reply_tx } => match self.position(id) {
-                Some(idx) => {
-                    let _ = reply_tx.send(Ok(self.sessions[idx].app.export()));
+            UiAction::ExportSession { id, reply_tx } => {
+                match self.position(id) {
+                    Some(idx) => {
+                        let _ = reply_tx.send(Ok(self.sessions[idx].app.export()));
+                    }
+                    None => self.answer_from_disk(id, reply_tx, |session| {
+                        Ok(SessionExport::stored(session))
+                    }),
                 }
-                None => self
-                    .answer_from_disk(id, reply_tx, |session| Ok(SessionExport::stored(session))),
-            },
-            UiAction::Model { req, reply_tx } => self.handle_model_request(req, reply_tx),
+                Dirty::NO
+            }
+            UiAction::Model { req, reply_tx } => {
+                let view = model_request_draws(&req);
+                self.handle_model_request(req, reply_tx);
+                view
+            }
             UiAction::ProviderUsage { slug, reply_tx } => {
                 let slots = self
                     .sessions
@@ -1550,23 +1665,31 @@ impl<'t> EventLoop<'t> {
                 tokio::spawn(async move {
                     let _ = reply_tx.send(provider_usage_reply(slots, slug).await);
                 });
+                Dirty::NO
             }
             UiAction::Input { req, reply_tx } => {
+                let view = input_request_draws(&req);
                 let (reply, actions) = self.handle_input_request(req);
                 let _ = reply_tx.send(reply);
                 self.dispatch(self.focused, actions);
+                view
             }
             UiAction::Task { req, reply_tx } => {
+                let view = task_request_draws(&req);
                 let _ = reply_tx.send(self.handle_task_request(req));
+                view
             }
             UiAction::Plan { req, reply_tx } => {
                 let _ = reply_tx.send(self.handle_plan_request(req));
+                Dirty::NO
             }
             UiAction::WinSaveView { reply_tx } => {
                 let _ = reply_tx.send(self.focused_app().win_view());
+                Dirty::NO
             }
             UiAction::WinRestView { scroll_top } => {
                 self.focused_app().scroll_to_row(scroll_top);
+                Dirty::YES
             }
             // Answered before dispatching, which can hold the loop for as long
             // as `$EDITOR` is open.
@@ -1578,6 +1701,7 @@ impl<'t> EventLoop<'t> {
                 let (handled, actions) = self.focused_app().run_action(action, Some(&caller));
                 let _ = reply_tx.send(handled);
                 self.dispatch(self.focused, actions);
+                Dirty::YES
             }
             // Only the focused tab can be holding keys. A tab that loses focus
             // hands them over in `set_focused`.
@@ -1585,21 +1709,26 @@ impl<'t> EventLoop<'t> {
                 let actions = self.focused_app().keybind_done(ticket);
                 self.dispatch(self.focused, actions);
                 self.replay_typeahead();
+                Dirty::YES
             }
             UiAction::KeybindFallback(ticket) => {
                 let actions = self.focused_app().keybind_fallback(ticket);
                 self.dispatch(self.focused, actions);
+                Dirty::YES
             }
             UiAction::PluginUnloaded(plugin) => {
                 for rt in &mut self.sessions {
                     rt.app.clear_plugin_marks(&plugin);
                 }
+                Dirty::YES
             }
             UiAction::ChatItem { session, item } => {
                 // A straggler after `/new` finds no tab and is dropped.
-                if let Some(rt) = self.sessions.iter_mut().find(|rt| rt.id() == session) {
-                    rt.app.handle_chat_item(&item);
-                }
+                let Some(rt) = self.sessions.iter_mut().find(|rt| rt.id() == session) else {
+                    return Dirty::NO;
+                };
+                rt.app.handle_chat_item(&item);
+                Dirty::YES
             }
             UiAction::RunCommand {
                 cmdline,
@@ -1613,10 +1742,12 @@ impl<'t> EventLoop<'t> {
                     Ok(actions) => {
                         let _ = reply_tx.send(Ok(()));
                         self.dispatch(self.focused, actions);
+                        Dirty::YES
                     }
                     Err(e) => {
                         warn!(cmdline, depth, error = %e, "run_command refused");
                         let _ = reply_tx.send(Err(e));
+                        Dirty::NO
                     }
                 }
             }
@@ -1626,23 +1757,29 @@ impl<'t> EventLoop<'t> {
                 envelope,
             } => {
                 // A straggler after `/new` finds no tab and is dropped.
-                if let Some(idx) = self.sessions.iter().position(|rt| rt.id() == session) {
-                    self.sessions[idx].app.deliver(*envelope, Some(plugin));
-                }
+                let Some(idx) = self.sessions.iter().position(|rt| rt.id() == session) else {
+                    return Dirty::NO;
+                };
+                self.sessions[idx].app.deliver(*envelope, Some(plugin));
+                Dirty::YES
             }
             UiAction::PluginTaskOpened {
                 session,
                 plugin,
                 info,
             } => {
-                if let Some(rt) = self.sessions.iter_mut().find(|rt| rt.id() == session) {
-                    rt.app.open_plugin_task(&info, plugin);
-                }
+                let Some(rt) = self.sessions.iter_mut().find(|rt| rt.id() == session) else {
+                    return Dirty::NO;
+                };
+                rt.app.open_plugin_task(&info, plugin);
+                Dirty::YES
             }
             UiAction::PluginTaskEnded { session, id, end } => {
-                if let Some(rt) = self.sessions.iter_mut().find(|rt| rt.id() == session) {
-                    rt.app.end_task(&id, end.into());
-                }
+                let Some(rt) = self.sessions.iter_mut().find(|rt| rt.id() == session) else {
+                    return Dirty::NO;
+                };
+                rt.app.end_task(&id, end.into());
+                Dirty::YES
             }
         }
     }
@@ -2428,28 +2565,43 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Handles one input event plus any leftover produced while coalescing
-    /// bursts of scroll/drag events.
-    fn handle_input(&mut self, raw: Event) {
+    /// bursts of scroll/drag events. Reports whether the screen is owed a
+    /// frame and whether the user typed, which is what lets a keypress skip
+    /// the frame budget.
+    fn handle_input(&mut self, raw: Event) -> (Dirty, bool) {
+        let mut dirty = Dirty::NO;
+        let mut typed = false;
         let mut pending = Some(raw);
         while let Some(ev) = pending.take() {
-            let (msg, leftover) = self.translate(ev);
-            if let Some(msg) = msg {
-                let actions = self.sessions[self.focused].app.update(msg);
-                self.dispatch(self.focused, actions);
-            }
-            pending = leftover;
+            let translated = self.translate(ev);
+            dirty |= translated.dirty;
+            pending = translated.leftover;
+            let Some(msg) = translated.msg else {
+                continue;
+            };
+            typed |= matches!(msg, Msg::Key(_) | Msg::Paste(_));
+            let app = &mut self.sessions[self.focused].app;
+            dirty |= app.msg_dirties(&msg);
+            let actions = app.update(msg);
+            self.dispatch(self.focused, actions);
         }
+        (dirty, typed)
     }
 
-    fn translate(&mut self, raw: Event) -> (Option<Msg>, Option<Event>) {
+    fn translate(&mut self, raw: Event) -> Translated {
+        let quiet = || Translated {
+            msg: None,
+            leftover: None,
+            dirty: Dirty::NO,
+        };
         match raw {
             Event::FocusGained => {
                 self.focus.report(Focus::Focused);
-                (None, None)
+                quiet()
             }
             Event::FocusLost => {
                 self.focus.report(Focus::Unfocused);
-                (None, None)
+                quiet()
             }
             // The one place the host's view of a keypress is normalized, so
             // it can never disagree with the identity a plugin is handed. A
@@ -2459,39 +2611,61 @@ impl<'t> EventLoop<'t> {
             // key's turn, so the app settles that before anyone sees the key.
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 self.focus.note_input();
-                (
-                    Some(Msg::Key(Key::from_event(key).map_or(key, KeyEvent::from))),
-                    None,
-                )
+                Translated {
+                    msg: Some(Msg::Key(Key::from_event(key).map_or(key, KeyEvent::from))),
+                    ..quiet()
+                }
             }
-            Event::Key(_) => (None, None),
+            // Releases and repeats change nothing; only the press does.
+            Event::Key(_) => quiet(),
             Event::Paste(text) => {
                 self.focus.note_input();
-                (Some(Msg::Paste(text)), None)
+                Translated {
+                    msg: Some(Msg::Paste(text)),
+                    ..quiet()
+                }
             }
             Event::Mouse(mouse) => {
                 self.focus.note_input();
                 self.translate_mouse(mouse)
             }
+            // The new size redraws the screen even though no message was
+            // built for it.
             Event::Resize(..) => {
                 terminal_image::invalidate_if_font_changed();
-                (None, None)
+                Translated {
+                    dirty: Dirty::YES,
+                    ..quiet()
+                }
             }
         }
     }
 
-    fn translate_mouse(&mut self, mouse: CtMouseEvent) -> (Option<Msg>, Option<Event>) {
+    fn translate_mouse(&mut self, mouse: CtMouseEvent) -> Translated {
+        let built = |msg, leftover| Translated {
+            msg: Some(msg),
+            leftover,
+            dirty: Dirty::NO,
+        };
         match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let scroll_lines = self.focused_app().ui_config.mouse_scroll_lines;
                 let (msg, leftover) = self.aggregate_scroll(mouse, scroll_lines);
-                (Some(msg), leftover)
+                built(msg, leftover)
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let (drag, leftover) = self.coalesce_drag(mouse);
-                (Some(Msg::Mouse(drag)), leftover)
+                built(Msg::Mouse(drag), leftover)
             }
-            _ => (Some(Msg::Mouse(mouse)), None),
+            // Nothing reads pointer motion, so the burst the terminal queued
+            // behind it is one nothing: the first event that is not motion is
+            // kept for the next pass and the rest of the motion is dropped.
+            MouseEventKind::Moved => Translated {
+                msg: None,
+                leftover: skip_ignored(|| self.input.try_next()),
+                dirty: Dirty::NO,
+            },
+            _ => built(Msg::Mouse(mouse), None),
         }
     }
 
@@ -3086,6 +3260,44 @@ mod tests {
 
     const OBSERVATION: &str = "failed";
     const ASKED_TOOL: &str = "bash";
+
+    const NEXT_EVENT_LOST: &str = "the event after a burst of motion must be handed on";
+    const STILL_QUEUED: &str = "whatever came after the burst stays queued";
+    const MOTION_IS_QUIET: &str = "pure motion leaves nothing to handle";
+
+    fn motion() -> Event {
+        Event::Mouse(CtMouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 3,
+            row: 4,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        })
+    }
+
+    fn key_press() -> Event {
+        Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('x'),
+            crossterm::event::KeyModifiers::NONE,
+        ))
+    }
+
+    /// A terminal reports pointer motion in bursts, and nothing reads it, so
+    /// the burst collapses to whatever came after it.
+    #[test]
+    fn motion_burst_is_skipped_to_the_next_event() {
+        let mut queued = VecDeque::from([motion(), motion(), key_press(), motion()]);
+        let leftover = skip_ignored(|| queued.pop_front());
+        assert!(matches!(leftover, Some(Event::Key(_))), "{NEXT_EVENT_LOST}");
+        assert_eq!(queued.len(), 1, "{STILL_QUEUED}");
+
+        let mut only_motion = VecDeque::from([motion(), motion()]);
+        assert!(
+            skip_ignored(|| only_motion.pop_front()).is_none(),
+            "{MOTION_IS_QUIET}"
+        );
+        let mut empty = VecDeque::new();
+        assert!(skip_ignored(|| empty.pop_front()).is_none());
+    }
     const OTHER_TOOL: &str = "write";
     const USER_TEXT: &str = "hello";
     const SHELL_RESULT: &str = "command finished";

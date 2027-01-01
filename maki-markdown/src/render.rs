@@ -110,6 +110,26 @@ pub fn render(text: &str, width: u16) -> Vec<Line> {
     Renderer::new().render(text, width)
 }
 
+/// Code blocks and tables a render has already used, so a caller painting a
+/// document in pieces carries the highlighter and table-width caches on to
+/// the next piece.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Slots {
+    pub code: usize,
+    pub tables: usize,
+}
+
+/// One piece of a document, see [`Renderer::render_at`].
+pub struct Rendered {
+    pub lines: Vec<Line>,
+    pub slots: Slots,
+    /// The piece starts or ends with a block that draws its own blank lines
+    /// around itself, a code fence or a table, so what sits next to the piece
+    /// needs a blank line between them.
+    pub padded_start: bool,
+    pub padded_end: bool,
+}
+
 /// Reuses highlighter and table-width caches across calls so streaming
 /// (successive prefixes of a growing message) doesn't re-highlight completed
 /// code lines. Caches are flushed automatically when the syntax theme changes.
@@ -167,6 +187,17 @@ impl Renderer {
     }
 
     pub fn render(&mut self, text: &str, width: u16) -> Vec<Line> {
+        let rendered = self.render_at(text, width, Slots::default());
+        self.highlighters.truncate(rendered.slots.code);
+        self.table_col_widths.truncate(rendered.slots.tables);
+        rendered.lines
+    }
+
+    /// [`Self::render`] for one piece of a document: the first code block and
+    /// table in {text} are numbered from `slots`, so a streaming caller reuses
+    /// the state earlier pieces left behind instead of highlighting everything
+    /// again. Hands back the slots the piece consumed.
+    pub fn render_at(&mut self, text: &str, width: u16, slots: Slots) -> Rendered {
         let theme_gen = maki_highlight::theme_generation();
         if theme_gen != self.theme_gen {
             self.highlighters.clear();
@@ -174,10 +205,18 @@ impl Renderer {
         }
         let text = text.trim_start_matches('\n');
         let blocks = parse(text);
+        let padded_start = matches!(
+            blocks.first(),
+            Some(Block::Code { .. } | Block::Table { .. })
+        );
+        let padded_end = matches!(
+            blocks.last(),
+            Some(Block::Code { .. } | Block::Table { .. })
+        );
         let mut lines: Vec<Line> = Vec::new();
         let mut state = RenderState {
-            code_idx: 0,
-            table_idx: 0,
+            code_idx: slots.code,
+            table_idx: slots.tables,
             highlighters: &mut self.highlighters,
             table_col_widths: &mut self.table_col_widths,
             incremental: self.incremental,
@@ -191,10 +230,16 @@ impl Renderer {
             render_block(block, &mut lines, &mut state, &ctx);
         }
 
-        state.highlighters.truncate(state.code_idx);
-        state.table_col_widths.truncate(state.table_idx);
         finalize_lines(&mut lines);
-        lines
+        Rendered {
+            lines,
+            slots: Slots {
+                code: state.code_idx,
+                tables: state.table_idx,
+            },
+            padded_start,
+            padded_end,
+        }
     }
 }
 

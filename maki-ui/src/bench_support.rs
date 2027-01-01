@@ -1,17 +1,22 @@
 //! A bench links this crate from outside, so the few private items it needs
 //! to build an `App` and drive its input get a public door here.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crossterm::event::Event;
 use maki_agent::permissions::PermissionManager;
-use maki_agent::{McpConfigErrors, McpSnapshotReader, SnapshotSpan, SpanStyle};
+use maki_agent::{
+    AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, SnapshotSpan, SpanStyle,
+};
 use maki_config::{PermissionsConfig, ProjectConfig, SessionDefaults, UiConfig};
+use maki_lua::test_support::HintWriterHandle;
 use maki_lua::{
-    EventHandle, HintReader, InputEdit, InputRule, InputRulesReader, KeymapReader,
-    LuaCommandReader, PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule, TextEdit,
+    EventHandle, InputEdit, InputRule, InputRulesReader, KeymapReader, LuaCommandReader,
+    PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule, TextEdit,
 };
 use maki_providers::{Model, ModelTier};
 use maki_storage::StateDir;
@@ -19,11 +24,30 @@ use ratatui::layout::Rect;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::OpenSession;
-use crate::app::App;
+use crate::app::{App, Msg};
 use crate::components::streaming_content::StreamingContent;
 use crate::components::tool_display::{RoleStyle, assistant_style, thinking_style};
+use crate::components::{DisplayMessage, DisplayRole};
+use crate::repaint::Dirty;
 use crate::storage_writer::StorageWriter;
 use crate::text_buffer::{Decoration, Mark, RuleSet, VirtTextPos};
+
+type HeartbeatWriter = RefCell<Option<HintWriterHandle>>;
+
+thread_local! {
+    /// The publishing end paired with the last bench app's hint reader. A bench
+    /// builds one app at a time, so the reader a heartbeat is replayed into is
+    /// the one the app under test polls.
+    static HEARTBEAT_WRITER: HeartbeatWriter = const { RefCell::new(None) };
+}
+
+/// Which side of the transcript a seeded row stands for.
+#[derive(Clone, Copy)]
+pub enum SeedRole {
+    User,
+    Assistant,
+    Thinking,
+}
 
 const CWD: &str = "/tmp";
 const INPUT_HISTORY_SIZE: usize = 100;
@@ -57,6 +81,12 @@ const INSTANT_REVEAL: u64 = 0;
 /// building after the catalogue drops a model. {storage} should be a scratch
 /// dir, because the fresh session takes a claim in it.
 pub fn app(storage: StateDir) -> App {
+    app_with_config(storage, UiConfig::default())
+}
+
+pub fn app_with_config(storage: StateDir, ui_config: UiConfig) -> App {
+    let (hint_writer, hint_reader) = maki_lua::test_support::hint_writer_pair();
+    HEARTBEAT_WRITER.with(|slot| *slot.borrow_mut() = Some(hint_writer));
     let model = Model::from_tier(PROVIDER, ModelTier::Medium).expect("provider has a default");
     let tab = OpenSession::fresh(&model.spec(), CWD, &storage);
     let writer = Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0));
@@ -76,10 +106,10 @@ pub fn app(storage: StateDir) -> App {
         McpConfigErrors::new(PathBuf::new()),
         LuaCommandReader::empty(),
         KeymapReader::empty(),
-        HintReader::empty(),
+        hint_reader,
         InputRulesReader::empty(),
         writer,
-        UiConfig::default(),
+        ui_config,
         SessionDefaults::default(),
         INPUT_HISTORY_SIZE,
         permissions,
@@ -90,6 +120,60 @@ pub fn app(storage: StateDir) -> App {
 
 pub fn input_value(app: &App) -> &str {
     app.input_box.buffer.value()
+}
+
+/// Lands {rows} in the main chat the way a resumed session restores them.
+pub fn seed_history(app: &mut App, rows: Vec<(SeedRole, String)>) {
+    let messages = rows
+        .into_iter()
+        .map(|(role, text)| {
+            let role = match role {
+                SeedRole::User => DisplayRole::User,
+                SeedRole::Assistant => DisplayRole::Assistant,
+                SeedRole::Thinking => DisplayRole::Thinking,
+            };
+            DisplayMessage::new(role, text)
+        })
+        .collect();
+    app.chats[0].load_messages(messages);
+}
+
+/// Rows still waiting on the render worker, so a bench settles them with
+/// [`tick`] before it measures steady state.
+pub fn pending_text_renders(app: &App) -> usize {
+    app.chats[0].pending_text_renders()
+}
+
+/// One agent event through the same `Msg` the event loop dispatches.
+pub fn agent_event(app: &mut App, event: AgentEvent) -> Dirty {
+    let envelope = Envelope {
+        event,
+        subagent: None,
+        run_id: app.run_id,
+    };
+    dispatch_msg(app, Msg::Agent(Box::new(envelope)))
+}
+
+/// Whether the input layer drops {event} before it becomes a message.
+pub fn drops_input_event(event: &Event) -> bool {
+    crate::input::is_ignored(event)
+}
+
+pub fn dispatch_msg(app: &mut App, msg: Msg) -> Dirty {
+    let dirty = app.msg_dirties(&msg);
+    let _ = app.update(msg);
+    dirty
+}
+
+/// A status plugin's heartbeat: the Lua thread re-publishes the segment the
+/// tab already shows and the loop polls it.
+pub fn noop_wake_dirty(app: &mut App) -> Dirty {
+    HEARTBEAT_WRITER.with(|slot| {
+        if let Some(writer) = slot.borrow().as_ref() {
+            writer.publish(Vec::new(), Vec::new());
+        }
+    });
+    app.tick()
 }
 
 /// Lands the text the way history recall does, with the cursor parked at

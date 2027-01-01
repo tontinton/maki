@@ -1,5 +1,5 @@
 use crate::animation::Typewriter;
-use crate::render_worker::RenderWorker;
+use crate::render_worker::Worker;
 use crate::repaint::Dirty;
 use crate::terminal_image::InlineImage;
 use crate::theme;
@@ -11,7 +11,7 @@ use super::super::code_view::SectionFlags;
 use super::super::tool_display::{ElapsedSpan, HighlightRequest, RevealSpan, ToolLines};
 use ratatui::text::{Line, Span};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
 use std::mem;
 use std::ops::Range;
@@ -44,10 +44,52 @@ pub fn instruction_parent(id: &str) -> Option<&str> {
     id.strip_suffix(INST_SUFFIX)
 }
 
-#[derive(Clone, Copy, Default)]
-struct CachedHeight {
-    at_width: u16,
-    height: u16,
+/// Every how many lines the sampled row index keeps a checkpoint.
+const ROW_SAMPLE_LINES: usize = 32;
+
+/// Rows below the row being sought inside which walking up from the last line
+/// is cheaper than building the sampled index: a screen or two of rows.
+const SEARCH_FROM_END_ROWS: u32 = 512;
+
+/// Display rows a segment's lines take at one width. The total is measured on
+/// the first ask; the sampled row index is built only when a row far from the
+/// bottom is sought, so drawing the tail of a huge reply measures a screen,
+/// not the whole segment.
+#[derive(Default)]
+struct Metrics {
+    width: u16,
+    rows: u32,
+    /// `samples[i]` is the row line `i * ROW_SAMPLE_LINES` starts at.
+    samples: Option<Vec<u32>>,
+}
+
+impl Metrics {
+    fn measure(lines: &[Line<'_>], width: u16, body_width: u16) -> Self {
+        let mut measure = wrap::Measure::new(body_width);
+        Self {
+            width,
+            rows: lines.iter().fold(0u32, |rows, line| {
+                rows.saturating_add(u32::from(measure.rows(line)))
+            }),
+            samples: None,
+        }
+    }
+
+    /// Rows of `lines[..i * ROW_SAMPLE_LINES]`, built on first ask.
+    fn sampled(&mut self, lines: &[Line<'_>], body_width: u16) -> &[u32] {
+        self.samples.get_or_insert_with(|| {
+            let mut measure = wrap::Measure::new(body_width);
+            let mut samples = Vec::with_capacity(lines.len() / ROW_SAMPLE_LINES + 1);
+            let mut rows = 0u32;
+            for (i, line) in lines.iter().enumerate() {
+                if i % ROW_SAMPLE_LINES == 0 {
+                    samples.push(rows);
+                }
+                rows = rows.saturating_add(u32::from(measure.rows(line)));
+            }
+            samples
+        })
+    }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -70,7 +112,7 @@ impl HighlightKey {
 
 #[derive(Default)]
 pub(super) struct Segment {
-    lines: Vec<Line<'static>>,
+    lines: Arc<Vec<Line<'static>>>,
     pub images: Vec<InlineImage>,
     pub tool_id: Option<String>,
     /// Drawn on the first row only, left of the body. The height cache does
@@ -85,7 +127,10 @@ pub(super) struct Segment {
     /// What a click can expand. On thinking, `output` means it is drawn
     /// collapsed: the click answers what the reader sees, not the config.
     pub truncation: SectionFlags,
-    cached_height: Cell<Option<CachedHeight>>,
+    metrics: RefCell<Option<Metrics>>,
+    /// Job that will paint this segment's whole body, for a message too big
+    /// to lay out inside a frame. The lines stand in for it until it lands.
+    pending_body: Option<u64>,
     pending_highlight: Option<u64>,
     highlight_range: Option<(usize, usize)>,
     highlight_key: HighlightKey,
@@ -117,12 +162,23 @@ impl Segment {
 
     pub fn spacer() -> Self {
         Self {
-            lines: vec![Line::default()],
+            lines: Arc::new(vec![Line::default()]),
             ..Self::default()
         }
     }
 
     pub fn with_lines(lines: Vec<Line<'static>>, msg_index: Option<usize>) -> Self {
+        Self {
+            lines: Arc::new(lines),
+            msg_index,
+            ..Self::default()
+        }
+    }
+
+    /// A segment whose lines a producer keeps alive and extends, like the
+    /// streaming render cache: the two share one allocation instead of
+    /// copying every line on every frame.
+    pub fn with_shared_lines(lines: Arc<Vec<Line<'static>>>, msg_index: Option<usize>) -> Self {
         Self {
             lines,
             msg_index,
@@ -130,13 +186,43 @@ impl Segment {
         }
     }
 
+    /// Seeds the height something else already measured at `width`, so a live
+    /// segment rebuilt each frame, or one the worker laid out, costs no walk
+    /// of its own lines.
+    pub fn set_measured_height(&mut self, width: u16, rows: u16) {
+        self.metrics = RefCell::new(Some(Metrics {
+            width,
+            rows: u32::from(rows),
+            samples: None,
+        }));
+    }
+
+    /// Takes a body the worker laid out with the rows it counted at `width`.
+    pub fn set_rendered_body(&mut self, lines: Vec<Line<'static>>, width: u16, rows: u16) {
+        self.set_lines(lines);
+        self.set_measured_height(width, rows);
+    }
+
+    pub fn set_pending_body(&mut self, id: u64) {
+        self.pending_body = Some(id);
+    }
+
+    pub fn awaiting_body(&self) -> bool {
+        self.pending_body.is_some()
+    }
+
+    pub fn matches_pending_body(&self, id: u64) -> bool {
+        self.pending_body == Some(id)
+    }
+
     pub fn lines(&self) -> &[Line<'static>] {
-        &self.lines
+        self.lines.as_slice()
     }
 
     pub fn set_lines(&mut self, lines: Vec<Line<'static>>) {
-        self.lines = lines;
+        self.lines = Arc::new(lines);
         self.stale = false;
+        self.pending_body = None;
         self.invalidate_height();
     }
 
@@ -186,17 +272,24 @@ impl Segment {
     }
 
     pub fn text_height(&self, width: u16) -> u16 {
-        if let Some(c) = self.cached_height.get()
-            && c.at_width == width
-        {
-            return c.height;
+        self.ensure_metrics(width).rows.min(u32::from(u16::MAX)) as u16
+    }
+
+    /// The measured rows at `width`, built on the first ask and kept until the
+    /// lines change or the width does.
+    fn ensure_metrics(&self, width: u16) -> Ref<'_, Metrics> {
+        let current = self
+            .metrics
+            .borrow()
+            .as_ref()
+            .is_some_and(|m| m.width == width);
+        if !current {
+            let fresh = Metrics::measure(&self.lines, width, self.body_width(width));
+            *self.metrics.borrow_mut() = Some(fresh);
         }
-        let h = wrap::total_rows(&self.lines, self.body_width(width));
-        self.cached_height.set(Some(CachedHeight {
-            at_width: width,
-            height: h,
-        }));
-        h
+        Ref::map(self.metrics.borrow(), |slot| {
+            slot.as_ref().expect("metrics were just measured")
+        })
     }
 
     /// Maps a display row (after wrapping) back to the source line index.
@@ -206,14 +299,57 @@ impl Segment {
 
     /// A cursor parked on the source line that covers display row `start_row`.
     pub fn rows_from(&self, start_row: u16, width: u16) -> RowWalk<'_> {
-        let mut walk = RowWalk {
+        let mut measure = wrap::Measure::new(self.body_width(width));
+        let (next_line, row) = self.locate(start_row, width, &mut measure);
+        RowWalk {
             lines: &self.lines,
-            measure: wrap::Measure::new(self.body_width(width)),
-            next_line: 0,
-            row: 0,
-        };
-        walk.seek(start_row);
-        walk
+            measure,
+            next_line,
+            row,
+        }
+    }
+
+    /// The line covering {target} and the rows above it. A row near the bottom
+    /// is reached by walking up from the last line, any other through the
+    /// sampled index, so neither measures the whole segment.
+    fn locate(&self, target: u16, width: u16, measure: &mut wrap::Measure) -> (usize, u16) {
+        let total = self.ensure_metrics(width).rows;
+        let target = u32::from(target);
+        if target >= total {
+            return (self.lines.len(), total.min(u32::from(u16::MAX)) as u16);
+        }
+        if total - target <= SEARCH_FROM_END_ROWS {
+            let mut line = self.lines.len();
+            let mut below = 0u32;
+            while line > 0 {
+                let rows = u32::from(measure.rows(&self.lines[line - 1]));
+                let start = total - below - rows;
+                if start <= target {
+                    return (line - 1, start as u16);
+                }
+                below += rows;
+                line -= 1;
+            }
+            return (0, 0);
+        }
+        let body_width = self.body_width(width);
+        let mut slot = self.metrics.borrow_mut();
+        let metrics = slot.as_mut().expect("metrics were just measured");
+        let samples = metrics.sampled(&self.lines, body_width);
+        let block = samples
+            .partition_point(|&row| row <= target)
+            .saturating_sub(1);
+        let mut line = block * ROW_SAMPLE_LINES;
+        let mut row = samples[block];
+        while let Some(l) = self.lines.get(line) {
+            let rows = u32::from(measure.rows(l));
+            if row + rows > target {
+                break;
+            }
+            row += rows;
+            line += 1;
+        }
+        (line, row.min(u32::from(u16::MAX)) as u16)
     }
 
     /// Maps a source line to a 1-based row in the tool's live buffer, or 0
@@ -228,15 +364,19 @@ impl Segment {
     }
 
     fn invalidate_height(&self) {
-        self.cached_height.set(None);
+        *self.metrics.borrow_mut() = None;
     }
 
     pub fn update_spinners(&mut self, span: &Span<'static>) {
         if self.gutter_spins {
             self.gutter = Some(span.clone());
         }
+        if self.spinner_lines.is_empty() {
+            return;
+        }
+        let lines = Arc::make_mut(&mut self.lines);
         for &(line_idx, span_idx) in &self.spinner_lines {
-            if let Some(line) = self.lines.get_mut(line_idx)
+            if let Some(line) = lines.get_mut(line_idx)
                 && line.spans.len() > span_idx
             {
                 line.spans[span_idx] = span.clone();
@@ -272,13 +412,16 @@ impl Segment {
     /// Moves what each typewriter has not typed yet into the hidden span after
     /// its reveal, reusing both spans' strings.
     pub fn tick_reveals(&mut self) {
+        if self.typewriters.is_empty() {
+            return;
+        }
+        let lines = Arc::make_mut(&mut self.lines);
         for reveal in &self.reveals {
             let Some(typewriter) = self.typewriters.get_mut(&reveal.key) else {
                 continue;
             };
             typewriter.tick();
-            let Some([shown, hidden]) = self
-                .lines
+            let Some([shown, hidden]) = lines
                 .get_mut(reveal.line)
                 .and_then(|line| line.spans.get_mut(reveal.span..reveal.span + 2))
             else {
@@ -294,6 +437,11 @@ impl Segment {
 
     pub fn reveals_animating(&self) -> bool {
         self.typewriters.values().any(Typewriter::is_animating)
+    }
+
+    /// Whether a highlight the render worker owns has not landed yet.
+    pub fn awaiting_highlight(&self) -> bool {
+        self.pending_highlight.is_some()
     }
 
     /// How long until the elapsed time shown here goes stale: zero once it
@@ -318,7 +466,7 @@ impl Segment {
             return;
         }
         elapsed.shown_secs = secs;
-        if let Some(header) = self.lines.first_mut() {
+        if let Some(header) = Arc::make_mut(&mut self.lines).first_mut() {
             elapsed.refit(header, secs);
         }
         self.invalidate_height();
@@ -342,7 +490,7 @@ impl Segment {
         Some(self.lines[s..e].to_vec())
     }
 
-    pub fn apply_highlight(&mut self, tl: ToolLines, worker: &RenderWorker) {
+    pub fn apply_highlight(&mut self, tl: ToolLines, worker: &Worker<Vec<Line<'static>>>) {
         self.pending_highlight = tl.send_highlight(worker);
         self.highlight_range = tl.highlight.as_ref().map(|h| h.range);
         self.highlight_key = HighlightKey::from_request(tl.highlight.as_ref());
@@ -356,7 +504,7 @@ impl Segment {
         self.set_lines(tl.lines);
     }
 
-    pub fn update_with_reuse(&mut self, mut tl: ToolLines, worker: &RenderWorker) {
+    pub fn update_with_reuse(&mut self, mut tl: ToolLines, worker: &Worker<Vec<Line<'static>>>) {
         let key = HighlightKey::from_request(tl.highlight.as_ref());
         let reused = tl.highlight.as_ref().and_then(|req| {
             let hl_lines = self.reuse_highlight(&key, req.range)?;
@@ -388,7 +536,7 @@ impl Segment {
     pub fn apply_highlight_result(&mut self, lines: Vec<Line<'static>>) {
         if let Some((start, end)) = self.highlight_range {
             let new_end = start + lines.len();
-            self.lines.splice(start..end, lines);
+            Arc::make_mut(&mut self.lines).splice(start..end, lines);
             self.highlight_range = Some((start, new_end));
             self.shift_after(end, new_end as isize - end as isize);
             self.invalidate_height();
@@ -455,18 +603,6 @@ impl<'a> RowWalk<'a> {
             }
         }
         (self.next_line > start).then(|| (&self.lines[start..self.next_line], top..self.row))
-    }
-
-    /// Backs up to the start of the line covering `target`, or off the end.
-    fn seek(&mut self, target: u16) {
-        while let Some(line) = self.lines.get(self.next_line) {
-            let end = self.row.saturating_add(self.measure.rows(line));
-            if end > target {
-                break;
-            }
-            self.next_line += 1;
-            self.row = end;
-        }
     }
 }
 
@@ -587,9 +723,11 @@ mod tests {
 
     fn seg_with_base(line_count: usize, base: Option<usize>) -> Segment {
         Segment {
-            lines: (0..line_count)
-                .map(|i| Line::raw(format!("l{i}")))
-                .collect(),
+            lines: Arc::new(
+                (0..line_count)
+                    .map(|i| Line::raw(format!("l{i}")))
+                    .collect(),
+            ),
             snapshot_base: base,
             ..Segment::default()
         }
@@ -644,12 +782,12 @@ mod tests {
         let seg = Segment {
             highlight_key: key(),
             highlight_range: Some((1, 3)),
-            lines: vec![
+            lines: Arc::new(vec![
                 Line::raw("h"),
                 Line::raw("a"),
                 Line::raw("b"),
                 Line::raw("t"),
-            ],
+            ]),
             ..Segment::default()
         };
 
@@ -710,7 +848,7 @@ mod tests {
         let width = (header.width() + 1 + usage_width + TIMESTAMP.width() + 1 + slack) as u16;
         append_right_info(&mut header, None, usage, Some(TIMESTAMP), width);
         let seg = Segment {
-            lines: vec![header],
+            lines: Arc::new(vec![header]),
             elapsed: Some(ElapsedSpan {
                 span: 1,
                 since: Instant::now().checked_sub(GROWN).unwrap(),
@@ -728,11 +866,11 @@ mod tests {
 
     /// A fresh bake: the reveal at its full text, then its empty hidden tail.
     fn bake_reveal(seg: &mut Segment, text: &str) {
-        seg.lines = vec![Line::from(vec![
+        seg.lines = Arc::new(vec![Line::from(vec![
             Span::raw(REVEAL_PREFIX),
             Span::raw(text.to_owned()),
             Span::raw(""),
-        ])];
+        ])]);
         seg.reveals = vec![RevealSpan {
             line: 0,
             span: 1,
@@ -823,7 +961,7 @@ mod tests {
 
     #[test]
     fn update_spinners_animates_gutter_only_while_spinning() {
-        let worker = RenderWorker::new();
+        let worker = Worker::new();
         let frame = Span::styled("*", theme::current().spinner);
         let mut seg = Segment::with_tool("t".into());
         seg.apply_highlight(tool_lines(Span::raw("-"), true), &worker);
