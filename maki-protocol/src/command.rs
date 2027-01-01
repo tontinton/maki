@@ -75,23 +75,6 @@ pub enum Command {
     SetCwd {
         cwd: PathBuf,
     },
-    /// The plan file the session keeps, `None` once there is none, like after
-    /// it was implemented. `SessionEvent::PlanFile` tells every client. It
-    /// switches no mode. In plan mode the path of `Mode::Plan` leads, so
-    /// another one, or none, is `RejectCode::InvalidValue` until the mode
-    /// changed.
-    SetPlanFile {
-        /// On the host. The agent may write this file without asking in plan
-        /// mode, so the host takes only the one the session was stored with, or
-        /// one inside the folder it keeps plans in, once links and `..` are
-        /// followed. Any other is `RejectCode::InvalidValue`. It need not exist,
-        /// since the agent writes it later.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        path: Option<PathBuf>,
-        /// The user was shown the finished plan. Means nothing without `path`.
-        #[serde(default, skip_serializing_if = "Not::not")]
-        shown: bool,
-    },
     /// What the user does about the plan of the session. `SessionEvent::PlanOffer` tells
     /// every client what came of it.
     Plan {
@@ -391,9 +374,12 @@ pub enum ConfigChange {
 pub enum Mode {
     Build,
     /// `path` is the plan file, on the host. A client asks for plan mode
-    /// with `None` and the host starts a fresh plan file. One it names is held
-    /// to what `Command::SetPlanFile` takes. What the host reports always names
-    /// it, and that makes it the session's plan file
+    /// with `None` and the host starts a fresh plan file. The agent may write
+    /// that file without asking, so the host takes only the one the session was
+    /// stored with, or one inside the folder it keeps plans in, once links and
+    /// `..` are followed. Any other is `RejectCode::InvalidValue`. It need not
+    /// exist, since the agent writes it later. What the host reports always
+    /// names it, and that makes it the session's plan file
     /// (`SessionEvent::PlanFile`).
     Plan {
         #[serde(default, skip_serializing_if = "Option::is_none")]

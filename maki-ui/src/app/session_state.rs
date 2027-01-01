@@ -1,15 +1,14 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::Arc;
 
 use maki_providers::{Model, RequestOptions, ThinkingConfig};
-use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{StoredMode, StoredThinking};
 
 use crate::AppSession;
 
-use super::mode::{Mode, PlanState};
+use super::mode::Mode;
 
 /// What the session asks for, spelled as its host does, whether the model can do it or not.
 #[derive(Clone)]
@@ -37,7 +36,6 @@ pub(crate) struct SessionState {
     /// connects and caps itself.
     catalog_model: Model,
     pub mode: Mode,
-    pub plan: PlanState,
     /// The word of the host, under what the tab changed since.
     pub(crate) asked: Asked,
     /// What the model makes of the level in `asked`.
@@ -75,7 +73,7 @@ impl SessionState {
     /// provider. Deciding again here is exactly how the app and the agent used
     /// to drift apart, so this adopts what it is handed, and the host is told the
     /// same.
-    pub fn from_session(session: &mut AppSession, model: &Model, storage: &StateDir) -> Self {
+    pub fn from_session(session: &AppSession, model: &Model) -> Self {
         let catalog_model = model.clone();
         let context_window = session.meta.context_window;
         let model = model
@@ -86,27 +84,6 @@ impl SessionState {
             Some(StoredMode::Plan) => Mode::Plan,
             _ => Mode::Build,
         };
-
-        let mut plan = match &session.meta.plan_path {
-            Some(p) if Path::new(p).exists() => {
-                if session.meta.plan_written {
-                    PlanState::Ready {
-                        path: PathBuf::from(p),
-                        revision: None,
-                    }
-                } else {
-                    PlanState::Drafting(PathBuf::from(p))
-                }
-            }
-            Some(_) | None => PlanState::None,
-        };
-
-        if mode == Mode::Plan {
-            plan.allocate_path(storage);
-        }
-        // The host goes on from the plan file the session names, which can be gone.
-        session.meta.plan_path = plan.path().map(|path| path.to_string_lossy().into_owned());
-        session.meta.plan_written = plan.is_ready();
 
         // Saved model may differ from the live one (updated, removed, etc), so
         // reconcile before anyone reads the toggles.
@@ -133,7 +110,6 @@ impl SessionState {
             catalog_model,
             context_size,
             mode,
-            plan,
             #[cfg(test)]
             is_touched: false,
         }
@@ -230,17 +206,8 @@ mod tests {
     const THINKING_NOT_LIFTED: &str =
         "a model that requires thinking must not show, or send, thinking off";
 
-    fn resumed(mut session: AppSession, model: &Model) -> SessionState {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-        SessionState::from_session(&mut session, model, &storage)
-    }
-
-    fn make_plan_session(mode: Option<StoredMode>, plan_path: Option<String>) -> AppSession {
-        let mut session = AppSession::new("test-model", "/tmp");
-        session.meta.mode = mode;
-        session.meta.plan_path = plan_path;
-        session
+    fn resumed(session: AppSession, model: &Model) -> SessionState {
+        SessionState::from_session(&session, model)
     }
 
     #[test_case(FastSupport::Pending, false, true ; "pending_preserves_saved_intent")]
@@ -279,63 +246,14 @@ mod tests {
     }
 
     #[test]
-    fn plan_mode_without_path_allocates_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let mut session = make_plan_session(Some(StoredMode::Plan), None);
-        let state = SessionState::from_session(&mut session, &test_model(), &storage);
-        assert_eq!(state.mode, Mode::Plan);
-        assert!(state.plan.path().is_some(), "plan path should be allocated");
-    }
-
-    #[test]
-    fn plan_mode_with_missing_file_allocates_new_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let mut session =
-            make_plan_session(Some(StoredMode::Plan), Some("/nonexistent/plan.md".into()));
-        let state = SessionState::from_session(&mut session, &test_model(), &storage);
-        assert_eq!(state.mode, Mode::Plan);
-        let path = state.plan.path().expect("plan path should be allocated");
-        assert_ne!(path, Path::new("/nonexistent/plan.md"));
-    }
-
-    #[test]
-    fn plan_mode_with_existing_file_preserves_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let plan_file = tmp.path().join("existing-plan.md");
-        std::fs::write(&plan_file, "# Plan").unwrap();
-        let mut session = make_plan_session(
-            Some(StoredMode::Plan),
-            Some(plan_file.to_string_lossy().into_owned()),
-        );
-        let state = SessionState::from_session(&mut session, &test_model(), &storage);
-        assert_eq!(state.mode, Mode::Plan);
-        assert_eq!(state.plan.path(), Some(plan_file.as_path()));
-    }
-
-    #[test]
     fn from_session_adopts_the_model_it_is_given() {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
         let resolved = test_model();
-        let mut session = make_plan_session(Some(StoredMode::Build), None);
+        let mut session = AppSession::new("test-model", "/tmp");
         session.model = "openai/gpt-5".into();
 
-        let state = SessionState::from_session(&mut session, &resolved, &storage);
+        let state = resumed(session, &resolved);
 
         assert_eq!(state.model.spec(), resolved.spec());
-    }
-
-    #[test]
-    fn build_mode_does_not_allocate_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let mut session = make_plan_session(Some(StoredMode::Build), None);
-        let state = SessionState::from_session(&mut session, &test_model(), &storage);
-        assert_eq!(state.mode, Mode::Build);
-        assert!(state.plan.path().is_none());
     }
 
     /// The level `clamped` picks is its own business. All this layer promises

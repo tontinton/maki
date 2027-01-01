@@ -63,10 +63,10 @@ use maki_protocol::{
     Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CommandInfo, CommandKey, CommittedMessage,
     Cursor, CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, HostLink, MessageId,
     Mode as SessionMode, ModelInfo, ModelList, ModelProvider, OpenSession as HostedSession,
-    PermissionAsk, PlanAct, PlanOffer, ProjectAnswers, ProviderState, Question, QueueItemId,
-    RunCause, RunId, RunOutcome, SameProcess, Seq, Sequenced, SessionEvent, SessionTotals,
-    SessionView, ShellEnd, ShellUpdate, TaskOwner, ToolCallId, ToolStatus as WireToolStatus,
-    UiEvent, UiKey, WinId,
+    PermissionAsk, PlanAct, PlanFile, PlanOffer, ProjectAnswers, ProviderState, Question,
+    QueueItemId, RunCause, RunId, RunOutcome, SameProcess, Seq, Sequenced, SessionEvent,
+    SessionTotals, SessionView, ShellEnd, ShellUpdate, TaskOwner, ToolCallId,
+    ToolStatus as WireToolStatus, UiEvent, UiKey, WinId,
 };
 use maki_providers::{
     ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, TaskAnswer,
@@ -763,28 +763,28 @@ fn toggle_mode_state_machine() {
 
     tab(&mut app);
     assert_eq!(app.state.mode, Mode::Plan);
-    let first_path = app.state.plan.path().unwrap().to_path_buf();
+    let first_path = app.plan_path().unwrap().to_path_buf();
     assert!(first_path.to_str().unwrap().contains("plans"));
 
     tab(&mut app);
     assert_eq!(app.state.mode, Mode::Build);
-    assert!(!app.state.plan.is_ready());
+    assert!(!is_plan_shown(&app));
 
     tab(&mut app);
     assert_eq!(app.state.mode, Mode::Plan);
-    assert_eq!(app.state.plan.path().unwrap(), first_path);
+    assert_eq!(app.plan_path().unwrap(), first_path);
 
-    app.state.plan.offer(PLAN_V1);
+    see_plan(&mut app, PLAN_V1);
     tab(&mut app);
     assert_eq!(app.state.mode, Mode::Build);
-    assert!(app.state.plan.is_ready());
-    assert_eq!(app.state.plan.path().unwrap(), first_path);
+    assert!(is_plan_shown(&app));
+    assert_eq!(app.plan_path().unwrap(), first_path);
 
     app.state.mode = Mode::Build;
     app.status = Status::Streaming;
     tab(&mut app);
     assert_eq!(app.state.mode, Mode::Plan);
-    assert_eq!(app.state.plan.path().unwrap(), first_path);
+    assert_eq!(app.plan_path().unwrap(), first_path);
 }
 
 #[test]
@@ -1286,7 +1286,7 @@ fn awaiting_plan_action(
 fn a_plugin_row_handler_that_agrees_runs_the_builtin_action() {
     let mut app = test_app();
     let _dir = draft_plan(&mut app, PLAN_V1);
-    app.state.plan.offer(PLAN_V1);
+    see_plan(&mut app, PLAN_V1);
     let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
 
     tx.send(PlanActionOutcome::Proceed).unwrap();
@@ -1306,7 +1306,7 @@ fn a_plugin_row_handler_that_agrees_runs_the_builtin_action() {
 fn a_plugin_row_handler_that_declines_drops_the_builtin_action() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
+    app.view.plan_file = restored_plan(PLAN_DRAFT_PATH);
     let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
 
     tx.send(PlanActionOutcome::Vetoed).unwrap();
@@ -1327,7 +1327,7 @@ fn a_plugin_row_handler_that_declines_drops_the_builtin_action() {
 fn a_plugin_row_handler_that_failed_is_flashed() {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
+    app.view.plan_file = restored_plan(PLAN_DRAFT_PATH);
     let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
 
     tx.send(PlanActionOutcome::Failed).unwrap();
@@ -1406,7 +1406,7 @@ fn plan_pick_action(pick: u64, answer: oneshot::Receiver<PlanActionOutcome>) -> 
 fn a_stale_pick_answer_cannot_fire_a_second_implement() {
     let mut app = test_app();
     let _dir = draft_plan(&mut app, PLAN_V1);
-    app.state.plan.offer(PLAN_V1);
+    see_plan(&mut app, PLAN_V1);
     let (tx, rx) = oneshot::channel();
     let (_parked_tx, parked) = oneshot::channel();
     let pick = app.plan_answers.abandon();
@@ -1442,7 +1442,7 @@ fn a_stale_pick_answer_cannot_fire_a_second_implement() {
 fn a_new_run_drops_the_picked_row_outcome_but_not_the_menu() {
     let mut app = test_app();
     let _dir = draft_plan(&mut app, PLAN_V1);
-    app.state.plan.offer(PLAN_V1);
+    see_plan(&mut app, PLAN_V1);
     let outcome_tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
     let menu_tx = awaiting_plan_form(&mut app);
 
@@ -1560,7 +1560,7 @@ fn a_new_draft_flashes_the_pick_it_retires() {
 fn prompt_after_a_plan_runs_in_the_mode_that_was_set(set: Option<Mode>, plans: bool) {
     let mut app = test_app();
     app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan(PLAN_DRAFT_PATH);
+    app.view.plan_file = restored_plan(PLAN_DRAFT_PATH);
 
     if let Some(mode) = set {
         app.set_mode(mode);
@@ -6297,12 +6297,12 @@ fn paste_routing(setup: fn(&mut App), expected_input: &str) {
     assert_eq!(app.input_box.buffer.value(), expected_input);
 }
 
-#[test_case(PlanState::None,                                   true  ; "no_plan")]
-#[test_case(PlanState::Drafting(PathBuf::from("/tmp/plan.md")), false ; "plan_drafting")]
-#[test_case(restored_plan("/tmp/plan.md"),                      false ; "plan_ready")]
-fn open_editor(plan: PlanState, expect_flash: bool) {
+#[test_case(None,                           true  ; "no_plan")]
+#[test_case(drafted_plan(PLAN_DRAFT_PATH),  false ; "plan_drafting")]
+#[test_case(restored_plan(PLAN_DRAFT_PATH), false ; "plan_ready")]
+fn open_editor(plan: Option<PlanFile>, expect_flash: bool) {
     let mut app = test_app();
-    app.state.plan = plan;
+    app.view.plan_file = plan;
     let actions = app.update(Msg::Key(kb::OPEN_EDITOR.to_key_event()));
     assert!(actions.is_empty(), "the host has the file edited");
     assert!(!app.plan_form.is_visible());
@@ -6671,7 +6671,7 @@ fn an_error_saves_the_session_and_what_waits() {
 // --- Plan form integration tests ---
 
 fn implement_msg(app: &App, parallel: bool) -> String {
-    let path = app.state.plan.path().unwrap().display();
+    let path = app.plan_path().unwrap().display();
     if parallel {
         format!("{IMPLEMENT_MSG_PREFIX} at `{path}`. {IMPLEMENT_PARALLEL_HINT}")
     } else {
@@ -6686,21 +6686,39 @@ pub(crate) fn draft_plan(app: &mut App, content: &str) -> TempDir {
     let path = dir.path().join(PLAN_FILE_NAME);
     fs::write(&path, content).unwrap();
     app.state.mode = Mode::Plan;
-    app.state.plan = PlanState::Drafting(path);
+    app.view.plan_file = drafted_plan(path);
     dir
 }
 
 fn rewrite_plan(app: &App, content: &str) {
-    fs::write(app.state.plan.path().unwrap(), content).unwrap();
+    fs::write(app.plan_path().unwrap(), content).unwrap();
 }
 
-/// What a resumed session brings back: ready, but never shown in this
+/// What a resumed session brings back: shown once, but never in this
 /// transcript.
-fn restored_plan(path: impl Into<PathBuf>) -> PlanState {
-    PlanState::Ready {
+fn restored_plan(path: impl Into<PathBuf>) -> Option<PlanFile> {
+    Some(PlanFile {
         path: path.into(),
-        revision: None,
-    }
+        shown: true,
+    })
+}
+
+fn drafted_plan(path: impl Into<PathBuf>) -> Option<PlanFile> {
+    Some(PlanFile {
+        path: path.into(),
+        shown: false,
+    })
+}
+
+/// The user saw {content} in this transcript, as the plan of {app}.
+fn see_plan(app: &mut App, content: &str) {
+    let plan = app.view.plan_file.as_mut().unwrap();
+    plan.shown = true;
+    app.shown_plan = Some((plan.path.clone(), content.to_owned()));
+}
+
+fn is_plan_shown(app: &App) -> bool {
+    app.view.plan_file.as_ref().is_some_and(|plan| plan.shown)
 }
 
 /// The main turn ends and nothing is queued behind it.
@@ -6745,7 +6763,7 @@ fn plan_form_menu_options(
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(!app.plan_form.is_visible());
     assert_eq!(app.state.mode, expected_mode);
-    assert_eq!(app.state.plan, PlanState::None);
+    assert_eq!(app.view.plan_file, None);
     assert_eq!(
         actions
             .iter()
@@ -6805,13 +6823,13 @@ fn ctrl_t_offers_the_plan_on_disk(written: bool) {
     let mut app = test_app();
     let _dir = draft_plan(&mut app, PLAN_V1);
     if !written {
-        fs::remove_file(app.state.plan.path().unwrap()).unwrap();
+        fs::remove_file(app.plan_path().unwrap()).unwrap();
     }
 
     app.update(Msg::Key(kb::PLAN_TOGGLE.to_key_event()));
 
     assert_eq!(app.plan_form.is_visible(), written);
-    assert_eq!(app.state.plan.is_ready(), written);
+    assert_eq!(is_plan_shown(&app), written);
     assert_eq!(
         app.status_bar.flash_text(),
         (!written).then_some(FLASH_NO_PLAN)
@@ -6885,7 +6903,7 @@ fn a_plugin_row_pick_keeps_the_offered_revision(then: maki_lua::PlanRowAction) {
 fn implementing_a_vanished_plan_changes_nothing(downs: usize) {
     let (_dir, mut app) = plan_app();
     let session = app.state.session.id;
-    fs::remove_file(app.state.plan.path().unwrap()).unwrap();
+    fs::remove_file(app.plan_path().unwrap()).unwrap();
 
     for _ in 0..downs {
         app.update(Msg::Key(key(KeyCode::Down)));
@@ -6895,7 +6913,7 @@ fn implementing_a_vanished_plan_changes_nothing(downs: usize) {
     assert!(actions.is_empty());
     assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_PLAN));
     assert_eq!(app.state.mode, Mode::Plan);
-    assert!(app.state.plan.is_ready());
+    assert!(is_plan_shown(&app));
     assert_eq!(app.state.session.id, session);
 }
 
@@ -10112,7 +10130,7 @@ fn restored_and_switched_thinking_selects_a_declared_picker_row(
         if restored {
             let mut session = AppSession::new(&model.spec(), TEST_CWD);
             session.meta.thinking = Some(thinking.into());
-            app.state = SessionState::from_session(&mut session, &model, &storage);
+            app.state = SessionState::from_session(&session, &model);
         } else {
             app.state.update_model(&model);
             app.change(ConfigChange::Thinking {
@@ -10180,10 +10198,10 @@ fn checkpoint_preserves_thinking_until_discovery_finishes(stored: StoredThinking
     let id = app.state.session.id;
     drain_writer(app, writer);
 
-    let mut session = AppSession::load(id, &dir).unwrap();
+    let session = AppSession::load(id, &dir).unwrap();
     assert_eq!(session.meta.thinking, Some(stored));
     model.thinking_override = Some(ThinkingSupport::Yes);
-    let state = SessionState::from_session(&mut session, &model, &dir);
+    let state = SessionState::from_session(&session, &model);
     assert_eq!(state.thinking, ThinkingConfig::from(stored));
 }
 
@@ -11196,7 +11214,7 @@ fn attention_prioritizes_permission_and_normalizes_tool() {
     let mut app = test_app();
     login_lapses(&mut app, None);
     app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan("plan.md");
+    app.view.plan_file = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     open_permission_prompt(&mut app);
     assert_eq!(
@@ -11225,7 +11243,7 @@ fn attention_classifies_auth_and_ready_plan() {
 
     login_settles(&mut app, &ask);
     app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan("plan.md");
+    app.view.plan_file = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     app.status = Status::Streaming;
     assert_eq!(app.attention(), None);
@@ -11250,7 +11268,7 @@ fn plan_form_on_a_subtask_leaves_keys_alone_but_still_wants_attention() {
     ));
     app.status = Status::Idle;
     app.state.mode = Mode::Plan;
-    app.state.plan = restored_plan("plan.md");
+    app.view.plan_file = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     app.run_builtin(BuiltinAction::NextChat);
     assert_eq!(app.active_chat, 1);

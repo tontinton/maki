@@ -1,17 +1,14 @@
 use std::borrow::Cow;
-use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::agent::apply_change;
 use crate::theme;
 use maki_protocol::{
-    ConfigChange, Mode as SessionMode, PlanAct, PlanFile, PlanOffer, SessionConfig, SessionView,
+    ConfigChange, Mode as SessionMode, PlanAct, PlanOffer, SessionConfig, SessionView,
 };
 use maki_providers::model::FastSupport;
 use maki_providers::{FactSources, Model, ModelFamily, ModelPricing, ModelTier, ThinkingSupport};
-use maki_storage::StateDir;
-use maki_storage::plans;
 use maki_storage::sessions::THINKING_OFF;
 use ratatui::style::{Color, Modifier, Style};
 
@@ -31,83 +28,6 @@ impl Mode {
         match self {
             Self::Build => theme::current().mode_build,
             Self::Plan => theme::current().mode_plan,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) enum PlanState {
-    #[default]
-    None,
-    Drafting(PathBuf),
-    /// `revision` is the text the user was last shown. A plan restored from
-    /// disk has none, because this transcript never showed it.
-    Ready {
-        path: PathBuf,
-        revision: Option<String>,
-    },
-}
-
-impl PlanState {
-    pub(crate) fn path(&self) -> Option<&Path> {
-        match self {
-            Self::None => Option::None,
-            Self::Drafting(path) | Self::Ready { path, .. } => Some(path),
-        }
-    }
-
-    /// Remembers {content} as shown and says if it is new. Showing the same
-    /// text again would only print the plan twice and wake plugins for nothing.
-    pub(crate) fn offer(&mut self, content: &str) -> bool {
-        let path = match self {
-            Self::None => return false,
-            Self::Ready {
-                revision: Some(revision),
-                ..
-            } if revision == content => return false,
-            Self::Drafting(path) | Self::Ready { path, .. } => mem::take(path),
-        };
-        *self = Self::Ready {
-            path,
-            revision: Some(content.to_owned()),
-        };
-        true
-    }
-
-    /// As the host has the file. A text that this transcript showed stays known.
-    fn told(self, plan: Option<PlanFile>) -> Self {
-        let Some(PlanFile { path, shown }) = plan else {
-            return Self::None;
-        };
-        let revision = match self {
-            Self::Ready {
-                path: known,
-                revision,
-            } if known == path => revision,
-            _ => Option::None,
-        };
-        match shown {
-            true => Self::Ready { path, revision },
-            false => Self::Drafting(path),
-        }
-    }
-
-    /// The rows of the chat were drawn anew, without the plan.
-    pub(super) fn forget_revision(&mut self) {
-        if let Self::Ready { revision, .. } = self {
-            *revision = None;
-        }
-    }
-
-    pub(crate) fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready { .. })
-    }
-
-    pub(crate) fn allocate_path(&mut self, storage: &StateDir) {
-        if matches!(self, Self::None) {
-            *self = Self::Drafting(
-                plans::new_plan_path(storage).unwrap_or_else(|_| PathBuf::from("plans/plan.md")),
-            );
         }
     }
 }
@@ -166,6 +86,10 @@ pub(super) fn as_told(mut model: Model, view: &SessionView) -> Model {
 }
 
 impl App {
+    pub(crate) fn plan_path(&self) -> Option<&Path> {
+        self.view.plan_file.as_ref().map(|plan| plan.path.as_path())
+    }
+
     /// The user answers for the plan, or asks for it. The host does the rest, see [`PlanAct`].
     pub(super) fn act_on_plan(&mut self, act: PlanAct) -> Vec<Action> {
         let queue = self.attached_queue();
@@ -193,24 +117,12 @@ impl App {
         self.view.plan_offer == PlanOffer::Reading
     }
 
-    /// The host told its plan file, which has the last word but for plan mode: there the path
-    /// of the mode leads. What the tab takes over it need not tell the host.
     pub(super) fn follow_plan_file(&mut self) {
         // The offer went with the file it was for, and no word of its own says so.
         if self.view.plan_offer == PlanOffer::Closed {
             self.close_plan_form();
         }
-        let told = self.view.plan_file.clone();
-        let path = told.as_ref().map(|plan| plan.path.as_path());
-        if self.state.mode == Mode::Plan && self.state.plan.path() != path {
-            return;
-        }
-        let is_gone = told.is_none();
-        self.state.plan = mem::take(&mut self.state.plan).told(told);
-        if let Some(queue) = self.attached_queue() {
-            queue.adopted_plan(self.kept().plan);
-        }
-        if is_gone {
+        if self.view.plan_file.is_none() {
             self.forget_plan_form();
         }
     }
@@ -229,21 +141,14 @@ impl App {
         matches!(self.view.plan_offer, PlanOffer::Open { .. })
     }
 
-    pub(super) fn enter_plan(&mut self) {
-        // The host names the file, and tells it with its settings.
-        #[cfg(test)]
-        self.name_plan_alone();
-        self.state.mode = Mode::Plan;
-    }
-
     /// The mode switch behind `maki.session.set_mode`, i.e. what Tab does
     /// without the toggling. Build mode is what makes the next prompt an
-    /// implementation of the plan instead of another draft.
+    /// implementation of the plan instead of another draft. The host names the plan file,
+    /// and tells it with its settings.
     pub(crate) fn set_mode(&mut self, mode: Mode) {
-        match mode {
-            Mode::Plan => self.enter_plan(),
-            Mode::Build => self.state.mode = Mode::Build,
-        }
+        #[cfg(test)]
+        self.name_plan_alone(mode);
+        self.state.mode = mode;
         let mode = self.session_config().mode;
         self.change(ConfigChange::Mode { mode });
     }
@@ -268,7 +173,7 @@ impl App {
             mode: match self.state.mode {
                 Mode::Build => SessionMode::Build,
                 Mode::Plan => SessionMode::Plan {
-                    path: self.state.plan.path().map(Path::to_path_buf),
+                    path: self.plan_path().map(Path::to_path_buf),
                 },
             },
             thinking,
@@ -311,21 +216,10 @@ impl App {
             fast: config.fast,
         });
         state.workflow = config.workflow;
-        match &config.mode {
-            SessionMode::Build => self.state.mode = Mode::Build,
-            // The host's plan file, so every client plans into the same one.
-            SessionMode::Plan { path: Some(path) } => {
-                if self.state.plan.path() != Some(path.as_path()) {
-                    let told = self.view.plan_file.clone();
-                    let told = told.filter(|plan| plan.path == *path);
-                    let shown = told.is_some_and(|plan| plan.shown);
-                    let path = path.clone();
-                    self.state.plan = PlanState::None.told(Some(PlanFile { path, shown }));
-                }
-                self.state.mode = Mode::Plan;
-            }
-            SessionMode::Plan { path: None } => self.enter_plan(),
-        }
+        state.mode = match config.mode {
+            SessionMode::Build => Mode::Build,
+            SessionMode::Plan { .. } => Mode::Plan,
+        };
         if config.yolo != self.permissions.is_yolo() {
             self.permissions.set_session_yolo(Some(config.yolo));
         }

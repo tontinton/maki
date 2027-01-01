@@ -129,7 +129,6 @@ const RAW_TITLE: &str = "  fix\n the\x1b login ";
 const BLANK_TITLE: &str = " \n\x07";
 const NOT_STORED: &str = "what a client set is there at the next open";
 const NO_PLANS: &str = "a plan file is in a folder";
-const THE_MODE_LEADS: &str = "in plan mode the plan file is the one of the mode";
 const FORGOTTEN_ONCE: &str = "a task nobody has any more is forgotten without a word";
 const NOT_LIVE: &str = "the output arrived while the call ran";
 const TRANSCRIPT_DIVERGED: &str = "the folded transcript differs from the stored history";
@@ -1440,7 +1439,7 @@ async fn folder_is_the_sessions(api: &dyn SessionApi, cwd: &Path) {
     api.close(info.id).await.expect(CLOSE_FAILED);
 }
 
-/// The agent writes the plan file unasked, so none of the three ways a client
+/// The agent writes the plan file unasked, so neither of the two ways a client
 /// can name one takes a path outside the folder the host keeps plans in.
 async fn plan_file_is_no_grant(api: &dyn SessionApi, cwd: &Path) {
     let info = opened(api, cwd).await;
@@ -1457,10 +1456,6 @@ async fn plan_file_is_no_grant(api: &dyn SessionApi, cwd: &Path) {
     let switch = |mode: Mode| Command::Config {
         change: ConfigChange::Mode { mode },
     };
-    let set = |path: Option<&Path>, shown: bool| Command::SetPlanFile {
-        path: path.map(Path::to_path_buf),
-        shown,
-    };
 
     api.send(&sender.id, next(), switch(planning(None)))
         .await
@@ -1475,7 +1470,6 @@ async fn plan_file_is_no_grant(api: &dyn SessionApi, cwd: &Path) {
         })
         .await;
     let plans = ours.parent().expect(NO_PLANS);
-    let another = plans.join(TARGET);
     let escape = plans.join("..").join(TARGET);
     let outside = [
         cwd.join(TARGET),
@@ -1489,12 +1483,10 @@ async fn plan_file_is_no_grant(api: &dyn SessionApi, cwd: &Path) {
         },
     ];
     for path in &outside {
-        let commands = [set(Some(path), false), switch(planning(Some(path)))];
-        for command in commands {
-            let refused = api.send(&sender.id, next(), command).await;
-            let is_refused = rejected_with(&refused, &RejectCode::InvalidValue);
-            assert!(is_refused, "{path:?}: {refused:?}");
-        }
+        let command = switch(planning(Some(path)));
+        let refused = api.send(&sender.id, next(), command).await;
+        let is_refused = rejected_with(&refused, &RejectCode::InvalidValue);
+        assert!(is_refused, "{path:?}: {refused:?}");
         let config = StartConfig {
             mode: Some(planning(Some(path))),
             ..StartConfig::default()
@@ -1504,33 +1496,18 @@ async fn plan_file_is_no_grant(api: &dyn SessionApi, cwd: &Path) {
         assert!(is_refused, "{path:?}: {refused:?}");
     }
 
-    for path in [None, Some(&*another)] {
-        let refused = api.send(&sender.id, next(), set(path, false)).await;
-        let is_refused = rejected_with(&refused, &RejectCode::InvalidValue);
-        assert!(is_refused, "{THE_MODE_LEADS}: {refused:?}");
-    }
-    let mut told = async |command: Command, path: Option<&Path>, shown: bool| {
-        let ack = api.send(&sender.id, next(), command).await;
-        assert_eq!(ack, Ok(CommandAck::Accepted));
-        let path = path.map(Path::to_path_buf);
-        told_as(
-            &mut other,
-            &sender.id,
-            SessionEvent::PlanFile { path, shown },
-        )
-        .await;
-    };
-    told(set(Some(&ours), true), Some(&ours), true).await;
-    let build = Command::Config {
-        change: ConfigChange::Mode { mode: Mode::Build },
-    };
-    api.send(&sender.id, key(FIRST), build)
-        .await
-        .expect(SEND_FAILED);
-    told(set(None, true), None, false).await;
     let roundabout = plans.join("..").join(plans.file_name().expect(NO_PLANS));
     let roundabout = roundabout.join(TARGET);
-    told(set(Some(&roundabout), false), Some(&another), false).await;
+    let command = switch(planning(Some(&roundabout)));
+    let ack = api.send(&sender.id, next(), command).await;
+    assert_eq!(ack, Ok(CommandAck::Accepted));
+    let spelled = planning(Some(&plans.join(TARGET)));
+    other
+        .find(|event| match &event.event {
+            SessionEvent::Config { config } if config.mode == spelled => Some(()),
+            _ => None,
+        })
+        .await;
 
     api.close(info.id).await.expect(CLOSE_FAILED);
 }

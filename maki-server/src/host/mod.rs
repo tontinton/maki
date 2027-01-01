@@ -1416,8 +1416,8 @@ mod tests {
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind,
-        DraftWriters, ExcludedTools, MessageId, Origin, PermissionAnswer, PlanFile, PromptInput,
-        QueueItemId, QueuedWork, Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage,
+        DraftWriters, ExcludedTools, MessageId, Origin, PermissionAnswer, PlanAct, PlanFile,
+        PromptInput, QueueItemId, QueuedWork, Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage,
         ToolCall, ToolCallId, ToolStatus, Unread,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
@@ -1933,16 +1933,14 @@ maki.api.register_tool({
         next_run_end(&mut subscription).await;
         let plan = new_plan_path(&host.params.storage).unwrap();
         fs::write(&plan, REPLY).unwrap();
-        let set_plan = Command::SetPlanFile {
-            path: Some(plan.clone()),
-            shown: true,
-        };
-        send(&host, &subscription, SECOND, set_plan).await;
+        send(&host, &subscription, SECOND, planning_in(&plan)).await;
+        let act = PlanAct::Offer;
+        send(&host, &subscription, THIRD, Command::Plan { act }).await;
         let written = Command::SetDraft {
             text: DRAFT.into(),
             writers: Some(DraftWriters::Agent),
         };
-        send(&host, &subscription, THIRD, written).await;
+        send(&host, &subscription, FOURTH, written).await;
         host.close(session.clone()).await.unwrap();
 
         resume_id(&host, session.clone()).await;
@@ -2070,13 +2068,6 @@ maki.api.register_tool({
         }
     }
 
-    fn plan_in(path: &Path) -> Command {
-        Command::SetPlanFile {
-            path: Some(path.to_path_buf()),
-            shown: false,
-        }
-    }
-
     fn planning_in(path: &Path) -> Command {
         let path = Some(path.to_path_buf());
         Command::Config {
@@ -2090,7 +2081,6 @@ maki.api.register_tool({
     /// waits its turn, for two such paths no longer than for one, and the paths
     /// are refused.
     #[test_case(move_to ; "a_folder")]
-    #[test_case(plan_in ; "a_plan_file")]
     #[test_case(planning_in ; "a_plan_of_the_mode")]
     fn a_path_whose_disk_never_answers_holds_up_no_session(naming: fn(&Path) -> Command) {
         with_one_disk_thread(async move {
@@ -2367,13 +2357,8 @@ maki.api.register_tool({
             .await
             .unwrap();
         let subscription = attach(&host, &resumed.id, interactive()).await;
-        let set_plan = Command::SetPlanFile {
-            path: Some(plan.clone()),
-            shown: true,
-        };
-        send(&host, &subscription, FIRST, set_plan).await;
         let change = ConfigChange::Mode { mode: planning() };
-        send(&host, &subscription, SECOND, Command::Config { change }).await;
+        send(&host, &subscription, FIRST, Command::Config { change }).await;
 
         let refused = host
             .open(OpenSession::New {

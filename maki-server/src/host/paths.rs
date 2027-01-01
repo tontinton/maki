@@ -111,7 +111,6 @@ enum Named<'a> {
 fn named_by(command: &Command) -> Option<Named<'_>> {
     match command {
         Command::SetCwd { cwd } => Some(Named::Folder(cwd)),
-        Command::SetPlanFile { path, .. } => path.as_deref().map(Named::Plan),
         Command::Config {
             change: ConfigChange::Mode { mode },
         } => named_plan(mode).map(Named::Plan),

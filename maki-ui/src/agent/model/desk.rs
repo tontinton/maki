@@ -1116,7 +1116,7 @@ impl Desk {
 
     /// Whether the host has `draft` as the tab left it.
     pub(super) fn is_known_draft(&self, draft: &str) -> bool {
-        draft == self.app.kept().draft.text || self.phone_drafts && draft == PHONE_DRAFT
+        draft == self.app.draft().text || self.phone_drafts && draft == PHONE_DRAFT
     }
 
     /// Whether nothing the tab sent is on its way.

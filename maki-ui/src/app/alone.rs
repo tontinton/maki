@@ -12,9 +12,9 @@ use maki_agent::{
     SessionControl, SessionDefaults, SessionMailbox, SessionSpend, SharedMessages, SubagentInfo,
 };
 use maki_protocol::{
-    CommittedMessage, ConfigChange, DraftWriters, MessageId, Mode, PlanAct, PlanOffer, PromptInput,
-    QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent, SessionView, SpentOn,
-    ToolCallId,
+    CommittedMessage, ConfigChange, DraftWriters, MessageId, Mode, PlanAct, PlanFile, PlanOffer,
+    PromptInput, QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent, SessionView,
+    SpentOn, ToolCallId,
 };
 use maki_providers::{Message, ThinkingConfig};
 use maki_server::persist::{Recorder, Recording};
@@ -22,9 +22,10 @@ use maki_server::projection::{Projected, changed_inboxes, spent_by_model};
 use maki_server::stored_message_id;
 use maki_server::testing::stored_view;
 use maki_storage::id::MakiId;
+use maki_storage::plans::new_plan_path;
 use maki_storage::sessions::{SessionClaim, StoredThinking, StoredWriters};
 
-use super::{App, FLASH_NO_PLAN, MAIN_CHAT, Mode as TabMode, PlanState};
+use super::{App, FLASH_NO_PLAN, MAIN_CHAT, Mode as TabMode};
 use crate::AppSession;
 use crate::agent::Resync;
 use crate::chat::Chat;
@@ -108,7 +109,7 @@ impl App {
         let meta = &self.state.session.meta;
         view.draft = meta.input_draft.clone().unwrap_or_default();
         view.draft_writers = meta.input_draft_writers.map(told_writers);
-        view.plan_file = self.kept().plan;
+        view.plan_file.clone_from(&self.view.plan_file);
         view.spend = self.spend_saved();
         // The files and servers they come from are not the session's.
         view.commands.clone_from(&self.view.commands);
@@ -185,7 +186,7 @@ impl App {
 
     /// What the host's fold would be.
     fn told_alone(&self) -> SessionView {
-        let kept = self.kept();
+        let draft = self.draft();
         let queued = match self.recoverable_queue.is_empty() {
             true => self.queue.text_messages(),
             false => {
@@ -195,9 +196,8 @@ impl App {
         };
         let mut view = self.view.clone();
         view.config = Some(self.session_config());
-        view.plan_file = kept.plan;
-        view.draft = kept.draft.text;
-        view.draft_writers = kept.draft.writers.map(told_writers);
+        view.draft = draft.text;
+        view.draft_writers = draft.writers.map(told_writers);
         view.queue = queued.into_iter().enumerate().map(queued_as).collect();
         view
     }
@@ -283,18 +283,20 @@ impl App {
     }
 
     /// The file a host names as the tab goes to plan mode.
-    pub(super) fn name_plan_alone(&mut self) {
-        if !self.alone.is_hosted {
-            self.state.plan.allocate_path(&self.storage);
+    pub(super) fn name_plan_alone(&mut self, mode: TabMode) {
+        if mode == TabMode::Plan && !self.alone.is_hosted && self.view.plan_file.is_none() {
+            let path = new_plan_path(&self.storage).unwrap();
+            let shown = false;
+            self.view.plan_file = Some(PlanFile { path, shown });
         }
     }
 
     fn plan_on_disk(&self) -> Option<String> {
-        fs::read_to_string(self.state.plan.path()?).ok()
+        fs::read_to_string(self.plan_path()?).ok()
     }
 
     fn offer_alone(&mut self, text: String) {
-        let path = self.state.plan.path().map(Path::to_path_buf);
+        let path = self.plan_path().map(Path::to_path_buf);
         self.tell_alone(SessionEvent::PlanFile { path, shown: true });
         let offer = PlanOffer::Open { text };
         self.tell_alone(SessionEvent::PlanOffer { offer });
@@ -305,10 +307,10 @@ impl App {
         let Some(text) = self.plan_on_disk() else {
             return;
         };
-        let is_known = matches!(
-            &self.state.plan,
-            PlanState::Ready { revision: Some(shown), .. } if *shown == text
-        );
+        let shown = self.shown_plan.as_ref();
+        let is_known = shown.is_some_and(|(path, shown)| {
+            self.plan_path() == Some(path.as_path()) && *shown == text
+        });
         if self.state.mode == TabMode::Plan && !is_known {
             self.offer_alone(text);
         }

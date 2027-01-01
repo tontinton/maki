@@ -505,7 +505,7 @@ impl Wire {
         ensure(is_kept, || {
             format!("the user picked {:?}, not {thinking:?}", self.picked)
         })?;
-        let draft = app.kept().draft.text;
+        let draft = app.draft().text;
         ensure(self.tab.is_known_draft(&view.draft), || {
             format!("{OTHER_DRAFT}: {:?}, not {draft:?}", view.draft)
         })?;

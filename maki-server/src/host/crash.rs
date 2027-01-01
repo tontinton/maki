@@ -69,8 +69,8 @@ use maki_config::ModelPolicy;
 use maki_protocol::{
     ApiError, AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, CommandAck,
     CommandKey, CommittedMessage, ConfigChange, Cursor, CursorSide, DraftWriters, ExcludedTools,
-    Mode, OpenSession, Policy, PromptInput, QuestionMode, QueuedWork, RunCause, Sequenced,
-    SessionApi, SessionEvent, SessionId, SessionView, StartConfig, SteerKind, Subagent,
+    Mode, OpenSession, PlanAct, Policy, PromptInput, QuestionMode, QueuedWork, RunCause,
+    Sequenced, SessionApi, SessionEvent, SessionId, SessionView, StartConfig, SteerKind, Subagent,
     SubscribeRequest, Subscriber, Subscription, ThreadView, ToolCallId, ToolStatus,
 };
 use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
@@ -80,7 +80,6 @@ use maki_providers::{
 };
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
-use maki_storage::plans::new_plan_path;
 use maki_storage::sessions::{
     ARCHIVE_DIR, SESSIONS_DIR, StoredMode, StoredTokenUsage, StoredWriters,
 };
@@ -179,7 +178,7 @@ enum Step {
     Title,
     /// Only a session of a TUI moves to another folder.
     Cd(u8),
-    /// Plans in a new file, was shown the plan, or implemented it.
+    /// Writes the plan and has it offered, has it carried out, or dismisses it.
     PlanFile(u8),
     /// Deletes a task, one of an earlier process too.
     Forget(u8),
@@ -1096,18 +1095,15 @@ impl World {
                 self.send(Command::SetCwd { cwd }, None).await;
             }
             PlanFile(nth) => {
-                let known = self.view.plan_file.as_ref().map(|plan| plan.path.clone());
-                let path = match nth % 3 {
-                    0 => Some(new_plan_path(&storage(&self.state)).unwrap()),
-                    1 => known,
-                    _ => None,
+                let act = match nth % 3 {
+                    0 => PlanAct::Offer,
+                    1 => PlanAct::Take,
+                    _ => PlanAct::Dismiss,
                 };
-                let shown = nth % 2 == 0;
-                // The next process misses one that was shown and has no file.
-                if let Some(path) = path.as_ref().filter(|_| shown) {
-                    fs::write(path, PLANNED).unwrap();
+                if let Some(plan) = &self.view.plan_file {
+                    let _ = fs::write(&plan.path, PLANNED);
                 }
-                self.send(Command::SetPlanFile { path, shown }, None).await;
+                self.send(Command::Plan { act }, None).await;
             }
             Forget(nth) => {
                 let mut tasks: Vec<&String> = self.past.tasks.keys().collect();
@@ -2047,7 +2043,7 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Whose::Tui, &[Answer(Reply::Calls(vec![Kind::Held, Kind::Moved])), Prompt, Save, Prompt, Wait(1), Crash(None), Prompt, Rewind(1), Rewind(0)] ; "a_lost_answer_whose_call_never_got_its_receipt")]
 #[test_case(Whose::Script, &[Answer(Reply::Calls(vec![Kind::MovedTask])), Prompt, Turns(5), Cancel, Turns(9), Compact, Rewind(3), Answer(Reply::Text), Restart] ; "a_task_that_ends_as_a_rewind_holds_a_compaction_back")]
 #[test_case(Whose::Tui, &[Prompt, Answer(Reply::Calls(vec![Kind::Batch, Kind::MovedTask, Kind::Session])), Turns(30), Save, Restart] ; "tasks_at_work_since_their_calls_moved")]
-#[test_case(Whose::Tui, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Turns(30), Draft(true), Title, PlanFile(0), Crash(None), Look] ; "a_look_at_a_session_with_a_lost_task")]
+#[test_case(Whose::Tui, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Turns(30), Draft(true), Title, Plan(true), PlanFile(0), Crash(None), Look] ; "a_look_at_a_session_with_a_lost_task")]
 #[test_case(Whose::Script, &[Prompt, Answer(Reply::Calls(vec![Kind::Task])), Turns(30), EndWork(0), Turns(30), Answer(Reply::Text), Restart, Forget(0), Save, Crash(None)] ; "a_task_of_an_earlier_process_deleted")]
 #[test_case(Whose::Tui, &[Prompt, Turns(30), BlockDisk, HandOver] ; "a_next_host_for_a_session_its_file_has")]
 #[test_case(Whose::Tui, &[Prompt, Answer(Reply::Text), Save, BlockDisk, Cd(0), Title, HandOver] ; "a_next_host_for_a_session_moved_ahead_of_its_file")]
@@ -2067,7 +2063,7 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Whose::Tui, &[Prompt, Answer(Reply::Calls(vec![Kind::Quick])), Prompt, Turns(20), Crash(Some(46129))] ; "a_call_of_a_tui_whose_end_was_cut_off")]
 #[test_case(Whose::Tui, &[Answer(Reply::Calls(vec![Kind::Quick, Kind::Quick])), Prompt, Switch(0), Answer(Reply::Text), Turns(26), Crash(Some(28230))] ; "a_call_of_a_tui_whose_output_was_cut_off")]
 #[test_case(Whose::Script, &[Prompt, Restart, Plan(true), Title, Save, Prompt, Answer(Reply::Text)] ; "plan_mode_after_a_restart_and_then_a_run")]
-#[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), PlanFile(0), Restart, PlanFile(2)] ; "a_plan_taken_back_after_a_restart")]
+#[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), Plan(true), PlanFile(0), Restart, PlanFile(0), PlanFile(1)] ; "a_plan_taken_back_after_a_restart")]
 #[test_case(Whose::Tui, &[BlockDisk, Prompt, Answer(Reply::Text), Turns(30), HandOver] ; "a_next_host_for_a_session_with_no_file")]
 #[test_case(Whose::Tui, &[Prompt, Answer(Reply::Text), Save, BlockDisk, Switch(1), Title, Prompt, Answer(Reply::Text), Turns(30), HandOver, Prompt, Answer(Reply::Text)] ; "a_next_host_for_a_session_ahead_of_its_file")]
 #[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), Restart, Switch(1), Wait(300), Crash(None)] ; "a_model_picked_and_no_prompt_after_it")]

@@ -417,13 +417,6 @@ mod tests {
         }
     }
 
-    fn set_plan_file() -> Command {
-        Command::SetPlanFile {
-            path: Some(PATH.into()),
-            shown: true,
-        }
-    }
-
     fn background() -> SessionEvent {
         SessionEvent::Background {
             tasks: vec![background_task()],
@@ -1087,8 +1080,6 @@ mod tests {
                 set_draft(None),
                 Command::SetTitle { title: TEXT.into() },
                 Command::SetCwd { cwd: CWD.into() },
-                set_plan_file(),
-                Command::SetPlanFile { path: None, shown: false },
                 Command::Plan { act: PlanAct::Take },
                 Command::Rewind { to: cursor() },
                 Command::Compact { instructions: Some(TEXT.into()) },
@@ -1632,7 +1623,6 @@ mod tests {
     #[test_case(|| reads_without(&markdown_line(), &["layout"]) ; "styled_line")]
     #[test_case(|| reads_without(&draft(Some(DraftWriters::Agent)), &["writers"]) ; "draft")]
     #[test_case(|| reads_without(&set_draft(Some(DraftWriters::Agent)), &["writers"]) ; "set_draft")]
-    #[test_case(|| reads_without(&set_plan_file(), &["path", "shown"]) ; "set_plan_file")]
     #[test_case(|| reads_without(&plan_file(), &["path", "shown"]) ; "plan_file")]
     #[test_case(|| reads_without(&background(), &["wakes"]) ; "background")]
     #[test_case(|| reads_without(&mcp_server(), &["transport"]) ; "mcp_server")]

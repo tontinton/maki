@@ -1504,7 +1504,9 @@ terminal. A body can hold several documents between plain lines, as a `batch` do
 included. What only the TUI knew until now gets a command:
 - `Command::SetTitle { title }`, told as the `Title` that exists.
 - `Command::SetCwd { cwd }`, told as `SessionEvent::Cwd { cwd }`.
-- `Command::SetPlanFile { path, shown }`, told as `SessionEvent::PlanFile { path, shown }`.
+- `Command::Plan { act }`, told as `SessionEvent::PlanOffer` and, for the file,
+  `SessionEvent::PlanFile { path, shown }`. Until the host offered the plan itself a client said
+  both with a `SetPlanFile`, which went with its last sender.
 - `Command::TaskForget { call, part }`, told as `SessionEvent::TaskForgotten { call, part }`.
 - `Command::HoldWakes { on }`, told by no event.
 - `writers: Option<DraftWriters>` on `Command::SetDraft` and `SessionEvent::Draft`.
@@ -1518,7 +1520,7 @@ write. A host that cannot start a run by itself would also leave a TUI's backgro
 waiting for the next prompt.
 
 **Consequences.**
-- **What is served.** Every host does `SetTitle`, `SetPlanFile`, `TaskForget`, `HoldWakes` and
+- **What is served.** Every host does `SetTitle`, `Plan`, `TaskForget`, `HoldWakes` and
   an open with `Wake`, and the host of a TUI does `SetCwd` too. A TUI opens its sessions on
   another host with `Wake`, without a look at the key, as no released build lacks it. The host in
   its own process starts the woken runs of its tabs the same way. A host that can name `Wake` and
@@ -1591,14 +1593,13 @@ waiting for the next prompt.
 - **The mode leads.** `Mode::Plan` names the file too, but the plan outlives a switch to build
   mode. So in plan mode the path in `Config` leads and no `PlanFile` repeats it. The fold sets
   `SessionView::plan_file` from it, as not shown if it is another file than before, and a
-  `PlanFile` that names another one changes nothing about the path. The host refuses such a
-  `SetPlanFile` as `invalid_value`, one without a path included, so whoever lets go of the plan
-  leaves plan mode first. In build mode `PlanFile` alone says it. `PlanAct::Take` does both.
+  `PlanFile` that names another one changes nothing about the path. So the host leaves plan mode
+  first as it lets go of the plan for `PlanAct::Take`. In build mode `PlanFile` alone says it.
 - **Which plan paths.** In plan mode the agent may write the plan file without asking, also after
   a later open. So a path a client could pick freely would be a grant to write anywhere. The host
   takes only one inside the folder it keeps plans in, or the one the session was stored with,
   compared as the write would land, with links and `..` followed. Any other is `invalid_value`.
-  One check covers `SetPlanFile`, `Mode::Plan` in a `Config` and in an open, also those of the
+  One check covers `Mode::Plan` in a `Config` and in an open, also those of the
   TUI in the process of the host. The host goes on with its own
   spelling of the path, so a link the client named cannot lead elsewhere later. The file need not
   exist, since the agent may not have written it yet.

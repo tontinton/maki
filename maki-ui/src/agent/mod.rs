@@ -12,7 +12,7 @@ use crate::app::App;
 
 pub(crate) use self::host::{HostUpdate, NotTaken, Resync};
 pub(crate) use self::remote::{Left, RemoteTab, Unanswered, is_refused};
-pub(crate) use self::settings::{DRAFT_GAP, Kept, apply_change};
+pub(crate) use self::settings::{DRAFT_GAP, apply_change, told_draft};
 pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
 
 const CLIENT_NAME: &str = "maki";
@@ -25,9 +25,7 @@ impl TabQueue {
         if let Some(shown) = self.shown_config()
             && shown != app.session_config()
         {
-            self.sync_kept(app.kept(), DRAFT_GAP);
             app.show_config(&shown);
-            self.adopted_plan(app.kept().plan);
         }
     }
 }
@@ -60,6 +58,7 @@ pub(crate) mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::env;
+    use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, Mutex};
@@ -81,8 +80,8 @@ pub(crate) mod tests {
     use maki_lua::{EventHandle, MoveOutcome, UiAction};
     use maki_protocol::{
         Ask, CancelTarget, Command, ConfigChange, Cursor, CursorSide, Image, MessageId,
-        Mode as SessionMode, OpenSession, PromptInput, QueueItemId, QueuedWork, QuotaState,
-        RunCause, SessionApi, SessionEvent, SessionView, SubscriptionId, ToolCallId,
+        Mode as SessionMode, OpenSession, PlanAct, PromptInput, QueueItemId, QueuedWork,
+        QuotaState, RunCause, SessionApi, SessionEvent, SessionView, SubscriptionId, ToolCallId,
     };
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
@@ -104,7 +103,6 @@ pub(crate) mod tests {
     use super::shared_queue::{QueuedInput, Work, mint_key};
     use super::*;
     use crate::AppSession;
-    use crate::app::mode::PlanState;
     use crate::app::tasks::TaskStatus;
     use crate::app::tests::{
         MOVED_ID, RESEARCH_NAME, SLOW_TOOL, WORK_BESIDE, cancel_app, drawn_chats, enter_runtime,
@@ -1416,7 +1414,7 @@ maki.api.register_tool({
         assert_eq!(phone.view.title.as_deref(), Some(NAMED));
         assert_eq!(phone.view.cwd.as_ref(), Some(&folder));
         let plan = phone.view.plan_file.clone().expect(DRAFT);
-        assert_eq!(app.state.plan.path(), Some(plan.path.as_path()));
+        assert_eq!(app.plan_path(), Some(plan.path.as_path()));
 
         app.set_mode(Mode::Build);
         app.sync_host();
@@ -1438,10 +1436,9 @@ maki.api.register_tool({
                 },
             },
         });
-        phone.send(Command::SetPlanFile {
-            path: Some(plan.path),
-            shown: true,
-        });
+        fs::write(&plan.path, DRAFT).unwrap();
+        let act = PlanAct::Offer;
+        phone.send(Command::Plan { act });
         let last =
             |event: &SessionEvent| matches!(event, SessionEvent::PlanFile { shown, .. } if *shown);
         let said = told_until(&mut handles, |update| is_told(update, last));
@@ -1462,11 +1459,8 @@ maki.api.register_tool({
         let typed = format!("{DRAFT}{ALLOW_ONCE_KEY}");
         assert_eq!(Phone::attach(&handles).view.draft, typed);
 
-        // As the user implements the plan. The host refuses to drop the file while
-        // it is in plan mode.
-        app.set_mode(Mode::Build);
-        app.state.plan = PlanState::None;
-        app.sync_host();
+        // As the user implements the plan.
+        handles.tab.queue.act_on_plan(PlanAct::Take);
         assert_eq!(Phone::attach(&handles).view.plan_file, None);
     }
 

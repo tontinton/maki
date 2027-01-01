@@ -320,7 +320,7 @@ impl World {
     pub(super) async fn start_new(&mut self) -> Checked {
         let desk = &mut self.tab.desk;
         // The command takes the place of what was in the box.
-        self.tab.is_touched |= !desk.app.kept().draft.text.is_empty();
+        self.tab.is_touched |= !desk.app.draft().text.is_empty();
         desk.type_command(NEW_COMMAND);
         let request = desk.asked.take().ok_or(ASKED_FOR_NONE)?;
         let wanted = self.tab.handed_on();

@@ -56,7 +56,6 @@ impl There {
         posts
             .filter_map(|command| match command {
                 Command::Plan { act } => Some(act),
-                Command::SetPlanFile { .. } => panic!("the host knows its plan"),
                 _ => None,
             })
             .collect()

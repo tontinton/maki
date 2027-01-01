@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::Instant;
 
 use maki_lua::{BuiltinAction, PlanActionOutcome, PlanMenu, PlanRowAction};
@@ -7,7 +8,7 @@ use tokio::sync::oneshot::error::TryRecvError;
 use super::{
     App, FLASH_NO_PLAN, FLASH_PLAN_ACTION_FAILED, FLASH_PLAN_ACTION_LOST, FLASH_PLAN_FORM_SLOW,
     IMPLEMENT_MSG_PREFIX, IMPLEMENT_PARALLEL_HINT, Mode, PLAN_ACTION_ANSWER_WAIT,
-    PLAN_FORM_ANSWER_WAIT, PlanState, QueuedMessage,
+    PLAN_FORM_ANSWER_WAIT, QueuedMessage,
 };
 use crate::components::plan_form::{PlanFormAction, builtin_menu, builtin_rows};
 use crate::components::{Action, DisplayMessage};
@@ -99,14 +100,16 @@ impl App {
             taking.text = Some(text);
             return;
         }
-        let Some(path) = self.state.plan.path() else {
+        let Some(path) = self.plan_path().map(Path::to_path_buf) else {
             return;
         };
-        let path = path.display().to_string();
-        if self.state.plan.offer(&text) {
+        let name = path.display().to_string();
+        let plan = (path, text);
+        if self.shown_plan.as_ref() != Some(&plan) {
             self.main_chat()
-                .push(DisplayMessage::plan(text, path.clone()));
-            self.offer_plan_form(&path);
+                .push(DisplayMessage::plan(plan.1.clone(), name.clone()));
+            self.shown_plan = Some(plan);
+            self.offer_plan_form(&name);
         } else if !self.plan_form.is_visible() && self.plan_answers.form.is_none() {
             self.open_prompt(|app| app.plan_form.toggle());
         }
@@ -292,9 +295,7 @@ impl App {
                 // the handler is told what it was.
                 let parallel = self.plan_form.parallel();
                 let path = self
-                    .state
-                    .plan
-                    .path()
+                    .plan_path()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
                 // Plan state is per session, so the handler is told which one
@@ -323,15 +324,18 @@ impl App {
     /// out, and only if the file is still there. Until then nothing changes: clearing the
     /// session for a plan that is gone would throw away the conversation that wrote it.
     fn implement_plan(&mut self, clear_context: bool) -> Vec<Action> {
-        let PlanState::Ready { path, revision } = &self.state.plan else {
+        let plan = self.view.plan_file.as_ref();
+        let Some(plan) = plan.filter(|plan| plan.shown) else {
             self.flash(FLASH_NO_PLAN.into());
             return vec![];
         };
+        let text = self.shown_plan.as_ref();
+        let text = text.filter(|(path, _)| *path == plan.path);
         self.plan_answers.taking = Some(Taking {
             clear_context,
             parallel: self.plan_form.parallel(),
-            path: path.display().to_string(),
-            text: revision.clone(),
+            path: plan.path.display().to_string(),
+            text: text.map(|(_, text)| text.clone()),
             is_shown: true,
         });
         self.take_plan()
@@ -352,7 +356,6 @@ impl App {
             is_shown,
         } = taking;
         self.plan_form.reset();
-        self.state.plan = PlanState::None;
         self.state.mode = Mode::Build;
         let mut prompt = format!("{IMPLEMENT_MSG_PREFIX} at `{path}`.");
         if parallel {

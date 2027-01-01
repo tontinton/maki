@@ -826,7 +826,8 @@ impl App {
             // A host that restarted tells no rules until somebody asks.
             self.open_permissions();
         }
-        self.state.plan.forget_revision();
+        // The rows were drawn anew, without the plan.
+        self.shown_plan = None;
         self.follow_plan_file();
         self.follow_plan_offer();
         self.remake_host_windows();

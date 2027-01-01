@@ -86,7 +86,6 @@ const TASK_NOT_RUNNING: &str = "no task of the session runs under this id";
 /// A title is drawn on one row, wherever it goes.
 const MAX_TITLE_BYTES: usize = 256;
 const BLANK_TITLE: &str = "a title needs something to show";
-const PLAN_MODE_LEADS: &str = "in plan mode the plan file is the one the mode names";
 const NO_CONFIG: &str = "the session announced no config";
 const UNRESOLVED_MODEL: &str = "the host did not resolve the model";
 const BTW_NOT_RUNNING: &str = "no side question of the session runs under this id";
@@ -1147,10 +1146,6 @@ impl Driver {
             Command::SetDraft { text, writers } => self.set_draft(text, writers, by),
             Command::SetTitle { title } => self.set_title(&title, by),
             Command::SetCwd { .. } => self.set_cwd(path, by),
-            Command::SetPlanFile { path: named, shown } => {
-                let path = named.map(|_| looked_up(path)).transpose()?;
-                self.set_plan_file(path, shown, by)
-            }
             Command::Plan { act } => self.act_on_plan(&act, by),
             Command::Rewind { to } => self.rewind(&to, by),
             Command::DrawCall { call, child, click } => {
@@ -1352,24 +1347,6 @@ impl Driver {
         let set = self.set(SessionEvent::Cwd { cwd }, by);
         self.place.tell(&mut self.log);
         set
-    }
-
-    fn set_plan_file(
-        &mut self,
-        path: Option<PathBuf>,
-        shown: bool,
-        by: &SubscriptionId,
-    ) -> Result<CommandAck, ApiError> {
-        let config = self.log.view.config.as_ref();
-        if let Some(Mode::Plan { path: leads }) = config.map(|config| &config.mode)
-            && *leads != path
-        {
-            return Err(rejected(RejectCode::InvalidValue, PLAN_MODE_LEADS));
-        }
-        self.takes_changes()?;
-        self.recorder.client_set();
-        let shown = shown && path.is_some();
-        self.set(SessionEvent::PlanFile { path, shown }, by)
     }
 
     /// A task of an earlier process is only in the recorder. One nobody knows, or

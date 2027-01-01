@@ -3,7 +3,7 @@ use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::agent::Kept;
+use crate::agent::told_draft;
 use crate::app::tasks::BackgroundMoves;
 use crate::chat::Chat;
 use crate::components::Action;
@@ -15,9 +15,9 @@ use crate::text_buffer::Writers;
 use maki_agent::session::tool_use_ids;
 use maki_lua::{PluginPermissions, PluginReach};
 use maki_protocol::{
-    BackgroundMode, CommandKey, CommittedMessage, Cursor, CursorSide, DraftWriters, ExcludedTools,
-    Mode as SessionMode, OpenSession, PermissionRule, PlanFile, Policy, QuestionMode, RuleEffect,
-    RuleLayer, SessionConfig, SessionId, StartConfig,
+    BackgroundMode, CommandKey, CommittedMessage, Cursor, CursorSide, ExcludedTools,
+    Mode as SessionMode, OpenSession, PermissionRule, Policy, QuestionMode, RuleEffect, RuleLayer,
+    SessionConfig, SessionId, StartConfig,
 };
 use maki_providers::Message;
 use maki_server::last_cut;
@@ -148,19 +148,12 @@ impl App {
         self.queue.leave_session();
     }
 
-    /// What of it the host cannot know unless the tab says so.
-    pub(crate) fn kept(&self) -> Kept {
-        let state = &self.state;
-        let (draft, writers) = self.main_draft();
-        Kept {
-            draft: Draft {
-                writers: stored_writers(writers).filter(|_| !draft.is_empty()),
-                text: draft,
-            },
-            plan: state.plan.path().map(|path| PlanFile {
-                path: path.to_path_buf(),
-                shown: state.plan.is_ready(),
-            }),
+    /// The box, which the host cannot know unless the tab says it.
+    pub(crate) fn draft(&self) -> Draft {
+        let (text, writers) = self.main_draft();
+        Draft {
+            writers: stored_writers(writers).filter(|_| !text.is_empty()),
+            text,
         }
     }
 
@@ -171,7 +164,7 @@ impl App {
             id: self.state.id,
             cwd: self.state.cwd.clone(),
             config: self.own_config(),
-            draft: self.kept().draft,
+            draft: self.draft(),
             input: None,
             has_messages: self.has_content(),
             is_worth_a_return: self.has_content() || self.is_working(),
@@ -309,16 +302,10 @@ impl App {
 
     /// Puts what the host kept of the box back into it.
     pub(super) fn restore_draft(&mut self) {
-        let draft = self.view.draft.clone();
-        if draft.is_empty() {
-            return;
+        let Draft { text, writers } = told_draft(&self.view);
+        if !text.is_empty() {
+            self.restore_input(&text, writers);
         }
-        let writers = self.view.draft_writers.as_ref();
-        let writers = writers.map(|writers| match writers {
-            DraftWriters::Agent => StoredWriters::Agent,
-            DraftWriters::Unvouched => StoredWriters::Unknown,
-        });
-        self.restore_input(&draft, writers);
     }
 
     /// The one funnel from a session's meta to the manager that enforces it,

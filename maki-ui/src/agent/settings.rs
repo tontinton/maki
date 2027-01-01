@@ -3,17 +3,16 @@
 //! until the host shows it or refuses it. So two clients editing at once
 //! never undo each other, and a refusal takes back only what it refused.
 //!
-//! What else the session keeps ([`Kept`]) the tab only says, and only when it
-//! changed in the tab itself. It never answers what another client set, or two
-//! tabs on one session would answer each other for good.
+//! The draft the tab only says, and only when it changed in the tab itself. It
+//! never answers what another client set, or two tabs on one session would answer
+//! each other for good.
 
 use std::mem;
-use std::path::Path;
 use std::time::Duration;
 
-use maki_protocol::{Command, CommandKey, ConfigChange, DraftWriters, PlanFile, SessionConfig};
+use maki_protocol::{Command, CommandKey, ConfigChange, DraftWriters, SessionConfig, SessionView};
 use maki_server::persist::Draft;
-use maki_storage::sessions::{SessionMeta, StoredWriters};
+use maki_storage::sessions::StoredWriters;
 use tokio::time::Instant;
 
 /// The shortest gap between two drafts, so a fast typist costs a few events a
@@ -25,66 +24,56 @@ const DRAFT_BYTES_PER_MS: usize = 128;
 /// A crash takes no more of a draft than this, however large it is.
 const MAX_DRAFT_GAP: Duration = Duration::from_secs(3);
 
-/// What the session file keeps that is no setting, as the tab has it.
-pub(crate) struct Kept {
-    pub(crate) draft: Draft,
-    pub(crate) plan: Option<PlanFile>,
+/// The draft the host told.
+pub(crate) fn told_draft(view: &SessionView) -> Draft {
+    let writers = view.draft_writers.as_ref();
+    Draft {
+        text: view.draft.clone(),
+        writers: writers.map(|writers| match writers {
+            DraftWriters::Agent => StoredWriters::Agent,
+            DraftWriters::Unvouched => StoredWriters::Unknown,
+        }),
+    }
 }
 
-/// What of [`Kept`] the tab said last.
+/// What the tab said last.
 pub(crate) struct Said {
     draft: Draft,
-    plan: Option<PlanFile>,
     drafted_at: Option<Instant>,
     holds_wakes: bool,
 }
 
 impl Said {
-    /// The host goes on from what the session has.
-    pub(super) fn starting(meta: &SessionMeta) -> Self {
+    /// The host goes on from the `draft` the session has.
+    pub(super) fn starting(draft: Draft) -> Self {
         Self {
-            draft: Draft {
-                text: meta.input_draft.clone().unwrap_or_default(),
-                writers: meta.input_draft_writers,
-            },
-            plan: meta.plan_path.as_ref().map(|path| PlanFile {
-                path: path.into(),
-                shown: meta.plan_written,
-            }),
+            draft,
             drafted_at: None,
             holds_wakes: false,
         }
     }
 
-    /// What changed in the tab since it last said it. A draft waits until the last
+    /// Says `draft` if it changed in the tab since the last one. It waits until that
     /// one is `draft_gap` old, or longer after a large one. Without a gap it goes at
     /// once.
-    pub(super) fn news(&mut self, kept: Kept, draft_gap: Duration) -> Vec<Command> {
-        let Kept { draft, plan } = kept;
-        let mut commands = Vec::new();
-        if self.plan != plan {
-            commands.push(Command::SetPlanFile {
-                path: plan.as_ref().map(|plan| plan.path.clone()),
-                shown: plan.as_ref().is_some_and(|plan| plan.shown),
-            });
-            self.plan = plan;
-        }
+    pub(super) fn news(&mut self, draft: Draft, draft_gap: Duration) -> Option<Command> {
         let weight = Duration::from_millis((self.draft.text.len() / DRAFT_BYTES_PER_MS) as u64);
         let may_go = |at: Instant| {
             draft_gap.is_zero() || at.elapsed() >= draft_gap.max(weight.min(MAX_DRAFT_GAP))
         };
-        if self.draft != draft && self.drafted_at.is_none_or(may_go) {
-            commands.push(Command::SetDraft {
-                text: draft.text.clone(),
-                writers: draft.writers.map(|writers| match writers {
-                    StoredWriters::Agent => DraftWriters::Agent,
-                    StoredWriters::Unknown => DraftWriters::Unvouched,
-                }),
-            });
-            self.draft = draft;
-            self.drafted_at = Some(Instant::now());
+        if self.draft == draft || !self.drafted_at.is_none_or(may_go) {
+            return None;
         }
-        commands
+        let said = Command::SetDraft {
+            text: draft.text.clone(),
+            writers: draft.writers.map(|writers| match writers {
+                StoredWriters::Agent => DraftWriters::Agent,
+                StoredWriters::Unknown => DraftWriters::Unvouched,
+            }),
+        };
+        self.draft = draft;
+        self.drafted_at = Some(Instant::now());
+        Some(said)
     }
 
     /// Whether that is news to the host.
@@ -94,22 +83,6 @@ impl Said {
 
     pub(super) fn is_holding_wakes(&self) -> bool {
         self.holds_wakes
-    }
-
-    /// The tab goes into plan mode with the file `path`, and the host takes it from there. Said
-    /// again behind that, it could take back that the host has offered the plan since.
-    pub(super) fn plans_in(&mut self, path: &Path) {
-        if self.plan.as_ref().is_none_or(|plan| plan.path != path) {
-            self.plan = Some(PlanFile {
-                path: path.to_path_buf(),
-                shown: false,
-            });
-        }
-    }
-
-    /// The tab took `plan` over from the host's plan mode, so it need not go back.
-    pub(super) fn adopted_plan(&mut self, plan: Option<PlanFile>) {
-        self.plan = plan;
     }
 }
 
@@ -210,7 +183,6 @@ mod tests {
 
     use super::*;
 
-    const PLAN: &str = "plan.md";
     const DRAFT: &str = "half a thought";
     const LONGER_DRAFT: &str = "half a thought more";
     const MODEL_A: &str = "anthropic/model-a";
@@ -246,18 +218,15 @@ mod tests {
         ConfigChange::Model { model: spec.into() }
     }
 
-    fn kept(draft: &str) -> Kept {
-        Kept {
-            draft: Draft {
-                text: draft.into(),
-                writers: (!draft.is_empty()).then_some(StoredWriters::Unknown),
-            },
-            plan: None,
+    fn kept(draft: &str) -> Draft {
+        Draft {
+            text: draft.into(),
+            writers: (!draft.is_empty()).then_some(StoredWriters::Unknown),
         }
     }
 
     fn started() -> Said {
-        Said::starting(&SessionMeta::default())
+        Said::starting(Draft::default())
     }
 
     fn drafts(said: &mut Said, draft: &str, gap: Duration) -> Vec<String> {
@@ -300,47 +269,11 @@ mod tests {
         assert_eq!(drafts(&mut said, DRAFT, Duration::ZERO), [DRAFT]);
     }
 
-    /// An idle tab says nothing, and a plan mode the host named is no news to it.
-    #[test]
-    fn what_the_tab_keeps_is_said_once() {
-        let mut said = started();
-        let plan = |shown| {
-            Some(PlanFile {
-                path: PLAN.into(),
-                shown,
-            })
-        };
-        let planned = |shown| Kept {
-            plan: plan(shown),
-            ..kept("")
-        };
-        said.adopted_plan(plan(false));
-        assert_eq!(said.news(planned(false), DRAFT_GAP), []);
-        let shown = Command::SetPlanFile {
-            path: Some(PLAN.into()),
-            shown: true,
-        };
-        assert_eq!(said.news(planned(true), DRAFT_GAP), [shown]);
-        assert_eq!(said.news(planned(true), DRAFT_GAP), []);
-    }
-
-    /// The host has what the file has, and not what became of it since: a plan file can
-    /// be gone.
+    /// The host has what the file has.
     #[test]
     fn a_tab_says_only_what_the_file_of_its_session_does_not() {
-        let meta = SessionMeta {
-            input_draft: Some(DRAFT.into()),
-            input_draft_writers: Some(StoredWriters::Unknown),
-            plan_path: Some(PLAN.into()),
-            plan_written: true,
-            ..SessionMeta::default()
-        };
-        let mut said = Said::starting(&meta);
-        let gone = Command::SetPlanFile {
-            path: None,
-            shown: false,
-        };
-        assert_eq!(said.news(kept(DRAFT), DRAFT_GAP), [gone]);
+        let mut said = Said::starting(kept(DRAFT));
+        assert_eq!(said.news(kept(DRAFT), DRAFT_GAP), None);
     }
 
     /// Another client's change lands while the tab's own is on its way, and

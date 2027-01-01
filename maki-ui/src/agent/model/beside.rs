@@ -497,7 +497,7 @@ fn a_plan_of_the_host_opens_the_form(is_far: bool) {
         world.tab.desk.app.set_mode(Mode::Plan);
         world.tab.want(|wanted| wanted.mode = StoredMode::Plan);
         world.catch_up(A_MOMENT).await?;
-        let path = world.tab.desk.app.state.plan.path().expect(NO_PLAN);
+        let path = world.tab.desk.app.plan_path().expect(NO_PLAN);
         fs::write(path, PLAN).expect(NO_PLAN);
         for step in [Type, Rest, Finish, Rest] {
             world.take(step).await?;

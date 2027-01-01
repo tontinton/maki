@@ -261,7 +261,8 @@ impl Driver {
         let change = ConfigChange::Mode { mode: Mode::Build };
         self.configure(change, None, None, by)?;
         self.plan.is_open = false;
-        self.set_plan_file(None, false, by)
+        let (path, shown) = (None, false);
+        self.set(SessionEvent::PlanFile { path, shown }, by)
     }
 
     /// The chat goes back behind the plan, or may do so.

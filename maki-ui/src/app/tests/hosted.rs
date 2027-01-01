@@ -194,8 +194,8 @@ fn a_print_session_resumes_with_all_it_did() {
     let (_tmp, dir, _writer, mut app) = tempdir_app();
     let id = Runtime::new().unwrap().block_on(print(&dir));
 
-    let mut stored = AppSession::load(id, &dir).unwrap();
-    app.state = SessionState::from_session(&mut stored, &ScriptedProvider::model(), &dir);
+    let stored = AppSession::load(id, &dir).unwrap();
+    app.state = SessionState::from_session(&stored, &ScriptedProvider::model());
     app.state.session_mut();
     app.refresh();
     app.open_alone();

@@ -29,6 +29,7 @@ pub(crate) mod view;
 
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -109,7 +110,7 @@ pub(crate) use host_windows::clean;
 use image_paste::PastedContent;
 #[cfg(test)]
 use image_paste::READING_CLIPBOARD_MSG;
-pub(crate) use mode::{Mode, PlanState};
+pub(crate) use mode::Mode;
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
 use next::Next;
@@ -711,6 +712,9 @@ pub struct App {
     pub(super) input_rules_reader: InputRulesReader,
     input_rules: Watch<Vec<InputRule>>,
     pub(super) plan_answers: PlanAnswers,
+    /// The plan as this transcript shows it, by its file. Drawn once more the same text would
+    /// only print it twice and wake plugins for nothing.
+    shown_plan: Option<(PathBuf, String)>,
     /// Actions produced outside key handling, drained by the event loop. A
     /// plan row handler answers long after the key press that started it.
     pub(super) pending_actions: Vec<Action>,
@@ -734,7 +738,7 @@ impl App {
         lua_event_handle: EventHandle,
     ) -> Self {
         scrollbar::set_enabled(ui_config.scrollbar);
-        let state = SessionState::from_session(session, model, &storage);
+        let state = SessionState::from_session(session, model);
         let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
         let mut input_box = InputBox::new(history, ui_config.max_input_lines);
@@ -819,6 +823,7 @@ impl App {
             input_rules: Watch::seeded(input_rules),
             input_rules_reader,
             plan_answers: PlanAnswers::default(),
+            shown_plan: None,
             pending_actions: Vec::new(),
             typeahead: Typeahead::default(),
         };
@@ -1872,7 +1877,7 @@ impl App {
                 ready
             }
             BuiltinAction::PlanEditor => {
-                if self.state.plan.path().is_none() {
+                if self.view.plan_file.is_none() {
                     self.flash(FLASH_NO_PLAN.into());
                     return (false, vec![]);
                 }

@@ -604,7 +604,7 @@ impl App {
 
     fn sync_host_within(&self, draft_gap: Duration) {
         if let Some(shared) = self.attached_queue() {
-            shared.sync_kept(self.kept(), draft_gap);
+            shared.sync_draft(self.draft(), draft_gap);
         }
     }
 

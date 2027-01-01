@@ -18,13 +18,12 @@ use futures::stream::iter;
 use maki_agent::channel::try_recv;
 use maki_agent::{CancelToken, CancelTrigger};
 use maki_protocol::{
-    ApiError, Command, CommandKey, DraftWriters, EndReason, EventStream, HostLink, LinkState,
-    Outbox, ResumePoint, Sequenced, SessionApi, SessionEvent, SessionId, SessionView,
-    SubscribeRequest, Subscription, SubscriptionId, UiInput, is_for_a_plugin,
+    ApiError, Command, CommandKey, EndReason, EventStream, HostLink, LinkState, Outbox,
+    ResumePoint, Sequenced, SessionApi, SessionEvent, SessionId, SessionView, SubscribeRequest,
+    Subscription, SubscriptionId, UiInput, is_for_a_plugin,
 };
 use maki_providers::provider::BoxFuture;
 use maki_storage::id::MakiId;
-use maki_storage::sessions::{SessionMeta, StoredWriters};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::task::AbortOnDropHandle;
@@ -32,7 +31,7 @@ use tracing::{debug, warn};
 
 use super::host::{DROPPED, End, HOST_RESTARTED, HostUpdate, TabHost};
 use super::port::{Acked, SessionPort};
-use super::settings::Said;
+use super::settings::told_draft;
 use super::shared_queue::{QueuedMessage, Start, TabQueue, mint_key, queue};
 use super::tui_subscriber;
 use crate::app::{App, Client};
@@ -184,7 +183,7 @@ impl RemoteTab {
         let (queue, feed, posted) = queue(Some(Start {
             host: Arc::clone(&port) as _,
             config,
-            said: said(&view),
+            draft: told_draft(&view),
         }));
         let (updates, host_rx) = unbounded_channel();
         let tab = TabHost::new((feed, posted), updates);
@@ -349,22 +348,6 @@ fn request(
         resume,
         rebind,
     }
-}
-
-/// A tab that just opened has nothing to say the host did not tell it.
-fn said(view: &SessionView) -> Said {
-    let plan = view.plan_file.as_ref();
-    let meta = SessionMeta {
-        input_draft: Some(view.draft.clone()).filter(|draft| !draft.is_empty()),
-        input_draft_writers: view.draft_writers.as_ref().map(|writers| match writers {
-            DraftWriters::Agent => StoredWriters::Agent,
-            DraftWriters::Unvouched => StoredWriters::Unknown,
-        }),
-        plan_path: plan.map(|plan| plan.path.to_string_lossy().into_owned()),
-        plan_written: plan.is_some_and(|plan| plan.shown),
-        ..SessionMeta::default()
-    };
-    Said::starting(&meta)
 }
 
 /// Whether the host at the end of `link` takes no call of this client any more.
@@ -770,7 +753,7 @@ mod tests {
             let (queue, feed, posted) = queue(Some(Start {
                 host: Arc::clone(&host) as _,
                 config: view.config.clone().unwrap(),
-                said: super::said(&view),
+                draft: told_draft(&view),
             }));
             let id = SESSION.parse().unwrap();
             let mut app = App::on(id, Path::new(CWD), client, Arc::clone(&unanswered));
@@ -877,6 +860,12 @@ mod tests {
                 event,
             };
             self.app.follow(event, |_| {});
+        }
+
+        /// The host tells its settings, which reach the feed of the tab ahead of the screen.
+        fn announce(&mut self, config: SessionConfig) {
+            self.feed.announced(config.clone());
+            self.tell(SessionEvent::Config { config });
         }
 
         fn tell_shell(&mut self, id: &ShellId, update: ShellUpdate) {
@@ -1001,10 +990,10 @@ mod tests {
         assert_eq!(opened.files(), 0);
 
         let mut changed = There::open(view_with(config()));
-        changed.feed.announced(told.clone());
+        changed.announce(told.clone());
         assert_eq!(changed.posts(), [], "{SAYS_NOTHING}");
         assert_eq!(changed.app.session_config(), told);
-        changed.feed.announced(config());
+        changed.announce(config());
         assert_eq!(changed.posts(), [], "{SAYS_NOTHING}");
         assert_eq!(changed.app.session_config(), config());
     }
@@ -1196,11 +1185,11 @@ mod tests {
             mode: plan(Some(PLAN)),
             ..config()
         };
-        there.feed.announced(told.clone());
+        there.announce(told.clone());
         there.feed.settled(&key);
         assert_eq!(there.posts(), []);
         assert_eq!(there.app.session_config(), told);
-        assert_eq!(there.app.kept().plan.unwrap().path, Path::new(PLAN));
+        assert_eq!(there.app.plan_path(), Some(Path::new(PLAN)));
         assert_eq!(there.files(), 0);
     }
 

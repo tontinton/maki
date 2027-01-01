@@ -16,19 +16,19 @@ use maki_agent::permissions::PermissionAnswer as AgentAnswer;
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, AskAnswer, AskId, BtwId, CancelTarget, Command, CommandKey, ConfigChange, Cursor,
-    DropReason, Image, Mode, PermissionAnswer, PermissionRule, PlanAct, PlanFile, PromptInput,
+    DropReason, Image, PermissionAnswer, PermissionRule, PlanAct, PromptInput,
     QueueItem as HostItem, QueueItemId, QueuedWork, RunCause, RunId, RunRecord, SessionConfig,
     SessionId, SessionView, ShellId, SubscriptionId, ToolCallId, UiInput,
 };
 use maki_providers::provider::BoxFuture;
-use maki_server::persist::Waiting;
+use maki_server::persist::{Draft, Waiting};
 use maki_storage::id::MakiId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
 use super::host::{A_PLUGIN, ANOTHER_CLIENT};
 use super::port::{Acked, SessionPort};
-use super::settings::{Kept, Said, Settings};
+use super::settings::{Said, Settings};
 use crate::components::input::Submission;
 use crate::components::question_form::one_line;
 use crate::components::queue_panel::QueueEntry;
@@ -504,14 +504,14 @@ pub(crate) struct QueueFeed {
 pub(crate) struct Start {
     pub(crate) host: Arc<dyn SessionPort>,
     pub(crate) config: SessionConfig,
-    pub(crate) said: Said,
+    pub(crate) draft: Draft,
 }
 
 pub(crate) fn queue(start: Option<Start>) -> (TabQueue, QueueFeed, UnboundedReceiver<Posted>) {
     let (posted, posted_rx) = unbounded_channel();
     let host = start.map(|start| Host {
         settings: Mutex::new(Settings::new(start.config)),
-        said: Mutex::new(start.said),
+        said: Mutex::new(Said::starting(start.draft)),
         session: start.host,
     });
     let shared = Arc::new(Shared {
@@ -905,26 +905,14 @@ impl TabQueue {
         if let Some(mut settings) = self.shared.settings() {
             settings.sent(&change, &key);
         }
-        if let ConfigChange::Mode {
-            mode: Mode::Plan { path: Some(path) },
-        } = &change
-            && let Some(mut said) = self.shared.said()
-        {
-            said.plans_in(path);
-        }
         self.ask_change(key, change);
     }
 
-    /// Tells the host what else the session keeps and it does not know yet, see
-    /// [`Said::news`]. In plan mode the host takes no plan file but the one its mode names,
-    /// which went out ahead of this by [`Self::change`].
-    pub(crate) fn sync_kept(&self, kept: Kept, draft_gap: Duration) {
-        let Some(mut said) = self.shared.said() else {
-            return;
-        };
-        let commands = said.news(kept, draft_gap);
-        drop(said);
-        for command in commands {
+    /// Tells the host the `draft` if it does not know it yet, see [`Said::news`].
+    pub(crate) fn sync_draft(&self, draft: Draft, draft_gap: Duration) {
+        let said = self.shared.said();
+        let news = said.and_then(|mut said| said.news(draft, draft_gap));
+        if let Some(command) = news {
             self.post(command);
         }
     }
@@ -936,13 +924,6 @@ impl TabQueue {
         let said = self.shared.said();
         if said.is_some_and(|mut said| said.holds_wakes(on)) {
             self.post(Command::HoldWakes { on });
-        }
-    }
-
-    /// See [`Said::adopted_plan`].
-    pub(crate) fn adopted_plan(&self, plan: Option<PlanFile>) {
-        if let Some(mut said) = self.shared.said() {
-            said.adopted_plan(plan);
         }
     }
 
@@ -1343,9 +1324,8 @@ fn permission(answer: AgentAnswer) -> PermissionAnswer {
 mod tests {
     use std::future::pending;
 
-    use maki_protocol::{CursorSide, MessageId, ResumePoint, Subscription};
+    use maki_protocol::{CursorSide, MessageId, Mode, ResumePoint, Subscription};
     use maki_providers::ImageMediaType;
-    use maki_storage::sessions::SessionMeta;
     use test_case::test_case;
 
     use super::*;
@@ -1828,7 +1808,7 @@ mod tests {
                 workflow: false,
                 context_window: None,
             },
-            said: Said::starting(&SessionMeta::default()),
+            draft: Draft::default(),
         }))
     }
 

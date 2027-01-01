@@ -112,7 +112,7 @@ pub(super) struct Tab {
 
 impl Tab {
     pub(super) fn new(mut desk: Desk, nth: usize, wanted: Wanted, opened: Option<Vec<u8>>) -> Self {
-        let boxed = desk.app.kept().draft.text;
+        let boxed = desk.app.draft().text;
         let opening = chat_words(&mut desk.app).into_iter();
         Self {
             opening: opening.chain(words_of(&boxed)).collect(),
@@ -215,7 +215,7 @@ impl Tab {
 
     /// Each prompt tells the host what is in the box.
     fn note_draft(&mut self) {
-        let draft = self.desk.app.kept().draft.text;
+        let draft = self.desk.app.draft().text;
         if self.drafts.last() != Some(&draft) {
             self.drafts.push(draft);
         }
@@ -481,7 +481,7 @@ impl World {
             if tab.is_open() {
                 tab.desk.is_held = tab.desk.app.awaiting_input();
                 tab.rested = overheard.moments(tab.desk.id);
-                tab.drafts = vec![tab.desk.app.kept().draft.text];
+                tab.drafts = vec![tab.desk.app.draft().text];
                 tab.wanted = vec![tab.wanted().clone()];
                 for prompt in &mut tab.desk.prompts {
                     prompt.has_rested = true;
