@@ -32,7 +32,7 @@ maki serve stop /srv/app # stop the host of one folder
 maki session list -g     # every session, with a mark on those that run in a host
 ```
 
-A host ends by itself 30 minutes after it was last needed. It stays while a client is connected, and while a session has a run, a queued prompt, an open question, a `!` command, a background task or a result that is about to start a run. So a dev server that the model started in the background keeps its host up until the task ends or you run `maki serve stop`. In a session of an editor a result waits for your next prompt, and does not keep the host up once the editor is gone.
+A host ends by itself 30 minutes after it was last needed. It stays while a client is connected, and while a session has a run, a queued prompt, an open question, a `!` command, a background task or a result that is about to start a run. So a dev server that the model started in the background keeps its host up until the task ends or you run `maki serve stop`. In a session of an editor a result waits for your next prompt, and does not keep the host up once the editor is gone. A host also stays while its disk refuses a session, as when it is full, and goes on trying. `maki serve status` names these sessions, and `maki serve stop` can lose them.
 
 `maki serve stop` cuts off a run. A TUI or an editor that is still open connects again and starts a new host, which reads the config anew.
 
@@ -122,7 +122,7 @@ If the folder has a `.maki` config and no [trust decision](/docs/folder-trust/) 
 
 A session never asks about trust once it runs, and neither does a reconnect. When the host leaves project files out because nobody decided yet, the chat names the files. Type `/trust` to load them. It covers the files the chat named, and not what the project added since. Then the host starts anew, as with `/reload`.
 
-`/reload` has the host end, and your TUI starts the next one, which reads config, plugins and `.env` anew and opens the session again. What you were typing stays in the input. If anything works on the host, also in the session of another client, nothing happens and the chat names what it is. `/reload!` is refused, since others may work there. `maki serve stop` on that machine ends the host whatever it does.
+`/reload` has the host end, and your TUI starts the next one, which reads config, plugins and `.env` anew and opens the session again. What you were typing stays in the input. If anything works on the host, also in the session of another client, nothing happens and the chat names what it is. The same goes for a session that the host could not save yet. `/reload!` is refused, since others may work there. `maki serve stop` on that machine ends the host whatever it does.
 
 `/cd ../lib` moves the session to another folder. A relative folder starts from the one of the session, and `~` is your home on the host. Each folder has a host of its own, so the TUI steps aside, reaches that host and opens the session there. You can be asked for a login or about trust, as at the start. If the folder does not open, the session stays where it was. All tabs of a TUI share one host, so `/cd` is refused with more than one tab, and while the session works.
 

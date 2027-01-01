@@ -16,10 +16,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::Stream;
 use maki_protocol::{
-    ApiError, Bytes, Command, CommandAck, CommandKey, FileSearch, FoundFiles, HostInfo, HostLink,
-    LinkState, ListFilter, OpenSession, OpenTerminal, RejectCode, Sequenced, SessionApi, SessionId,
-    SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscription,
-    SubscriptionId, Terminal, TrustGrant,
+    ApiError, Bytes, Command, CommandAck, CommandKey, Ending, FileSearch, FoundFiles, HostInfo,
+    HostLink, LinkState, ListFilter, OpenSession, OpenTerminal, RejectCode, Sequenced, SessionApi,
+    SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
+    Subscription, SubscriptionId, Terminal, TrustGrant,
 };
 use maki_storage::id::MakiId;
 use serde::Serialize;
@@ -677,9 +677,9 @@ impl SessionApi for RemoteHost {
 
     /// The word of `maki serve` and `maki trust add`.
     #[cfg(unix)]
-    async fn end_if_idle(&self) -> Result<bool, ApiError> {
+    async fn end_if_idle(&self) -> Result<Ending, ApiError> {
         let status: Status = call(&self.shared.up()?, STATUS, Wants::EndIfIdle).await?;
-        Ok(!status.is_busy)
+        Ok(status.ending())
     }
 
     fn info(&self) -> HostInfo {

@@ -148,6 +148,9 @@ struct Queue {
     failed: HashMap<MakiId, Save>,
     /// See [`StorageWriter::tell`].
     listeners: HashMap<MakiId, UnboundedSender<String>>,
+    /// The sessions whose last write failed, so a sick disk warns once instead of once per frame.
+    /// Whatever is still in here when the writer ends never reached disk.
+    failing: HashSet<MakiId>,
     /// The sessions whose listener has yet to hear that a write fails. One before it may have.
     unwarned: HashSet<MakiId>,
 }
@@ -159,6 +162,10 @@ impl Queue {
         let saves = saves.map(|(id, _)| id).chain(self.failed.keys());
         let owed: HashSet<&MakiId> = saves.chain(self.writing.keys()).collect();
         owed.into_iter().copied().collect()
+    }
+
+    fn failing(&self) -> Vec<MakiId> {
+        self.failing.iter().copied().collect()
     }
 
     fn take(&mut self, retries: bool) -> HashMap<MakiId, Entry> {
@@ -225,7 +232,6 @@ impl StorageWriter {
             let mut writer = Writer {
                 dir,
                 warn_tx,
-                failing: HashSet::new(),
                 wrote: Duration::ZERO,
                 rests_until: time::Instant::now(),
                 retry_delay: RETRY_DELAY,
@@ -263,12 +269,12 @@ impl StorageWriter {
                 offered = None;
                 writer = writer.flushed(&writer_queue, retries).await;
                 if let Some(told) = told {
-                    let _ = told.send(writer.failing.iter().copied().collect());
+                    let _ = told.send(lock(&writer_queue).failing());
                 }
             };
-            let writer = writer.flushed(&writer_queue, true).await;
+            writer.flushed(&writer_queue, true).await;
             if let Some(told) = told {
-                let _ = told.send(writer.failing.into_iter().collect());
+                let _ = told.send(lock(&writer_queue).failing());
             }
         });
 
@@ -358,6 +364,14 @@ impl StorageWriter {
         lock(&self.queue).unsaved(id)
     }
 
+    /// The titles of the sessions of which the disk refused what is new. They go on being tried,
+    /// also once they ended. Waits for nothing.
+    pub(crate) fn refused(&self) -> Vec<String> {
+        let queue = lock(&self.queue);
+        let refused = queue.failing.iter().filter_map(|id| queue.unsaved(*id));
+        refused.map(|(session, _)| session.title.clone()).collect()
+    }
+
     /// What the archive of the session `id` gets once the disk works again: the session from
     /// right before each cut that the file has yet to hear of.
     #[cfg(any(test, feature = "testing"))]
@@ -433,10 +447,6 @@ fn writer_gone() -> SessionError {
 struct Writer {
     dir: StateDir,
     warn_tx: UnboundedSender<String>,
-    /// Sessions whose last write failed, so a sick disk warns once instead of
-    /// once per frame.
-    /// Whatever is still in here when the task ends never reached disk.
-    failing: HashSet<MakiId>,
     /// How long the flush was at its writes.
     wrote: Duration,
     /// When [`StorageWriter::offer`] may write again.
@@ -464,7 +474,7 @@ impl Writer {
         let now = time::Instant::now();
         let rest = mem::take(&mut self.wrote).saturating_mul(REST_FACTOR);
         self.rests_until = self.rests_until.max(now + rest.min(MAX_REST));
-        if self.failing.is_empty() {
+        if lock(queue).failing.is_empty() {
             self.retry_delay = RETRY_DELAY;
             self.retry_at = None;
         } else if retries || self.retry_at.is_none() {
@@ -527,7 +537,7 @@ impl Writer {
         match replaced {
             Some(save) if removed.iter().all(Result::is_err) => self.save(queue, id, save),
             _ => {
-                self.failing.remove(&id);
+                lock(queue).failing.remove(&id);
             }
         }
         for (done, removed) in done.into_iter().zip(removed) {
@@ -560,11 +570,15 @@ impl Writer {
 
     fn report(&mut self, queue: &Mutex<Queue>, id: MakiId, result: Result<(), SessionError>) {
         let news = match result {
-            Ok(()) => self.failing.remove(&id).then(|| SAVE_RECOVERED.to_string()),
+            Ok(()) => {
+                let has_recovered = lock(queue).failing.remove(&id);
+                has_recovered.then(|| SAVE_RECOVERED.to_string())
+            }
             Err(e) => {
                 warn!(error = %e, %id, "session write failed");
-                let is_unwarned = lock(queue).unwarned.remove(&id);
-                let is_news = self.failing.insert(id) || is_unwarned;
+                let mut queue = lock(queue);
+                let is_unwarned = queue.unwarned.remove(&id);
+                let is_news = queue.failing.insert(id) || is_unwarned;
                 is_news.then(|| format!("{SAVE_FAILED_PREFIX}: {e}"))
             }
         };

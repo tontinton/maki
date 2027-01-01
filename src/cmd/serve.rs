@@ -14,6 +14,7 @@ use maki_acp::router::quoted;
 use maki_agent::tools::ToolRegistry;
 use maki_config::{StorageConfig, TelemetryConfig, TrustConfig, UiConfig};
 use maki_lua::{InitFiles, Interaction, PluginHost};
+use maki_protocol::{Ending, plain_line};
 use maki_storage::id::MakiId;
 use maki_storage::{StateDir, eprintln, paths, println};
 
@@ -28,6 +29,9 @@ const NONE_THERE: &str = "no host runs for";
 const STOPPED: &str = "stopped the host of";
 const WORKING: &str = "working";
 const IDLE: &str = "idle";
+const CANNOT_SAVE: &str = "cannot save";
+/// The host tried once more as it ended, and only its log says whether that worked.
+const MAYBE_LOST: &str = "its disk refused these sessions until the end, so they may be lost:";
 const NO_ANSWER: &str = "no answer";
 const UI_IGNORED: &str = "the global init.lua's ui settings are ignored";
 const TRUST_IGNORED: &str = "the global init.lua's trust settings are ignored";
@@ -99,9 +103,17 @@ fn describe(Holder { pid, folder, .. }: &Holder, status: Option<&Status>) -> Str
     let Some(status) = status else {
         return format!("{folder}  pid {pid}, {NO_ANSWER}");
     };
-    let work = if status.is_busy { WORKING } else { IDLE };
+    let work = match (&status.unsaved[..], status.is_busy) {
+        ([], true) => WORKING.to_owned(),
+        ([], false) => IDLE.to_owned(),
+        (titles, _) => format!("{CANNOT_SAVE} {}", listed(titles)),
+    };
     let (version, sessions) = (&status.version, status.sessions);
     format!("{folder}  pid {pid}, maki {version}, {sessions} session(s), {work}")
+}
+
+fn listed(titles: &[String]) -> String {
+    plain_line(&titles.join(", "))
 }
 
 /// All of them, or the one of `folder`.
@@ -124,8 +136,15 @@ async fn stop(state: &StateDir, folder: Option<&Path>) -> Result<()> {
 /// after it tried all.
 async fn stop_all(hosts: Vec<(Place, Holder)>) -> Result<()> {
     let stops = hosts.iter().map(async |(place, holder)| {
+        // One that hangs does not say.
+        let unsaved = daemon::status(place).await.map(|status| status.unsaved);
         daemon::stop(place).await?;
         println!("{STOPPED} {}", holder.folder.display());
+        if let Ok(titles) = unsaved
+            && !titles.is_empty()
+        {
+            eprintln!("{MAYBE_LOST} {}", listed(&titles));
+        }
         Ok(())
     });
     join_all(stops).await.into_iter().collect()
@@ -150,13 +169,22 @@ pub async fn renew_under(state: &StateDir, root: &Path) {
     let hosts = hosts_under(state, root).await;
     let ended = join_all(hosts.iter().map(|(place, _)| daemon::stop_if_idle(place))).await;
     for ((_, holder), ended) in hosts.iter().zip(ended) {
-        if !matches!(ended, Ok(true)) {
-            let folder = holder.folder.display();
-            eprintln!(
-                "The host of {folder} is at work. The trust counts from its next start. To end it now, which cuts its run off: maki serve stop {}",
-                quoted(&folder.to_string())
-            );
-        }
+        let (why, price) = match ended {
+            Ok(Ending::Ends) => continue,
+            Ok(Ending::Unsaved(titles)) => (
+                format!(
+                    "stays, as its disk refused these sessions: {}",
+                    listed(&titles)
+                ),
+                "loses them",
+            ),
+            Ok(Ending::Works) | Err(_) => ("is at work".to_owned(), "cuts its run off"),
+        };
+        let folder = holder.folder.display();
+        eprintln!(
+            "The host of {folder} {why}. The trust counts from its next start. To end it now, which {price}: maki serve stop {}",
+            quoted(&folder.to_string())
+        );
     }
 }
 
@@ -276,10 +304,11 @@ mod tests {
     }
 
     /// A dev server in the background keeps a host up, and here one sees which.
-    #[test_case(Some(true), "/srv/app  pid 7, maki 1.2.3, 2 session(s), working" ; "at_work")]
-    #[test_case(Some(false), "/srv/app  pid 7, maki 1.2.3, 2 session(s), idle" ; "without_work")]
-    #[test_case(None, "/srv/app  pid 7, no answer" ; "silent")]
-    fn a_host_takes_one_line(is_busy: Option<bool>, expected: &str) {
+    #[test_case(Some(true), &[], "/srv/app  pid 7, maki 1.2.3, 2 session(s), working" ; "at_work")]
+    #[test_case(Some(false), &[], "/srv/app  pid 7, maki 1.2.3, 2 session(s), idle" ; "without_work")]
+    #[test_case(Some(true), &["a", "b\n"], "/srv/app  pid 7, maki 1.2.3, 2 session(s), cannot save a, b " ; "with_a_full_disk")]
+    #[test_case(None, &[], "/srv/app  pid 7, no answer" ; "silent")]
+    fn a_host_takes_one_line(is_busy: Option<bool>, unsaved: &[&str], expected: &str) {
         let holder = Holder {
             pid: 7,
             wire: None,
@@ -289,6 +318,7 @@ mod tests {
             version: "1.2.3".into(),
             sessions: 2,
             is_busy,
+            unsaved: unsaved.iter().map(|title| (*title).to_owned()).collect(),
             pid: 7,
             folder: FOLDER.into(),
         });

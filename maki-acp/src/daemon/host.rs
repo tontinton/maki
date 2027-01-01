@@ -140,11 +140,14 @@ impl Serving {
                 },
                 Some(_) = clients.join_next() => last_used = Instant::now(),
                 _ = checks.tick(), if clients.is_empty() => {
+                    let is_due = last_used.elapsed() >= idle_limit;
                     if self.is_busy().await {
                         last_used = Instant::now();
-                    } else if last_used.elapsed() >= idle_limit {
+                    } else if is_due && self.leaves().await {
                         info!(limit = ?idle_limit, "nobody needs the host any more");
                         return;
+                    } else if is_due {
+                        last_used = Instant::now();
                     }
                 }
             }
@@ -191,6 +194,7 @@ impl Serving {
             folder: self.folder.clone(),
             sessions: self.host.list(live).await?.len(),
             is_busy,
+            unsaved: self.host.unsaved(),
         })
     }
 

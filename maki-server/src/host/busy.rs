@@ -7,23 +7,35 @@ use super::{COMMANDS_MAX, LocalHost};
 
 impl LocalHost {
     /// Whether any session has a run, a prompt that waits, an ask, a `!`, a terminal, a
-    /// background task or a result that is about to start a run. A result that waits for a
+    /// background task or a result that is about to start a run, or what the disk refused is only
+    /// in memory. A result that waits for a
     /// prompt counts only while a client is there, or a host nobody comes back to would stay for
     /// good. One that does not answer keeps the caller waiting, so a session that hangs never
     /// looks idle.
     pub async fn is_busy(&self) -> bool {
+        if !self.unsaved().is_empty() {
+            return true;
+        }
         let sessions = self.registry.sessions().clone();
         let sessions = sessions.values();
         let are_busy = sessions.map(|hosted| hosted.look(Driver::is_busy));
-        // One that ended meanwhile is saved.
+        // One that ended meanwhile is saved, or its writer has it.
         join_all(are_busy).await.contains(&Ok(true)) || self.registry.terminals.is_any_open()
     }
 
-    /// Whether the host may go now. Then it takes no command any more, so no run starts
+    /// The titles of the sessions that the disk refused, and that would go with the host. Their
+    /// writer goes on trying.
+    pub fn unsaved(&self) -> Vec<String> {
+        self.writer.refused()
+    }
+
+    /// Whether the host may go now. A disk that works again takes what it refused before that is
+    /// said, and one that hangs keeps the caller waiting. Then the host takes no command any more, so no run starts
     /// between this answer and the end of the process.
     pub async fn leave_if_idle(&self) -> bool {
         // Those on their way are with their sessions by then, which answer in order.
         let commands = self.commands.acquire_many(COMMANDS_MAX).await;
+        self.writer.flush().await;
         let is_idle = !self.is_busy().await;
         if is_idle && let Ok(commands) = commands {
             commands.forget();
@@ -53,6 +65,8 @@ mod tests {
 
     use super::*;
     use crate::host::{HostSettings, mint, session_ref};
+    use crate::persist::SAVE_FAILED_PREFIX;
+    use crate::testing::sessions::{block, log_in, unblock};
     use crate::testing::{Turn, Watch, guarded_call, scripted_host};
 
     const CLIENT: &str = "busy-tests";
@@ -62,6 +76,7 @@ mod tests {
     #[cfg(unix)]
     const HANGS: &str = "sleep 1000";
     const TAKEN_FOR_IDLE: &str = "the host would end somebody's work";
+    const NOT_BLOCKED: &str = "the disk still works";
     const NEVER_IDLE: &str = "the host would stay for good";
     const TAKEN_BY_A_LEAVING_HOST: &str = "a host on its way out took a prompt";
     /// Free on the paused clock.
@@ -149,6 +164,28 @@ mod tests {
         send(&host, &watch.id, prompt()).await;
         watch.run_ended().await;
         assert!(!host.is_busy().await, "{NEVER_IDLE}");
+    }
+
+    /// Its session is only in memory, also once nobody has it open any more.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_the_disk_refused_keeps_the_host_up_until_it_is_saved() {
+        let (host, state) = scripted_host(vec![Turn::Text(REPLY)], HostSettings::default());
+        let cwd = TempDir::new().unwrap();
+        let (session, mut watch) = open(&host, cwd.path()).await;
+        let log = log_in(state.path(), session_ref(&session).unwrap().id());
+        assert!(block(&log), "{NOT_BLOCKED}");
+        send(&host, &watch.id, prompt()).await;
+        let failed = |event: &SessionEvent| matches!(event, SessionEvent::Notice { text } if text.starts_with(SAVE_FAILED_PREFIX));
+        watch.find(|told| failed(&told.event).then_some(())).await;
+        assert!(!host.leave_if_idle().await, "{TAKEN_FOR_IDLE}");
+
+        host.close(session).await.unwrap();
+        assert!(!host.leave_if_idle().await, "{TAKEN_FOR_IDLE}");
+        assert_eq!(host.unsaved(), [REPLY]);
+
+        unblock(&log);
+        assert!(host.leave_if_idle().await, "{NEVER_IDLE}");
+        assert!(host.unsaved().is_empty(), "{NEVER_IDLE}");
     }
 
     /// The prompt comes between the look and the end. Its run would be cut off.

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maki_protocol::{
-    ApiError, ListFilter, LiveState, Mode, OpenSession, RejectCode, SessionApi, SessionId,
+    ApiError, Ending, ListFilter, LiveState, Mode, OpenSession, RejectCode, SessionApi, SessionId,
     SessionInfo, SessionSummary, StartConfig, TrustGrant,
 };
 use tokio::time::Instant;
@@ -22,6 +22,8 @@ const SHORT_LIFE: Duration = Duration::from_secs(60);
 pub(crate) const SHORT_LIVES_MAX: u32 = 5;
 const DIES_EACH_TIME: &str = "the host ended each time right after it was asked for the session";
 const NOT_RENEWED: &str = "Not reloaded, as the host still works";
+const NOT_SAVED: &str = "Not reloaded, or it would be lost, as the disk of the host did not take it \
+    yet. The host stays and goes on trying, so type /reload again once the disk works:";
 const IN_THE_BACKGROUND: &str = "in the background, see /tasks, or in a terminal";
 const UNTITLED: &str = "a new session";
 
@@ -68,17 +70,20 @@ pub(crate) async fn renew(
             TrustGrant::NothingToTrust => return Ok(Some(NOTHING_TO_TRUST_MSG.into())),
         });
     }
-    if host.end_if_idle().await? {
-        return Ok(said);
-    }
-    let live = ListFilter {
-        live_only: true,
-        ..ListFilter::default()
+    let stays = match host.end_if_idle().await? {
+        Ending::Ends => return Ok(said),
+        Ending::Unsaved(titles) => clean(&format!("{NOT_SAVED} {}", titles.join(", "))),
+        Ending::Works => {
+            let live = ListFilter {
+                live_only: true,
+                ..ListFilter::default()
+            };
+            at_work(&host.list(live).await?)
+        }
     };
-    let works = at_work(&host.list(live).await?);
     Ok(Some(match said {
-        Some(said) => format!("{said}. {works}"),
-        None => works,
+        Some(said) => format!("{said}. {stays}"),
+        None => stays,
     }))
 }
 
@@ -229,7 +234,8 @@ mod tests {
     struct Stub {
         lasts: Duration,
         asked: AtomicU32,
-        is_idle: bool,
+        /// `None` for one that ends.
+        stays: Option<Ending>,
         live: Vec<SessionSummary>,
         ended: AtomicU32,
     }
@@ -253,9 +259,9 @@ mod tests {
             Ok(TrustGrant::Granted { files })
         }
 
-        async fn end_if_idle(&self) -> Result<bool, ApiError> {
+        async fn end_if_idle(&self) -> Result<Ending, ApiError> {
             self.ended.fetch_add(1, Ordering::Relaxed);
-            Ok(self.is_idle)
+            Ok(self.stays.clone().unwrap_or(Ending::Ends))
         }
 
         async fn send(
@@ -321,6 +327,10 @@ mod tests {
         assert_eq!(asked.unwrap_or(times), times);
     }
 
+    fn unsaved() -> Ending {
+        Ending::Unsaved(vec![TITLE.into()])
+    }
+
     fn live(state: LiveState) -> Vec<SessionSummary> {
         vec![SessionSummary {
             id: SessionId(TITLE.into()),
@@ -333,18 +343,19 @@ mod tests {
     }
 
     /// Others may work there, so he hears on what.
-    #[test_case(true, LiveState::Idle, None ; "nothing_works")]
-    #[test_case(false, LiveState::Running, Some(TITLE) ; "a_run")]
-    #[test_case(false, LiveState::RequiresAction, Some(TITLE) ; "a_question")]
-    #[test_case(false, LiveState::Idle, Some(IN_THE_BACKGROUND) ; "a_background_task")]
+    #[test_case(None, LiveState::Idle, None ; "nothing_works")]
+    #[test_case(Some(Ending::Works), LiveState::Running, Some(TITLE) ; "a_run")]
+    #[test_case(Some(Ending::Works), LiveState::RequiresAction, Some(TITLE) ; "a_question")]
+    #[test_case(Some(Ending::Works), LiveState::Idle, Some(IN_THE_BACKGROUND) ; "a_background_task")]
+    #[test_case(Some(unsaved()), LiveState::Idle, Some(TITLE) ; "a_disk_that_took_no_session")]
     #[tokio::test]
     async fn a_reload_there_says_what_holds_it_up(
-        is_idle: bool,
+        stays: Option<Ending>,
         state: LiveState,
         names: Option<&str>,
     ) {
         let host = Arc::new(Stub {
-            is_idle,
+            stays,
             live: live(state),
             ..Stub::default()
         });
@@ -358,10 +369,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_trust_there_says_what_it_covers_and_reloads() {
-        let host = Arc::new(Stub {
-            is_idle: true,
-            ..Stub::default()
-        });
+        let host = Arc::new(Stub::default());
 
         let said = renew(Arc::clone(&host) as _, Some(SessionId(TITLE.into()))).await;
 

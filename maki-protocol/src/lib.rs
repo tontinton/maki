@@ -50,10 +50,10 @@ pub use ids::{
 pub use outbox::{HostLink, LinkState, Outbox, SameProcess, is_for_a_plugin, is_unanswered};
 pub use plain::{plain_line, plain_text};
 pub use session::{
-    ApiError, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream, ExcludedTools,
-    FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig, Mention,
-    NOT_SUPPORTED_BY_HOST, NameValue, Offer, Offers, OpenSession, Policy, QuestionMode, RejectCode,
-    ResumePoint, SessionApi, SessionInfo, SessionSummary, SessionTotals, StartConfig,
+    ApiError, BackgroundMode, ClientInfo, ClientKind, CommandAck, Ending, EventStream,
+    ExcludedTools, FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig,
+    Mention, NOT_SUPPORTED_BY_HOST, NameValue, Offer, Offers, OpenSession, Policy, QuestionMode,
+    RejectCode, ResumePoint, SessionApi, SessionInfo, SessionSummary, SessionTotals, StartConfig,
     SubscribeRequest, Subscriber, Subscription, TokenUsage, TrustGrant, feature,
 };
 pub use tasks::{Task, TaskOwner, TaskStatus, is_wrapper, moves_tasks, part_task_id};

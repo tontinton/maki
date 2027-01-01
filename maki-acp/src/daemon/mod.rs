@@ -21,7 +21,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use color_eyre::eyre::{Context, bail};
 use maki_agent::child_guard::sigkill_process_group;
-use maki_protocol::{ListFilter, SessionSummary};
+use maki_protocol::{Ending, ListFilter, SessionSummary};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,20 @@ pub struct Status {
     pub sessions: usize,
     /// Whether it has work that keeps it up with no client.
     pub is_busy: bool,
+    /// The titles of the sessions its disk refused, for which it is busy too.
+    #[serde(default)]
+    pub unsaved: Vec<String>,
+}
+
+impl Status {
+    /// What it says to [`Wants::EndIfIdle`].
+    pub(crate) fn ending(self) -> Ending {
+        match (self.is_busy, self.unsaved.is_empty()) {
+            (false, _) => Ending::Ends,
+            (true, true) => Ending::Works,
+            (true, false) => Ending::Unsaved(self.unsaved),
+        }
+    }
 }
 
 /// The params of [`STATUS`].
@@ -173,26 +187,24 @@ pub async fn live_sessions(place: &Place) -> color_eyre::Result<Vec<SessionSumma
 }
 
 /// Ends the host at `place` unless it has work, and returns once it saved its sessions.
-/// Whether it ended.
-pub async fn stop_if_idle(place: &Place) -> color_eyre::Result<bool> {
+pub async fn stop_if_idle(place: &Place) -> color_eyre::Result<Ending> {
     let status = ask(place, STATUS, Wants::EndIfIdle).await?;
     is_ended(place, status).await
 }
 
 /// [`stop_if_idle`] for the very host behind `stream`, never one that took its place.
-async fn renew(place: &Place, stream: UnixStream) -> color_eyre::Result<bool> {
+async fn renew(place: &Place, stream: UnixStream) -> color_eyre::Result<Ending> {
     let status = ask_on(stream, STATUS, Wants::EndIfIdle).await?;
     is_ended(place, status).await
 }
 
-async fn is_ended(place: &Place, Status { is_busy, pid, .. }: Status) -> color_eyre::Result<bool> {
-    if is_busy {
-        return Ok(false);
-    }
-    if !is_gone_within(place, pid, SHUTDOWN_GRACE).await {
+async fn is_ended(place: &Place, status: Status) -> color_eyre::Result<Ending> {
+    let pid = status.pid;
+    let ending = status.ending();
+    if ending == Ending::Ends && !is_gone_within(place, pid, SHUTDOWN_GRACE).await {
         bail!("the host does not end, see {}", place.log().display());
     }
-    Ok(true)
+    Ok(ending)
 }
 
 /// Ends the host at `place` whatever it does, and returns once its process is gone. One

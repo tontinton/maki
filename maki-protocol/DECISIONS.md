@@ -1009,7 +1009,10 @@ runs, to move queues and settings from one to the next. The client that sent the
   session that the host of another folder runs is `AlreadyOpen`. The client finds its folder in
   `maki/list` and names the command that opens it there.
 - **Idle.** It ends after 30 minutes without a client, a run, a prompt that waits, an ask, a `!`, a
-  task in the background or a result that is about to start a run (decision 35). A result that
+  task in the background or a result that is about to start a run (decision 35). Since Jan 1 a
+  session that the disk refused keeps it up too, or it would be lost with the process. Then
+  `/reload` and `maki trust add` name it (`Status::unsaved`), and `maki serve stop` ends the host all
+  the same. A result that
   waits for a prompt, as in a session of an editor, counts only while a client is there. Without
   one it does not, or a host nobody comes back to would stay for good, and the model hears at the
   next open that the result is lost. With one it does, or `maki trust add` would end the host and
