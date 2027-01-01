@@ -37,6 +37,7 @@ use maki_storage::sessions::{
     HistorySnapshot, SessionClaim, SessionError, SessionMeta, StoredMode, StoredSubagent,
     StoredThinking, StoredWriters,
 };
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::Instant;
 use tracing::warn;
 
@@ -617,6 +618,12 @@ impl Recorder {
             (!is_told && record.ahead.title.is_none()).then(|| title.clone())
         })
         .flatten()
+    }
+
+    /// See [`StorageWriter::tell`].
+    pub(crate) fn hear_writer(&self) -> UnboundedReceiver<String> {
+        let told = self.with(|record| Some(record.writer.upgrade()?.tell(record.session.id)));
+        told.flatten().unwrap_or_else(|| unbounded_channel().1)
     }
 
     /// The fold is up. What opening alone changed, like a model that is gone or a
@@ -1592,7 +1599,6 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
-    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
     use tokio::sync::oneshot;
     use tokio::time::{sleep, sleep_until};
 

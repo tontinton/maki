@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use maki_agent::SessionEndReason;
 use maki_agent::session::StoredSession;
 use maki_protocol::testing::FakeHost;
 use maki_protocol::{
@@ -11,7 +12,7 @@ use maki_protocol::{
 };
 use maki_providers::{ContentBlock, Role};
 use maki_server::testing::{ScriptedProvider, Turn, guarded_call, local_host};
-use maki_server::{HostSettings, LocalHost};
+use maki_server::{HostSettings, LocalHost, SHUTDOWN_LIMIT};
 use maki_storage::StateDir;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -57,7 +58,8 @@ impl Client {
             peer,
             stopped: tokio::spawn(async move {
                 serve(host.clone(), Seats::default(), reader, writer).await;
-                host.shutdown().await
+                let left = host.shutdown(SessionEndReason::Shutdown, SHUTDOWN_LIMIT);
+                left.await.all_ended
             }),
             calls: 0,
             session: SessionId(String::new()),

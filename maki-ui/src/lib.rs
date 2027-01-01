@@ -188,6 +188,13 @@ pub enum RunOutcome {
     },
 }
 
+/// Of the `unsaved` sessions those nobody writes any more. If the process `goes_on`, its next
+/// generation has those of the `tabs` in memory and saves them, or names them in the end.
+fn lost(unsaved: Vec<MakiId>, tabs: &[OpenSession], goes_on: bool) -> Vec<MakiId> {
+    let is_kept = |id: &MakiId| goes_on && tabs.iter().any(|tab| tab.session.id == *id);
+    unsaved.into_iter().filter(|id| !is_kept(id)).collect()
+}
+
 pub async fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<RunOutcome> {
     let report = {
         let (_guard, mut terminal) = terminal::TerminalGuard::init(params.max_log_bytes)?;
@@ -207,7 +214,11 @@ pub async fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Res
         unsaved,
         mailboxes,
     } = report;
-    for id in unsaved {
+    let goes_on = matches!(
+        exit,
+        components::ExitRequest::Reload | components::ExitRequest::Pack(_)
+    );
+    for id in lost(unsaved, &tabs, goes_on) {
         eprintln!("{SAVE_FAILED}{id}");
     }
     Ok(match exit {
@@ -307,4 +318,28 @@ pub async fn run_remote(
     terminal::detect_ctrl_h();
     let el = event_loop::EventLoop::there(&mut terminal, params, (tab, view)).await?;
     Ok(el.run_there(initial_prompt).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use maki_server::testing::sessions::state_dir;
+    use test_case::test_case;
+
+    use super::*;
+
+    const SPEC: &str = "anthropic/claude-sonnet-4-5";
+    const CWD: &str = "/project";
+
+    /// A line on stderr that a reload leaves is read at the quit, when all is saved by then.
+    #[test_case(true, 1 ; "a_reload_goes_on_with_its_tabs")]
+    #[test_case(false, 2 ; "a_quit_loses_them_all")]
+    fn only_a_session_nobody_saves_any_more_is_named(goes_on: bool, named: usize) {
+        let state = state_dir();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let tabs = [OpenSession::fresh(SPEC, CWD, &storage)];
+        let left = MakiId::generate();
+        let named_ones = lost(vec![tabs[0].session.id, left], &tabs, goes_on);
+        assert_eq!(named_ones.len(), named);
+        assert!(named_ones.contains(&left));
+    }
 }

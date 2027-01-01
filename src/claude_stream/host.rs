@@ -7,6 +7,7 @@ use std::sync::Arc;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 use futures::StreamExt;
+use maki_agent::SessionEndReason;
 use maki_agent::agent::FYI_NOTICES;
 use maki_config::UnattendedAsks;
 use maki_protocol::{
@@ -16,7 +17,9 @@ use maki_protocol::{
 };
 use maki_providers::Role;
 use maki_server::services::mcp::McpStartup;
-use maki_server::{HostParams, HostSettings, LocalHost, LuaHost, background_after_input};
+use maki_server::{
+    HostParams, HostSettings, LocalHost, LuaHost, SHUTDOWN_LIMIT, background_after_input,
+};
 use maki_storage::id::MakiId;
 use maki_storage::output::UNWRITTEN;
 
@@ -157,7 +160,10 @@ impl HeadlessSession {
     /// For a run that leaves before its session ended: stops the work and
     /// waits until the session is on disk, within the limit of the host.
     pub async fn end(&self) {
-        self.host.shutdown().await;
+        let left = self
+            .host
+            .shutdown(SessionEndReason::Shutdown, SHUTDOWN_LIMIT);
+        left.await;
     }
 
     /// What this process spent of the session's final `totals`.

@@ -46,7 +46,7 @@ use maki_storage::sessions::{
     SessionClaim, SessionError, StoredEffect, StoredRule, StoredSubagent, has_same_head,
 };
 use maki_storage::{StateDir, StorageError, blocking};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::time::{self, timeout};
 use tracing::{error, warn};
@@ -59,8 +59,8 @@ pub use recorder::GAP;
 pub(crate) use recorder::WeakRecorder;
 pub use recorder::{Draft, Leaving, Recorder, Recording, Taken, Unpriced, Waiting};
 
-const SAVE_FAILED_PREFIX: &str = "Session save failed";
-const SAVE_RECOVERED: &str = "Session save recovered";
+pub(crate) const SAVE_FAILED_PREFIX: &str = "Session save failed";
+pub(crate) const SAVE_RECOVERED: &str = "Session save recovered";
 const OLD_MCP_PREFIX: &str = "mcp:";
 const OLD_MCP_SEPARATOR: &str = "__";
 /// After a flush the disk rests this many times as long as the flush took, see
@@ -83,6 +83,9 @@ type SharedQueue = Arc<Mutex<Queue>>;
 type DeleteCallback = Box<dyn FnOnce(Result<(), SessionError>) + Send>;
 
 type Job = Box<dyn FnOnce(&StateDir) + Send>;
+
+/// A session with the right to write it.
+type Unsaved = (Arc<StoredSession>, SessionClaim);
 
 /// What the disk has yet to get of a session.
 struct Save {
@@ -113,6 +116,10 @@ impl Save {
         self.before.splice(..0, older);
     }
 
+    fn unsaved(&self) -> Unsaved {
+        (Arc::clone(&self.session), self.claim.clone())
+    }
+
     /// What landed does not go out again if the rest fails.
     fn persist(&mut self) -> Result<(), SessionError> {
         while let Some(oldest) = self.before.first() {
@@ -140,12 +147,14 @@ enum Wake {
 struct Queue {
     pending: HashMap<MakiId, Entry>,
     /// The saves a flush took and is not done with.
-    writing: HashSet<MakiId>,
+    writing: HashMap<MakiId, Unsaved>,
     /// The saves that failed, until they are due again. One with something newer
     /// in `pending` is not in here.
     failed: HashMap<MakiId, Save>,
     /// The sessions somebody was told of as unsaved, see [`StorageWriter::part`].
     told: HashSet<MakiId>,
+    /// See [`StorageWriter::tell`].
+    listeners: HashMap<MakiId, UnboundedSender<String>>,
 }
 
 impl Queue {
@@ -153,7 +162,7 @@ impl Queue {
         let pending = self.pending.iter();
         let saves = pending.filter(|(_, entry)| matches!(entry, Entry::Save(_)));
         let saves = saves.map(|(id, _)| id).chain(self.failed.keys());
-        let owed: HashSet<&MakiId> = saves.chain(&self.writing).collect();
+        let owed: HashSet<&MakiId> = saves.chain(self.writing.keys()).collect();
         owed.into_iter().copied().collect()
     }
 
@@ -163,11 +172,23 @@ impl Queue {
             let failed = self.failed.drain();
             batch.extend(failed.map(|(id, save)| (id, Entry::Save(save))));
         }
-        let saves = batch
-            .iter()
-            .filter(|(_, entry)| matches!(entry, Entry::Save(_)));
-        self.writing = saves.map(|(id, _)| *id).collect();
+        let saves = batch.iter().filter_map(|(id, entry)| match entry {
+            Entry::Save(save) => Some((*id, save.unsaved())),
+            Entry::Delete(_) => None,
+        });
+        self.writing = saves.collect();
         batch
+    }
+
+    fn unsaved(&self, id: MakiId) -> Option<Unsaved> {
+        match self.pending.get(&id) {
+            Some(Entry::Save(save)) => Some(save.unsaved()),
+            Some(Entry::Delete(_)) => None,
+            None => {
+                let failed = self.failed.get(&id).map(Save::unsaved);
+                failed.or_else(|| self.writing.get(&id).cloned())
+            }
+        }
     }
 }
 
@@ -351,6 +372,24 @@ impl StorageWriter {
         self.owed().contains(&id)
     }
 
+    /// The session `id` as the disk has yet to get it, `None` once the file has all of it.
+    /// Whoever opens it again in this process takes this and not the file, which is older or
+    /// not there. The claim comes with it, since nobody else gets one until then.
+    pub(crate) fn unsaved(&self, id: MakiId) -> Option<Unsaved> {
+        lock(&self.queue).unsaved(id)
+    }
+
+    /// The host of the session `id` hears from here on that a write of it failed and that it
+    /// works again, for as long as it listens. What nobody listens for goes to the channel
+    /// the writer was made with.
+    pub(crate) fn tell(&self, id: MakiId) -> UnboundedReceiver<String> {
+        let (tell, told) = unbounded_channel();
+        let mut queue = lock(&self.queue);
+        queue.listeners.retain(|_, listener| !listener.is_closed());
+        queue.listeners.insert(id, tell);
+        told
+    }
+
     /// Resolves once everything queued before the call was tried, and what
     /// failed before was tried again, with the sessions that still are not on
     /// disk. Not the last try, [`Self::shutdown`] is. The wait borrows nothing,
@@ -484,7 +523,6 @@ impl Writer {
         {
             let mut queue = lock(queue);
             let queue = &mut *queue;
-            queue.writing.remove(&id);
             // `checkpoint` never resends an unchanged revision, so a dropped
             // snapshot would miss disk for good. A newer op wins, but for what
             // only a cut took out of it, and the shutdown flush is the last
@@ -492,6 +530,7 @@ impl Writer {
             // locked while a write is owed.
             match (&result, queue.pending.get_mut(&id)) {
                 (Ok(()), _) => {
+                    drop(save);
                     queue.told.remove(&id);
                 }
                 (Err(_), Some(Entry::Save(newer))) => newer.follow(save),
@@ -502,8 +541,10 @@ impl Writer {
                     queue.failed.insert(id, save);
                 }
             }
+            // Last, so the claim is free as soon as nobody is handed the session any more.
+            queue.writing.remove(&id);
         }
-        self.report(id, result);
+        self.report(queue, id, result);
     }
 
     fn delete(&mut self, queue: &Mutex<Queue>, id: MakiId, delete: Delete) {
@@ -551,19 +592,26 @@ impl Writer {
         }
     }
 
-    fn report(&mut self, id: MakiId, result: Result<(), SessionError>) {
-        match result {
-            Ok(()) => {
-                if self.failing.remove(&id) {
-                    let _ = self.warn_tx.send(SAVE_RECOVERED.to_string());
-                }
-            }
+    fn report(&mut self, queue: &Mutex<Queue>, id: MakiId, result: Result<(), SessionError>) {
+        let news = match result {
+            Ok(()) => self.failing.remove(&id).then(|| SAVE_RECOVERED.to_string()),
             Err(e) => {
                 warn!(error = %e, %id, "session write failed");
-                if self.failing.insert(id) {
-                    let _ = self.warn_tx.send(format!("{SAVE_FAILED_PREFIX}: {e}"));
-                }
+                self.failing
+                    .insert(id)
+                    .then(|| format!("{SAVE_FAILED_PREFIX}: {e}"))
             }
+        };
+        let Some(news) = news else {
+            return;
+        };
+        let listener = lock(queue).listeners.get(&id).cloned();
+        let untold = match listener {
+            Some(listener) => listener.send(news).err().map(|unheard| unheard.0),
+            None => Some(news),
+        };
+        if let Some(news) = untold {
+            let _ = self.warn_tx.send(news);
         }
     }
 }
@@ -740,7 +788,6 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::runtime::Runtime;
-    use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::sync::oneshot;
 
     use super::*;
@@ -776,6 +823,7 @@ mod tests {
     const STILL_HELD: &str = "the write was not held up";
     const NAMED_ONCE: &str = "a session that ends unsaved is named once, whoever ends with it";
     const NEWEST: &str = "what a writer still has to do goes ahead of the next one's";
+    const NOT_HANDED_OUT: &str = "a session is in its file or with the writer, never in neither";
     const NOT_DUE: &str = "a failed save waits for its turn, or for something new";
     const BOTH_ANSWERED: &str = "each caller of a delete must hear how it went";
     const SAVE_LOST: &str = "only a delete that went through may drop a save";
@@ -1402,6 +1450,77 @@ mod tests {
 
         assert!(warn_rx.is_empty());
         assert!(StoredSession::load(id, &dir).is_ok());
+    }
+
+    /// Where a session is that its file lacks.
+    #[derive(Clone, Copy)]
+    enum Stuck {
+        InTheWrite,
+        InTheQueue,
+        AfterAFailure,
+    }
+
+    /// The next host of the process opens it from there.
+    #[test_case(Stuck::InTheWrite ; "while_it_is_written")]
+    #[test_case(Stuck::InTheQueue ; "while_another_one_is")]
+    #[test_case(Stuck::AfterAFailure ; "after_a_failed_write")]
+    #[tokio::test]
+    async fn what_the_disk_lacks_is_handed_out(stuck: Stuck) {
+        let (_tmp, dir) = state_dir();
+        let (writer, mut warn_rx) = writer(&dir);
+        let (session, claim) = with_a_message(&dir);
+        let id = session.id;
+        let (mut held, mut blocker) = (None, None);
+        match stuck {
+            Stuck::InTheWrite => held = Some(hold_at(&writer, session, claim).await),
+            Stuck::InTheQueue => {
+                held = Some(hold(&writer, &dir).await.1);
+                writer.send(session, claim);
+            }
+            Stuck::AfterAFailure => {
+                blocker = Some(block_log(&dir, id));
+                writer.send(session, claim);
+                next_warning(&mut warn_rx).await;
+            }
+        }
+
+        let (session, claim) = writer.unsaved(id).expect(NOT_HANDED_OUT);
+        assert_eq!(message_texts(&session), [msg_text(0)]);
+        assert_eq!(claim.id(), id);
+
+        drop((claim, held));
+        if let Some(blocker) = blocker {
+            std::fs::remove_dir(blocker).unwrap();
+        }
+        assert!(writer.flush().await.is_empty(), "{ALL_LANDED}");
+        assert!(writer.unsaved(id).is_none(), "{NOT_HANDED_OUT}");
+    }
+
+    /// The news of a session is for its own clients. Once it ended nobody listens, and then
+    /// the process has to know.
+    #[test_case(true ; "of_a_live_session")]
+    #[test_case(false ; "of_one_that_ended")]
+    #[tokio::test]
+    async fn a_session_hears_of_its_own_writes(is_live: bool) {
+        let (_tmp, dir) = state_dir();
+        let (writer, mut warn_rx) = writer(&dir);
+        let (session, claim) = with_a_message(&dir);
+        let mut own = writer.tell(session.id);
+        let mut others = writer.tell(MakiId::generate());
+        if !is_live {
+            own.close();
+        }
+        let blocker = block_log(&dir, session.id);
+        writer.send(session, claim);
+        let heard = if is_live { &mut own } else { &mut warn_rx };
+        let failed = next_warning(heard).await;
+        assert!(failed.starts_with(SAVE_FAILED_PREFIX), "{failed}");
+
+        std::fs::remove_dir(blocker).unwrap();
+        writer.flush().await;
+        assert_eq!(next_warning(heard).await, SAVE_RECOVERED);
+        assert!(others.try_recv().is_err());
+        assert!(!is_live || warn_rx.is_empty());
     }
 
     /// An owner that swaps its session out drops its claim right after

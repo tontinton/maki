@@ -81,9 +81,11 @@ impl BackgroundMode {
 }
 
 /// Registered before the first run, so the receipts a stored session left
-/// unsettled come back as lost notices that run reads.
+/// unsettled come back as lost notices that run reads. Somebody may have held it since
+/// the last session under this id, and then what waits in there does too.
 fn open_mailbox(resumed: &Resumed) -> SessionMailbox {
     let mailbox = SessionMailbox::register(resumed.id.id());
+    mailbox.reopen();
     if let Some(session) = &resumed.session {
         mailbox.restore_lost(&session.meta.pending_background, &resumed.history);
     }
@@ -3909,6 +3911,17 @@ mod tests {
         let mailbox = open_mailbox(&resumed);
 
         assert_eq!(mailbox.unsettled(), [TASK_ID]);
+    }
+
+    /// A `/reload` holds the mailbox while no session has it.
+    #[test]
+    fn a_mailbox_held_since_the_last_session_takes_receipts_again() {
+        let resumed = Resumed::empty(SessionRef::from(MakiId::generate()));
+        let held = open_mailbox(&resumed);
+        held.close();
+        assert!(!held.track(TASK_ID));
+
+        assert!(open_mailbox(&resumed).track(TASK_ID));
     }
 
     #[test_case(BackgroundMode::Blocking, false ; "blocking")]

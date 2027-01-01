@@ -156,10 +156,11 @@ pub(super) struct Opening {
     /// [`BackgroundMode::Wake`]: maki_protocol::BackgroundMode::Wake
     pub(super) wakes: bool,
     pub(super) recorder: Recorder,
-    /// The process's one writer, which lives as long as a session of the host
-    /// stores through it. `None` when that is the one of its frontend, see
+    /// The host's one writer, which lives as long as a session of it stores through it.
+    /// `None` when that is the one of the process, see [`HostParams::writer`] and
     /// [`AttachingHost::save_through`].
     ///
+    /// [`HostParams::writer`]: super::HostParams::writer
     /// [`AttachingHost::save_through`]: super::AttachingHost::save_through
     pub(super) writer: Option<Arc<StorageWriter>>,
 }
@@ -311,6 +312,8 @@ pub(super) struct Driver {
     project_answers: ProjectAnswers,
     router: AskRouter,
     recorder: Recorder,
+    /// What the user has to hear of the writes of the session.
+    saves: UnboundedReceiver<String>,
     writer: Option<Arc<StorageWriter>>,
     raised: UnboundedReceiver<RaisedQuestion>,
     requests: UnboundedReceiver<Request>,
@@ -334,6 +337,10 @@ pub(super) struct Driver {
     steering: Arc<Steering>,
     joining: Joining,
     input_ended: bool,
+    /// See [`HostSettings::ends_left`].
+    ends_left: bool,
+    /// The last client left for good, and nobody opened the session since.
+    is_left: bool,
     end_reason: Option<EndReason>,
     closers: Vec<oneshot::Sender<SessionTotals>>,
 }
@@ -529,6 +536,7 @@ impl Driver {
             storage,
             usage_cwd,
             project_answers,
+            saves: recorder.hear_writer(),
             recorder,
             writer,
             raised,
@@ -543,6 +551,8 @@ impl Driver {
             wakes,
             joining: Joining::Closed,
             input_ended: false,
+            ends_left: settings.ends_left,
+            is_left: false,
             end_reason: None,
             closers: Vec::new(),
         };
@@ -637,6 +647,7 @@ impl Driver {
                     self.publish_commands();
                 }
                 () = self.place.changed() => self.place.tell(&mut self.log),
+                Some(text) = self.saves.recv() => self.notice(text),
                 heard = self.rules.heard() => self.rules.hear(heard, &mut self.log, &mut self.acks),
                 cost = priced(self.pricing.as_mut()), if self.pricing.is_some() => self.on_priced(&cost),
                 request = self.requests.recv(), if !self.requests_ended => match request {
@@ -693,6 +704,7 @@ impl Driver {
                 self.log.publish(None, None, SessionEvent::Title { title });
             }
             self.tell_plugins();
+            self.end_if_left();
             // Every command ends before the session does.
             let is_over = self.events_ended && self.shells.is_idle();
             if is_over && matches!(self.lifecycle, Lifecycle::Finished) {
@@ -1399,6 +1411,13 @@ impl Driver {
         }
     }
 
+    /// Nobody needs a session any more that all left and that has no work.
+    fn end_if_left(&mut self) {
+        if self.is_left && self.runtime().is_some() && !self.is_busy() {
+            self.stop(SessionEndReason::Reset, EndReason::Closed);
+        }
+    }
+
     /// Hands the runtime to `finish`, which ends its input and waits for its
     /// background work per its `BackgroundMode`, unless a stop comes first. The
     /// user's commands end with it.
@@ -1434,6 +1453,24 @@ impl Driver {
         {
             let _ = stop.send(plugins);
         }
+    }
+
+    /// Whether nothing stops the end of the session any more. One whose input ended still
+    /// takes clients until its background work is done.
+    fn is_leaving(&self) -> bool {
+        match &self.lifecycle {
+            Lifecycle::Running(_) => false,
+            Lifecycle::Finishing { stop, .. } => stop.is_none(),
+            Lifecycle::Finished | Lifecycle::Saving(_) | Lifecycle::Saved => true,
+        }
+    }
+
+    /// Also for the first client with a user, if none was here yet.
+    fn notice(&mut self, text: String) {
+        if let Some(held) = &mut self.notices {
+            held.push(text.clone());
+        }
+        self.log.publish(None, None, SessionEvent::Notice { text });
     }
 
     fn on_request(&mut self, request: Request) {
@@ -1509,6 +1546,11 @@ impl Driver {
             } => {
                 let _ = reply.send(self.detach(&subscription));
             }
+            Request::Stay { reply } => {
+                let stays = !self.is_leaving();
+                self.is_left &= !stays;
+                let _ = reply.send(stays);
+            }
             Request::Close {
                 plugins,
                 reason,
@@ -1559,6 +1601,7 @@ impl Driver {
         // One that answers none, like the daemon as it looks at a session, has no user.
         let has_user = subscriber.asks != AskKinds::default();
         let subscription = self.log.attach(subscriber, resume, rebind);
+        self.is_left = false;
         self.registration
             .subscribed(&self.session, &subscription.id);
         self.reattend();
@@ -1582,6 +1625,7 @@ impl Driver {
     }
 
     fn unsubscribed(&mut self, subscription: &SubscriptionId) {
+        self.is_left = self.ends_left && self.log.clients().is_empty();
         self.registration.unsubscribed(subscription);
         if let Some(ui) = &mut self.ui {
             ui.left(subscription, &mut self.log, &mut self.draft_acks);

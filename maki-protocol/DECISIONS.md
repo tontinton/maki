@@ -95,7 +95,10 @@ subscription.
 - Quitting an attached TUI and `--remote` exit detach. A lost connection only drops the
   stream, and the client rebinds within the grace period (decision 15).
 - A detach is final. The subscription leaves `Clients` at once and cannot be rebound.
-- Nothing but an explicit close ends a hosted session.
+- Nothing but an explicit close ends a hosted session, except on a host nobody comes back to, the
+  own one of a TUI (`HostSettings::ends_left`). There it ends once its last client left it and it has
+  no work, or each `/new` would leave one behind with its lock.
+- **An open waits for the same session on its way out**, as its last write and its claim go with it.
 
 ## 5. An ask goes to whoever can show it
 
@@ -1838,8 +1841,14 @@ a tab.
   last meta that is whole, or the time from the file.
 - **A disk that fails** loses nothing in memory. The write is tried again after 1 s, then after
   twice as long each time up to 30 s, or with the next thing the session has to save. Other
-  sessions do not wait for it. The warning comes once. A log due for a rewrite that does not fit
+  sessions do not wait for it. Every client reads once that it failed and once that it works again,
+  as a `Notice` of the session. What fails after the end of the session goes to stderr. A log due for a rewrite that does not fit
   goes on with appends.
+- **A process whose hosts follow each other** has one writer for all of them (`HostParams::writer`). A
+  session no disk took yet opens from that writer on the next host, and not from its file, which is
+  older or not there. `LocalHost::shutdown` gives back the mailboxes, since a result no run read is
+  only in there. A session that hangs at its limit is written as it is and sealed, so the next
+  host can open it.
 - **A session that ends** waits at most 30 s for its last write, and is named on stderr if that
   is still owed. Only that end waits. `maki serve stop` and `maki acp` give a process 10 s more than
   that before they kill it.

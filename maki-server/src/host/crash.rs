@@ -45,8 +45,9 @@
 //! What a session closed in peace leaves is all its host told and what it spent
 //! untold, and nothing of what a rewind cut or left unreached, or of a deleted
 //! task. One that is only opened and closed keeps its file, byte by byte. A
-//! reload hands the session over in memory, and what its disk never got of it is
-//! in the file once somebody opened and closed it.
+//! reload hands the session over in memory, or leaves it with the writer of the
+//! process, and what its disk never got of it is in the file once somebody opened
+//! and closed it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -93,20 +94,20 @@ use tempfile::TempDir;
 use test_case::test_case;
 use tokio::runtime::Builder;
 use tokio::sync::Notify;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::yield_now;
 use tokio::time::{Instant, sleep};
 
 use self::Step::{
     Answer, AskCompact, BlockDisk, Cancel, Cd, Censors, Compact, Crash, Draft, EndWork, Forget,
-    Hold, Look, Plan, PlanFile, Prompt, Reload, Remove, Restart, Rewind, Save, Steer, Stop, Switch,
-    Title, Turns, UnblockDisk, Wait,
+    HandOver, Hold, Look, Plan, PlanFile, Prompt, Reload, Remove, Restart, Rewind, Save, Steer,
+    Stop, Switch, Title, Turns, UnblockDisk, Wait,
 };
 use super::{
     HostParams, Launch, LocalHost, Request, SessionFactory, SetupRequest, mint, request,
     session_ref,
 };
-use crate::persist::{GAP, Recorder, Taken, hold_queued_prompts};
+use crate::persist::{GAP, Recorder, StorageWriter, Taken, hold_queued_prompts};
 use crate::testing::sessions::{
     self, Censor, Checked, Held, Hunt, Kind, SESSION, WORK, Work, bill, bill_untold, call,
     check_receipts, copy_dir, end_work, ensure, is_working, log_in, next_name, outline, pick,
@@ -146,8 +147,9 @@ const PLANNED: &str = "1. split the parser";
 const PRICE: f64 = 976.5625;
 const UNWRITTEN: &str = "a session with an answer has no file";
 
-/// Whose host it is. The one of a TUI stores a session from its first message on, and the
-/// one of a script from its first answer on.
+/// Whose host it is. The one of a TUI stores a session from its first message on, and through
+/// the writer of its process. The one of a script does from the first answer on, and through its
+/// own.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Whose {
     Tui,
@@ -209,6 +211,9 @@ enum Step {
     /// A reload takes the session back, whatever the disk did, and opens it from
     /// memory. Somebody only looks at it then, and closes it.
     Reload,
+    /// A reload of a process whose hosts share a writer. The next one opens the session by
+    /// its id, whatever the disk did. A host with a writer of its own only restarts.
+    HandOver,
     /// The process dies, with the last append cut there if it was not on disk.
     Crash(Option<u16>),
 }
@@ -671,6 +676,19 @@ fn host_on(
     whose: Whose,
     tail: u32,
 ) -> LocalHost {
+    let of_process = || Arc::new(StorageWriter::new(storage(state), unbounded_channel().0));
+    let writer = (whose == Whose::Tui).then(of_process);
+    host_through(writer, state, script, censor, tail)
+}
+
+/// Of a TUI if its process has a `writer`.
+fn host_through(
+    writer: Option<Arc<StorageWriter>>,
+    state: &TempDir,
+    script: &Script,
+    censor: &Censor,
+    tail: u32,
+) -> LocalHost {
     let registry = ToolRegistry::new();
     registry.set_agent_hook(censor.clone());
     let source = ToolSource {
@@ -682,7 +700,8 @@ fn host_on(
         tail,
     };
     LocalHost::new(HostParams {
-        is_tui: whose == Whose::Tui,
+        is_tui: writer.is_some(),
+        writer,
         ..HostParams::new(Arc::new(stack), storage(state))
     })
 }
@@ -1144,6 +1163,7 @@ impl World {
             Restart => self.restart().await?,
             Look => self.peek().await?,
             Reload => self.reload().await?,
+            HandOver => self.hand_over().await?,
             Crash(cut) => self.crash(*cut).await?,
         }
         self.look();
@@ -1641,7 +1661,9 @@ impl World {
                 )
             },
         )?;
-        let _ = Arc::into_inner(writer).unwrap().shutdown(A_WHILE).await;
+        let _ = writer.shutdown(A_WHILE).await;
+        // What it still owes keeps the session claimed.
+        drop(writer);
         let is_born = self.is_born(session.messages());
         ensure(is_on_disk || self.blocked || !is_born, || {
             "a write that landed is not known".into()
@@ -1691,10 +1713,44 @@ impl World {
         Ok(())
     }
 
+    async fn hand_over(&mut self) -> Checked {
+        let Some(writer) = self.host.params.writer.clone() else {
+            return self.restart().await;
+        };
+        self.look();
+        let unheard = self.close().await;
+        let has_file = self.log().exists();
+        self.block(false);
+        if has_file || writer.owes(self.id()) {
+            let (script, censor) = (Script::default(), Censor::default());
+            let writer = Some(writer);
+            let host = host_through(writer, &self.state, &script, &censor, self.tail);
+            let open = OpenSession::Resume {
+                id: self.session.clone(),
+                cwd: None,
+                policy: policy(self.wakes),
+                config: StartConfig::default(),
+                mcp_servers: Vec::new(),
+            };
+            let opened = host.open(open).await;
+            opened.map_err(|why| format!("the next host does not open it: {why}"))?;
+            sleep(A_WHILE).await;
+            host.close(self.session.clone()).await.unwrap();
+            self.until_gone().await;
+        }
+        self.check_ended(unheard)?;
+        self.reopen().await;
+        Ok(())
+    }
+
     /// The session closes in peace.
     async fn end(&mut self) -> Checked {
         self.block(false);
         let unheard = self.close().await;
+        self.check_ended(unheard)
+    }
+
+    fn check_ended(&mut self, unheard: Vec<TokenUsage>) -> Checked {
         if let Ok(stored) = StoredSession::read_only(self.id(), &storage(&self.state)) {
             let mut spent = self.past.spent.last().cloned().unwrap_or_default();
             for usage in unheard {
@@ -2027,6 +2083,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         2 => Just(Restart),
         1 => Just(Look),
         2 => Just(Reload),
+        2 => Just(HandOver),
         4 => option::of(any::<u16>()).prop_map(Crash),
     ]
 }
@@ -2093,6 +2150,8 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Whose::Script, &[Prompt, Restart, Plan(true), Reload] ; "plan_mode_after_a_restart_and_a_reload")]
 #[test_case(Whose::Script, &[Prompt, Restart, Plan(true), Title, Save, Prompt, Answer(Reply::Text)] ; "plan_mode_after_a_restart_and_then_a_run")]
 #[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), PlanFile(0), Restart, PlanFile(2)] ; "a_plan_taken_back_after_a_restart")]
+#[test_case(Whose::Tui, &[BlockDisk, Prompt, Answer(Reply::Text), Turns(30), HandOver] ; "a_next_host_for_a_session_with_no_file")]
+#[test_case(Whose::Tui, &[Prompt, Answer(Reply::Text), Save, BlockDisk, Switch(1), Title, Prompt, Answer(Reply::Text), Turns(30), HandOver, Prompt, Answer(Reply::Text)] ; "a_next_host_for_a_session_ahead_of_its_file")]
 #[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), Restart, Switch(1), Wait(300), Crash(None)] ; "a_model_picked_and_no_prompt_after_it")]
 #[test_case(Whose::Tui, &[Prompt, Answer(Reply::Text), Restart, Plan(true), Save, Crash(None)] ; "a_mode_picked_and_no_prompt_after_it")]
 fn a_crash_loses_nothing(whose: Whose, steps: &[Step]) {

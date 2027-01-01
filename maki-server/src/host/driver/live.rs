@@ -56,15 +56,18 @@ fn has_work(view: &SessionView) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use futures::future::join;
     use maki_protocol::{
         Ask, AskId, AskKinds, BackgroundMode, BackgroundTask, ClientInfo, ClientKind, Command,
         CommandKey, Cursor, CursorSide, ExcludedTools, ListFilter, OpenSession, PendingAsk, Policy,
-        PromptInput, QuestionMode, SessionApi, SessionId, StartConfig, Subscriber, ToolCallId,
-        ToolStatus,
+        PromptInput, QuestionMode, SessionApi, SessionEvent, SessionId, SessionSummary,
+        StartConfig, Subscriber, ToolCallId, ToolStatus,
     };
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::time::sleep;
 
     use super::*;
     use crate::host::{HostSettings, LocalHost, mint};
@@ -74,6 +77,10 @@ mod tests {
     const REPLY: &str = "done";
     const STALLED: &str = "still thinking";
     const UNSEEN: &str = "work the session was handed is listed as idle";
+    const STAYED: &str = "a session that nobody needs holds its memory and its lock";
+    const CUT_OFF: &str = "a session ended under its work or its client";
+    /// The paused clock moves on only once nothing else can.
+    const A_WHILE: Duration = Duration::from_secs(60);
 
     fn ask() -> PendingAsk {
         PendingAsk {
@@ -106,27 +113,40 @@ mod tests {
         assert_eq!(has_work(&view), expected);
     }
 
-    async fn listed(host: &LocalHost) -> Option<LiveState> {
+    async fn live(host: &LocalHost) -> Vec<SessionSummary> {
         let filter = ListFilter {
             live_only: true,
             ..ListFilter::default()
         };
-        host.list(filter).await.unwrap()[0].state.clone()
+        host.list(filter).await.unwrap()
+    }
+
+    async fn listed(host: &LocalHost) -> Option<LiveState> {
+        live(host).await[0].state.clone()
+    }
+
+    fn policy() -> Policy {
+        Policy {
+            background: BackgroundMode::Blocking,
+            questions: QuestionMode::Excluded,
+            tools: ExcludedTools::default(),
+        }
     }
 
     async fn opened(host: &LocalHost, cwd: &TempDir) -> (SessionId, Watch) {
         let open = OpenSession::New {
             id: None,
             cwd: cwd.path().to_path_buf(),
-            policy: Policy {
-                background: BackgroundMode::Blocking,
-                questions: QuestionMode::Excluded,
-                tools: ExcludedTools::default(),
-            },
+            policy: policy(),
             config: StartConfig::default(),
             mcp_servers: Vec::new(),
         };
         let session = host.open(open).await.unwrap().id;
+        let watch = attach(host, &session).await;
+        (session, watch)
+    }
+
+    async fn attach(host: &LocalHost, session: &SessionId) -> Watch {
         let subscriber = Subscriber {
             asks: AskKinds::default(),
             client: ClientInfo {
@@ -135,8 +155,14 @@ mod tests {
                 kind: ClientKind::Tui,
             },
         };
-        let watch = Watch::attach(host, &session, subscriber).await;
-        (session, watch)
+        Watch::attach(host, session, subscriber).await
+    }
+
+    fn ends_left() -> HostSettings {
+        HostSettings {
+            ends_left: true,
+            ..HostSettings::default()
+        }
     }
 
     fn prompt() -> Command {
@@ -191,5 +217,82 @@ mod tests {
         let (sent, state) = join(sent, listed(&host)).await;
         sent.unwrap();
         assert_eq!(state, Some(LiveState::Running), "{UNSEEN}");
+    }
+
+    /// On a host whose clients come back, and with another client there, it stays.
+    #[test_case(ends_left(), false, 0 ; "the_last_one")]
+    #[test_case(ends_left(), true, 1 ; "one_of_two")]
+    #[test_case(HostSettings::default(), false, 1 ; "on_a_host_they_come_back_to")]
+    #[tokio::test(start_paused = true)]
+    async fn a_session_without_work_ends_as_its_client_leaves(
+        settings: HostSettings,
+        has_another: bool,
+        left: usize,
+    ) {
+        let (host, _state) = scripted_host(Vec::new(), settings);
+        let cwd = TempDir::new().unwrap();
+        let (session, watch) = opened(&host, &cwd).await;
+        let mut another = None;
+        if has_another {
+            another = Some(attach(&host, &session).await);
+        }
+        sleep(A_WHILE).await;
+        assert_eq!(live(&host).await.len(), 1, "{CUT_OFF}");
+
+        host.detach(&watch.id).await.unwrap();
+        sleep(A_WHILE).await;
+        assert_eq!(live(&host).await.len(), left, "{STAYED}");
+        drop(another);
+    }
+
+    /// What it was asked for goes on behind another tab: a run, and a prompt that waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_all_left_ends_with_its_work() {
+        let script = vec![Turn::Stall(STALLED), Turn::Stall(STALLED)];
+        let (host, _state) = scripted_host(script, ends_left());
+        let cwd = TempDir::new().unwrap();
+        let (session, mut watch) = opened(&host, &cwd).await;
+        for _ in 0..2 {
+            let sent = host.send(&watch.id, CommandKey(mint()), prompt());
+            sent.await.unwrap();
+        }
+        let streams = |told: &SessionEvent| matches!(told, SessionEvent::MessageChunk { .. });
+        watch.find(|told| streams(&told.event).then_some(())).await;
+        host.detach(&watch.id).await.unwrap();
+        sleep(A_WHILE).await;
+        assert_eq!(live(&host).await.len(), 1, "{CUT_OFF}");
+
+        let watch = attach(&host, &session).await;
+        let target = CancelTarget::All;
+        let sent = host.send(&watch.id, CommandKey(mint()), Command::Cancel { target });
+        sent.await.unwrap();
+        host.detach(&watch.id).await.unwrap();
+        sleep(A_WHILE).await;
+        assert!(live(&host).await.is_empty(), "{STAYED}");
+    }
+
+    /// He picks the session he just left, before it is gone or while it goes.
+    #[tokio::test(start_paused = true)]
+    async fn who_comes_back_at_once_finds_the_session() {
+        let (host, _state) = scripted_host(vec![Turn::Text(REPLY)], ends_left());
+        let cwd = TempDir::new().unwrap();
+        let (session, mut watch) = opened(&host, &cwd).await;
+        let sent = host.send(&watch.id, CommandKey(mint()), prompt());
+        sent.await.unwrap();
+        watch.run_ended().await;
+        let said = watch.view.root.transcript.len();
+        host.detach(&watch.id).await.unwrap();
+
+        let resume = OpenSession::Resume {
+            id: session.clone(),
+            cwd: None,
+            policy: policy(),
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        host.open(resume).await.unwrap();
+        sleep(A_WHILE).await;
+        let watch = attach(&host, &session).await;
+        assert_eq!(watch.view.root.transcript.len(), said);
     }
 }

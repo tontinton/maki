@@ -342,6 +342,7 @@ impl AttachingHost {
             model_policy: Arc::clone(&stack.model_policy),
             plans: Arc::clone(&plans),
             sends: Arc::default(),
+            recorder: saved.downgrade(),
         };
         let info = host.session_info(session.clone(), &hosted);
         host.registry.sessions().insert(session, hosted);

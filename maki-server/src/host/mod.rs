@@ -72,6 +72,8 @@ use maki_storage::usage::UsageLog;
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot, watch};
 use tokio::task;
+use tokio::time::timeout;
+use tracing::warn;
 
 use self::asked::route;
 pub use self::attached::{AttachRequest, Attached, AttachedStack, AttachingHost};
@@ -84,12 +86,14 @@ use self::paths::{Found, Plans, named_plan};
 use self::place::Place;
 use self::rows::Rows;
 use self::shell::Shells;
+pub use self::shutdown::{SHUTDOWN_LIMIT, Shutdown};
 pub use self::ui::PluginUi;
 use self::ui::{Readers, Windows};
 use crate::asks::question_tool;
 use crate::lua::LuaHost;
 use crate::persist::{
-    Recorder, Recording, StorageWriter, Unpriced, remove_calls, rules_from_stored, unnamed_tasks,
+    Recorder, Recording, StorageWriter, Unpriced, WeakRecorder, remove_calls, rules_from_stored,
+    unnamed_tasks,
 };
 use crate::runtime::{RuntimeParams, SessionRuntime, Steering};
 use crate::services::commands::SessionCommands;
@@ -111,7 +115,7 @@ const BAD_SESSION_ID: &str = "not a session id";
 const BAD_THINKING: &str = "not a thinking setting";
 const UNRESOLVED_PATH: &str = "the host sent a path without looking it up";
 const NO_PLAN_FILE: &str = "plan mode names no plan file";
-/// A host draws no screen, so a write that failed is reported on stderr.
+/// A session tells its clients of a write that failed. Once it ended, stderr has to do.
 const WRITE_WARNING_PREFIX: &str = "maki: ";
 /// Long enough to ride out a reconnect or a laptop lid, short enough that
 /// a client that never comes back hands its asks on.
@@ -173,6 +177,10 @@ pub struct HostParams {
     /// The own host of a TUI. The person in front of it opened each session here, so one
     /// brings back the permission rules and the yolo of its file, which no other host does.
     pub is_tui: bool,
+    /// The one of a process whose hosts follow each other, which outlives them all. A session
+    /// that no disk took yet opens from it again, and what it cannot write is the process's to
+    /// say in the end. `None` gives the host one that ends with its last session.
+    pub writer: Option<Arc<StorageWriter>>,
     /// What `SessionEvent::Models` tells, as it grows.
     pub models: Models,
 }
@@ -188,6 +196,7 @@ impl HostParams {
             ui: None,
             settings: HostSettings::default(),
             is_tui: false,
+            writer: None,
             models: Models::default(),
         }
     }
@@ -372,6 +381,9 @@ pub struct HostSettings {
     /// Whether the clients draw what plugins show, run their commands and press their keys.
     /// Any other host refuses `Command::Ui`.
     pub has_plugin_ui: bool,
+    /// Whether a session ends once its last client left it, as soon as it has no work. A host
+    /// whose clients come back to one leaves this off.
+    pub ends_left: bool,
 }
 
 impl Default for HostSettings {
@@ -382,6 +394,7 @@ impl Default for HostSettings {
             tells_open_trust: false,
             ends_without_model: false,
             has_plugin_ui: false,
+            ends_left: false,
             unattended_asks: UnattendedAsks::default(),
             rebind_grace: DEFAULT_REBIND_GRACE,
             feed_capacity: DEFAULT_FEED_CAPACITY,
@@ -548,6 +561,8 @@ struct Hosted {
     /// Held by one `send` from resolving its command until the driver has it,
     /// so the session applies commands in the order they were sent.
     sends: Arc<AsyncMutex<()>>,
+    /// For a host that goes while the session hangs.
+    recorder: WeakRecorder,
 }
 
 impl Hosted {
@@ -626,6 +641,11 @@ enum Request {
     Detach {
         subscription: SubscriptionId,
         reply: oneshot::Sender<Result<(), ApiError>>,
+    },
+    /// Somebody opens the live session and has yet to attach, so it does not end for being
+    /// left. Answered with `false` by one that is on its way out.
+    Stay {
+        reply: oneshot::Sender<bool>,
     },
     /// Answered with the final totals once the session ended.
     Close {
@@ -773,6 +793,9 @@ impl LocalHost {
     }
 
     fn writer(&self) -> Arc<StorageWriter> {
+        if let Some(writer) = &self.params.writer {
+            return Arc::clone(writer);
+        }
         let mut writer = self.writer_slot();
         writer.upgrade().unwrap_or_else(|| {
             let spawned = Arc::new(StorageWriter::new(
@@ -782,6 +805,26 @@ impl LocalHost {
             *writer = Arc::downgrade(&spawned);
             spawned
         })
+    }
+
+    /// See [`StorageWriter::unsaved`]. Not for a session that is open, which goes on.
+    fn unsaved(&self, id: MakiId) -> Option<(Arc<StoredSession>, SessionClaim)> {
+        let own = self.params.writer.clone();
+        own.or_else(|| self.writer_slot().upgrade())?.unsaved(id)
+    }
+
+    /// Whether the live session goes on, which it then does at least until its next client
+    /// left. For one on its way out this waits, as its last write and its claim go with it.
+    async fn stays(&self, id: &SessionId, hosted: &Hosted) -> bool {
+        let stays = request(&hosted.requests, id, |reply| Request::Stay { reply }).await;
+        if matches!(stays, Ok(true)) {
+            return true;
+        }
+        let gone = timeout(SHUTDOWN_LIMIT, hosted.requests.closed()).await;
+        if gone.is_err() {
+            warn!(session = %id, "a session on its way out holds up its next open");
+        }
+        false
     }
 
     fn live(&self, id: &SessionId) -> Option<Hosted> {
@@ -1095,6 +1138,7 @@ impl LocalHost {
             None => Vec::new(),
         };
         let rows = Rows::new(self.params.lua.clone(), registry, tool_output_lines);
+        let weak_recorder = recorder.downgrade();
         let carried = settled.map(|settled| carried(&settled, unpriced));
         let opening = Opening {
             session: session.clone(),
@@ -1129,7 +1173,7 @@ impl LocalHost {
                 .and_then(|lua| self.windows(lua, chat)),
             wakes,
             recorder,
-            writer: Some(writer),
+            writer: self.params.writer.is_none().then_some(writer),
         };
         // The spawn mode only reaches plugins. A background wake runs in the
         // agent's own mode, which only a switch sets.
@@ -1151,6 +1195,7 @@ impl LocalHost {
             model_policy,
             plans,
             sends: Arc::default(),
+            recorder: weak_recorder,
         };
         let info = self.session_info(session.clone(), &hosted);
         // Before the driver runs, so even one that ends at once finds its
@@ -1197,16 +1242,28 @@ impl SessionApi for LocalHost {
                     None => None,
                 };
                 // The frame it opened with holds (decision 6).
-                if let Some(hosted) = self.live(&id) {
+                if let Some(hosted) = self.live(&id)
+                    && self.stays(&id, &hosted).await
+                {
                     return Ok(self.session_info(id, &hosted));
                 }
                 let reference = session_ref(&id)?;
-                let storage = self.params.storage.clone();
                 let stored = reference.id();
-                let (session, claim) =
-                    blocking(move || StoredSession::claim_and_load(stored, &storage))
-                        .await?
-                        .map_err(|e| storage_error(&id, &e))?;
+                let still_open = self.registry.find(stored);
+                if still_open.is_some_and(|(_, hosted)| hosted.live()) {
+                    return Err(ApiError::AlreadyOpen { session: id });
+                }
+                let unsaved = self.unsaved(stored);
+                let is_on_disk = unsaved.is_none();
+                let (session, claim) = match unsaved {
+                    Some((session, claim)) => (Arc::unwrap_or_clone(session), claim),
+                    None => {
+                        let storage = self.params.storage.clone();
+                        blocking(move || StoredSession::claim_and_load(stored, &storage))
+                            .await?
+                            .map_err(|e| storage_error(&id, &e))?
+                    }
+                };
                 let cwd = match cwd {
                     Some(cwd) => cwd,
                     None => self.in_folder(PathBuf::from(&session.cwd)).await?,
@@ -1222,7 +1279,7 @@ impl SessionApi for LocalHost {
                     cwd,
                     resumed: Resumed::stored(reference, session),
                     claim,
-                    is_on_disk: true,
+                    is_on_disk,
                     policy,
                     start,
                     mcp_servers,

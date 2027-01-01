@@ -686,6 +686,11 @@ impl SessionMailbox {
         lock(&self.live.mailbox).closed = true;
     }
 
+    /// The next session under this id takes the mailbox over from one that closed it.
+    pub fn reopen(&self) {
+        lock(&self.live.mailbox).closed = false;
+    }
+
     /// The work behind `id` ended. `None` when the model already has the
     /// answer (its own stop waited for it). A notice for a receipt nobody
     /// tracks is dropped, so a result never answers a call the model no
