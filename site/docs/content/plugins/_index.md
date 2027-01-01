@@ -139,6 +139,7 @@ maki.api.register_tool({
   name = "glob",
   permission = "fs_read",
   kind = "search",
+  parallel = true,
   description = [[Find files by glob pattern.
 
 - Respects .gitignore. Matches dotfiles.

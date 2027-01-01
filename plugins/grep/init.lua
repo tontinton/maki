@@ -234,6 +234,7 @@ maki.api.register_tool({
   name = "grep",
   permission = "fs_read",
   kind = "search",
+  parallel = true,
   description = [[Search file contents using regex.
 
 - Respects .gitignore.

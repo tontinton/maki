@@ -149,6 +149,10 @@ Tool definitions sit at the front of the prompt, so adding one there makes the n
 
 A custom provider, or `anthropic` pointed at another `base_url`, counts as "everything else". If your gateway supports native tool search, set `supports_deferred_tools = true` in `providers.toml` (see [Provider fields](../providers/#provider-fields)). If it does not, requests can fail or the model never sees the tools.
 
+## Call order
+
+When the model issues several tool calls in one turn, Maki runs them in that order. MCP tools that their server marks with `readOnlyHint` run side by side. Every other MCP tool runs alone, so a call sees what the one before it changed. A server whose lookups feel slow in a turn is usually missing the hint.
+
 ## Tool results
 
 PNG, JPEG, GIF and WebP images reach the model as images. Other binary content, such as audio, becomes a line like `[audio/wav omitted]`.
