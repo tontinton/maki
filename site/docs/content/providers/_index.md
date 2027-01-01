@@ -482,6 +482,7 @@ Use a custom slug if you need the rest.
 | `headers` | table | Extra HTTP headers for every request. `${VAR}` reads the environment, and an unset or empty variable fails the provider. A header Maki also sends is replaced, auth included. Only `anthropic-beta` values are added to the ones Maki sends |
 | `default_model` | string | Used after login when no model is saved yet. A custom provider also starts on it when no built-in or plugin provider is available. Without it, startup picks a declared `strong` or `medium` model |
 | `top_p` | f64 | Nucleus sampling, in `(0, 1]`. Dropped where the API rejects it: for Claude and GPT models while thinking is on, and always for Claude Opus 4.7, Claude 5 and later. Copilot and the OpenAI responses API never get it |
+| `prompt_cache_ttl_secs` | u64 | How long the provider's prompt cache lasts, in seconds. When set, fork compaction treats the warm cache as valid for that long, for every provider kind. When unset, the provider's own TTL decides, and with none reported only genuinely free models fork |
 | `discover_models` | bool | Also list models from the provider's model endpoint (default false) |
 | `enable_free_models` | bool | Opencode only. Show free catalog models (default false) |
 | `subsidised_by` | string | Name of the flat subscription that prepays this provider, e.g. `"Max"`. Models bill $0 and show the list price beside it. With `protocol = "anthropic"`, Maki looks up the list price for models without one |

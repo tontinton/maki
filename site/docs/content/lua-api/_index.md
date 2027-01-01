@@ -5394,6 +5394,11 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
   Set it when the provider accepts `reasoning` input items,
   plaintext or encrypted. Only with `codec = "openai-responses"`.
   Defaults to `false`.
+- `prompt_cache_ttl_secs` (`integer`) How long the provider's prompt cache
+  lasts, in seconds. When set, fork compaction treats the warm
+  cache as valid for that long. When unset, the provider's own
+  TTL decides, and with none reported only genuinely free models
+  fork.
 - `models` (`table`) Static model rows, read once at registration. They
   describe models and add to the runtime list. See
   [model rows](/docs/providers/#model-rows).
