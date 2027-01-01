@@ -847,6 +847,7 @@ mod tests {
             name: COMMAND.into(),
             description: TEXT.into(),
             hint: Some(TEXT.into()),
+            max_args: Some(1),
             plugin: true,
         }
     }
@@ -1235,7 +1236,10 @@ mod tests {
                 SessionEvent::PlanOffer { offer: PlanOffer::Closed },
                 SessionEvent::Config { config: session_config() },
                 SessionEvent::Commands {
-                    commands: vec![command_info(), CommandInfo { hint: None, plugin: false, ..command_info() }],
+                    commands: vec![
+                        command_info(),
+                        CommandInfo { hint: None, max_args: None, plugin: false, ..command_info() },
+                    ],
                 },
                 SessionEvent::Title { title: TEXT.into() },
                 SessionEvent::Cwd { cwd: CWD.into() },
@@ -1519,7 +1523,7 @@ mod tests {
             ToolInfo => [ToolInfo { name: TOOL.into() }],
             CommandInfo => [
                 command_info(),
-                CommandInfo { hint: None, plugin: false, ..command_info() },
+                CommandInfo { hint: None, max_args: None, plugin: false, ..command_info() },
             ],
             McpServer => [mcp_server(), McpServer { transport: None, ..mcp_server() }],
             ShellEnd => [shell_end(), ShellEnd { message: None, ..shell_end() }],

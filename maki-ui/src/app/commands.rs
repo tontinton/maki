@@ -14,7 +14,7 @@ use super::{
     YOLO_OFF_MSG, YOLO_ON_MSG,
 };
 use crate::agent::shared_queue::mint_key;
-use crate::components::command::{ParsedCommand, max_args};
+use crate::components::command::ParsedCommand;
 use crate::components::permissions_picker::PermissionsPickerAction;
 use crate::components::{Action, ExitRequest, Status};
 
@@ -181,17 +181,6 @@ impl App {
     pub(super) fn offer_commands(&mut self) {
         let buffer = &self.input_box.buffer;
         self.command_palette.offer(&self.view.commands, buffer);
-    }
-
-    /// Whether `line` is a command of a plugin, which takes all that is typed behind its name.
-    /// A prompt can begin with such a name too, and goes to the model.
-    pub(super) fn is_host_command(&self, line: &str) -> bool {
-        let line = line.trim();
-        let (name, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        let command = self.command_palette.offered(name);
-        command.is_some_and(|command| {
-            command.plugin && args.split_whitespace().count() <= max_args(command)
-        })
     }
 
     /// For a plugin of this process. It goes past the host, which takes a command of a tab

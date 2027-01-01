@@ -171,7 +171,9 @@ impl Windows {
             offered.push(CommandInfo {
                 name: name.to_owned(),
                 description: command.description.to_string(),
-                hint: (command.max_args > 0).then(String::new),
+                hint: None,
+                // Any number is `usize::MAX`, which does not fit.
+                max_args: u32::try_from(command.max_args).ok(),
                 plugin: true,
             });
         }
@@ -1055,6 +1057,7 @@ maki.api.register_command({
   name = "/echoes",
   handler = function(opts) maki.ui.flash(opts.args) end,
 })
+maki.api.register_command({ name = "/rests", nargs = "*", handler = function() end })
 maki.api.register_command({
   name = "/needs",
   handler = function() maki.ui.open_win(maki.ui.buf(), { focus = false, needs_input = true }) end,
@@ -2219,6 +2222,18 @@ maki.api.register_command({
         assert!(!is_offered(&watch));
         assert_eq!(rig.ui(&me, run(REGISTERS)).await, Ok(CommandAck::Accepted));
         until(&mut watch, is_offered).await;
+    }
+
+    #[test_case(MEMORY, Some(0) ; "none")]
+    #[test_case("lists", Some(1) ; "one")]
+    #[test_case("rests", None ; "any_number")]
+    #[tokio::test]
+    async fn clients_hear_how_many_arguments_a_command_takes(name: &str, max_args: Option<u32>) {
+        let rig = Rig::new(Vec::new(), true).await;
+        let watch = rig.drawing().await;
+        let mut commands = watch.view.commands.iter();
+        let offered = commands.find(|command| command.name == name).unwrap();
+        assert_eq!(offered.max_args, max_args);
     }
 
     #[tokio::test]

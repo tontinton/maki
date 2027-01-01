@@ -753,9 +753,12 @@ pub struct ToolInfo {
 pub struct CommandInfo {
     pub name: String,
     pub description: String,
-    /// What its arguments look like, if it takes any. A plugin does not say
-    /// what they are, so the hint of its command is empty then.
+    /// What its arguments look like, if it takes any. A plugin does not say.
     pub hint: Option<String>,
+    /// How many words it takes behind its name. A line with more is a prompt
+    /// for the model that begins with the name. Absent is no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_args: Option<u32>,
     /// A plugin of the host runs it, for the client that sends it as
     /// `UiInput::Run`. A client that shows no windows leaves it out.
     #[serde(default, skip_serializing_if = "Not::not")]

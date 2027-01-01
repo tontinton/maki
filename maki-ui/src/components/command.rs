@@ -291,6 +291,13 @@ struct CommandItem {
     command_type: CommandType,
 }
 
+impl CommandItem {
+    /// A line with more words behind the name is a prompt for the model.
+    fn takes(&self, arg_count: usize) -> bool {
+        arg_count <= self.max_args
+    }
+}
+
 /// Hosts name a command without the slash.
 fn slash_name(command: &CommandInfo) -> String {
     format!("{COMMAND_PREFIX}{}", command.name)
@@ -301,13 +308,8 @@ fn is_named(command: &CommandInfo, slash_name: &str) -> bool {
     name.is_some_and(|name| command.name.eq_ignore_ascii_case(name))
 }
 
-/// One that takes any says so with a hint. How many a plugin's command takes at most is not
-/// on the wire.
-pub(crate) fn max_args(command: &CommandInfo) -> usize {
-    match command.hint {
-        Some(_) => usize::MAX,
-        None => 0,
-    }
+fn max_args(command: &CommandInfo) -> usize {
+    command.max_args.map_or(usize::MAX, |max| max as usize)
 }
 
 struct Match {
@@ -480,6 +482,16 @@ impl CommandPalette {
         self.offered(name).is_some_and(|command| !command.plugin)
     }
 
+    /// Whether `line` runs a command of a plugin, also with the palette closed over it.
+    pub fn is_host_command(&self, line: &str) -> bool {
+        let mut words = line.split_whitespace();
+        let item = words.next().and_then(|name| self.find_item(name));
+        item.is_some_and(|item| {
+            matches!(item.command_type, CommandType::Offered(i) if self.offered[i].plugin)
+                && item.takes(words.count())
+        })
+    }
+
     fn rebuild(&mut self, input: &TextBuffer) {
         self.nucleo = Self::build_nucleo(&self.offered);
         if !self.tracking_query {
@@ -574,7 +586,7 @@ impl CommandPalette {
             let cmd_item = &item.data;
             let col = &item.matcher_columns[0];
 
-            if self.current_arg_count > cmd_item.max_args {
+            if !cmd_item.takes(self.current_arg_count) {
                 continue;
             }
             if self.current_bang
@@ -860,13 +872,16 @@ mod tests {
     const MEMORY: &str = "/memory";
     const RENAME: &str = "/rename";
     const NEWS: &str = "/deploy";
-    const ANY: Option<&str> = Some("arguments");
+    const THINKING: &str = "/thinking";
+    const ANY: Option<u32> = None;
+    const NO_ARGS: Option<u32> = Some(0);
 
-    fn command(slash_name: &str, hint: Option<&str>, plugin: bool) -> CommandInfo {
+    fn command(slash_name: &str, max_args: Option<u32>, plugin: bool) -> CommandInfo {
         CommandInfo {
             name: slash_name.trim_start_matches('/').to_owned(),
             description: "d".into(),
-            hint: hint.map(str::to_owned),
+            hint: None,
+            max_args,
             plugin,
         }
     }
@@ -876,11 +891,12 @@ mod tests {
     fn hosted() -> Vec<CommandInfo> {
         vec![
             command(REVIEW, ANY, false),
-            command(FIX, None, false),
-            command(MCP_REVIEW, Some("<diff>"), false),
-            command(MCP_SUMMARY, None, false),
-            command(RENAME, Some(""), true),
-            command(MEMORY, None, true),
+            command(FIX, NO_ARGS, false),
+            command(MCP_REVIEW, ANY, false),
+            command(MCP_SUMMARY, NO_ARGS, false),
+            command(RENAME, ANY, true),
+            command(MEMORY, NO_ARGS, true),
+            command(THINKING, Some(1), true),
         ]
     }
 
@@ -1016,8 +1032,22 @@ mod tests {
     #[test_case("/rename my title", true ; "a_plugin_with_arguments")]
     #[test_case("/memory ", true ; "a_plugin_with_a_space_behind")]
     #[test_case("/memory is confusing", false ; "a_plugin_without")]
+    #[test_case("/thinking high", true ; "a_plugin_with_its_one_argument")]
+    #[test_case("/thinking hard about it", false ; "a_plugin_with_more_than_it_takes")]
     fn an_offered_command_shows_while_it_takes_what_is_typed(input: &str, shown: bool) {
         assert_eq!(synced_with(input, &hosted()).is_open(), shown);
+    }
+
+    #[test_case(" /Thinking  high ", true ; "as_many_as_it_takes")]
+    #[test_case("/thinking hard about it", false ; "more_than_it_takes")]
+    #[test_case("/rename my new title", true ; "any_number")]
+    #[test_case("/project:review", false ; "one_the_host_expands")]
+    #[test_case("/help", false ; "a_builtin")]
+    #[test_case("", false ; "nothing")]
+    fn a_line_runs_a_command_of_a_plugin_with_the_palette_closed(line: &str, runs: bool) {
+        let mut p = synced_with(line, &hosted());
+        p.close();
+        assert_eq!(p.is_host_command(line), runs);
     }
 
     #[test_case("/cd", "/cd", ""              ; "no_args")]
@@ -1075,7 +1105,7 @@ mod tests {
 
     #[test]
     fn exact_match_ranks_first_without_hiding_fuzzy_matches() {
-        let mut palette = synced_with("/model", &[command("/models", None, true)]);
+        let mut palette = synced_with("/model", &[command("/models", NO_ARGS, true)]);
 
         assert_eq!(palette.filtered[0].name, "/model");
         assert!(palette.filtered.iter().any(|item| item.name == "/models"));
@@ -1097,7 +1127,7 @@ mod tests {
     fn a_new_offer_takes_the_place_of_the_last_one() {
         let mut p = synced_with("/", &hosted());
         let input = TextBuffer::new("/".into());
-        p.offer(&[command(NEWS, None, true)], &input);
+        p.offer(&[command(NEWS, NO_ARGS, true)], &input);
         assert!(names(&p).contains(&NEWS));
         assert!(p.offered(MEMORY).is_none() && !names(&p).contains(&MEMORY));
     }
@@ -1108,7 +1138,7 @@ mod tests {
         let input = TextBuffer::new(NEWS.into());
         assert!(!p.is_active(&input));
 
-        p.offer(&[command(NEWS, None, true)], &input);
+        p.offer(&[command(NEWS, NO_ARGS, true)], &input);
         assert_eq!(p.enter_target(&input).as_deref(), Some(NEWS));
 
         p.handle_key(key(KeyCode::Esc), &input);
@@ -1118,7 +1148,7 @@ mod tests {
 
     #[test]
     fn an_offer_above_the_selected_command_keeps_it_highlighted() {
-        let memory = command(MEMORY, None, true);
+        let memory = command(MEMORY, NO_ARGS, true);
         let mut p = synced_with("", from_ref(&memory));
         let input = TextBuffer::new("/".into());
         p.handle_key(key(KeyCode::Up), &input);
@@ -1176,7 +1206,7 @@ mod tests {
     }
 
     fn many(n: usize) -> Vec<CommandInfo> {
-        let nth = |i| command(&format!("/user:cmd{i:02}"), None, false);
+        let nth = |i| command(&format!("/user:cmd{i:02}"), NO_ARGS, false);
         (0..n).map(nth).collect()
     }
 

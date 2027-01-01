@@ -1551,6 +1551,7 @@ mod tests {
             name: name.into(),
             description: PROMPT.into(),
             hint: hint.map(str::to_owned),
+            max_args: hint.is_none().then_some(0),
             plugin: false,
         };
         let mut there = open(SessionView {

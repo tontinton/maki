@@ -828,7 +828,7 @@ mod tests {
                     name: COMMAND_NAME.into(),
                     description: COMMAND_DESCRIPTION.into(),
                     hint: hint.map(Into::into),
-                    plugin: false,
+                    ..CommandInfo::default()
                 },
                 CommandInfo {
                     name: PLUGIN_COMMAND.into(),

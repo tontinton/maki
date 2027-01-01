@@ -266,6 +266,7 @@ fn available(custom: &[CustomCommand], prompts: &[McpPromptInfo]) -> Vec<Command
         }
         available.push(CommandInfo {
             hint: command.takes_args().then(|| command.hint()),
+            max_args: (!command.takes_args()).then_some(0),
             description: command.description().to_owned(),
             name,
             plugin: false,
@@ -495,6 +496,16 @@ mod tests {
     #[test_case(PING, None ; "mcp_prompt_without_args")]
     fn advertised_hint(name: &str, expected: Option<&str>) {
         assert_eq!(advertised(name).hint.as_deref(), expected);
+    }
+
+    /// None for just those that [`parse`] reads no arguments for.
+    #[test_case(COMPACT_NAME, None ; "compact")]
+    #[test_case(USER_NOTES, None ; "custom_with_args")]
+    #[test_case(USER_FIX, Some(0) ; "custom_without_args")]
+    #[test_case(GREET, None ; "mcp_prompt_with_args")]
+    #[test_case(PING, Some(0) ; "mcp_prompt_without_args")]
+    fn advertised_max_args(name: &str, expected: Option<u32>) {
+        assert_eq!(advertised(name).max_args, expected);
     }
 
     #[test_case(PROJECT_REVIEW, REVIEW_DESCRIPTION ; "custom_own_description")]

@@ -2608,7 +2608,9 @@ impl App {
             Sending::Exit => self.quit(),
             Sending::Shell(prefix) => self.run_shell_line(prefix),
             // The palette was closed over it.
-            Sending::Message if self.is_host_command(&sub.text) => self.run_on_host(sub.text),
+            Sending::Message if self.command_palette.is_host_command(&sub.text) => {
+                self.run_on_host(sub.text)
+            }
             Sending::Message if self.is_main_chat() => self.submit_or_queue(sub.into()),
             Sending::Message => self.queue_for_subagent(sub.into()),
         });

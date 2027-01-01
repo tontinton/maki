@@ -1089,9 +1089,8 @@ fn type_slash(app: &mut App) {
 fn offer(app: &mut App, name: &str, plugin: bool) {
     app.view.commands.push(CommandInfo {
         name: name.trim_start_matches('/').to_owned(),
-        description: String::new(),
-        hint: Some(String::new()),
         plugin,
+        ..CommandInfo::default()
     });
     app.offer_commands();
 }

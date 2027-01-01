@@ -55,6 +55,8 @@ end
 "#;
 const MEMORY: &str = "memory";
 const RUN: &str = "/memory";
+const ANY: Option<u32> = None;
+const NO_ARGS: Option<u32> = Some(0);
 const TITLE: &str = "Memory files";
 const WIN: &str = "w-1";
 const NEXT_WIN: &str = "w-2";
@@ -135,11 +137,12 @@ fn letters(text: &str) -> Vec<UiKey> {
     text.chars().map(|it| UiKey::Key(it.into())).collect()
 }
 
-fn command(hint: Option<&str>) -> CommandInfo {
+fn command(max_args: Option<u32>) -> CommandInfo {
     CommandInfo {
         name: MEMORY.into(),
         description: TITLE.into(),
-        hint: hint.map(str::to_owned),
+        hint: None,
+        max_args,
         plugin: true,
     }
 }
@@ -147,7 +150,7 @@ fn command(hint: Option<&str>) -> CommandInfo {
 /// A host with `/memory` and these windows.
 fn told(ui: Vec<OpenWindow>) -> SessionView {
     SessionView {
-        commands: vec![command(Some(""))],
+        commands: vec![command(ANY)],
         ui,
         ..view_with(config())
     }
@@ -234,16 +237,16 @@ impl There {
     }
 }
 
-#[test_case(Some(""), "", RUN, false ; "alone")]
-#[test_case(Some(""), PASTED, "/memory two words", false ; "with_arguments")]
-#[test_case(Some(""), "", RUN, true ; "during_a_run")]
-fn a_command_of_a_plugin_goes_out_as_one(hint: Option<&str>, args: &str, line: &str, runs: bool) {
+#[test_case("", RUN, false ; "alone")]
+#[test_case(PASTED, "/memory two words", false ; "with_arguments")]
+#[test_case("", RUN, true ; "during_a_run")]
+fn a_command_of_a_plugin_goes_out_as_one(args: &str, line: &str, runs: bool) {
     let view = match runs {
         true => running_call(),
         false => view_with(config()),
     };
     let mut there = There::on_plugins(SessionView {
-        commands: vec![command(hint)],
+        commands: vec![command(ANY)],
         ..view
     });
     there.app.input_box.set_input("/");
@@ -262,7 +265,7 @@ fn a_prompt_with_more_words_than_the_command_takes_goes_to_the_model(
     open: fn(SessionView) -> There,
 ) {
     let mut there = open(SessionView {
-        commands: vec![command(None)],
+        commands: vec![command(NO_ARGS)],
         ..view_with(config())
     });
     let image = ImageSource::new(ImageMediaType::Png, Arc::from(LINE));
@@ -276,6 +279,39 @@ fn a_prompt_with_more_words_than_the_command_takes_goes_to_the_model(
         panic!("{PROMPT_NOT_SENT}");
     };
     assert_eq!((sent.text.as_str(), sent.images.len()), (line, 1));
+    assert_eq!(there.sent(), []);
+}
+
+/// `/thinking` takes one level.
+#[test_case(There::on_plugins, "high", true ; "a_level_on_another_host")]
+#[test_case(There::on_plugins, "hard about it", false ; "a_sentence_on_another_host")]
+#[test_case(There::on_plugins_here, "high", true ; "a_level_in_this_process")]
+#[test_case(There::on_plugins_here, "hard about it", false ; "a_sentence_in_this_process")]
+fn a_line_with_more_words_than_the_command_takes_is_a_prompt(
+    open: fn(SessionView) -> There,
+    args: &str,
+    is_command: bool,
+) {
+    let thinking = CommandInfo {
+        name: "thinking".into(),
+        ..command(Some(1))
+    };
+    let mut there = open(SessionView {
+        commands: vec![thinking],
+        ..view_with(config())
+    });
+    let line = format!("/thinking {args}");
+    let actions = there.run("/thinking", args);
+
+    if is_command {
+        assert!(actions.is_empty(), "{LUA_COMMAND_NOT_SENT}");
+        assert_eq!(there.sent(), [UiInput::Run { line }], "{LUA_COMMAND_RAN}");
+        return;
+    }
+    let [Action::SendMessage(sent)] = &actions[..] else {
+        panic!("{PROMPT_NOT_SENT}");
+    };
+    assert_eq!(sent.text, line);
     assert_eq!(there.sent(), []);
 }
 
