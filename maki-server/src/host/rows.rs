@@ -197,7 +197,6 @@ impl Rows {
             input: call.raw_input.as_deref()?.clone(),
             is_error: call.status != ToolStatus::Done,
             tool_output_lines: self.tool_output_lines,
-            theme_gen: None,
             clicks,
             state: kept.and_then(|kept| kept.state().cloned()),
             session_id: Some(session),
@@ -220,11 +219,7 @@ impl Rows {
         let id = call.id.0.clone();
         tokio::spawn(async move {
             let snapshot = header.await.into_snapshot();
-            events.try_send(AgentEvent::ToolHeaderSnapshot {
-                id,
-                snapshot,
-                theme_gen: None,
-            });
+            events.try_send(AgentEvent::ToolHeaderSnapshot { id, snapshot });
         });
     }
 }

@@ -275,7 +275,7 @@ pub(super) enum Fact {
         context_size: u32,
     },
     Error(String),
-    QueueDrained,
+    Idle,
     Other,
 }
 
@@ -301,7 +301,6 @@ impl From<&AgentEvent> for Fact {
                 context_size: *context_size,
             },
             AgentEvent::Error { message, .. } => Self::Error(message.clone()),
-            AgentEvent::QueueDrained => Self::QueueDrained,
             _ => Self::Other,
         }
     }
@@ -550,7 +549,7 @@ impl World {
         while let Ok(envelope) = try_recv(&mut self.handles.said) {
             self.hear(&envelope);
         }
-        self.facts.push(Fact::QueueDrained);
+        self.facts.push(Fact::Idle);
     }
 
     /// The handler of the call {id} runs and the call can move.
@@ -571,10 +570,7 @@ impl World {
     /// after the last answer, so `try_recv` is exact here.
     #[track_caller]
     pub(super) fn assert_settled(&self) {
-        assert!(
-            matches!(self.facts.last(), Some(Fact::QueueDrained)),
-            "{NOT_IDLE}"
-        );
+        assert!(matches!(self.facts.last(), Some(Fact::Idle)), "{NOT_IDLE}");
         assert!(self.requests.try_recv().is_err(), "{EXTRA_REQUEST}");
         let errors = self.facts.iter().filter_map(|fact| match fact {
             Fact::Error(message) => Some(message.as_str()),

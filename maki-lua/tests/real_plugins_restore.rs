@@ -163,7 +163,6 @@ fn restore_item(
         input,
         is_error: false,
         tool_output_lines: view_lines(),
-        theme_gen: None,
         clicks,
         state,
         session_id: None,

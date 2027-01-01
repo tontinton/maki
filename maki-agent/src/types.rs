@@ -530,7 +530,7 @@ impl ToolOutput {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ToolStartEvent {
     pub id: String,
     pub tool: Arc<str>,
@@ -540,11 +540,10 @@ pub struct ToolStartEvent {
     pub input: Option<ToolInput>,
     pub raw_input: Option<serde_json::Value>,
     /// Alternate plain text for compact displays.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_header: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ToolDoneEvent {
     pub id: String,
     pub tool: Arc<str>,
@@ -554,11 +553,9 @@ pub struct ToolDoneEvent {
     pub written_path: Option<String>,
     /// Only dispatch fills this, so an event made up anywhere else (a
     /// doom-loop refusal, a restored transcript) has none.
-    #[serde(skip)]
     pub call: Option<Box<CallRecord>>,
     /// The call moved to the background and `output` is its receipt. Travels
     /// live only: a restored transcript shows the receipt text alone.
-    #[serde(skip)]
     pub backgrounded: bool,
 }
 
@@ -637,9 +634,8 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
 
 /// Why a run ended. The provider's `StopReason` describes one turn, this
 /// describes the whole run, including the endings only the agent knows about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Display, VariantArray)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Display, VariantArray)]
 #[strum(serialize_all = "snake_case")]
-#[serde(rename_all = "snake_case")]
 pub enum DoneReason {
     EndTurn,
     MaxTokens,
@@ -668,8 +664,7 @@ impl From<Option<StopReason>> for DoneReason {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SteerKind {
     MessageRewritten,
     MessageDropped,
@@ -740,7 +735,7 @@ pub enum PartStatus {
 /// A piece of a call, like the `bash` child of a `batch`, that gets its own
 /// task under the call once the call moves. A subagent child already has a
 /// task of its own, so it is never a part.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ToolPart {
     /// Stable across reports, or the part opens a new tab each time.
     pub id: String,
@@ -752,8 +747,7 @@ pub struct ToolPart {
 
 /// Why a run exists. The session knows it when the run starts, so hosts read
 /// it here instead of guessing from the events that follow.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "origin", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOrigin {
     Prompt {
         text: String,
@@ -776,8 +770,7 @@ impl RunOrigin {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum AgentEvent {
     /// The first event of every run, before anything can fail, so each run
     /// opens with its origin and ends with exactly one `Done` or `Error`.
@@ -870,7 +863,6 @@ pub enum AgentEvent {
         text: String,
         images: Vec<ImageSource>,
     },
-    QueueDrained,
     Done {
         usage: TokenUsage,
         /// Billed cost for the whole run, `None` while nothing was priced.
@@ -898,7 +890,6 @@ pub enum AgentEvent {
         summary: String,
         duration_ms: u64,
         /// The plugin whose `agent.compact` layer returned the result, `None` for maki's own.
-        #[serde(skip_serializing_if = "Option::is_none")]
         plugin: Option<String>,
     },
     Retry {
@@ -912,7 +903,6 @@ pub enum AgentEvent {
         auth: bool,
         /// What the run spent before it failed, the same bill a `Done` carries,
         /// so a frontend settles either ending alike. Empty when no run started.
-        #[serde(flatten)]
         totals: RunTotals,
     },
     PermissionRequest {
@@ -920,7 +910,6 @@ pub enum AgentEvent {
         tool: ToolKey,
         scopes: Vec<String>,
         /// Why a plugin escalated this call to the user, if one did.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
     /// A `permission.prompt` layer allowed a call that would have prompted.
@@ -947,10 +936,8 @@ pub enum AgentEvent {
         /// What the line unfolds to, see `observation_detail`.
         detail: Option<String>,
         /// `detail` is markdown, see [`Message::markdown`].
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
         markdown: bool,
         /// Set when the line answers a background task, for its colored dot.
-        #[serde(skip_serializing_if = "Option::is_none")]
         end: Option<TaskEnd>,
     },
     /// A plugin changed the run in a way the transcript alone would not show.
@@ -960,7 +947,6 @@ pub enum AgentEvent {
         kind: SteerKind,
         text: String,
         /// The queue item of a dropped message, for whoever keeps the queue.
-        #[serde(skip)]
         item: Option<String>,
     },
     SubagentHistory {
@@ -974,15 +960,10 @@ pub enum AgentEvent {
     ToolSnapshot {
         id: String,
         snapshot: BufferSnapshot,
-        /// Which theme baked these colors. `None` for live output.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        theme_gen: Option<u64>,
     },
     ToolHeaderSnapshot {
         id: String,
         snapshot: BufferSnapshot,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        theme_gen: Option<u64>,
     },
     LiveToolBuf {
         id: String,
@@ -1220,12 +1201,6 @@ impl std::fmt::Debug for SharedBuf {
     }
 }
 
-impl Serialize for SharedBuf {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_unit()
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct BufferSnapshot {
     pub lines: Arc<Vec<SnapshotLine>>,
@@ -1429,7 +1404,7 @@ pub struct InlineStyle {
     pub reversed: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct TurnCompleteEvent {
     /// The reply as plugins hear it, ahead of its tool calls.
     /// `HistoryAppended` cannot stand in: history never gets the reply of a
@@ -1439,11 +1414,8 @@ pub struct TurnCompleteEvent {
     pub model: String,
     /// The provider slug that served the turn. `model` is a bare id with no
     /// provider in it, so a provider reached only in earlier turns could not be
-    /// named without this. Additive (`Serialize`-only event); empty when a
-    /// fixture never set it.
-    #[serde(default)]
+    /// named without this.
     pub provider: Arc<str>,
-    #[serde(skip)]
     pub cost: Option<f64>,
     /// What the same turn would have cost at the provider's published list
     /// price, `Some` only when the model is subsidised by a flat
@@ -1451,11 +1423,9 @@ pub struct TurnCompleteEvent {
     /// ledger's `list_cost`, which banks the list price on every model: this
     /// one exists to be shown beside a `$0` bill, so a metered turn has
     /// nothing to add. See [`maki_providers::Model::subsidised_list_cost`].
-    #[serde(skip)]
     pub subsidised_list_cost: Option<f64>,
     /// Tokens the next request would carry. This is the one context number
     /// the host reports, so `Done` and the compaction trigger agree with it.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub context_size: Option<u32>,
     /// The model's context window, so consumers can gauge `context_size`
     /// against the ceiling without resolving the model.
@@ -1463,13 +1433,11 @@ pub struct TurnCompleteEvent {
     /// Why the model stopped, as the provider said. `None` for a turn cut
     /// mid-stream, whose `usage` is an estimate since the provider's count
     /// never arrived, or a provider that did not say.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<StopReason>,
     /// The whole attempt that answered, without retries or backoff.
     pub duration_ms: u64,
     /// From the same start to the first event that is not prompt progress,
     /// `None` when nothing was streamed.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub ttft_ms: Option<u64>,
 }
 
@@ -1665,35 +1633,27 @@ impl SessionSpend {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct SubagentInfo {
     pub parent_tool_use_id: String,
-    #[serde(rename = "parent_name")]
     pub name: String,
-    #[serde(rename = "parent_prompt", skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    #[serde(rename = "parent_model", skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// What the subagent actually runs with, already reconciled against its
     /// model. `None` means unknown (a restore predating it), which reads as
     /// the parent's settings.
-    #[serde(skip)]
     pub opts: Option<RequestOptions>,
-    #[serde(skip)]
     pub answer_tx: Option<UnboundedSender<String>>,
     /// How a host reaches this subagent: its inbox, status and stop. Every
     /// subagent has one, so a chat without one has not heard from its
     /// subagent yet.
-    #[serde(skip)]
     pub control: Arc<SessionControl>,
     /// The model's call this session runs under when that is not its own
     /// `task` call, like the `batch` it is a child of. Once that call moves,
     /// `/tasks` lists the session under it.
-    #[serde(skip)]
     pub parent_call: Option<String>,
     /// The plugin that opened the session. `/tasks` names it as the owner
     /// once the call the session runs under moved.
-    #[serde(skip)]
     pub plugin: Option<Arc<str>>,
 }
 
@@ -1744,11 +1704,9 @@ impl EventSender {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct Envelope {
-    #[serde(flatten)]
     pub event: AgentEvent,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<SubagentInfo>,
     pub run_id: u64,
 }

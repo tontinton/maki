@@ -107,7 +107,6 @@ fn answered_call(
         input,
         is_error: false,
         tool_output_lines: ctx.tool_output_lines,
-        theme_gen: None,
         clicks: Vec::new(),
         state: output.state.clone(),
         session_id: ctx.session_id.clone(),

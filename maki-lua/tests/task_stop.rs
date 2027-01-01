@@ -307,7 +307,6 @@ fn restore_shows_the_task_as_the_header(state: Option<Value>, expected: &str) {
         input: json!({ "id": HEADER_ID }),
         is_error: false,
         tool_output_lines: ToolOutputLines::DEFAULT,
-        theme_gen: None,
         clicks: Vec::new(),
         state,
         session_id: None,

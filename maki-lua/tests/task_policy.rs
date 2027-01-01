@@ -1969,7 +1969,6 @@ fn a_row_drawn_again_says_what_the_task_took() {
             input: task_input(LIVE_NAME, None),
             is_error: done.is_error,
             tool_output_lines: ToolOutputLines::default(),
-            theme_gen: None,
             clicks: Vec::new(),
             state: done.output.state().cloned(),
             task_id: None,

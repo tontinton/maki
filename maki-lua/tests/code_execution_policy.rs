@@ -780,7 +780,6 @@ fn restore_lines_with(code: &str, output: &str, is_error: bool, clicks: Vec<usiz
             input: serde_json::json!({ "code": code }),
             is_error,
             tool_output_lines: maki_config::ToolOutputLines::default(),
-            theme_gen: None,
             clicks,
             state: None,
             task_id: None,

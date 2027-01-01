@@ -3714,10 +3714,9 @@ mod tests {
         events
             .iter()
             .map(|event| {
-                serde_json::to_value(event).unwrap()["type"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
+                let said = format!("{event:?}");
+                let name = said.split(|c: char| !c.is_alphanumeric()).next();
+                name.unwrap().to_owned()
             })
             .collect()
     }
@@ -3824,7 +3823,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(event_names(&task_events(&mut host_rx)), ["stream_closed"]);
+        assert_eq!(event_names(&task_events(&mut host_rx)), ["StreamClosed"]);
     }
 
     /// Dropping the guard is what ends the relay: a Lua tool context keeps a
@@ -3872,11 +3871,11 @@ mod tests {
         assert_eq!(
             event_names(&events),
             [
-                "turn_complete",
-                "turn_complete",
-                "error",
-                "done",
-                "stream_closed"
+                "TurnComplete",
+                "TurnComplete",
+                "Error",
+                "Done",
+                "StreamClosed"
             ]
         );
     }
@@ -3917,7 +3916,7 @@ mod tests {
         let forwarded = iter::from_fn(|| parent_rx.try_recv().ok())
             .map(|envelope| envelope.event)
             .collect::<Vec<_>>();
-        assert_eq!(event_names(&forwarded), ["stream_closed"]);
+        assert_eq!(event_names(&forwarded), ["StreamClosed"]);
     }
 
     /// The parent's stream drops any run but its own, so the transcript a
@@ -3989,12 +3988,12 @@ mod tests {
         assert_eq!(
             event_names(&task_events(&mut host_rx)),
             [
-                "subagent_opened",
-                "turn_complete",
-                "permission_request",
-                "moved_call_ended",
-                "subagent_history",
-                "stream_closed"
+                "SubagentOpened",
+                "TurnComplete",
+                "PermissionRequest",
+                "MovedCallEnded",
+                "SubagentHistory",
+                "StreamClosed"
             ]
         );
     }
@@ -4062,10 +4061,10 @@ mod tests {
         assert_eq!(
             moved_inside(outer_moved).await,
             [
-                "text_delta",
-                "turn_complete",
-                "moved_call_ended",
-                "stream_closed"
+                "TextDelta",
+                "TurnComplete",
+                "MovedCallEnded",
+                "StreamClosed"
             ]
         );
     }
@@ -4093,11 +4092,11 @@ mod tests {
         assert_eq!(
             event_names(&task_events(&mut host_rx)),
             [
-                "turn_complete",
-                "turn_complete",
-                "error",
-                "done",
-                "stream_closed"
+                "TurnComplete",
+                "TurnComplete",
+                "Error",
+                "Done",
+                "StreamClosed"
             ]
         );
     }
@@ -4156,7 +4155,7 @@ mod tests {
         assert_eq!(before.run_id, RUN_ID);
         assert_eq!(
             event_names(&task_events(&mut parent_rx)),
-            ["turn_complete", "error", "done", "stream_closed"]
+            ["TurnComplete", "Error", "Done", "StreamClosed"]
         );
         assert_eq!(done_rx.borrow().1.turns, 2);
         let costs = registry
@@ -4227,7 +4226,7 @@ mod tests {
         .await;
 
         assert_eq!(done_rx.borrow().0, RUN_ID);
-        assert_eq!(event_names(&task_events(&mut parent_rx)), ["stream_closed"]);
+        assert_eq!(event_names(&task_events(&mut parent_rx)), ["StreamClosed"]);
     }
 
     fn own(event: AgentEvent) -> Envelope {

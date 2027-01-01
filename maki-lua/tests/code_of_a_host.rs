@@ -38,7 +38,6 @@ fn a_tool_names_its_code(tool: &str, input: Value, output: &str, look: Option<&s
         input,
         is_error: false,
         tool_output_lines: ToolOutputLines::DEFAULT,
-        theme_gen: None,
         clicks: Vec::new(),
         state: None,
         session_id: None,

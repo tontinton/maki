@@ -882,7 +882,6 @@ impl<M: FnMut() -> String> Projection<M> {
                 }
             }
             // The host's queue fold emits `Queue`.
-            AgentEvent::QueueDrained => {}
             AgentEvent::Done {
                 usage,
                 cost,
@@ -995,11 +994,7 @@ impl<M: FnMut() -> String> Projection<M> {
             AgentEvent::SubagentHistory { .. } => {}
             // Its stamp announced it.
             AgentEvent::SubagentOpened => {}
-            AgentEvent::ToolSnapshot {
-                id,
-                snapshot,
-                theme_gen: _,
-            } => {
+            AgentEvent::ToolSnapshot { id, snapshot } => {
                 // Whole even if little changed. A client that watches the buffer
                 // itself lets go of what it holds only for a `Replace`.
                 let patch =
@@ -1009,11 +1004,9 @@ impl<M: FnMut() -> String> Projection<M> {
                         .replace(snapshot.head, &snapshot.lines, None);
                 out.push(tool_body(&id, patch));
             }
-            AgentEvent::ToolHeaderSnapshot {
-                id,
-                snapshot,
-                theme_gen: _,
-            } => self.tool_header(&id, &snapshot, session, out),
+            AgentEvent::ToolHeaderSnapshot { id, snapshot } => {
+                self.tool_header(&id, &snapshot, session, out)
+            }
             // A shared buffer is a pointer, sampled into `ToolBody` patches
             // now, ahead of every later event of the call and whenever it
             // wakes the host.
@@ -1414,7 +1407,6 @@ fn opens_run(event: &AgentEvent, root: bool) -> bool {
         | AgentEvent::HistoryReplaced { .. }
         | AgentEvent::HistoryCut { .. }
         // Trail a run or say nothing about one.
-        | AgentEvent::QueueDrained
         | AgentEvent::Nudge
         | AgentEvent::Notice { .. }
         | AgentEvent::RewindMissed
@@ -2179,7 +2171,6 @@ mod tests {
     #[test_case(AgentEvent::HistoryCut { keep_through: None, context_size: 0 }, &[HISTORY_RESET] ; "history_cut")]
     #[test_case(AgentEvent::RewindMissed, &[NOTICE_KIND] ; "rewind_missed")]
     #[test_case(AgentEvent::QueueItemConsumed { text: PROMPT.into(), images: Vec::new() }, &[] ; "queue_item_consumed")]
-    #[test_case(AgentEvent::QueueDrained, &[] ; "queue_drained")]
     #[test_case(done(AgentDoneReason::EndTurn, 1), &[RUN_ENDED] ; "done")]
     #[test_case(AgentEvent::AutoCompacting { context_size: CONTEXT_SIZE, context_window: CONTEXT_WINDOW }, &[] ; "auto_compacting")]
     #[test_case(AgentEvent::CompactionStarted, &[COMPACTION] ; "compaction_started")]
@@ -2194,8 +2185,8 @@ mod tests {
     #[test_case(AgentEvent::ObservationLine { text: OBSERVATION.into(), detail: None, markdown: false, end: Some(TaskEnd::Finished) }, &[OBSERVATION_KIND] ; "observation_line")]
     #[test_case(AgentEvent::Steered { kind: AgentSteerKind::Continued, text: PROMPT.into(), item: None }, &[STEERED] ; "steered")]
     #[test_case(AgentEvent::SubagentHistory { tool_use_id: TASK_CALL.into(), messages: Vec::new() }, &[] ; "subagent_history")]
-    #[test_case(AgentEvent::ToolSnapshot { id: CALL.into(), snapshot: BufferSnapshot::plain_text(FILE_TEXT.into()), theme_gen: None }, &[TOOL_BODY] ; "tool_snapshot")]
-    #[test_case(AgentEvent::ToolHeaderSnapshot { id: CALL.into(), snapshot: BufferSnapshot::plain_text(SUMMARY.into()), theme_gen: None }, &[TOOL_CALL] ; "tool_header_snapshot")]
+    #[test_case(AgentEvent::ToolSnapshot { id: CALL.into(), snapshot: BufferSnapshot::plain_text(FILE_TEXT.into()) }, &[TOOL_BODY] ; "tool_snapshot")]
+    #[test_case(AgentEvent::ToolHeaderSnapshot { id: CALL.into(), snapshot: BufferSnapshot::plain_text(SUMMARY.into()) }, &[TOOL_CALL] ; "tool_header_snapshot")]
     #[test_case(AgentEvent::LiveToolBuf { id: CALL.into(), body: Arc::new(SharedBuf::default()) }, &[] ; "live_tool_buf")]
     #[test_case(AgentEvent::PromptProgress { processed: PROCESSED, total: TOTAL, cache: CACHED }, &[PROMPT_PROGRESS] ; "prompt_progress")]
     #[test_case(AgentEvent::StreamClosed, &[] ; "stream_closed")]
@@ -2553,7 +2544,6 @@ mod tests {
         let replied = AgentEvent::ToolHeaderSnapshot {
             id: CALL.into(),
             snapshot: BufferSnapshot::from_arc(Arc::new(lines.into())),
-            theme_gen: None,
         };
         let projected = project_all(vec![
             Step::Started,

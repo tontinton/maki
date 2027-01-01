@@ -710,8 +710,6 @@ pub struct RestoreItem {
     pub input: Value,
     pub is_error: bool,
     pub tool_output_lines: maki_config::ToolOutputLines,
-    /// Lets the UI discard snapshots from a stale theme.
-    pub theme_gen: Option<u64>,
     /// Buf rows the user clicked since the tool completed, replayed in
     /// order after restore so the tool's own toggle logic reproduces the
     /// expansion state (each row was measured against the layout the
@@ -769,12 +767,7 @@ pub(crate) fn send_render_event(
 }
 
 impl RestoreReply {
-    pub(crate) fn emit(
-        self,
-        tool_use_id: &str,
-        theme_gen: Option<u64>,
-        event_tx: &maki_agent::EventSender,
-    ) {
+    pub(crate) fn emit(self, tool_use_id: &str, event_tx: &maki_agent::EventSender) {
         if let Some(snapshot) = self.body {
             send_render_event(
                 event_tx,
@@ -783,7 +776,6 @@ impl RestoreReply {
                 maki_agent::AgentEvent::ToolSnapshot {
                     id: tool_use_id.to_owned(),
                     snapshot,
-                    theme_gen,
                 },
             );
         }
@@ -795,7 +787,6 @@ impl RestoreReply {
                 maki_agent::AgentEvent::ToolHeaderSnapshot {
                     id: tool_use_id.to_owned(),
                     snapshot,
-                    theme_gen,
                 },
             );
         }
@@ -1157,7 +1148,7 @@ impl CallAnswer {
             body: live_buf.as_ref().map(|buf| buf.take()),
             header: reply.header.take(),
         }
-        .emit(tool_use_id, None, event_tx);
+        .emit(tool_use_id, event_tx);
         if let Some(body) = live_buf {
             let live = AgentEvent::LiveToolBuf {
                 id: tool_use_id.clone(),
@@ -1625,7 +1616,6 @@ fn spawn_warm_view(id: String, root: Arc<SharedBuf>) -> watch::Sender<Option<Eve
                 let event = AgentEvent::ToolSnapshot {
                     id: id.clone(),
                     snapshot,
-                    theme_gen: None,
                 };
                 send_render_event(&event_tx, &id, "click_snapshot", event);
             }
@@ -4030,7 +4020,6 @@ fn spawn_async_task(lua: &Lua, gate: &Rc<InflightGate>, task: PendingAsyncTask) 
                 maki_agent::AgentEvent::ToolSnapshot {
                     id: live.tool_use_id.clone(),
                     snapshot: buf.take(),
-                    theme_gen: None,
                 },
             );
         }
@@ -5387,9 +5376,8 @@ fn spawn_restore(
             // item's own run, not time queued behind the whole batch.
             let slot = Some(g.acquire().await);
             let id = item.tool_use_id.clone();
-            let theme_gen = item.theme_gen;
             if let Some(reply) = covered(slot, restore_item(&lua, &plugins, item)).await {
-                reply.emit(&id, theme_gen, &event_tx);
+                reply.emit(&id, &event_tx);
             }
             let mut restoring = restoring.borrow_mut();
             next = restoring.get_mut(&row).and_then(Option::take);

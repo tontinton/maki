@@ -747,7 +747,6 @@ fn restore_snapshot(
             input,
             is_error: false,
             tool_output_lines: ToolOutputLines::default(),
-            theme_gen: None,
             clicks,
             state,
             task_id: None,

@@ -199,7 +199,6 @@ impl LiveBody {
                 self.agent(AgentEvent::ToolSnapshot {
                     id: self.call.clone(),
                     snapshot,
-                    theme_gen: None,
                 })
             }
             BodyEdit::Look => {
