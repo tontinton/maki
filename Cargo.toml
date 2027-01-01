@@ -288,6 +288,7 @@ debug = false
 # its 2.5 minutes of link time on an M3 Pro were too much for `cargo install`
 # and `cargo build --release`. Thin LTO keeps part of the gain at a fraction of
 # that; the released binaries get the full treatment below.
+# Don't strip symbols because we want to keep them for cargo bench
 [profile.release]
 lto = "thin"
 
@@ -297,6 +298,7 @@ lto = "thin"
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+strip = true
 
 # crossterm 0.29.0 has no VT input on Windows, so bracketed paste never decodes and a
 # multiline paste submits at the first newline (#336). Pinned to the head of
