@@ -5,23 +5,28 @@ use std::future::ready;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use maki_agent::headless::Connector;
+use maki_agent::tools::{ToolRegistry, ToolSource};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
     StopReason, StreamResponse, Timeouts, TokenUsage,
 };
-use maki_server::testing::sessions::{Kind, WORK, bill, call};
+use maki_server::testing::ScriptedStack;
+use maki_server::testing::sessions::{Censor, Kind, WORK, Work, bill, call};
 use maki_storage::id::{MakiId, SessionRef};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+use super::desk::{CALL, REPLY};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A request the agent made, which waits for what a step has it answer.
+/// A request an agent made, which waits for what a step has it answer.
 struct Asked {
     nth: usize,
+    session: Option<MakiId>,
     /// The agent read an error it retries, so the next attempt says the reply
     /// anew. One cut before that keeps what it said.
     is_void: bool,
@@ -36,11 +41,26 @@ enum Tell {
 }
 
 impl Asked {
+    fn is_open(&self) -> bool {
+        !self.has_ended && !self.tell.is_closed()
+    }
+
     fn word(&mut self) -> String {
-        let word = format!("r{}.{} ", self.nth, self.said.len());
+        let word = format!("{REPLY}{}.{} ", self.nth, self.said.len());
         self.said.push(word.clone());
         word
     }
+}
+
+/// What the sessions of a host run on: `script` is their model, and every call is [`Work`].
+pub(super) fn stack(script: &Script, censor: &Censor) -> ScriptedStack {
+    let registry = ToolRegistry::new();
+    registry.set_agent_hook(censor.clone());
+    let source = ToolSource {
+        plugin: Arc::from(WORK),
+    };
+    let _ = registry.register(Arc::new(Work), source);
+    ScriptedStack::with_registry(script.clone(), Arc::new(registry))
 }
 
 /// The model. Each reply says words no other does.
@@ -54,17 +74,11 @@ pub(super) struct Script {
 }
 
 impl Script {
-    /// Has the request in flight say or end something. `false` with none.
+    /// Has the last request in flight say or end something. `false` with none.
     fn answer(&self, act: impl FnOnce(&mut Asked)) -> bool {
         let mut asked = lock(&self.asked);
-        let Some(asked) = asked
-            .last_mut()
-            .filter(|it| !it.has_ended && !it.tell.is_closed())
-        else {
-            return false;
-        };
-        act(asked);
-        true
+        let mut newest_first = asked.iter_mut().rev();
+        newest_first.find(|it| it.is_open()).map(act).is_some()
     }
 
     /// The agents of the last process go on with theirs, which no step moves any more.
@@ -82,13 +96,13 @@ impl Script {
             .unwrap_or_default()
     }
 
-    /// What every request said, and the word its last would say next.
-    pub(super) fn words(&self) -> Vec<String> {
+    /// Whether `word` is of a reply to `session` in this process, or a call of one.
+    pub(super) fn is_of(&self, session: MakiId, word: &str) -> bool {
+        let nth = word.strip_prefix([REPLY, CALL]);
+        let nth = nth.and_then(|nth| nth.split('.').next()?.parse().ok());
         let asked = lock(&self.asked);
-        let words = asked
-            .iter()
-            .flat_map(|it| (0..=it.said.len()).map(|word| format!("r{}.{word}", it.nth)));
-        words.collect()
+        let mut asked = asked.iter();
+        asked.any(|it| Some(it.nth) == nth && it.session == Some(session))
     }
 
     /// The words of the replies a retry said anew.
@@ -126,7 +140,7 @@ impl Script {
                 StopReason::EndTurn
             };
             if let Some(kind) = kind {
-                let id = format!("c{}", asked.nth);
+                let id = format!("{CALL}{}", asked.nth);
                 let start = ProviderEvent::ToolUseStart {
                     id: id.clone(),
                     name: WORK.into(),
@@ -174,6 +188,7 @@ impl Provider for Script {
                 let at = asked.len();
                 asked.push(Asked {
                     nth: self.earlier + at + 1,
+                    session: session.map(SessionRef::id),
                     is_void: false,
                     has_ended: false,
                     said: Vec::new(),

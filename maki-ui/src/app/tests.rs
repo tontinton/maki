@@ -46,7 +46,8 @@ use maki_agent::{
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
-    AgentConfig, PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
+    AgentConfig, DEFAULT_INPUT_HISTORY_SIZE, PermissionsConfig, PluginsConfig, ThinkingDisplay,
+    ToolKey, UiConfig,
 };
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
@@ -61,12 +62,12 @@ use maki_lua::{
 };
 use maki_protocol::{
     Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CommandInfo, CommandKey, CommittedMessage,
-    Cursor, CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, MessageId,
+    Cursor, CursorSide, DoneReason as WireDoneReason, Failure, FailureKind, HostLink, MessageId,
     Mode as SessionMode, ModelInfo, ModelList, ModelProvider, OpenSession as HostedSession,
     PermissionAsk, PlanAct, PlanOffer, ProjectAnswers, ProviderState, Question, QueueItemId,
-    RunCause, RunId, RunOutcome, Seq, Sequenced, SessionEvent, SessionTotals, SessionView,
-    ShellEnd, ShellUpdate, TaskOwner, ToolCallId, ToolStatus as WireToolStatus, UiEvent, UiKey,
-    WinId,
+    RunCause, RunId, RunOutcome, SameProcess, Seq, Sequenced, SessionEvent, SessionTotals,
+    SessionView, ShellEnd, ShellUpdate, TaskOwner, ToolCallId, ToolStatus as WireToolStatus,
+    UiEvent, UiKey, WinId,
 };
 use maki_providers::{
     ContentBlock, ContextGauge, Effort, Message, Model, RequestOptions, Role, TaskAnswer,
@@ -218,14 +219,35 @@ pub(crate) fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
 }
 
 /// What a tab has if its host is in this process.
-pub(crate) fn own_host(permissions: Arc<PermissionManager>) -> Arc<OwnHost> {
+fn own_host(permissions: Arc<PermissionManager>, events: EventHandle) -> Arc<OwnHost> {
     Arc::new(OwnHost {
         permissions,
         model_policy: Arc::default(),
         config: AgentConfig::default(),
         trust: TrustState::Inert,
-        plugins: PluginEnds::none(),
+        plugins: PluginEnds {
+            events,
+            ..PluginEnds::none()
+        },
     })
+}
+
+/// What the tabs of a UI share whose host is in this process and fires its events by `events`.
+pub(crate) fn own_client(
+    storage: StateDir,
+    storage_writer: Arc<StorageWriter>,
+    events: EventHandle,
+) -> Client {
+    Client {
+        storage,
+        storage_writer,
+        ui_config: UiConfig::default(),
+        input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
+        picker_memory: Arc::default(),
+        host: None,
+        link: SameProcess.state(),
+        own_host: Some(own_host(test_permissions(false), events)),
+    }
 }
 
 fn build_app_with_session(
@@ -249,15 +271,16 @@ fn build_app_with_session(
         writer,
         UiConfig::default(),
         InputHistory::default(),
-        permissions,
-        maki_lua::EventHandle::disconnected_for_test(),
+        Arc::clone(&permissions),
+        EventHandle::disconnected_for_test(),
     );
+    app.own_host = Some(own_host(permissions, app.lua_event_handle.clone()));
     app.alone.claimed = Some((tab.claim, tab.is_on_disk));
     app.refresh();
     app
 }
 
-fn test_writer(dir: StateDir) -> StorageWriter {
+pub(crate) fn test_writer(dir: StateDir) -> StorageWriter {
     let _runtime = enter_runtime();
     StorageWriter::new(dir, unbounded_channel().0)
 }
@@ -11715,9 +11738,7 @@ fn live_conversation(app: &mut App) -> maki_agent::History {
 fn load_gesture(app: &mut App) -> Vec<Message> {
     let mut stored = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
     stored.push_message(Message::user(STORED_SESSION_TEXT.into()));
-    let claimed =
-        app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model());
-    assert_eq!(claimed.claim.id(), app.state.session.id);
+    app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model());
     app.state.session.messages().to_vec()
 }
 

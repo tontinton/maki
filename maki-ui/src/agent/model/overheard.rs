@@ -2,18 +2,20 @@
 //! hosts. So the world knows by itself what a session must have in its file and what not,
 //! once all is at rest.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::slice;
 
 use maki_agent::session::tool_use_ids;
 use maki_agent::{AgentEvent, Envelope, SubagentInfo};
+use maki_protocol::SessionView;
 use maki_providers::{Message, TokenUsage};
 use maki_server::testing::sessions::{Checked, Held, ensure, handed, settles};
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{StoredSubagent, StoredTokenUsage};
 use serde_json::{Value, to_value};
 
-use super::world::{Words, message_words};
+use super::desk::{Words, message_words};
 use crate::AppSession;
 
 pub(super) type Ids = Vec<String>;
@@ -32,9 +34,11 @@ struct Task {
     is_over: bool,
 }
 
-/// A session since the tab took it.
+/// A session since its host opened it.
 #[derive(Default)]
 struct Story {
+    /// Which of the sessions it is that the process opened.
+    nth: usize,
     /// Every transcript it had, the first one as it opened.
     transcripts: Vec<Ids>,
     /// What it had spent as it opened and after each turn.
@@ -66,6 +70,8 @@ struct Gone {
     cut: HashSet<String>,
     /// The tasks the user deleted. The call that opened one stays in the chat.
     deleted: HashSet<String>,
+    /// Those of them that a host which hangs need not know of.
+    unheard: HashSet<String>,
 }
 
 impl Gone {
@@ -99,13 +105,10 @@ fn tasks_in(session: &AppSession) -> impl Iterator<Item = &String> {
 
 #[derive(Default)]
 pub(super) struct Overheard {
-    /// The sessions of this process, by the number the tab took each as. `None` once
-    /// another host took one over.
-    sessions: Vec<(usize, Option<MakiId>)>,
     stories: HashMap<MakiId, Story>,
     gone: Gone,
     /// The turns somebody told of or that are in a file already.
-    billed: HashSet<u64>,
+    billed: RefCell<HashSet<u64>>,
 }
 
 impl Story {
@@ -118,6 +121,18 @@ impl Story {
             let under = under.filter(|(_, owner)| calls.contains(*owner));
             let under: Ids = under.map(|(id, _)| id.clone()).collect();
             calls.extend(under);
+        }
+    }
+
+    fn note_tasks_of(&mut self, had: &AppSession) {
+        for listed in had.subagents() {
+            let id = &listed.tool_use_id;
+            let owner = listed.parent_call.clone();
+            self.owners.extend(owner.map(|call| (id.clone(), call)));
+            let said = had.subagent_messages().get(id);
+            let calls = said.iter().flat_map(|said| said.iter());
+            let calls = calls.flat_map(tool_use_ids);
+            self.owners.extend(calls.map(|call| (call, id.clone())));
         }
     }
 
@@ -188,7 +203,10 @@ impl Story {
         match event {
             AgentEvent::HistoryAppended { message } => {
                 self.note_words(slice::from_ref(message));
-                now.extend(message.message_id.clone());
+                // A result that waited can land before the first client is told of the session.
+                let id = message.message_id.clone();
+                let is_news = id.as_ref().is_some_and(|id| !now.contains(id));
+                now.extend(id.filter(|_| is_news));
             }
             AgentEvent::HistoryReplaced { messages } => {
                 self.note_words(messages);
@@ -293,37 +311,53 @@ impl Task {
 }
 
 impl Overheard {
-    /// The tab goes on with `session`, its `nth` in this process. `held` is what its file
-    /// and its archive have.
-    pub(super) fn took(&mut self, nth: usize, session: &AppSession, held: Held) {
-        for (_, known) in &mut self.sessions {
-            known.take_if(|known| *known == session.id);
-        }
-        self.sessions.push((nth, Some(session.id)));
+    /// The process opened the session `id` as its `nth`, and its clients were told `view`. It
+    /// `had` all that, and its file and its archive have `held`.
+    pub(super) fn took(
+        &mut self,
+        (nth, id): (usize, MakiId),
+        view: &SessionView,
+        had: Option<&AppSession>,
+        held: Held,
+    ) {
+        let told = view.root.transcript.iter();
+        let told: Vec<_> = told.map(|told| (*told.message).clone()).collect();
         let mut story = Story {
-            transcripts: vec![ids_of(session.messages())],
-            spent: vec![session.usage_by_spec().clone()],
+            nth,
+            transcripts: vec![ids_of(&told)],
+            spent: vec![
+                had.map(|had| had.usage_by_spec().clone())
+                    .unwrap_or_default(),
+            ],
             held,
-            known: kept_in(session).cloned().collect(),
+            known: had.into_iter().flat_map(kept_in).cloned().collect(),
             ..Story::default()
         };
-        story.note_words(session.messages());
-        for listed in session.subagents() {
-            let id = &listed.tool_use_id;
-            let owner = listed.parent_call.clone();
-            story.owners.extend(owner.map(|call| (id.clone(), call)));
-            let said = session.subagent_messages().get(id);
-            let calls = said.iter().flat_map(|said| said.iter());
-            let calls = calls.flat_map(tool_use_ids);
-            story.owners.extend(calls.map(|call| (call, id.clone())));
+        story.note_words(&told);
+        if let Some(had) = had {
+            story.note_tasks_of(had);
         }
-        self.stories.insert(session.id, story);
+        self.stories.insert(id, story);
     }
 
     /// Another process numbers its sessions anew.
     pub(super) fn start_over(&mut self) {
-        self.sessions.clear();
         self.stories.clear();
+    }
+
+    /// Every host did all it was asked for.
+    pub(super) fn has_rested(&mut self) {
+        self.gone.unheard.clear();
+    }
+
+    /// Every word its transcript had since.
+    pub(super) fn said(&self, session: MakiId) -> impl Iterator<Item = &String> {
+        self.stories[&session].words.values().flatten()
+    }
+
+    pub(super) fn is_empty(&self, session: MakiId) -> bool {
+        let last = self.stories[&session].transcripts.last();
+        last.is_none_or(Vec::is_empty)
     }
 
     /// The process died and its last writes with it, so `session` may have again what was
@@ -369,6 +403,7 @@ impl Overheard {
     /// in an earlier process, and stays.
     pub(super) fn deleted(&mut self, session: MakiId, task: &str) {
         self.gone.deleted.insert(task.to_owned());
+        self.gone.unheard.insert(task.to_owned());
         if let Some(story) = self.stories.get_mut(&session) {
             story.tasks.remove(task);
             let made = story.owners.iter().filter(|(_, owner)| *owner == task);
@@ -377,10 +412,9 @@ impl Overheard {
         }
     }
 
-    /// One event of the agent of the `nth` session.
-    pub(super) fn note(&mut self, nth: usize, envelope: &Envelope) {
-        let session = self.sessions.iter().find(|(taken, _)| *taken == nth);
-        let story = session.and_then(|(_, id)| self.stories.get_mut(id.as_ref()?));
+    /// One event of the agent of the session `id`, which the process opened as its `nth`.
+    pub(super) fn note(&mut self, (nth, id): (usize, MakiId), envelope: &Envelope) {
+        let story = self.stories.get_mut(&id).filter(|story| story.nth == nth);
         let Some(story) = story else {
             return;
         };
@@ -398,7 +432,7 @@ impl Overheard {
             *spent.entry(model).or_default() +=
                 turn.usage.billed_with_subsidised_list_cost(cost.0, cost.1);
             story.spent.push(spent);
-            self.billed.insert(turn.usage.input);
+            self.billed.get_mut().insert(turn.usage.input);
         }
         story.note_work(envelope, &mut self.gone);
         if envelope.subagent.is_none() {
@@ -417,12 +451,12 @@ impl Overheard {
     }
 
     /// The same for one that ended. Its last turns can be `untold`, as the end cut them.
-    pub(super) fn check_ended(&mut self, stored: &AppSession, untold: Vec<TokenUsage>) -> Checked {
+    pub(super) fn check_ended(&self, stored: &AppSession, untold: Vec<TokenUsage>) -> Checked {
         let story = &self.stories[&stored.id];
         story.check(stored, &self.gone)?;
         let mut told = story.spent.last().cloned().unwrap_or_default();
         for turn in untold {
-            if self.billed.insert(turn.input) {
+            if self.billed.borrow_mut().insert(turn.input) {
                 *told.entry(stored.model.clone()).or_default() += turn.billed(turn.cost);
             }
         }
@@ -438,20 +472,16 @@ impl Overheard {
     }
 
     /// One whose host did nothing any more. Its agent said and spent things nobody heard
-    /// of, like that it now has the messages `agent`. What a cut took only the host can
-    /// tell.
-    pub(super) fn check_hung(
-        &self,
-        stored: &AppSession,
-        least: (usize, usize),
-        agent: &[Message],
-    ) -> Checked {
+    /// of. What a cut took only the host can tell.
+    pub(super) fn check_hung(&self, stored: &AppSession, least: (usize, usize)) -> Checked {
         let story = &self.stories[&stored.id];
         let (ids, had) = (ids_of(stored.messages()), &story.transcripts[least.0 - 1..]);
-        ensure(had.contains(&ids) || ids == ids_of(agent), || {
+        ensure(had.contains(&ids), || {
             format!("the document has {ids:?}, and since then the session had {had:?}")
         })?;
-        let deleted = tasks_in(stored).find(|id| self.gone.deleted.contains(*id));
+        let heard = self.gone.deleted.difference(&self.gone.unheard);
+        let heard: HashSet<&String> = heard.collect();
+        let deleted = tasks_in(stored).find(|id| heard.contains(id));
         ensure(deleted.is_none(), || format!("{deleted:?} was deleted"))?;
         let told = story
             .spent

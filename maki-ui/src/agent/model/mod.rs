@@ -1,19 +1,23 @@
 //! Random orders of what a tab, its host, another client, the model and the
-//! background do to one session. The tab, the host and the agent are the real
-//! ones. Only the model's replies, the work of its calls and the plugin host
-//! behind them are scripted, and only [`Step`]s move them.
+//! background do to the sessions of one process. The tabs, the host and the agents are the
+//! real ones. A tab opens by a request, as on any host. Only the model's replies, the work of
+//! its calls and the plugin host behind them are scripted, and only [`Step`]s move them.
 //!
 //! All of it runs on one thread under a paused clock, a task at a time, so a
 //! list of steps replays, but for a rare event that comes a turn early or
 //! late.
 //!
-//! What must hold after each step, whatever the order:
+//! A session that works as the user starts or picks another one stays open behind that, and
+//! its tab hears on. One that is idle he leaves, and it ends by itself once nobody is on it.
+//! A reload ends all and opens each tab again, and what waited stands in its input box.
+//!
+//! What must hold after each step, whatever the order, for each tab:
 //! - The tab's host task lives.
-//! - Plugins hear all that the agent of the session on screen says to them, each once, in
-//!   its order and under the id of that session. So they hear a turn end before the next
-//!   one starts, and `/new` ends any. The tab and its host may be behind that.
-//! - What a plugin asks for as a turn ends waits until the tab knows of that end. A prompt
-//!   it sends then starts a run, unless something else is at work or the tab took a fold.
+//! - Plugins hear all that the agent of the session says to them, each once, in its order and
+//!   under the id of that session. So they hear a turn end before the next one starts. The tab
+//!   and its host may be behind that.
+//! - A prompt that a plugin sends as a turn ends starts a run, unless something else is at
+//!   work, which the tab may have yet to hear the end of, or the tab took a fold.
 //! - The tab reads as streaming while it knows of an open run, unless the user
 //!   cut that run.
 //! - It never reads as idle between the end of a task and the run of its result, nor on
@@ -22,8 +26,7 @@
 //!   its host heard of.
 //! - It reads as working while something it sent is not over, unless the user
 //!   cut it or took it out.
-//! - No prompt, word of a reply or call shows twice, and none is of a session
-//!   before.
+//! - No prompt, word of a reply or call shows twice, and none is of another session.
 //! - A run the user cut shows nothing more, unless the chat is drawn anew.
 //! - A prompt that joins a run was in the queue until then, so its host let it in.
 //! - The tab hears the queue drained with no run open and nothing queued, but
@@ -31,7 +34,8 @@
 //!   took a fold, which tells no single end.
 //!
 //! What must hold once all is settled:
-//! - The host has nothing queued or open. Its transcript and the tab's fold are the same.
+//! - The host has nothing queued or open, and the tab folded all that a client which just came
+//!   is told.
 //! - The tab is idle, lists and tracks nothing, and has notified of its last end.
 //! - Plugins heard a turn for every run but the compactions, and nothing they ask for has
 //!   to wait.
@@ -50,12 +54,8 @@
 //! - A result the chat still waits for is in its mailbox, where the next run reads it,
 //!   unless an agent whose host hung took it.
 //! - The host has the draft and the plan file of the tab, unless another client set
-//!   the draft since. The tab leaves that alone, or the two would go on for good. A
-//!   session `/new` left has them as they were by then.
+//!   the draft since. The tab leaves that alone, or the two would go on for good.
 //! - A session a rewind emptied is off disk, unless a prompt filled it again.
-//! - `/new` leaves each prompt in the file of its session, as said or as queued.
-//!   Gone are those cut, removed or dropped, those a summary stands for, and all
-//!   of a session that was empty, which has no file.
 //!
 //! The host stores the sessions, and the tab writes nothing. What each must hold comes from
 //! what the world saw by itself: what the user did, what the agents said, which it hears
@@ -63,44 +63,50 @@
 //!
 //! At each [`Rest`] no result waits to start a run, unless a form is open or a run is.
 //!
-//! At each [`Rest`] and once all is settled, for the document of the session on screen:
+//! At each [`Rest`] and once all is settled, for the title, the folder, the mode, the level,
+//! the yolo and the rules of each session: what its clients are told and what its file has is
+//! what the user said last. And for the file of each that has a message, or as long as the disk
+//! fails for what its writer still owes it:
 //! - Its messages are those the agent has and the clients were told of. Nothing in there or
-//!   in its queue is there twice, and the queue is the one the clients see. Only what a
-//!   plugin dropped is out of the document first, as the clients see it until its run ends.
-//! - A prompt the user sent and nobody took back is in there or queued, unless a summary
-//!   stands for it. So no prompt that ran waits.
+//!   in its queue is there twice, and the queue is the one the clients see, behind what only
+//!   stands in the input box. Only what a plugin dropped is out of the document first, as the
+//!   clients see it until its run ends.
+//! - A prompt the user sent and nobody took back is in there, queued or in the box, unless a
+//!   summary stands for it. So no prompt that ran waits.
 //! - Every receipt is answered or owed.
 //! - Each model is billed what it spent, once, subagents too.
 //! - Every call and task its messages name has what it left. Nothing is there of what a
 //!   rewind cut, of a deleted task, or of another session.
 //! - No client is told of a task the user deleted, in this process or in an earlier one, and
 //!   the tab has none.
-//! - Title, folder, mode, level and rules are what the user said last, and so are the draft
-//!   and the plan file. The draft can also be that of another client.
-//! - The tab shows that document and its total.
+//! - The draft and the plan file are those of the tab. The draft can also be that of another
+//!   client.
+//! - The tab shows its total.
 //!
-//! The same holds for a session the tab left, for one a reload hands over and for one a quit
-//! leaves on disk. Those have what the end cut too: the turn that no event told of is
+//! The same holds for a session that ended, as the user left it or with its process. Those
+//! have what the end cut too: the turn that no event told of is
 //! billed, and what the user took back does not wait. Of his plan the
 //! host can know more than the tab had heard, like that it is offered. Also:
-//! - The file has all of the document. File and archive have all the session ever was, but
-//!   for what was taken back and for what a rewind to nothing took.
+//! - File and archive have all the session ever was, but for what was taken back and for what a
+//!   rewind to nothing took.
 //! - A session that was only opened keeps its file byte by byte.
 //! - What a process let go of is written by the one that takes it over and by nobody else,
 //!   however long an agent of the old one goes on.
-//! - A host that hangs costs no message, no prompt and nothing the user set. What its agent
-//!   did since, only the host could have told.
+//! - A host that hangs costs no message and no task, and nothing the user did by the last
+//!   [`Rest`]. What it never heard of since is lost, but for the draft and the prompts of a
+//!   session without a message.
 //!
 //! After a crash the next process finds a document the session once had. Without a cut in the
 //! last append it is no older than the gap between two writes, nothing that was flushed by
 //! then is gone, and every prompt is there, but for one that a plugin dropped or that a
-//! rewind would have sent again. The same goes for the prompts of a session the tab left.
+//! rewind would have sent again. The same goes for the prompts of the sessions behind it.
 //!
-//! What the user names, the level aside, is stored at once. A task whose transcript no
+//! What the user names is stored at once. A task whose transcript no
 //! process ever got stays listed in the file, and no tab opens it.
 
 mod beside;
 mod checks;
+mod desk;
 mod disk;
 mod overheard;
 mod process;
@@ -112,11 +118,11 @@ mod world;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+use maki_agent::SessionMailbox;
 use maki_protocol::RunCause;
-use maki_server::HostParams;
+use maki_server::HostSettings;
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick, Session, Task};
 use maki_server::testing::sessions::{Checked, Hunt, Kind, ensure, trace, traced};
-use maki_storage::StateDir;
 use proptest::collection::vec;
 use proptest::option;
 use proptest::prelude::{Just, Strategy, any, prop_oneof};
@@ -129,11 +135,13 @@ use self::Step::{
     PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhonePrompt,
     PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove, Rename, Rest,
     Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode, UnblockDisk, Wait,
+    Yolo,
 };
-use self::world::{CWD, DRAFT_KEY, NEVER_WOKEN, WOKEN_UNDER_A_HOLD, World, open_run};
+pub(super) use self::desk::phone_request;
+use self::desk::{DRAFT_KEY, NEVER_WOKEN, WOKEN_UNDER_A_HOLD, open_run, words_of};
+pub(super) use self::process::{KNOWN_MODEL, new_session, resume};
+use self::world::World;
 use super::HostUpdate;
-use crate::OpenSession;
-use crate::components::test_model;
 
 /// How many random sequences a run tries, and from which seed, see [`Hunt`].
 const CASES_VAR: &str = "MAKI_MODEL_CASES";
@@ -156,15 +164,16 @@ const FEW_LIVE: usize = 2;
 const FEW_RETAINED: usize = 3;
 /// More turns than a result takes from the end of its work into the chat.
 const RACES: u8 = 40;
-const AHEAD_OF_THE_QUEUE: &str = "the restored prompt has to run first, and take the result along";
+const NOT_IN_THE_BOX: &str = "what waited stands in the box, and only the result starts a run";
 const NOT_DELETED: &str = "the user deletes one task";
 const NOT_AS_LEFT: &str = "the next tab lists other tasks than the last one did";
 const NOT_TOLD_ONCE: &str = "the model has to read a result once";
 const WOKEN_AFTER_ESC: &str = "the run of a result goes on, though the user stopped it";
 const NEVER_AHEAD: &str = "the tab knows of a result at some moment before its run";
 
-/// What a client, the model or the clock does next. A number picks from what
-/// is there, so a step still means something once others were dropped.
+/// What a client, the model, the link or the clock does next. A number picks from what
+/// is there, so a step still means something once others were dropped. Each of the two models
+/// has some that the other has no use for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {
     /// The user sends a prompt, or steers the run in flight with it.
@@ -177,9 +186,9 @@ enum Step {
     Cancel,
     Rewind(u8),
     New,
-    /// The user opens a session he left.
+    /// The user picks another session, one that is open behind this one or one he left.
     Load(u8),
-    /// The process starts over with what it had in memory.
+    /// The host ends, and the next one of the process opens each tab again.
     Reload,
     /// The same with hosts that are [`Behind`] until the next process is up, and then go on.
     HungReload,
@@ -200,6 +209,8 @@ enum Step {
     PickThinking(u8),
     /// The user allows a tool for the session, or takes that back.
     Allow(u8),
+    Yolo,
+    TogglePlan,
     PhonePrompt,
     PhoneSteer,
     PhoneCompact,
@@ -209,6 +220,8 @@ enum Step {
     PhoneCancelAll,
     PhoneRemove(u8),
     PhoneRewind(u8),
+    PhoneThinking(u8),
+    PhonePlan,
     /// The model streams a word of its reply.
     Say,
     Finish,
@@ -230,21 +243,35 @@ enum Step {
     Goads,
     /// From here on the work of calls ignores each stop, until the process ends.
     Deafen,
+    /// The link breaks with all that is on its way, and the next dial gets through.
+    Cut,
+    /// The same, and no dial does until [`PlugIn`](Self::PlugIn).
+    Unplug,
+    PlugIn,
+    /// The host is out of reach until it let go of the subscription.
+    Away,
+    /// The host dies with its queue, its acks and the run in flight, and before the first
+    /// answer with the session. The tab has the next one open it again.
+    Restart,
+    /// The same, and another client has the session open before the tab is back.
+    PhoneReopens,
+    /// Shorter than the way to a far host.
+    Tick,
     /// The clock runs until nothing waits for it.
     Wait,
     /// So many tasks behind the tab get a turn.
     Run(u8),
     /// Every task behind the tab runs until it waits.
     RunAll,
-    /// The tab hears one update of its host.
+    /// The tab on screen hears one update of its host.
     Hear,
-    /// The world hears one event of an agent, see [`World::tap`]. The tab does not.
+    /// The world hears one event of an agent, see [`World::tap`]. No tab does.
     Tap,
-    /// The tab hears all there is, and does what the event loop does after.
+    /// The tabs hear all there is, and do what the event loop does after.
     HearAll,
     /// What the event loop does between events.
     Pass,
-    /// All of it until nothing moves, and then the session is stored as it is.
+    /// All of it until nothing moves, and then the sessions are stored as they are.
     Rest,
 }
 
@@ -330,18 +357,19 @@ enum Feed {
 }
 
 impl Feed {
-    fn params(self, state: StateDir) -> HostParams {
-        let mut params = HostParams::attached(state);
-        let settings = &mut params.settings;
-        let (capacity, retained) = match self {
-            Self::Kept => return params,
-            Self::Drops => (FEW_LIVE, settings.retained_events),
+    fn settings(self) -> HostSettings {
+        let kept = HostSettings::default();
+        let (feed_capacity, retained_events) = match self {
+            Self::Kept => return kept,
+            Self::Drops => (FEW_LIVE, kept.retained_events),
             Self::Forgets => (FEW_LIVE, FEW_RETAINED),
             Self::Blind => (0, 0),
         };
-        settings.feed_capacity = capacity;
-        settings.retained_events = retained;
-        params
+        HostSettings {
+            feed_capacity,
+            retained_events,
+            ..kept
+        }
     }
 }
 
@@ -371,13 +399,7 @@ fn play(feed: Feed, tail: u32, steps: &[Step]) -> Checked {
     })
 }
 
-/// The same with a check of its own in place of the last ones.
-fn play_until(
-    feed: Feed,
-    tail: u32,
-    steps: &[Step],
-    end: impl AsyncFnOnce(World) -> Checked,
-) -> Checked {
+fn on_one_thread(played: impl Future<Output = Checked>) -> Checked {
     // Retries wait a random while.
     fastrand::seed(SEED);
     let runtime = Builder::new_current_thread()
@@ -385,9 +407,18 @@ fn play_until(
         .start_paused(true)
         // One task per turn of the test, so a step can stop between any two.
         .event_interval(1)
-        .build()
-        .map_err(|error| error.to_string())?;
-    runtime.block_on(async {
+        .build();
+    runtime.map_err(|error| error.to_string())?.block_on(played)
+}
+
+/// The same with a check of its own in place of the last ones.
+fn play_until(
+    feed: Feed,
+    tail: u32,
+    steps: &[Step],
+    end: impl AsyncFnOnce(World) -> Checked,
+) -> Checked {
+    on_one_thread(async {
         let mut world = World::new(feed, tail).await;
         for (at, step) in steps.iter().enumerate() {
             trace(format!("{step:?}"));
@@ -424,6 +455,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         2 => PICKS.prop_map(ForgetTask),
         1 => PICKS.prop_map(PickThinking),
         2 => PICKS.prop_map(Allow),
+        1 => Just(Yolo),
         1 => Just(PhoneDraft),
         3 => Just(PhonePrompt),
         2 => Just(PhoneSteer),
@@ -620,7 +652,10 @@ fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
 #[test_case(Feed::Drops, &[PhonePrompt, Wait, Wait, Call(Moved), RunAll, EndWork(0), PhoneRewind(0), Pass] ; "a_wake_claimed_as_another_client_rewinds")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, Finish, Rest, Type, Rest, EndWork(0), Rest, Cancel, HearAll, Rewind(1)] ; "a_queued_wake_a_rewind_took_whose_call_stays")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(Moved), Rest, EndWork(0), Rest, Cancel, HearAll, Cancel] ; "a_queued_wake_esc_cut")]
-#[test_case(Feed::Kept, &[PhonePrompt, Rest, New, Say, Load(0), New] ; "a_session_only_loaded_keeps_its_file")]
+#[test_case(Feed::Kept, &[PhonePrompt, Rest, New, Say, Load(0), New] ; "a_session_only_looked_at_as_it_works")]
+#[test_case(Feed::Kept, &[PhonePrompt, Rest, Finish, Rest, New, Rest, Load(0), Rest, New] ; "a_session_only_loaded_keeps_its_file")]
+#[test_case(Feed::Kept, &[Type, Rest, New, Type, Rest, Reload, Rest, Load(0), Rest, Type, Rest, Finish] ; "two_tabs_over_a_reload")]
+#[test_case(Feed::Kept, &[Type, Draft, Reload, Draft, Reload] ; "a_prompt_and_a_draft_no_file_has")]
 #[test_case(Feed::Kept, &[PhonePrompt, PhoneDraft, Rest, Crash(None), New] ; "a_command_typed_over_the_stored_draft")]
 #[test_case(Feed::Kept, &[Type, Wait, TypeInPlanMode, Crash(None), New] ; "a_new_plan_file_is_no_reason_to_write")]
 #[test_case(Feed::Kept, &[PhoneSteer, Wait, RunAll, ShowPlan, BlockDisk, Say, Reload, Run(11), ShowPlan, New] ; "a_plan_shown_again_is_no_reason_to_write")]
@@ -653,7 +688,7 @@ fn a_deleted_task_stays_away(kind: Kind, nth: u8, opens: &[Step]) {
     let ran = [Type, Rest, Call(kind), Rest, Finish, Rest];
     let ended = [EndWork(0), Rest, EndWork(0), Rest, Finish, Rest];
     let listed = |world: &World| {
-        let tasks = world.tab.app.task_states();
+        let tasks = world.tab.desk.app.task_states();
         tasks
             .map(|task| task.id.to_string())
             .collect::<BTreeSet<_>>()
@@ -732,6 +767,7 @@ fn plugins_hear_the_session_on_screen(steps: &[Step]) {
 #[test_case(&[Type, Rest, Call(Moved), Type, New, Load(0)] ; "at_work")]
 #[test_case(&[Type, New, Load(0), Type, New, Load(0)] ; "before_its_run")]
 #[test_case(&[Type, Rest, Finish, New, Type, Rest, New, Load(0), Load(0), Load(0)] ; "two_loads_in_a_row")]
+#[test_case(&[PhonePrompt, New, RunAll, Load(0)] ; "at_work_the_tab_had_not_heard_of")]
 fn a_session_left_and_loaded_goes_on(steps: &[Step]) {
     for feed in [Feed::Kept, Feed::Drops, Feed::Forgets, Feed::Blind] {
         replay(feed, steps);
@@ -782,6 +818,7 @@ fn a_prompt_a_plugin_thinks_over_waits(steps: &[Step]) {
 #[test_case(&[Type, Rest, Allow(0), New, Allow(1), Type, Load(0)] ; "a_rule_he_gave")]
 #[test_case(&[Type, Rest, PickThinking(1), Rename, Draft, Cd(2), New, Load(0)] ; "all_he_can_name")]
 #[test_case(&[Type, Rest, Draft, Reload, Draft, Reload] ; "a_draft_between_two_reloads")]
+#[test_case(&[Yolo, Type, Rest, Finish, Rest, Reload, New, Yolo, Load(0)] ; "a_yolo_of_one_session")]
 fn what_the_user_said_last_is_stored(steps: &[Step]) {
     for feed in [Feed::Kept, Feed::Drops, Feed::Forgets, Feed::Blind] {
         replay(feed, steps);
@@ -789,22 +826,16 @@ fn what_the_user_said_last_is_stored(steps: &[Step]) {
 }
 
 /// The stored draft must be back in the input by the first pass over a session, or the
-/// host stores an empty one over it. A resume, a fork and a load into a tab of its own
-/// open as the first three do, and the last one is a load into a blank tab.
-#[test_case(&[Type, Rest, Finish, Rest, Draft, Reload], false ; "a_reload")]
-#[test_case(&[Draft, Reload], false ; "a_reload_without_a_message")]
-#[test_case(&[Type, Rest, Finish, Rest, Draft, Rest, Crash(None)], false ; "the_next_process")]
-#[test_case(&[], true ; "a_load")]
-fn a_tab_opens_with_the_stored_draft_in_the_input(steps: &[Step], is_loaded: bool) {
+/// host stores an empty one over it.
+#[test_case(&[Type, Rest, Finish, Rest, Draft, Reload] ; "a_reload")]
+#[test_case(&[Draft, Reload] ; "a_reload_without_a_message")]
+#[test_case(&[Type, Rest, Finish, Rest, Draft, Rest, Crash(None)] ; "the_next_process")]
+#[test_case(&[Type, Rest, Finish, Rest, Draft, Rest, New, Load(0)] ; "a_load")]
+fn a_tab_opens_with_the_stored_draft_in_the_input(steps: &[Step]) {
     let checked = play_until(Feed::Kept, SOME_TAILS[0], steps, async |mut world| {
         let draft = DRAFT_KEY.to_string();
-        if is_loaded {
-            let mut open = OpenSession::fresh(&test_model().spec(), CWD, &world.disk.storage);
-            open.session.meta.input_draft = Some(draft.clone());
-            world.take_over(open).await;
-        }
         world.take(Rest).await?;
-        let drafts = world.phone.drafts().await;
+        let drafts = world.tab.desk.phone.drafts().await;
         ensure(
             !drafts.is_empty() && drafts.iter().all(|it| *it == draft),
             || format!("the host was told the drafts {drafts:?}"),
@@ -836,9 +867,10 @@ fn a_form_of_the_user_holds_the_wake() {
     assert_eq!(checked, Ok(()), "{}", traced());
 }
 
-/// The reload cuts a run that has yet to read the result, with a prompt behind it.
+/// The reload cuts a run that has yet to read the result, with a prompt behind it. The result
+/// starts a run, and the prompt waits in the input for the user.
 #[test]
-fn a_reload_runs_the_restored_queue_before_the_wake() {
+fn a_reload_wakes_the_session_with_its_queue_in_the_box() {
     let steps = [
         Type,
         Rest,
@@ -855,8 +887,11 @@ fn a_reload_runs_the_restored_queue_before_the_wake() {
     for feed in [Feed::Kept, Feed::Drops, Feed::Forgets, Feed::Blind] {
         let checked = play_until(feed, SOME_TAILS[0], &steps, async |mut world| {
             let causes = world.causes().await;
-            let is_first = matches!(&causes[..], [RunCause::Prompt { .. }]);
-            ensure(is_first, || format!("{AHEAD_OF_THE_QUEUE}: {causes:?}"))?;
+            let boxed = &world.tab.boxed;
+            let is_held = matches!(causes[..], [RunCause::Wake]) && words_of(boxed).count() == 1;
+            ensure(is_held, || {
+                format!("{NOT_IN_THE_BOX}: {causes:?} ran, and the box has {boxed:?}")
+            })?;
             let told = world.results_told().await;
             ensure(told == 1, || format!("{NOT_TOLD_ONCE}, not {told} times"))?;
             world.settle().await?;
@@ -874,12 +909,12 @@ fn esc_stops_the_run_a_result_is_about_to_start() {
     for turns in 0..RACES {
         let steps = [&ran[..], &[Run(turns), HearAll]].concat();
         let checked = play_until(Feed::Kept, SOME_TAILS[0], &steps, async |mut world| {
-            let is_ahead = world.tab.app.told().wakes;
+            let is_ahead = world.tab.desk.app.told().wakes;
             was_ahead |= is_ahead;
             for step in [Cancel, Rest] {
                 world.take(step).await?;
             }
-            let is_open = open_run(world.tab.app.told()).is_some();
+            let is_open = open_run(world.tab.desk.app.told()).is_some();
             ensure(!(is_ahead && is_open), || WOKEN_AFTER_ESC.into())?;
             world.settle().await?;
             world.quit_for_good().await
@@ -898,7 +933,8 @@ fn a_reload_loses_no_result_on_its_way() {
         for hears in [Pass, HearAll] {
             let steps = [&ran[..], &[Run(turns), hears]].concat();
             let checked = play_until(Feed::Kept, SOME_TAILS[0], &steps, async |mut world| {
-                if world.tab.session().mailbox().outstanding() > 0 {
+                let mailbox = SessionMailbox::open(world.tab.desk.id);
+                if mailbox.is_ok_and(|mailbox| mailbox.outstanding() > 0) {
                     // The reload would stop the work itself.
                     return Ok(());
                 }

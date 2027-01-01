@@ -178,15 +178,6 @@ impl SessionState {
         self.fast || self.pending_fast()
     }
 
-    /// The same for the level.
-    #[cfg(test)]
-    pub fn thinking_intent(&self) -> ThinkingConfig {
-        match self.model.supports_thinking() {
-            true => self.thinking,
-            false => self.asked.level(),
-        }
-    }
-
     /// The model's own window, before any session cap.
     pub fn catalog_context_window(&self) -> u32 {
         self.catalog_model.context_window

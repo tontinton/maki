@@ -38,6 +38,9 @@ const ASK_AUTH: &str = "auth";
 /// Hears all a session says, for tests that know it by that alone.
 #[cfg(any(test, feature = "testing"))]
 pub(crate) type Observer = Arc<dyn Fn(&Envelope) + Send + Sync>;
+/// Says who hears the session of that id.
+#[cfg(any(test, feature = "testing"))]
+type Listen = Arc<dyn Fn(MakiId) -> Observer + Send + Sync>;
 
 /// The plugin host of a process, shared by every session runtime it runs.
 #[derive(Clone)]
@@ -46,12 +49,18 @@ pub struct LuaHost {
     /// The process runs one session, so an id-less read from outside its
     /// tool calls and event handlers means it.
     sole: bool,
+    /// See [`Self::overheard`].
+    #[cfg(any(test, feature = "testing"))]
+    listen: Option<Listen>,
 }
 
 impl LuaHost {
     /// For a process that runs one session (`maki -p`, sdk mode).
     pub fn sole(handle: EventHandle) -> Self {
-        Self { handle, sole: true }
+        Self {
+            sole: true,
+            ..Self::shared(handle)
+        }
     }
 
     /// For a process that runs many (ACP), where none is the default one.
@@ -59,6 +68,21 @@ impl LuaHost {
         Self {
             handle,
             sole: false,
+            #[cfg(any(test, feature = "testing"))]
+            listen: None,
+        }
+    }
+
+    /// `listen` names an observer for each session that opens from here on. It hears all the
+    /// session says, ahead of its host, and what comes too late for that.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn overheard(
+        self,
+        listen: impl Fn(MakiId) -> Arc<dyn Fn(&Envelope) + Send + Sync> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            listen: Some(Arc::new(listen)),
+            ..self
         }
     }
 
@@ -192,6 +216,8 @@ impl LuaHost {
             id: id.clone(),
             snapshot: Some(snapshot.clone()),
             planning: Arc::clone(&planning),
+            #[cfg(any(test, feature = "testing"))]
+            observer: self.listen.as_ref().map(|listen| listen(id.id())),
         };
         snapshot.install(
             &self.handle,
@@ -226,6 +252,8 @@ pub(crate) struct LuaSession {
     /// `None` when a frontend answers `maki.session.read` for the session.
     snapshot: Option<HeadlessSnapshot>,
     planning: Arc<AtomicBool>,
+    #[cfg(any(test, feature = "testing"))]
+    observer: Option<Observer>,
 }
 
 impl LuaSession {
@@ -236,6 +264,8 @@ impl LuaSession {
             id,
             snapshot: None,
             planning: Arc::default(),
+            #[cfg(any(test, feature = "testing"))]
+            observer: None,
         }
     }
 
@@ -289,8 +319,14 @@ struct Feed {
 
 impl PluginFeed {
     pub(crate) fn to(session: Option<LuaSession>) -> Self {
+        #[cfg(any(test, feature = "testing"))]
+        let observer = session
+            .as_ref()
+            .and_then(|session| session.observer.clone());
         Self(Arc::new(Feed {
             listening: Mutex::new(session),
+            #[cfg(any(test, feature = "testing"))]
+            observer: observer.map_or_else(OnceLock::new, OnceLock::from),
             ..Feed::default()
         }))
     }

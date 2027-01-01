@@ -4,20 +4,9 @@
 //!
 //! The files and the agents are the host's, so nothing here looks at either.
 //!
-//! What must hold after each step, whatever the order:
+//! What must hold after each step, and once the link is back and all is settled, is what holds
+//! for a tab of this process, see [`Desk`], and:
 //! - The tab is on its session, however long the host was away.
-//! - The tab reads as streaming in an open run and as working while something it sent is
-//!   not over, unless the user let go of that.
-//! - No prompt, word of a reply or call shows twice.
-//! - A run the user cut shows nothing more, unless the chat is drawn anew.
-//! - The tab never reads as idle between the end of a task and the run of its result, unless
-//!   the user is at a form. A task that goes with its host has no such run.
-//!
-//! What must hold once the link is back and all is settled:
-//! - The host has nothing queued or open, and the tab folded what a client that just came
-//!   is told.
-//! - The tab is idle and lists nothing. It shows what the transcript has, in its order, but
-//!   for what the user cut.
 //! - Each prompt is in the transcript once at most and in the order typed. It ran, waits
 //!   in the input again or was dropped by who sent it or by a plugin, or the user was
 //!   told. That is only for one another client dropped, as a link that is gone and a host
@@ -25,16 +14,14 @@
 //! - What the tab sent and nobody stopped or dropped is in the transcript, however often the host
 //!   restarted, also before it stored anything.
 //! - No host runs a prompt that a model answered on one before, also if a summary took it.
-//! - A cancel cut only what somebody meant to stop.
 //! - What the user stopped is over, before the model or the work of a call ends it.
 //! - The host has the settings of the tab, among them what the user picked, and its draft
 //!   unless the phone set one. Behind that can be what waited as a host went and nobody
 //!   sent again.
 //! - No prompt that ran stands in the draft too.
-//! - The session the app reads is the one the host has, and the tab left nothing on its own
-//!   machine.
+//! - The tab left nothing on its own machine.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::mem;
@@ -46,67 +33,59 @@ use crossterm::event::KeyCode;
 use maki_acp::testing::{NO_LATENCY, Pipes, REMOTE_LATENCY};
 use maki_acp::{Dialer, RemoteHost};
 use maki_agent::SessionMailbox;
-use maki_agent::channel::try_recv;
-use maki_agent::tools::{ToolRegistry, ToolSource};
 use maki_config::{DEFAULT_INPUT_HISTORY_SIZE, UiConfig};
 use maki_protocol::{
-    CancelTarget, Command, ConfigChange, Cursor, CursorSide, DoneReason, LinkState, ListFilter,
-    Mode, OpenSession, Policy, PromptInput, QuestionMode, QueueItemId, RunCause, RunId, RunOutcome,
-    RunRecord, SessionApi, SessionEvent, SessionId, SessionView, StartConfig,
+    CancelTarget, Command, ConfigChange, DoneReason, LinkState, ListFilter, Mode, OpenSession,
+    Policy, QuestionMode, QueueItemId, RunCause, RunOutcome, RunRecord, SessionApi, SessionId,
+    SessionView, StartConfig,
 };
-use maki_providers::{AgentError, Role, TaskEnd};
+use maki_providers::{Role, TaskEnd};
+use maki_server::testing::Watch;
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick};
 use maki_server::testing::sessions::{
-    Censor, Checked, Hunt, Kind, WORK, Work, end_work, ensure, pick, queue_fault, restart,
-    state_dir, stop_work, trace, traced, work_as_plugins_do, work_ignores_stops,
+    Censor, Checked, Hunt, Kind, end_work, ensure, pick, restart, state_dir, stop_work, trace,
+    traced, work_as_plugins_do, work_ignores_stops,
 };
-use maki_server::testing::{ScriptedStack, Watch};
 use maki_server::{HostParams, LocalHost};
 use maki_storage::StateDir;
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, any, prop_oneof};
 use tempfile::TempDir;
 use test_case::test_case;
-use tokio::runtime::Builder;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::watch;
-use tokio::task::yield_now;
 use tokio::time::{Instant, sleep, sleep_until};
 
-use self::Step::{
-    Away, Call, Cancel, Censors, Cut, Draft, EndWork, Fail, Finish, Form, Hear, HearAll, Overload,
-    Pass, PhoneCancelAll, PhoneCancelRun, PhoneDraft, PhonePlan, PhonePrompt, PhoneRemove,
-    PhoneReopens, PhoneRewind, PhoneSteer, PhoneThinking, PickThinking, PlugIn, Remove, Rest,
-    Restart, Rewind, Run, RunAll, Say, Tick, TogglePlan, Type, TypeCompact, Unplug, Wait,
+use super::Step::{
+    self, Away, Call, Cancel, Censors, Cut, Draft, EndWork, Fail, Finish, Form, Hear, HearAll,
+    Overload, Pass, PhoneCancelAll, PhoneCancelRun, PhoneDraft, PhonePlan, PhonePrompt,
+    PhoneRemove, PhoneReopens, PhoneRewind, PhoneSteer, PhoneThinking, PickThinking, PlugIn,
+    Remove, Rest, Restart, Rewind, Run, RunAll, Say, Tick, TogglePlan, Type, TypeCompact, Unplug,
+    Wait,
 };
-use super::script::Script;
-use super::world::{
-    A_TICK, A_WHILE, DRAFT_KEY, Fate, IDLE_AHEAD_OF_A_WAKE, MAX_ROUNDS, NEVER_WOKEN, Phone, Prompt,
-    WOKEN_UNDER_A_HOLD, Words, chat_words, is_prompt, message_words, open_run, rewind_entry,
-    transcript_words, words_of,
+use super::desk::{
+    A_TICK, A_WHILE, Desk, Fate, HOST_STILL_RUNS, MAX_ROUNDS, MAY_HAVE_RUN, NEVER_WOKEN,
+    OWN_PROMPT, PANEL_NOT_EMPTY, Phone, WOKEN_UNDER_A_HOLD, Words, open_run, transcript_words,
+    words_of,
 };
+use super::process::KNOWN_MODEL;
+use super::script::{Script, stack};
 use super::{
-    CASES_VAR, Feed, MAX_SHRINKS, MAX_STEPS, PICKS, SEED_VAR, TRACE_VAR, TURNS, any_feed, outline,
+    CASES_VAR, Feed, MAX_SHRINKS, MAX_STEPS, PICKS, SEED_VAR, TRACE_VAR, TURNS, any_feed,
+    on_one_thread,
 };
 use crate::AppSession;
-use crate::agent::host::{DROPPED, DROPPED_ON};
 use crate::agent::remote::{Left, REOPEN_PAUSE, REOPENS_MAX, RemoteTab};
 use crate::agent::shared_queue::{QueuedInput, Work as Queued};
-use crate::agent::{HostUpdate, tui_subscriber};
-use crate::app::tests::{enter_runtime, open_pack_review};
-use crate::app::{App, Client, Msg, QueuedMessage, SubmitOutcome, session};
-use crate::components::{Action, Status, key};
-use crate::event_loop::{RunNotificationState, SessionStatus, follow_host};
+use crate::agent::tui_subscriber;
+use crate::app::tests::enter_runtime;
+use crate::app::{App, Client, QueuedMessage, session};
 use crate::storage_writer::StorageWriter;
 
 const CASES: u32 = 100;
 const SEED: u64 = 17;
-const COMPACT_COMMAND: &str = "/compact";
 const SHELL_LINE: &str = "! true";
 const LEVELS: [&str; 2] = ["off", "high"];
-const PHONE_DRAFT: &str = "typed on the phone";
-const REFUSED: &str = "the model refused";
-const OVERLOADED: u16 = 529;
 /// A part of a round trip.
 const A_MOMENT: Duration = Duration::from_millis(70);
 /// Longer than a round trip and any wait before a redial or another subscribe.
@@ -116,101 +95,27 @@ const LONG: Duration = Duration::from_secs(6 * 60);
 
 /// How the client says that it refused a command itself.
 const OFFLINE: &str = "offline";
-/// And that the host may have acted on one all the same.
-const MAY_HAVE_RUN: &str = "may have run";
 const COMMAND_FILE: &str = ".maki/commands/greet.md";
 const GREET_COMMAND: &str = "/project:greet";
 const GREETING: &str = "say hello to";
 const GREETED: &str = "world";
 
 const HOST: &str = "box";
-/// A host opens a session only on one it can look up.
-pub(super) const KNOWN_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
 const NO_COMMAND: &str = "the test writes a custom command";
 const NOT_CONNECTED: &str = "the tab reaches its host";
 const NOT_OPENED: &str = "the host opens a session";
 const NEVER_REOPENED: &str = "the tab left a session closed that its host has stored";
 const HOST_TASK_ENDED: &str = "the tab let go of its session";
-const IDLE_IN_A_RUN: &str = "the user knows of an open run, and the tab reads";
 const NEVER_RESTS: &str = "it never comes to rest";
-const HOST_STILL_QUEUES: &str = "the host still has prompts queued";
-const HOST_STILL_RUNS: &str = "the host still has a run open";
-const OTHER_FOLD: &str = "the tab folded another session than a client that just came";
-const NEVER_IDLE: &str = "the tab works for good";
-const PANEL_NOT_EMPTY: &str = "the panel still lists prompts";
-const NEVER_NOTIFIED: &str = "the end of a turn is never notified";
-const STILL_TRACKED: &str = "the tab still tracks";
-const OUT_OF_ORDER: &str = "the rows are out of order";
 const OUT_OF_TURN: &str = "the prompts ran in another order than they were typed";
 const OTHER_CONFIG: &str = "the host has other settings than the tab";
 const OTHER_DRAFT: &str = "the host has another draft than the tab";
 const LEFT_IN_THE_DRAFT: &str = "it ran, and the draft still has";
-const REFUSED_FOR_THE_LINK: &str = "a prompt that could wait for the link was refused";
 const LEFT_BEHIND: &str = "a session of another host left files here";
-const DRAINED_IN_A_RUN: &str = "the tab heard the queue drained in a run";
 const WOKEN_BY_A_LOST_RESULT: &str = "a result that went with its host started a run";
 const HOST_OUTLIVED: &str = "the work of a host that is gone goes on";
 /// More turns than a call takes from its receipt to the end of its run.
 const RACES: u8 = 40;
-
-/// What the user, another client, the model, the link or the clock does next. A number
-/// picks from what is there.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Step {
-    Type,
-    TypeCompact,
-    Remove(u8),
-    /// Esc twice.
-    Cancel,
-    Rewind(u8),
-    Draft,
-    PickThinking(u8),
-    TogglePlan,
-    /// Opens a form only the tab knows of, or closes it.
-    Form,
-    PhonePrompt,
-    PhoneSteer,
-    PhoneDraft,
-    PhoneCancelRun,
-    PhoneCancelAll,
-    PhoneRemove(u8),
-    PhoneRewind(u8),
-    PhoneThinking(u8),
-    PhonePlan,
-    Say,
-    Finish,
-    Call(Kind),
-    Fail,
-    Overload,
-    EndWork(u8),
-    /// A plugin of the host drops the next prompt a run takes.
-    Censors,
-    /// The link breaks with all that is on its way, and the next dial gets through.
-    Cut,
-    /// The same, and no dial does until [`PlugIn`].
-    Unplug,
-    PlugIn,
-    /// The host is out of reach until it let go of the subscription.
-    Away,
-    /// The host dies with its queue, its acks and the run in flight, and before the first
-    /// answer with the session. The tab has the next one open it again.
-    Restart,
-    /// The same, and another client has the session open before the tab is back.
-    PhoneReopens,
-    /// Shorter than the way to a far host.
-    Tick,
-    Wait,
-    /// So many tasks behind the tab get a turn.
-    Run(u8),
-    RunAll,
-    /// The tab hears one update.
-    Hear,
-    HearAll,
-    /// What the event loop does between events.
-    Pass,
-    /// All of it until nothing moves.
-    Rest,
-}
 
 fn any_step() -> impl Strategy<Value = Step> {
     prop_oneof![
@@ -260,37 +165,9 @@ struct Wire {
     pipes: Arc<Pipes>,
     host: Arc<LocalHost>,
     session: SessionId,
-    script: Script,
-    censor: Censor,
-    phone: Phone<LocalHost>,
-    app: App,
-    tab: RemoteTab,
-    notifications: RunNotificationState,
-    prompts: Vec<Prompt>,
-    typed: usize,
-    /// What the tab sent whose end it has not heard.
-    waiting: HashSet<QueueItemId>,
-    /// Every item the tab sent.
-    known: HashSet<QueueItemId>,
-    /// Items and runs some client meant to stop, and those of them the user let go of.
-    stopped_items: HashSet<QueueItemId>,
-    stopped_runs: HashSet<RunId>,
-    left_items: HashSet<QueueItemId>,
-    left_runs: HashSet<RunId>,
-    /// The run that said each word, as the tab heard it.
-    said_in: HashMap<String, RunId>,
-    /// The tab read as idle since it last knew of a run or a task.
-    has_rested: bool,
-    /// The user stopped the run a result was about to start, and no other result waits
-    /// since. The host may have started it by then, or never hear of that.
-    left_wake: bool,
-    /// The tab took a fold, which tells no single end.
-    resynced: bool,
-    compacted: bool,
-    rewound: bool,
+    tab: Desk,
     /// The thinking level the user picked last, unless the phone set one since.
     picked: Option<&'static str>,
-    phone_drafts: bool,
     /// The host lost all but the transcript of what had run.
     restarted: bool,
     /// The host that has the session now found a file of it.
@@ -303,7 +180,7 @@ struct Wire {
     /// Those of them whose run ended, and those a model answered.
     ended_before: HashSet<QueueItemId>,
     answered_before: HashSet<QueueItemId>,
-    failed: Option<String>,
+    script: Script,
     dir: TempDir,
     laptop: Laptop,
 }
@@ -318,9 +195,11 @@ impl Wire {
         let written = written.and_then(|()| fs::write(command, format!("{GREETING} $ARGUMENTS")));
         written.expect(NO_COMMAND);
         let storage = StateDir::from_path(dir.path().to_path_buf());
-        let script = Script::default();
-        let censor = Censor::default();
-        let host = Arc::new(host_on(feed, &script, &censor, storage));
+        let (script, censor) = (Script::default(), Censor::default());
+        let host = Arc::new(LocalHost::new(HostParams {
+            settings: feed.settings(),
+            ..HostParams::new(Arc::new(stack(&script, &censor)), storage)
+        }));
         let open = new_session(None, dir.path());
         let session = host.open(open).await.expect(NOT_OPENED).id;
         let phone = Phone::attach(&host, session.clone()).await;
@@ -331,28 +210,8 @@ impl Wire {
             pipes,
             host,
             session,
-            script,
-            censor,
-            phone,
-            app,
-            tab,
-            notifications: RunNotificationState::default(),
-            prompts: Vec::new(),
-            typed: 0,
-            waiting: HashSet::new(),
-            known: HashSet::new(),
-            stopped_items: HashSet::new(),
-            stopped_runs: HashSet::new(),
-            left_items: HashSet::new(),
-            left_runs: HashSet::new(),
-            said_in: HashMap::new(),
-            has_rested: false,
-            left_wake: false,
-            resynced: false,
-            compacted: false,
-            rewound: false,
+            tab: Desk::new((app, tab), phone, (&script, &censor), true),
             picked: None,
-            phone_drafts: false,
             restarted: false,
             was_stored: false,
             forgot_settings: false,
@@ -360,7 +219,7 @@ impl Wire {
             ran_before: HashSet::new(),
             ended_before: HashSet::new(),
             answered_before: HashSet::new(),
-            failed: None,
+            script,
             dir,
             laptop,
         }
@@ -370,247 +229,30 @@ impl Wire {
         self.pipes.unplug(io::ErrorKind::ConnectionRefused);
     }
 
-    fn next_prompt(&mut self, by_tab: bool) -> String {
-        self.typed += 1;
-        let who = if by_tab { 'p' } else { 'q' };
-        let text = format!("{who}{}", self.typed);
-        self.prompts.push(Prompt::sent(text.clone(), by_tab));
-        text
-    }
-
-    fn type_prompt(&mut self) {
-        let text = self.next_prompt(true);
-        self.submit(text);
-    }
-
-    fn submit(&mut self, text: String) {
-        let images = Vec::new();
-        let typed = QueuedMessage { text, images };
-        if let SubmitOutcome::Started(actions) = self.app.submit_prompt(typed) {
-            self.dispatch(actions);
-        }
-    }
-
-    fn press(&mut self, code: KeyCode) {
-        let actions = self.app.update(Msg::Key(key(code)));
-        self.dispatch(actions);
-    }
-
-    fn type_command(&mut self, command: &str) {
-        self.app.input_box.set_input("");
-        for typed in command.chars() {
-            self.press(KeyCode::Char(typed));
-        }
-        self.press(KeyCode::Enter);
-    }
-
-    /// What the event loop does about them.
-    fn dispatch(&mut self, actions: Vec<Action>) {
-        for action in actions {
-            match action {
-                Action::SendMessage(message) => {
-                    self.notifications = RunNotificationState::default();
-                    self.app.send_started(message);
-                }
-                Action::CancelAgent { run_id } => {
-                    self.note_cancel();
-                    self.notifications = RunNotificationState::default();
-                    self.tab.queue.cancel_through(run_id);
-                }
-                Action::CancelSubagent { tool_use_id } => {
-                    self.tab.queue.cancel_subagent(tool_use_id);
-                }
-                Action::StopTask(call) => self.tab.queue.stop_task(call),
-                Action::ShellCommand {
-                    id,
-                    line,
-                    command,
-                    visible,
-                } => self.tab.queue.run_shell(id, line, command, visible),
-                Action::Rewind(cursor) => self.app.send_rewind(cursor),
-                Action::Compact(extra) => {
-                    self.notifications = RunNotificationState::default();
-                    self.app.queue_compact(extra);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Esc lets go of the run on screen and of all the user sent.
-    fn note_cancel(&mut self) {
-        let view = self.app.told();
-        let ended = view.root.runs.iter().filter(|it| it.ended.is_some());
-        let ended: HashSet<&QueueItemId> = ended.flat_map(|it| it.cause.items()).collect();
-        let sent = self.known.iter();
-        self.left_items
-            .extend(sent.filter(|item| !ended.contains(item)).cloned());
-        if let Some(open) = open_run(view) {
-            self.left_runs.insert(open.run.clone());
-            self.left_items.extend(open.cause.items().iter().cloned());
-        }
-        self.waiting.clear();
-        self.stopped_runs.extend(self.left_runs.iter().cloned());
-        self.stopped_items.extend(self.left_items.iter().cloned());
-        for prompt in &mut self.prompts {
-            let is_left = prompt.items.iter().any(|it| self.left_items.contains(it));
-            if prompt.awaits_cut || is_left {
-                prompt.doom(Fate::Cut);
-            }
-        }
-    }
-
-    /// All that is there as a client cancels all or cuts the session.
-    fn note_stop(&mut self) {
-        self.stopped_items.extend(self.known.iter().cloned());
-        let items = self.prompts.iter().flat_map(|prompt| &prompt.items);
-        self.stopped_items.extend(items.cloned());
-        let open = open_run(self.app.told()).map(|open| open.run.clone());
-        self.stopped_runs.extend(open);
-    }
-
-    fn doom(&mut self, item: &QueueItemId, fate: Fate) {
-        let mut prompts = self.prompts.iter_mut();
-        if let Some(prompt) = prompts.find(|prompt| prompt.items.contains(item)) {
-            prompt.doom(fate);
-        }
-    }
-
     async fn take(&mut self, step: Step) -> Checked {
+        let tab = &mut self.tab;
         match step {
-            Type => self.type_prompt(),
             // A form has the keys, and takes the Enter for a yes.
-            TypeCompact if self.app.any_overlay_open() => {}
-            TypeCompact => self.type_command(COMPACT_COMMAND),
-            Remove(nth) => {
-                let own = self.tab.queue.own_panel();
-                if let Some(at) = pick(nth, own.len()) {
-                    let item = &own[at];
-                    self.app.queue.remove(item);
-                    self.waiting.remove(item);
-                    self.doom(item, Fate::Removed);
-                }
-            }
-            Cancel => {
-                let was_due = self.app.told().wakes;
-                self.press(KeyCode::Esc);
-                self.press(KeyCode::Esc);
-                if was_due && !self.app.told().wakes {
-                    // Nobody can name that run, so all goes that the host has by then.
-                    self.left_wake = true;
-                    self.note_stop();
-                    for prompt in &mut self.prompts {
-                        prompt.doom(Fate::Dropped);
-                    }
-                }
-                if self.app.any_overlay_open() {
-                    self.press(KeyCode::Esc);
-                }
-            }
-            Rewind(nth) => self.rewind(nth),
-            Draft => self.press(KeyCode::Char(DRAFT_KEY)),
+            TypeCompact if tab.app.any_overlay_open() => {}
             PickThinking(nth) => {
                 let level = LEVELS[usize::from(nth) % LEVELS.len()];
-                self.app.pick_thinking(level)?;
+                tab.app.pick_thinking(level)?;
                 self.picked = Some(level);
             }
-            TogglePlan => self.press(KeyCode::Tab),
-            Form if self.app.any_overlay_open() => self.app.close_all_overlays(),
-            Form => open_pack_review(&mut self.app),
+            TogglePlan => tab.press(KeyCode::Tab),
             PhoneThinking(nth) => {
                 // `None` takes the choice back, and no app shows a level like that.
                 let thinking = pick(nth, LEVELS.len()).filter(|_| nth % 2 == 0);
                 let thinking = thinking.map(|at| LEVELS[at].to_owned());
                 let change = ConfigChange::Thinking { thinking };
-                self.phone.send(Command::Config { change });
+                tab.phone.send(Command::Config { change });
                 self.picked = None;
             }
             PhonePlan => {
                 let mode = Mode::Plan { path: None };
                 let change = ConfigChange::Mode { mode };
-                self.phone.send(Command::Config { change });
+                tab.phone.send(Command::Config { change });
             }
-            PhonePrompt | PhoneSteer => {
-                let text = self.next_prompt(false);
-                let images = Vec::new();
-                let input = PromptInput { text, images };
-                let item = self.phone.send(match step {
-                    PhoneSteer => Command::Steer { input },
-                    _ => Command::Prompt { input },
-                });
-                if let Some(sent) = self.prompts.last_mut() {
-                    sent.items.push(item);
-                }
-            }
-            PhoneDraft => {
-                self.phone_drafts = true;
-                self.phone.send(Command::SetDraft {
-                    text: PHONE_DRAFT.into(),
-                    writers: None,
-                });
-            }
-            PhoneCancelRun => {
-                let open = open_run(self.phone.look().await).map(|open| open.run.clone());
-                if let Some(run) = open {
-                    self.stopped_runs.insert(run.clone());
-                    self.phone.cancel(CancelTarget::Run { run });
-                }
-            }
-            PhoneCancelAll => {
-                let open = open_run(self.phone.look().await).map(|open| open.run.clone());
-                self.stopped_runs.extend(open);
-                let target = CancelTarget::All;
-                self.phone.stop(Command::Cancel { target }, Fate::Dropped);
-            }
-            PhoneRemove(nth) => {
-                let queue = &self.phone.look().await.queue;
-                let item = pick(nth, queue.len()).map(|at| queue[at].id.clone());
-                if let Some(item) = item {
-                    self.doom(&item, Fate::Dropped);
-                    self.phone.send(Command::QueueRemove { item });
-                }
-            }
-            PhoneRewind(nth) => {
-                let transcript = &self.phone.look().await.root.transcript;
-                let prompts = transcript.iter().filter(|told| is_prompt(&told.message));
-                let prompts: Vec<_> = prompts.map(|told| told.id.clone()).collect();
-                if let Some(at) = pick(nth, prompts.len()) {
-                    self.rewound = true;
-                    let to = Cursor {
-                        message: prompts[at].clone(),
-                        side: CursorSide::Before,
-                    };
-                    self.phone.stop(Command::Rewind { to }, Fate::Rewound);
-                }
-            }
-            Say => {
-                self.script.say();
-            }
-            Finish => {
-                self.script.end(None);
-            }
-            Call(kind) => {
-                self.script.end(Some(kind));
-            }
-            Fail => {
-                self.script.fail(AgentError::Tool {
-                    tool: WORK.into(),
-                    message: REFUSED.into(),
-                });
-            }
-            Overload => {
-                self.script.fail(AgentError::Api {
-                    status: OVERLOADED,
-                    message: REFUSED.into(),
-                    retry_after: None,
-                    retry_refused: false,
-                    uncapped: false,
-                });
-            }
-            EndWork(nth) => {
-                end_work(nth);
-            }
-            Censors => self.censor.arm(),
             Cut => self.pipes.cut(),
             Unplug => self.unplug(),
             PlugIn => self.pipes.plug_in(),
@@ -628,7 +270,7 @@ impl Wire {
                 self.unplug();
                 self.end_host().await?;
                 self.lose_unanswered().await?;
-                if self.is_stored() || !self.rewound {
+                if self.is_stored() || !self.tab.rewound {
                     self.was_stored = self.is_stored();
                     self.pipes.plug_in();
                     self.reopens().await?;
@@ -650,34 +292,29 @@ impl Wire {
             }
             Tick => sleep(A_MOMENT).await,
             Wait => sleep(A_WHILE).await,
-            Run(turns) => {
-                for _ in 0..turns {
-                    yield_now().await;
-                }
-            }
-            RunAll => sleep(A_TICK).await,
             Hear => {
-                self.hear();
+                tab.hear();
             }
             HearAll => {
-                while self.hear() {}
-                self.pass();
+                while tab.hear() {}
+                tab.pass();
             }
-            Pass => self.pass(),
+            Pass => tab.pass(),
             Rest => while self.catch_up(A_REST).await? {},
+            _ => tab.take(step).await?,
         }
         // A client binds its dropped stream again within the grace.
-        self.phone.look().await;
+        self.tab.phone.look().await;
         Ok(())
     }
 
     /// While the link is cut, so the tab hears of no end. A host that dies tells none.
     async fn end_host(&mut self) -> Checked {
-        let runs = self.phone.look().await.root.runs.iter();
+        let runs = self.tab.phone.look().await.root.runs.iter();
         let runs = runs.cloned().collect::<Vec<_>>();
         self.check_rerun(&runs)?;
-        let mut transcript = self.phone.view.root.transcript.iter();
-        self.compacted |= transcript.any(|told| told.message.compaction.is_some());
+        let mut transcript = self.tab.phone.view.root.transcript.iter();
+        self.tab.compacted |= transcript.any(|told| told.message.compaction.is_some());
         for record in &runs {
             let items = record.cause.items();
             self.ran_before.extend(items.iter().cloned());
@@ -711,14 +348,14 @@ impl Wire {
     /// A cut takes a prompt whose message then says no more that it ran, and one that a plugin
     /// dropped has none.
     fn check_rerun(&self, runs: &[RunRecord]) -> Checked {
-        let denied = self.censor.denied();
+        let denied = self.tab.censor.denied();
         let is_denied = |item: &QueueItemId| {
-            let mut prompts = self.prompts.iter();
+            let mut prompts = self.tab.prompts.iter();
             prompts.any(|prompt| prompt.items.contains(item) && denied.contains(&prompt.text))
         };
         let mut items = runs.iter().flat_map(|record| record.cause.items());
         let again = items.find(|item| self.answered_before.contains(item) && !is_denied(item));
-        ensure(self.rewound || again.is_none(), || {
+        ensure(self.tab.rewound || again.is_none(), || {
             format!("{again:?} ran again, though it was answered")
         })
     }
@@ -726,11 +363,11 @@ impl Wire {
     /// This host has no folder, so it stores no session before a model answered. One that is
     /// killed stores nothing as it goes.
     async fn lose_unanswered(&mut self) -> Checked {
-        let transcript = &self.phone.view.root.transcript;
+        let transcript = &self.tab.phone.view.root.transcript;
         let mut roles = transcript.iter().map(|told| &told.message.role);
         let is_answered = roles.any(|role| *role == Role::Assistant);
         // Each of these can leave a file without an answer.
-        let has_file = self.was_stored || self.rewound || self.compacted;
+        let has_file = self.was_stored || self.tab.rewound || self.tab.compacted;
         if is_answered || has_file || !self.is_stored() {
             return Ok(());
         }
@@ -778,36 +415,16 @@ impl Wire {
     }
 
     async fn follow_reopened(&mut self) {
-        self.phone = Phone::attach(&self.host, self.session.clone()).await;
+        let tab = &mut self.tab;
+        tab.phone = Phone::attach(&self.host, self.session.clone()).await;
         // One may have begun as the host went, and a summary landed.
-        for told in &self.phone.look().await.root.transcript {
+        for told in &tab.phone.look().await.root.transcript {
             self.ran_before.insert(QueueItemId(told.id.0.clone()));
-            self.compacted |= told.message.compaction.is_some();
+            tab.compacted |= told.message.compaction.is_some();
         }
         self.restarted = true;
-        for prompt in self.prompts.iter_mut().filter(|prompt| !prompt.by_tab) {
+        for prompt in tab.prompts.iter_mut().filter(|prompt| !prompt.by_tab) {
             prompt.doom(Fate::Dropped);
-        }
-    }
-
-    fn rewind(&mut self, nth: u8) {
-        let Some(entry) = rewind_entry(self.app.told(), nth) else {
-            return;
-        };
-        let actions = self.app.rewind_to(entry);
-        if actions.is_empty() {
-            return;
-        }
-        self.rewound = true;
-        self.note_stop();
-        self.dispatch(actions);
-        let shown = chat_words(&mut self.app);
-        for prompt in &mut self.prompts {
-            if !prompt.by_tab || shown.contains(&prompt.text) {
-                prompt.doom(Fate::Rewound);
-            } else {
-                prompt.awaits_cut = true;
-            }
         }
     }
 
@@ -815,217 +432,23 @@ impl Wire {
     /// `false` if that was nothing.
     async fn catch_up(&mut self, time: Duration) -> Result<bool, String> {
         sleep(time).await;
-        self.phone.look().await;
+        let tab = &mut self.tab;
+        tab.phone.look().await;
         let mut moved = false;
-        while self.hear() {
+        while tab.hear() {
             moved = true;
-            self.note_sent();
-            self.check()?;
+            tab.note_sent();
+            tab.check()?;
         }
-        self.pass();
-        self.note_sent();
-        self.check()?;
+        tab.pass();
+        tab.note_sent();
+        tab.check()?;
         Ok(moved)
-    }
-
-    /// `false` once the host has nothing more to tell the tab.
-    fn hear(&mut self) -> bool {
-        let Ok(update) = try_recv(&mut self.tab.host_rx) else {
-            return false;
-        };
-        trace(format!("  told {}", outline(&update)));
-        let before = chat_words(&mut self.app);
-        if let HostUpdate::Session(told) = &update
-            && let Some(why) = queue_fault(self.app.told(), &told.event)
-        {
-            self.fail(why.into());
-        }
-        let flashed = self.app.flash_text().map(str::to_owned);
-        let mut redraws = false;
-        let mut said = Words::new();
-        let mut gone = None;
-        match &update {
-            HostUpdate::Session(told) if told.event.origin.is_none() => match &told.event.event {
-                SessionEvent::MessageChunk { delta, .. } => said.extend(words_of(delta)),
-                SessionEvent::MessageCommitted(told) => said = message_words(&told.message),
-                SessionEvent::ToolCall { call } => said.push(call.id.0.clone()),
-                SessionEvent::ItemDropped { item, .. } => gone = Some(item.clone()),
-                SessionEvent::Compaction { .. } => self.compacted = true,
-                SessionEvent::RunStarted {
-                    cause: RunCause::Wake,
-                    ..
-                } if !mem::take(&mut self.left_wake) && self.has_rested => {
-                    self.fail(IDLE_AHEAD_OF_A_WAKE.into());
-                }
-                SessionEvent::Background { wakes: true, .. } => self.left_wake = false,
-                _ => {}
-            },
-            HostUpdate::Resync(resync) => {
-                redraws = true;
-                self.resynced |= !resync.attached;
-                let view = &resync.view;
-                let open = open_run(view).map(|open| open.cause.items());
-                self.waiting.retain(|item| {
-                    view.queue.iter().any(|queued| queued.id == *item)
-                        || open.is_some_and(|items| items.contains(item))
-                });
-            }
-            HostUpdate::ItemGone { item, note } => {
-                gone = Some(item.clone());
-                let mut prompts = self.prompts.iter();
-                let is_wanted =
-                    prompts.any(|prompt| prompt.items.contains(item) && prompt.fate.is_none());
-                let refused = note.as_ref().filter(|it| it.starts_with(DROPPED));
-                // Nobody can tell whether one ran that a summary may have taken.
-                let is_unknown = |it: &str| self.compacted && it.contains(MAY_HAVE_RUN);
-                let is_known = |it: &str| !it.contains(DROPPED_ON) && !is_unknown(it);
-                if refused.is_some_and(|it| is_wanted && is_known(it)) {
-                    self.fail(REFUSED_FOR_THE_LINK.into());
-                }
-            }
-            HostUpdate::CutElsewhere => redraws = true,
-            HostUpdate::Rewound { .. }
-            | HostUpdate::RewindSkipped { .. }
-            | HostUpdate::RewindLost { .. } => {
-                redraws = true;
-                for prompt in &mut self.prompts {
-                    prompt.awaits_cut = false;
-                }
-            }
-            HostUpdate::Drained { .. } if open_run(self.app.told()).is_some() => {
-                self.fail(DRAINED_IN_A_RUN.into());
-            }
-            _ => {}
-        }
-        let queue = &self.tab.queue;
-        let actions = follow_host(&mut self.app, queue, &mut self.notifications, update);
-        self.dispatch(actions);
-        self.note_rest();
-
-        let view = self.app.told();
-        for record in view.root.runs.iter().filter(|it| it.ended.is_some()) {
-            for item in record.cause.items() {
-                self.waiting.remove(item);
-            }
-        }
-        if let Some(item) = gone {
-            self.waiting.remove(&item);
-            let flash = self.app.flash_text().map(str::to_owned);
-            let mut prompts = self.prompts.iter_mut();
-            if let Some(prompt) = prompts.find(|prompt| prompt.items.contains(&item)) {
-                let is_news = flash != flashed;
-                prompt.told |= is_news && flash.is_some_and(|it| it.contains(&prompt.text));
-            }
-        }
-        self.note_words(&before, said, redraws);
-        true
-    }
-
-    /// Under a form the tab may read as idle with a result due, as that waits for the user.
-    fn note_rest(&mut self) {
-        let view = self.app.told();
-        let is_at_work = open_run(view).is_some() || !view.background.is_empty();
-        let is_idle = !self.app.is_working() && !self.app.any_overlay_open();
-        self.has_rested = !is_at_work && (self.has_rested || is_idle);
-    }
-
-    /// What is new on screen is of no run the user cut.
-    fn note_words(&mut self, before: &Words, said: Words, redraws: bool) {
-        let Some(open) = self.app.told().root.runs.last().cloned() else {
-            return;
-        };
-        // The host started it before it heard of the Esc, maybe with a steer of the phone.
-        let items = open.cause.items().iter();
-        let mut own = items.filter(|item| self.known.contains(item)).peekable();
-        if own.peek().is_some() && own.all(|item| self.left_items.contains(item)) {
-            self.left_runs.insert(open.run.clone());
-        }
-        for word in said {
-            let run = self.said_in.entry(word);
-            run.or_insert_with(|| open.run.clone());
-        }
-        if redraws || !self.left_runs.contains(&open.run) {
-            return;
-        }
-        let now = chat_words(&mut self.app);
-        let mut new = now.iter().filter(|word| !before.contains(word));
-        if let Some(word) = new.find(|word| word.starts_with(['r', 'c'])) {
-            self.fail(format!("{word} shows, though the user cut its run"));
-        }
-    }
-
-    fn fail(&mut self, why: String) {
-        self.failed.get_or_insert(why);
-    }
-
-    /// What the event loop does after it drained its channels.
-    fn pass(&mut self) {
-        let due = mem::take(&mut self.app.pending_actions);
-        self.dispatch(due);
-        let status = SessionStatus::of(&self.app);
-        let _ = self.notifications.reconcile(&status);
-        self.app.sync_host();
-    }
-
-    /// The items the tab sent since the last look, by prompt, and the stops of the phone
-    /// that may have landed.
-    fn note_sent(&mut self) {
-        let denied = self.censor.denied();
-        for prompt in &mut self.prompts {
-            if prompt.fate.is_none() && denied.contains(&prompt.text) {
-                prompt.fate = Some(Fate::Censored);
-            }
-        }
-        for (item, text, is_own) in self.app.queue.in_flight() {
-            if !is_own || !self.known.insert(item.clone()) {
-                continue;
-            }
-            self.waiting.insert(item.clone());
-            let mut prompts = self.prompts.iter_mut();
-            if let Some(prompt) = prompts.find(|it| it.by_tab && Some(it.text.as_str()) == text) {
-                prompt.items.push(item.clone());
-                prompt.awaits_cut = false;
-            }
-        }
-        for (fate, sent) in mem::take(&mut self.phone.stopping) {
-            self.note_stop();
-            // One the host woke meanwhile, which the tab may have yet to hear of.
-            let found = self.phone.view.root.runs.last();
-            self.stopped_runs.extend(found.map(|it| it.run.clone()));
-            for prompt in &mut self.prompts {
-                prompt.doom(fate);
-            }
-            if !sent.is_finished() {
-                self.phone.stopping.push((fate, sent));
-            }
-        }
-    }
-
-    fn check(&mut self) -> Checked {
-        if let Some(why) = self.failed.take() {
-            return Err(why);
-        }
-        ensure(!self.tab.is_finished(), || HOST_TASK_ENDED.into())?;
-        let app = &self.app;
-        let open = open_run(app.told()).filter(|open| !self.left_runs.contains(&open.run));
-        ensure(open.is_none() || app.status == Status::Streaming, || {
-            format!("{IDLE_IN_A_RUN} {:?}", app.status)
-        })?;
-        ensure(self.waiting.is_empty() || app.is_working(), || {
-            format!("the tab reads idle, though {:?} is not over", self.waiting)
-        })?;
-        let words = chat_words(&mut self.app);
-        for (at, word) in words.iter().enumerate() {
-            ensure(!words[..at].contains(word), || {
-                format!("{word} shows twice: {words:?}")
-            })?;
-        }
-        Ok(())
     }
 
     /// The link is back, the model answers, no form is open, and all work is done.
     async fn settle(&mut self) -> Checked {
-        self.app.close_all_overlays();
+        self.tab.app.close_all_overlays();
         self.pipes.plug_in();
         while self.catch_up(A_WHILE).await? {}
         self.check_stopped().await?;
@@ -1036,10 +459,10 @@ impl Wire {
             moved |= self.script.end(None) || end_work(0);
             rested = if moved { 0 } else { rested + 1 };
             if rested > 1 && !mem::replace(&mut wound_up, true) {
-                self.check_let_go()?;
+                self.tab.check_let_go()?;
                 // It still takes a prompt, whatever it went through.
-                self.type_prompt();
-                self.note_sent();
+                self.tab.type_prompt();
+                self.tab.note_sent();
                 rested = 0;
             }
             if rested > 1 {
@@ -1051,23 +474,16 @@ impl Wire {
 
     /// What the user stopped hears of it however late, and nothing but that ends it.
     async fn check_stopped(&mut self) -> Checked {
-        let Some(open) = open_run(self.phone.look().await) else {
+        let tab = &mut self.tab;
+        let Some(open) = open_run(tab.phone.look().await) else {
             return Ok(());
         };
         let items = open.cause.items();
-        let is_left = self.left_runs.contains(&open.run)
-            || !items.is_empty() && items.iter().all(|item| self.left_items.contains(item));
+        let is_left = tab.left_runs.contains(&open.run)
+            || !items.is_empty() && items.iter().all(|item| tab.left_items.contains(item));
         ensure(!is_left, || {
             format!("{open:?} goes on, though the user stopped it")
         })
-    }
-
-    /// Whatever the tab missed, no prompt it sent is left once nothing moves.
-    fn check_let_go(&self) -> Checked {
-        let in_flight = self.app.queue.in_flight().map(|_| "in_flight");
-        let left = self.tab.queue.tracked().into_iter().chain(in_flight);
-        let left: Vec<_> = left.collect();
-        ensure(left.is_empty(), || format!("{STILL_TRACKED} {left:?}"))
     }
 
     async fn check_settled(&mut self) -> Checked {
@@ -1075,29 +491,11 @@ impl Wire {
         self.catch_up(A_WHILE).await?;
         fresh.ready();
         let view = &fresh.view;
-        // The one that just came may be dropped before it hears who is there.
-        let without_clients = |view: &SessionView| SessionView {
-            clients: Vec::new(),
-            ..view.clone()
-        };
-        ensure(view.queue.is_empty(), || HOST_STILL_QUEUES.into())?;
-        ensure(open_run(view).is_none(), || HOST_STILL_RUNS.into())?;
-        let app = &self.app;
-        let is_same = without_clients(app.told()) == without_clients(view);
-        ensure(is_same, || {
-            format!("{OTHER_FOLD}: {:?}, not {view:?}", app.told())
-        })?;
-        let is_idle = matches!(app.status, Status::Idle | Status::Error { .. });
-        ensure(is_idle && !app.is_working(), || {
-            format!("{NEVER_IDLE} as {:?}", app.status)
-        })?;
-        ensure(app.queue.panel_len(app.told()) == 0, || {
-            PANEL_NOT_EMPTY.into()
-        })?;
-        ensure(!self.notifications.waiting_for_drain(), || {
-            NEVER_NOTIFIED.into()
-        })?;
-        self.check_let_go()?;
+        let mut causes = view.root.runs.iter().map(|record| &record.cause);
+        self.tab.compacted |= causes.any(|cause| matches!(cause, RunCause::Compact { .. }));
+        self.tab.check_settled(view, &self.ran_before)?;
+        self.check_rerun(&view.root.runs)?;
+        let app = &self.tab.app;
         let shown = self.tab.queue.shown_config();
         ensure(shown == view.config, || {
             format!("{OTHER_CONFIG}: {:?}, not {shown:?}", view.config)
@@ -1109,15 +507,14 @@ impl Wire {
             format!("the user picked {:?}, not {thinking:?}", self.picked)
         })?;
         let draft = app.kept().draft.text;
-        let is_the_phones = self.phone_drafts && view.draft == PHONE_DRAFT;
         // A host that restarted may have an older one, which an empty box leaves alone.
         let is_older = self.restarted && draft.is_empty();
         let is_followed = self.restarted
             && view.draft.strip_prefix(&draft).is_some_and(|held| {
                 let mut held = held.split_whitespace();
-                held.all(|word| self.prompts.iter().any(|prompt| prompt.text == word))
+                held.all(|word| self.tab.prompts.iter().any(|prompt| prompt.text == word))
             });
-        let is_known = view.draft == draft || is_the_phones || is_older || is_followed;
+        let is_known = self.tab.is_known_draft(&view.draft) || is_older || is_followed;
         ensure(is_known, || {
             format!("{OTHER_DRAFT}: {:?}, not {draft:?}", view.draft)
         })?;
@@ -1126,117 +523,37 @@ impl Wire {
             format!("{OTHER_CONFIG}: {:?}, not {config:?}", view.config)
         })?;
         self.laptop.check().await?;
-        let mut causes = view.root.runs.iter().map(|record| &record.cause);
-        self.compacted |= causes.any(|cause| matches!(cause, RunCause::Compact { .. }));
-        self.check_runs(view)?;
-        self.check_words(view)?;
         self.check_prompts(view)
     }
 
-    /// A cancel hits only what the user saw, or another client named.
-    fn check_runs(&self, view: &SessionView) -> Checked {
-        self.check_rerun(&view.root.runs)?;
-        for record in &view.root.runs {
-            let is_cancelled = record.ended.as_ref().is_some_and(|end| {
-                let outcome = &end.outcome;
-                matches!(outcome, RunOutcome::Done { reason, .. } if *reason == DoneReason::Cancelled)
-            });
-            let items = record.cause.items();
-            let is_own = items.iter().any(|item| self.known.contains(item));
-            // A cut hits what it finds there, which nobody knew as they asked for it.
-            // A stop of what else was there hits the run of a result that nobody saw yet.
-            let is_woken = record.cause == RunCause::Wake && !self.stopped_items.is_empty();
-            let is_meant = self.rewound && !is_own
-                || is_woken
-                || self.stopped_runs.contains(&record.run)
-                || items.iter().any(|item| self.stopped_items.contains(item));
-            ensure(!is_cancelled || is_meant, || {
-                format!("the run {record:?} was cut, though nobody meant it")
-            })?;
-            let is_new =
-                |item: &&QueueItemId| self.known.contains(item) && !self.left_items.contains(item);
-            let is_left = is_cancelled && self.left_runs.contains(&record.run);
-            ensure(!is_left || !items.iter().any(|it| is_new(&it)), || {
-                format!("a prompt typed after Esc went with {record:?}")
-            })?;
-        }
-        Ok(())
-    }
-
-    /// Whether the user cut the run `word` is of.
-    fn is_left(&self, word: &str) -> bool {
-        let run = self.said_in.get(word);
-        let mut prompts = self.prompts.iter().filter(|prompt| prompt.text == word);
-        run.is_some_and(|run| self.left_runs.contains(run))
-            || prompts.any(|it| it.items.iter().any(|item| self.left_items.contains(item)))
-    }
-
-    /// The rows agree with the transcript.
-    fn check_words(&mut self, view: &SessionView) -> Checked {
+    /// No prompt ran twice or went with a host.
+    fn check_prompts(&self, view: &SessionView) -> Checked {
+        let tab = &self.tab;
         let told = transcript_words(view);
-        let shown = chat_words(&mut self.app);
-        let seen = format!("shown {shown:?}, told {told:?}");
-        for word in &told {
-            ensure(
-                shown.contains(word) || self.is_left(word) || self.compacted,
-                || format!("{word} does not show: {seen}"),
-            )?;
-        }
-        let common = |words: &Words, others: &Words| -> Words {
-            let is_placed = |word: &&String| others.contains(word) && !self.is_left(word);
-            words.iter().filter(is_placed).cloned().collect()
-        };
-        ensure(common(&told, &shown) == common(&shown, &told), || {
-            format!("{OUT_OF_ORDER}: {seen}")
-        })
-    }
-
-    /// No prompt is lost or ran twice, and each that ran has its bubble.
-    fn check_prompts(&mut self, view: &SessionView) -> Checked {
-        let told = transcript_words(view);
-        let shown = chat_words(&mut self.app);
-        let draft = self.app.input_box.buffer.value();
-        for prompt in &self.prompts {
-            let Prompt { text, fate, .. } = prompt;
+        let draft = tab.app.input_box.buffer.value();
+        for prompt in &tab.prompts {
+            let text = &prompt.text;
             let times = told.iter().filter(|word| *word == text).count();
             ensure(times < 2, || format!("{text} ran {times} times: {told:?}"))?;
             let is_drafted = words_of(&view.draft).any(|word| word == *text);
             // The box of the tab is the user's, and a rewind puts a prompt there.
-            let is_his = self.rewound || draft.contains(text);
+            let is_his = tab.rewound || draft.contains(text);
             ensure(is_his || times == 0 || !is_drafted, || {
                 format!("{LEFT_IN_THE_DRAFT} {text}: {:?}", view.draft)
             })?;
             ensure(times == 0 || !prompt.told, || {
                 format!("{text} ran, though the user was told that it did not")
             })?;
-            let mut runs = view.root.runs.iter().map(|record| record.cause.items());
-            let ran = runs.any(|items| items.iter().any(|item| prompt.items.contains(item)));
-            let ran_before = prompt.items.iter().any(|it| self.ran_before.contains(it));
-            let ran = ran || ran_before;
-            let is_dropped = self.resynced && *fate == Some(Fate::Dropped);
-            let is_accounted_for = prompt.told || draft.contains(text) || prompt.is_known();
-            ensure(ran || is_accounted_for || is_dropped, || {
-                format!("{text} is lost ({fate:?})")
-            })?;
             let has_ended = prompt.items.iter().any(|it| self.ended_before.contains(it));
-            let is_owed = prompt.by_tab
-                && fate.is_none()
-                && !(has_ended || self.rewound || self.compacted || draft.contains(text));
+            let is_owed =
+                prompt.by_tab && prompt.fate.is_none() && !(has_ended || is_his || tab.compacted);
             ensure(!is_owed || times == 1, || {
                 format!("{text} is lost with a host: {told:?}")
             })?;
-            // A cut on its way takes what the phone sends until it lands.
-            let is_cut = self.rewound && !prompt.by_tab && times == 0;
-            // A host stores no session before the first answer of a model.
-            let is_unstored = ran_before && times == 0;
-            let is_shown = shown.contains(text) || self.is_left(text) || is_cut || is_unstored;
-            ensure(!ran || fate.is_some() || self.compacted || is_shown, || {
-                format!("{text} ran and has no bubble: shown {shown:?}, told {told:?}")
-            })?;
         }
-        let own = told.iter().filter_map(|word| word.strip_prefix('p'));
-        let own: Vec<u32> = own.filter_map(|nth| nth.parse().ok()).collect();
-        ensure(self.rewound || own.is_sorted(), || {
+        let own = told.iter().filter_map(|word| word.strip_prefix(OWN_PROMPT));
+        let own: Vec<u64> = own.filter_map(|nth| nth.parse().ok()).collect();
+        ensure(tab.rewound || own.is_sorted(), || {
             format!("{OUT_OF_TURN}: {told:?}")
         })
     }
@@ -1266,21 +583,6 @@ fn known_model() -> StartConfig {
         model: Some(KNOWN_MODEL.into()),
         ..StartConfig::default()
     }
-}
-
-fn host_on(feed: Feed, script: &Script, censor: &Censor, storage: StateDir) -> LocalHost {
-    let registry = ToolRegistry::new();
-    registry.set_agent_hook(censor.clone());
-    let source = ToolSource {
-        plugin: Arc::from(WORK),
-    };
-    let _ = registry.register(Arc::new(Work), source);
-    let stack = ScriptedStack::with_registry(script.clone(), Arc::new(registry));
-    let settings = feed.params(storage.clone()).settings;
-    LocalHost::new(HostParams {
-        settings,
-        ..HostParams::new(Arc::new(stack), storage)
-    })
 }
 
 /// The machine of the user, which runs no session.
@@ -1350,21 +652,13 @@ fn play_until(
     steps: &[Step],
     end: impl AsyncFnOnce(Wire) -> Checked,
 ) -> Checked {
-    // Retries wait a random while.
-    fastrand::seed(SEED);
-    let runtime = Builder::new_current_thread()
-        .enable_time()
-        .start_paused(true)
-        .event_interval(1)
-        .build()
-        .map_err(|error| error.to_string())?;
-    runtime.block_on(async {
+    on_one_thread(async {
         let mut wire = Wire::new(feed, latency).await;
         for (at, step) in steps.iter().enumerate() {
             trace(format!("{step:?}"));
             let taken = wire.take(*step).await.and_then(|()| {
-                wire.note_sent();
-                wire.check()
+                wire.tab.note_sent();
+                wire.tab.check()
             });
             taken.map_err(|why| format!("after step {at}, {step:?}: {why}"))?;
         }
@@ -1454,16 +748,16 @@ impl Wire {
     /// The tab hears all there is by then, also of a session that is over.
     async fn hear_for(&mut self, time: Duration) {
         sleep(time).await;
-        while self.hear() {}
-        self.note_sent();
+        while self.tab.hear() {}
+        self.tab.note_sent();
     }
 
     fn flash(&self) -> &str {
-        self.app.flash_text().unwrap_or_default()
+        self.tab.app.flash_text().unwrap_or_default()
     }
 
     async fn said(&self) -> Vec<String> {
-        let view = self.phone.fold().await;
+        let view = self.tab.phone.fold().await;
         let transcript = view.root.transcript.iter();
         transcript
             .filter_map(|told| told.message.user_text().map(str::to_owned))
@@ -1471,11 +765,11 @@ impl Wire {
     }
 
     async fn runs(&self) -> usize {
-        self.phone.fold().await.root.runs.len()
+        self.tab.phone.fold().await.root.runs.len()
     }
 
     async fn is_woken(&self) -> bool {
-        let root = self.phone.fold().await.root;
+        let root = self.tab.phone.fold().await.root;
         root.runs.iter().any(|run| run.cause == RunCause::Wake)
     }
 }
@@ -1517,7 +811,7 @@ fn an_esc_offline_stops_the_run_once_the_host_is_back(away: Duration) {
             wire.take(Cancel).await?;
             wire.pipes.plug_in();
             wire.take(Rest).await?;
-            let view = wire.phone.fold().await;
+            let view = wire.tab.phone.fold().await;
             ensure(open_run(&view).is_none(), || HOST_STILL_RUNS.into())?;
             wire.settle().await
         },
@@ -1536,7 +830,7 @@ fn an_esc_offline_stops_the_run_once_the_host_is_back(away: Duration) {
 fn a_prompt_taken_back_offline_never_runs(sent: &[Step], takes_back: Step) {
     let steps = [&[Type, Rest, Say], sent, &[takes_back]].concat();
     wired(REMOTE_LATENCY, &steps, async |mut wire| {
-        let taken = wire.prompts[1].text.clone();
+        let taken = wire.tab.prompts[1].text.clone();
         sleep(A_REST).await;
         // Only once the run ahead of it is over could it start.
         wire.settle().await?;
@@ -1579,9 +873,9 @@ fn a_hold_of_wakes_outlives_its_subscription() {
 #[test]
 fn a_result_wakes_a_session_nobody_watches() {
     let steps = [Type, Rest, Call(Moved), Rest, Finish, Rest];
-    wired(REMOTE_LATENCY, &steps, async |wire| {
-        wire.tab.leave().await;
-        drop(wire.phone);
+    wired(REMOTE_LATENCY, &steps, async |mut wire| {
+        wire.tab.take_tab().leave().await;
+        drop(wire.tab.phone);
         sleep(LONG).await;
         end_work(0);
         sleep(A_WHILE).await;
@@ -1602,7 +896,7 @@ fn a_result_wakes_a_session_nobody_watches() {
     });
 }
 
-/// [`Wire::note_rest`] looks at the tab after each event of it.
+/// [`Desk`] looks at the tab after each event of it.
 #[test_case(&[EndWork(0), Rest, Finish] ; "in_its_run")]
 #[test_case(&[Finish, Rest, EndWork(0)] ; "behind_its_run")]
 fn the_end_of_a_task_says_that_a_run_follows(ends: &[Step]) {
@@ -1636,7 +930,7 @@ fn a_result_is_lost_with_its_host(goes: Step) {
         wired(latency, &steps, async |mut wire| {
             wire.settle().await?;
             ensure(!wire.is_woken().await, || WOKEN_BY_A_LOST_RESULT.into())?;
-            let root = wire.phone.fold().await.root;
+            let root = wire.tab.phone.fold().await.root;
             let told = root.transcript.iter();
             let ends = told.filter_map(|told| Some(told.message.settles()?.end));
             let ends: Vec<_> = ends.collect();
@@ -1706,15 +1000,15 @@ fn a_tab_that_leaves_waits_for_what_it_sent() {
     wired(
         REMOTE_LATENCY,
         &[Type, Rest, Finish, Rest, Type],
-        async |wire| {
-            let sent = wire.prompts[1].text.clone();
+        async |mut wire| {
+            let sent = wire.tab.prompts[1].text.clone();
             wire.tab.queue.close();
-            let Left { notes, is_told } = wire.tab.leave().await;
+            let Left { notes, is_told } = wire.tab.take_tab().leave().await;
             ensure(notes.is_empty() && is_told, || {
                 format!("the user is told {notes:?}")
             })?;
             sleep(A_REST).await;
-            let view = wire.phone.fold().await;
+            let view = wire.tab.phone.fold().await;
             let words = transcript_words(&view);
             ensure(words.contains(&sent), || {
                 format!("{sent} never ran: {words:?}")
@@ -1735,8 +1029,8 @@ fn a_tab_that_leaves_offline_says_what_never_went_out(away: Duration) {
         wire.unplug();
         sleep(away).await;
         wire.take(Type).await?;
-        let lost = wire.prompts[1].text.clone();
-        let Left { notes, is_told } = wire.tab.leave().await;
+        let lost = wire.tab.prompts[1].text.clone();
+        let Left { notes, is_told } = wire.tab.take_tab().leave().await;
         ensure(!is_told, || "nothing got there".into())?;
         ensure(notes.iter().any(|note| note.contains(&lost)), || {
             format!("{lost} is lost, and the user is told {notes:?}")
@@ -1759,8 +1053,8 @@ fn a_rewind_whose_answer_got_lost_ahead_of_its_cut_goes_on() {
             wire.take(Rest).await?;
             end_work(0);
             wire.take(Rest).await?;
-            let draft = wire.app.input_box.buffer.value();
-            ensure(draft == wire.prompts[0].text, || {
+            let draft = wire.tab.app.input_box.buffer.value();
+            ensure(draft == wire.tab.prompts[0].text, || {
                 format!(
                     "the input has {draft:?}, and the user is told {:?}",
                     wire.flash()
@@ -1781,10 +1075,10 @@ fn a_rewind_the_link_swallowed_cuts_once_the_host_is_back() {
         async |mut wire| {
             for step in [Rewind(1), Tick, Unplug, Type, Rest] {
                 wire.take(step).await?;
-                wire.note_sent();
+                wire.tab.note_sent();
             }
-            let cut = wire.prompts[1].text.clone();
-            let typed = wire.prompts[2].text.clone();
+            let cut = wire.tab.prompts[1].text.clone();
+            let typed = wire.tab.prompts[2].text.clone();
             let said = wire.said().await;
             ensure(said.contains(&cut), || "the host heard of it".into())?;
             wire.settle().await?;
@@ -1805,13 +1099,13 @@ fn a_shell_line_on_a_lost_link_is_told() {
         REMOTE_LATENCY,
         &[Type, Rest, Finish, Rest],
         async |mut wire| {
-            wire.type_command(SHELL_LINE);
+            wire.tab.type_command(SHELL_LINE);
             for step in [Tick, Unplug, Rest, PlugIn, Rest] {
                 wire.take(step).await?;
             }
-            let ran = wire.phone.fold().await.shells;
+            let ran = wire.tab.phone.fold().await.shells;
             ensure(ran.is_empty(), || format!("it ran late: {ran:?}"))?;
-            let told = wire.app.main_chat().last_message_text().to_owned();
+            let told = wire.tab.app.main_chat().last_message_text().to_owned();
             let is_told = told.starts_with(SHELL_LINE) && told.contains(MAY_HAVE_RUN);
             ensure(is_told, || format!("the user is told {told:?}"))
         },
@@ -1832,15 +1126,15 @@ fn a_prompt_that_waits_runs_once_after_a_restart(sent: &[Step], restarts: &[Step
             let start = Instant::now();
             for step in restarts {
                 wire.take(*step).await?;
-                wire.note_sent();
-                wire.check()?;
+                wire.tab.note_sent();
+                wire.tab.check()?;
             }
             ensure(start.elapsed() < REOPEN_PAUSE, || "that took long".into())?;
             wire.settle().await?;
-            let view = wire.phone.fold().await;
+            let view = wire.tab.phone.fold().await;
             let ran = transcript_words(&view).into_iter();
             let ran: Words = ran.filter(|word| word.starts_with('p')).collect();
-            let typed: Words = wire.prompts.iter().map(|it| it.text.clone()).collect();
+            let typed: Words = wire.tab.prompts.iter().map(|it| it.text.clone()).collect();
             ensure(ran == typed, || format!("{ran:?} ran, typed {typed:?}"))
         });
     }
@@ -1856,13 +1150,13 @@ fn a_prompt_of_a_session_that_is_closed_is_told() {
         let closed = wire.host.close(wire.session.clone()).await;
         closed.map_err(|error| error.to_string())?;
         wire.hear_for(A_WHILE).await;
-        let [ran, queued] = &wire.prompts[..] else {
+        let [ran, queued] = &wire.tab.prompts[..] else {
             return Err("two were typed".into());
         };
         ensure(!ran.told && queued.told, || {
             format!("the user is told {:?}", wire.flash())
         })?;
-        let left = wire.app.queue.panel_len(wire.app.told());
+        let left = wire.tab.app.queue.panel_len(wire.tab.app.told());
         ensure(left == 0, || PANEL_NOT_EMPTY.into())
     });
 }
@@ -1878,10 +1172,10 @@ fn a_tab_that_leaves_a_host_that_restarted_says_what_went_with_it() {
         wire.pipes.plug_in();
         wire.hear_for(A_REST).await;
         ensure(!wire.tab.is_finished(), || HOST_TASK_ENDED.into())?;
-        let queued = &wire.prompts[2].text;
-        let Left { notes, is_told } = wire.tab.leave().await;
+        let queued = wire.tab.prompts[2].text.clone();
+        let Left { notes, is_told } = wire.tab.take_tab().leave().await;
         ensure(!is_told, || "the host has none of it any more".into())?;
-        let told = notes.iter().filter(|note| note.contains(queued)).count();
+        let told = notes.iter().filter(|note| note.contains(&queued)).count();
         ensure(told == 1, || format!("the user is told {notes:?}"))
     });
 }
@@ -1894,7 +1188,7 @@ fn a_tab_that_leaves_offline_says_what_was_not_set() {
         sleep(A_TICK).await;
         wire.take(PickThinking(1)).await?;
         wire.take(Pass).await?;
-        let Left { notes, .. } = wire.tab.leave().await;
+        let Left { notes, .. } = wire.tab.take_tab().leave().await;
         ensure(notes.len() == 1, || format!("the user is told {notes:?}"))
     });
 }
@@ -1926,15 +1220,15 @@ fn a_session_that_is_over_ends_the_tab(over: Over) {
             Over::HostRefuses => Ok(()),
         };
         ended.map_err(|error| error.to_string())?;
-        wire.type_prompt();
-        wire.note_sent();
+        wire.tab.type_prompt();
+        wire.tab.note_sent();
         match over {
             Over::HostRefuses => wire.pipes.unplug(io::ErrorKind::PermissionDenied),
             Over::Closed | Over::DeletedOffline => wire.pipes.plug_in(),
         }
         wire.hear_for(A_WHILE).await;
         ensure(wire.tab.is_finished(), || "the tab goes on".into())?;
-        let lost = &wire.prompts[1];
+        let lost = &wire.tab.prompts[1];
         ensure(lost.told, || {
             format!(
                 "{} is lost, and the user is told {:?}",

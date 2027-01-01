@@ -15,8 +15,6 @@ use futures::future::{Fuse, FusedFuture};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use maki_agent::command::{COMMAND_PREFIX, COMPACT_NAME};
-#[cfg(test)]
-use maki_agent::{AgentEvent, Envelope};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
     ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, Command, CommandAck, CommandKey,
@@ -37,8 +35,6 @@ use tokio::time::{Instant, sleep_until};
 
 use super::port::{Acked, SessionPort};
 use super::shared_queue::{Asked, Drain, Posted, QueueFeed, mint_key};
-#[cfg(test)]
-use super::spoken::Speaker;
 use crate::animation::SPINNER_FRAME;
 
 pub(super) const DROPPED: &str = "Not sent";
@@ -317,9 +313,6 @@ fn merge(held: &mut Sequenced, next: &mut Sequenced) -> bool {
 }
 
 pub(super) struct TabHost {
-    /// Where the WP2 harness waits for the drain of a run.
-    #[cfg(test)]
-    drains: Option<Speaker>,
     /// An attached session as its host stores it. Sealed for any other.
     saved: Recorder,
     queue: QueueFeed,
@@ -373,8 +366,6 @@ impl TabHost {
         updates: UnboundedSender<HostUpdate>,
     ) -> Self {
         Self {
-            #[cfg(test)]
-            drains: None,
             saved: Recorder::default(),
             queue,
             posted,
@@ -390,14 +381,6 @@ impl TabHost {
             catch_up: Some(CatchUp::attaching()),
             bodies: LiveBodies::default(),
             rewind_taken: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn telling_drains(self, drains: Speaker) -> Self {
-        Self {
-            drains: Some(drains),
-            ..self
         }
     }
 
@@ -811,17 +794,6 @@ impl TabHost {
     }
 
     fn tell(&self, update: HostUpdate) {
-        // The WP2 harness waits for each drain among what the agent says.
-        #[cfg(test)]
-        if let HostUpdate::Drained { run_id } = update
-            && let Some(drains) = &self.drains
-        {
-            drains.say(Envelope {
-                event: AgentEvent::QueueDrained,
-                subagent: None,
-                run_id: run_id.unwrap_or_default(),
-            });
-        }
         let _ = self.updates.send(update);
     }
 

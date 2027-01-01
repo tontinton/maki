@@ -24,7 +24,7 @@ use maki_server::projection::{Projected, changed_inboxes, spent_by_model};
 use maki_server::stored_message_id;
 use maki_server::testing::stored_view;
 use maki_storage::id::MakiId;
-use maki_storage::sessions::{SessionClaim, SessionMeta, StoredThinking, StoredWriters};
+use maki_storage::sessions::{SessionClaim, StoredThinking, StoredWriters};
 
 use super::plugin_picker::PluginPicker;
 use super::session_state::SessionState;
@@ -262,13 +262,8 @@ impl App {
         self.saved = saved;
     }
 
-    /// Takes another session into the tab, for the model of the tabs, whose tabs are not opened
-    /// by a request yet. Returns it for the host to take over.
-    pub(crate) fn apply_loaded_session(
-        &mut self,
-        mut open: OpenSession,
-        model: &Model,
-    ) -> OpenSession {
+    /// Takes another session into the tab.
+    pub(super) fn apply_loaded_session(&mut self, mut open: OpenSession, model: &Model) {
         self.leave();
         self.saved = Recorder::default();
         let is_another = open.session.id != self.state.id;
@@ -288,25 +283,6 @@ impl App {
         self.shared_history = None;
         self.pending_rewind = None;
         self.open_alone();
-        open
-    }
-
-    /// The same with a new session, on the settings of the one before.
-    pub(crate) fn apply_new_session(&mut self) -> OpenSession {
-        let state = &self.state;
-        let cwd = state.cwd.to_string_lossy();
-        let mut open = OpenSession::fresh(&state.model.spec(), &cwd, &self.storage);
-        open.session.meta = SessionMeta {
-            mode: Some(state.mode.into()),
-            thinking: Some(state.thinking_intent().into()),
-            thinking_explicit: state.thinking_explicit,
-            fast: state.fast_intent(),
-            workflow: state.workflow,
-            yolo: self.permissions.yolo_without_rules(),
-            ..SessionMeta::default()
-        };
-        let model = state.catalog_model().clone();
-        self.apply_loaded_session(open, &model)
     }
 
     pub(super) fn reset_ui_chrome(&mut self) {

@@ -1,44 +1,70 @@
-//! Where the tab leaves its session, and how the next one comes up: `/new`, a load, a
-//! reload, a quit and a crash.
+//! The host of a process, and how sessions come and go on it: `/new`, a pick, a reload, a
+//! quit and a crash.
 
+use std::collections::VecDeque;
 use std::mem;
+use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use maki_agent::channel::try_recv;
-use maki_agent::{RunTracker, SessionMailbox};
-use maki_config::UiConfig;
+use futures::future::join_all;
+use maki_agent::{Envelope, SessionEndReason, SessionMailbox};
+use maki_lua::EventHandle;
 use maki_lua::test_support::{RequestProbe, probed_event_handle};
-use maki_lua::{InputRulesReader, KeymapReader, LuaCommandReader};
-use maki_protocol::SessionId;
-use maki_server::AttachingHost;
-use maki_server::persist::{GAP, Taken};
+use maki_protocol::{
+    ApiError, ListFilter, OpenSession, SameProcess, SessionApi, SessionId, StartConfig,
+};
+use maki_server::persist::GAP;
 use maki_server::testing::sessions::{
-    Checked, Held, end_work, ensure, hosts_fall_behind, hosts_go_on, is_working, pick, stop_work,
+    Censor, Checked, Held, end_work, ensure, hosts_fall_behind, hosts_go_on, pick, stop_work,
     work_ignores_stops,
 };
+use maki_server::{HostParams, HostSettings, LocalHost, LuaHost, SHUTDOWN_LIMIT};
 use maki_storage::id::MakiId;
-use maki_storage::input_history::InputHistory;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::sleep;
 
 use super::Feed;
-use super::checks::{is_in_turn, same_draft};
+use super::desk::{A_TICK, Desk, MAX_ROUNDS, Phone};
 use super::disk::Disk;
-use super::script::Script;
-use super::stored::{Wanted, check_alone, check_file, check_kept, check_opened};
-use super::world::{
-    A_TICK, CWD, Fate, Goad, Left, MAX_ROUNDS, Phone, Prompt, Words, World, chat_words,
-    message_words,
-};
-use crate::agent::{AgentDeps, TabSession, TabStart};
+use super::overheard::Overheard;
+use super::script::{Script, stack};
+use super::stored::{Wanted, boxed, check_alone, check_kept};
+use super::world::{CWD, Fired, Tab, World};
+use crate::agent::{Left, RemoteTab};
 use crate::app::App;
-use crate::components::{Status, test_model};
-use crate::event_loop::SessionTab;
-use crate::{AppSession, OpenSession};
+use crate::app::session::policy;
+use crate::app::tests::own_client;
+use crate::event_loop::SessionStatus;
+use crate::{AppSession, TabLeft};
 
-const NEW_COMMAND: &str = "/new!";
-const STILL_THE_OLD_SESSION: &str = "/new opened no session";
-const NEVER_ENDS: &str = "a session the tab left never ends";
-const NOT_GIVEN_BACK: &str = "nobody gives the session back";
+/// A host opens a session only on a model it can look up.
+pub(in crate::agent) const KNOWN_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
+const NEW_COMMAND: &str = "/new";
+/// As long as a UI that goes waits for a host that hangs.
+const HANGS: Duration = Duration::from_secs(3);
+/// The pace at which the model and the work of its calls end a session nobody is on. Shorter
+/// than the grace in which another client binds its stream again.
+const A_ROUND: Duration = Duration::from_secs(1);
+const ASKED_FOR_NONE: &str = "/new asked the host for no session";
+const NEVER_ENDS: &str = "a session nobody is on never ends";
+const NOT_TOLD: &str = "a session did not hear all its tab had to say as the user left it";
+const HELD_UP: &str = "a session held up the end of its process";
+const OTHER_BOX: &str = "the input has";
+const OF_NO_TAB: &str = "what a UI leaves is of one of its tabs";
+const NEVER_WRITTEN: &str = "the process ends, and no disk has these sessions";
+
+/// What a UI and its host leave behind.
+struct Gone {
+    /// What opens the tabs again.
+    left: Vec<TabLeft>,
+    /// What the user hears of what never got to the host.
+    unsent: Vec<String>,
+    /// They hold the results no run read yet.
+    mailboxes: Vec<SessionMailbox>,
+}
 
 /// How a process lets go of its sessions.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,344 +75,435 @@ pub(super) enum End {
     Hung,
 }
 
-/// A tab on `open`, as the event loop brings one up.
-pub(super) fn open_tab(
-    disk: &Disk,
-    host: &Arc<AttachingHost>,
-    script: &Script,
-    mut open: OpenSession,
-) -> (SessionTab, RequestProbe) {
-    let (handle, plugins) = probed_event_handle();
-    let mut app = App::new(
-        &test_model(),
-        &mut open.session,
-        disk.storage.clone(),
-        Arc::default(),
-        LuaCommandReader::empty(),
-        KeymapReader::empty(),
-        InputRulesReader::empty(),
-        Arc::clone(&disk.writer),
-        UiConfig::default(),
-        InputHistory::default(),
-        host.permissions(),
-        handle.clone(),
-    );
-    let deps = AgentDeps {
-        host: Arc::clone(host),
-        connector: Some(Arc::new(script.clone())),
-    };
-    let mut session = TabSession::open(TabStart::of(&app, open), handle, deps);
-    session.apply_to_app(&mut app);
-    session.show_opened(&mut app);
-    if app.has_something_to_restore() {
-        app.restore_resumed_session();
-    }
-    (SessionTab::new(app, session), plugins)
+/// What ends with a process: its host, its model and its plugins.
+pub(super) struct Process {
+    pub(super) host: Arc<LocalHost>,
+    pub(super) script: Script,
+    pub(super) censor: Censor,
+    handle: EventHandle,
+    plugins: RequestProbe,
+    /// What plugins heard, until the world looks at it.
+    pub(super) fired: VecDeque<Fired>,
+    /// What the agents say ahead of their host, each with the number of its session.
+    pub(super) said: UnboundedReceiver<(usize, MakiId, Envelope)>,
+    opened: Arc<AtomicUsize>,
 }
 
-impl World {
-    /// What the world knows of the session it is about to leave, with `draft` in the box.
-    fn about_to_leave(&mut self, draft: String) -> (Left, SessionMailbox, Words) {
-        let shown = chat_words(&mut self.tab.app);
-        let mailbox = self.tab.session().mailbox().clone();
-        let id = mailbox.session_id();
-        let is_untouched = !self.is_touched && !self.overheard.is_changed(id);
-        let taken_back = self.prompts.iter();
-        let taken_back =
-            taken_back.filter(|it| it.by_tab && matches!(it.fate, Some(Fate::Removed | Fate::Cut)));
-        let left = Left {
-            id,
-            prompts: self.unsaid_so_far(),
-            taken_back: taken_back.map(|prompt| prompt.text.clone()).collect(),
-            said: self.said.clone(),
-            history: Arc::clone(&self.tab.session().history),
-            heard: None,
-            plan: self.tab.app.kept().plan,
-            has_planned: self.has_planned,
-            wanted: self.wanted.clone(),
-            draft,
-            rested: self.rested,
-            opened: self.opened.clone(),
-            is_untouched,
-            is_reordered: self.is_reordered,
-            sealed: None,
+impl Process {
+    pub(super) fn new(
+        disk: &Disk,
+        (feed, tail): (Feed, u32),
+        script: Script,
+        censor: Censor,
+    ) -> Self {
+        let (handle, plugins) = probed_event_handle();
+        let (tell, said) = unbounded_channel();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&opened);
+        let lua = LuaHost::shared(handle.clone()).overheard(move |id| {
+            let nth = count.fetch_add(1, Ordering::Relaxed) + 1;
+            let tell = tell.clone();
+            Arc::new(move |envelope: &Envelope| {
+                let _ = tell.send((nth, id, envelope.clone()));
+            })
+        });
+        let stack = stack(&script, &censor).keeping(tail);
+        let host = LocalHost::new(HostParams {
+            is_tui: true,
+            lua: Some(lua),
+            writer: Some(Arc::clone(&disk.writer)),
+            settings: HostSettings {
+                ends_left: true,
+                earlier_bytes: None,
+                custom_commands: false,
+                ..feed.settings()
+            },
+            ..HostParams::new(Arc::new(stack), disk.storage.clone())
+        });
+        Self {
+            host: Arc::new(host),
+            script,
+            censor,
+            handle,
+            plugins,
+            fired: VecDeque::new(),
+            said,
+            opened,
+        }
+    }
+
+    pub(super) fn listen(&mut self) {
+        while let Some(fired) = self.plugins.try_recv_autocmd() {
+            self.fired.push_back(fired);
+        }
+    }
+
+    /// What `asked` comes to. A session that opens or ends waits for what plugins answer.
+    async fn served<T>(&mut self, asked: impl Future<Output = T>) -> T {
+        let mut asked = pin!(asked);
+        loop {
+            tokio::select! {
+                biased;
+                done = &mut asked => return done,
+                () = sleep(A_TICK) => self.listen(),
+            }
+        }
+    }
+
+    /// As the event loop opens what a tab asks for, and another client beside it.
+    async fn open(
+        &mut self,
+        request: OpenSession,
+        disk: &Disk,
+    ) -> Result<(App, RemoteTab, Phone), ApiError> {
+        let host = Arc::clone(&self.host);
+        let opens = async move {
+            let info = host.open(request).await?;
+            let (api, way) = (Arc::clone(&host) as Arc<dyn SessionApi>, SameProcess);
+            let (id, cwd) = (info.id.clone(), info.cwd.clone());
+            let (tab, view) = RemoteTab::open(api, Arc::new(way), id, cwd).await?;
+            let phone = Phone::attach(&host, info.id).await;
+            Ok::<_, ApiError>((info.cwd, tab, view, phone))
         };
-        (left, mailbox, shown)
+        let (cwd, tab, view, phone) = self.served(opens).await?;
+        let (storage, writer) = (disk.storage.clone(), Arc::clone(&disk.writer));
+        let client = own_client(storage, writer, self.handle.clone());
+        let app = tab.app(&cwd, view, client);
+        tab.queue.read_permission_rules();
+        Ok((app, tab, phone))
     }
 
-    pub(super) async fn start_new(&mut self) {
-        // The command takes the place of what was in the box.
-        self.is_touched |= !self.tab.app.kept().draft.text.is_empty();
-        let (left, mailbox, shown) = self.about_to_leave(String::new());
-        self.type_command(NEW_COMMAND);
-        if self.tab.app.state.session.id == left.id {
-            self.failed = Some(STILL_THE_OLD_SESSION.into());
-            return;
-        }
-        self.left_behind(left, &mailbox, shown).await;
+    async fn has_open(&self, id: MakiId) -> Result<bool, String> {
+        let live = ListFilter {
+            live_only: true,
+            ..ListFilter::default()
+        };
+        let live = self.host.list(live).await;
+        let id = id.to_string();
+        let live = live.map_err(|error| error.to_string())?;
+        Ok(live.iter().any(|open| open.id.0 == id))
     }
+}
 
-    /// The session before ends with its work, as the plugin host stops it.
-    async fn left_behind(&mut self, left: Left, mailbox: &SessionMailbox, shown: Words) {
-        stop_moved(mailbox);
-        self.left.push(left);
-        self.start_over(shown);
-        let host = Arc::clone(&self.phone.host);
-        let phone = Phone::attach(&host, self.session_id()).await;
-        let before = mem::replace(&mut self.phone, phone);
-        if let Some(session) = self.left.last_mut().filter(|_| self.feed == Feed::Kept) {
-            session.heard = Some(before);
+/// The plugin host stops what moved to the background as its session ends.
+fn stop_moved(session: MakiId) {
+    if let Ok(mailbox) = SessionMailbox::open(session) {
+        for call in mailbox.outstanding_receipts() {
+            mailbox.cancel_call(&call);
         }
-        hosts_go_on();
+    }
+}
+
+pub(in crate::agent) fn new_session(id: Option<MakiId>, cwd: PathBuf) -> OpenSession {
+    OpenSession::New {
+        id: id.map(|id| SessionId(id.to_string())),
+        cwd,
+        policy: policy(),
+        config: StartConfig {
+            model: Some(KNOWN_MODEL.into()),
+            ..StartConfig::default()
+        },
+        mcp_servers: Vec::new(),
+    }
+}
+
+pub(in crate::agent) fn resume(id: MakiId) -> OpenSession {
+    OpenSession::Resume {
+        id: SessionId(id.to_string()),
+        cwd: None,
+        policy: policy(),
+        config: StartConfig::default(),
+        mcp_servers: Vec::new(),
+    }
+}
+
+/// A tab on the session that `request` opens, in which its user `wanted` all that. The world
+/// knows of it what its file says so far.
+pub(super) async fn open_tab(
+    (process, disk, overheard): (&mut Process, &Disk, &mut Overheard),
+    request: OpenSession,
+    wanted: Wanted,
+) -> Result<Tab, String> {
+    let stored = match &request {
+        OpenSession::Resume { id, .. } => id.0.parse().ok(),
+        _ => None,
+    };
+    let had = stored.and_then(|id| disk.document(id));
+    let opened = stored.and_then(|id| disk.file(id));
+    let is_ahead = stored.is_some_and(|id| disk.writer.owes(id));
+    let held = stored.map_or_else(Held::default, |id| disk.held(id));
+
+    let opens = process.open(request, disk).await;
+    let (app, tab, phone) = opens.map_err(|error| error.to_string())?;
+    let nth = process.opened.load(Ordering::Relaxed);
+    let (id, had) = (tab.session(), had.as_deref());
+    overheard.took((nth, id), app.told(), had, held);
+    let desk = Desk::new((app, tab), phone, (&process.script, &process.censor), false);
+    let mut tab = Tab::new(desk, nth, wanted, opened);
+    if let Some(had) = had {
+        tab.held.clone_from(&had.meta.queued_messages);
+        // What waits for a result starts by itself.
+        tab.is_touched = is_ahead
+            || !had.meta.queued_messages.is_empty()
+            || !had.meta.pending_background.is_empty();
+        let expected = boxed(&had.meta, had.meta.queued_messages.len());
+        let text = &tab.boxed;
+        ensure(*text == expected, || {
+            format!("{OTHER_BOX} {text:?}, and the session kept {expected:?}")
+        })?;
+        tab.check_restored(had)?;
+    }
+    Ok(tab)
+}
+
+impl Tab {
+    /// As the event loop lets go of a session, which then ends once it has no work. The other
+    /// client goes too, or the host would keep the session for that one.
+    fn leave(&mut self) {
+        let app = &mut self.desk.app;
+        app.stay();
+        app.leave();
+        let (tab, goes) = (self.desk.take_tab(), self.desk.phone.leave());
+        self.leaving = Some(tokio::spawn(async move {
+            let left = tab.leave().await;
+            goes.await;
+            left
+        }));
     }
 
     /// What the user sent and nobody took back.
-    pub(super) fn unsaid_so_far(&self) -> Vec<String> {
-        let sent = self.prompts.iter().filter(|prompt| prompt.is_sent());
+    pub(super) fn unsaid(&self) -> Vec<String> {
+        let sent = self.desk.prompts.iter().filter(|prompt| prompt.is_sent());
         sent.map(|prompt| prompt.text.clone()).collect()
     }
 
-    fn session_id(&self) -> SessionId {
-        SessionId(self.tab.app.state.session.id.to_string())
+    /// Of those, what no crash may take once the host had its time. One a run took goes out
+    /// again only as the tab hears of its rewind.
+    fn sent_for_good(&self) -> Vec<String> {
+        let sent = self.desk.prompts.iter();
+        let sent = sent.filter(|it| it.is_sent() && !it.awaits_cut && !it.was_dropped);
+        sent.map(|prompt| prompt.text.clone()).collect()
+    }
+}
+
+impl World {
+    async fn open(&mut self, request: OpenSession, wanted: Wanted) -> Result<Tab, String> {
+        let on = (&mut self.process, &self.disk, &mut self.overheard);
+        open_tab(on, request, wanted).await
     }
 
-    /// The tab took another session, or its own again, and what was `shown` is of the
-    /// one before. What the file of this one has may show all the same, and what waited
-    /// in there goes out again.
-    fn start_over(&mut self, shown: Words) {
-        // Plugins heard the session end, and any turn with it.
-        while self.plugins.try_recv_autocmd().is_some() {}
-        self.in_turn = false;
-        self.turns = 0;
-        self.heard.clear();
-        self.spoken.clear();
-        self.runs = RunTracker::default();
-        self.goad = Goad::Off;
-        self.stale
-            .extend(self.said_in.drain().map(|(word, _)| word));
-        self.stale
-            .extend(self.prompts.drain(..).map(|prompt| prompt.text));
-        self.stale.extend(self.script.words());
-        self.stale.extend(shown);
-        self.waiting.clear();
-        self.committed.clear();
-        self.said.clear();
-        self.undrained = false;
-        self.has_rested = false;
-        self.left_wake = false;
-        self.is_held = false;
-        self.has_planned = false;
-        self.compacted = false;
-        self.rewound = false;
-        self.phone_drafts = false;
-        self.take_story();
+    fn is_idle(&self) -> bool {
+        SessionStatus::of(&self.tab.desk.app) == SessionStatus::Idle
+    }
 
-        let session = Arc::clone(&self.tab.app.state.session);
-        let waiting = &session.meta.queued_messages;
-        self.is_reordered = !is_in_turn(waiting);
-        let kept: Words = session.messages().iter().flat_map(message_words).collect();
-        self.stale
-            .retain(|word| !kept.contains(word) && !waiting.contains(word));
-        for text in waiting {
-            self.prompts.push(Prompt::sent(text.clone(), true));
+    /// The tab on screen makes way for `next`. It goes, or stays behind.
+    fn go_to(&mut self, next: Tab, leaves: bool) {
+        let mut before = mem::replace(&mut self.tab, next);
+        if leaves {
+            before.leave();
         }
+        self.others.push(before);
     }
 
-    /// The world knows of the session on screen what its file says so far.
-    pub(super) fn take_story(&mut self) {
-        let app = &self.tab.app;
-        let session = &app.state.session;
-        self.opened = self.disk.file(session.id);
-        let file = AppSession::read_only(session.id, &self.disk.storage).ok();
-        let held = file.as_ref().map(|file| Held::of(file, &self.disk.storage));
-        let mut held = held.and_then(Result::ok).unwrap_or_default();
-        if self.is_ahead {
-            held.add(session);
-        }
-        let nth = self.tab.session().spoken.session;
-        self.overheard.took(nth, session, held);
-        self.wanted = Wanted::of(session);
-        let meta = &session.meta;
-        // Both start something by themselves.
-        self.is_touched = self.is_ahead
-            || !meta.queued_messages.is_empty()
-            || !meta.pending_background.is_empty();
-        self.is_ahead = false;
-        self.rested = self.overheard.moments(session.id);
-    }
-
-    /// The user picks a session he left. A tab that has one worth keeping opens it in
-    /// another, which looks like `/new` first.
-    pub(super) async fn load(&mut self, nth: u8) -> Checked {
-        let Some(at) = pick(nth, self.left.len()) else {
-            return Ok(());
-        };
-        if !self.tab.app.is_blank() || self.tab.app.status != Status::Idle {
-            self.start_new().await;
-        }
-        let left = self.left.remove(at);
-        let id = left.id;
-        self.disk.unblock();
-        self.until_let_go(id).await?;
-        // What it still said comes to nobody by now.
-        while self.tap() {}
-        self.check_left(left).await?;
-        // The clock ran on as the writers worked, and with it the time a client has to
-        // bind its dropped stream again.
-        self.phone.look().await;
-        let Ok(open) = OpenSession::load(id, &self.disk.storage) else {
-            return Ok(());
-        };
-        self.take_over(open).await;
-        self.check_restored()
-    }
-
-    /// The tab goes on with `open` in place of its session.
-    pub(super) async fn take_over(&mut self, open: OpenSession) {
-        let draft = self.tab.app.kept().draft.text;
-        let (left, mailbox, shown) = self.about_to_leave(draft);
-        let claimed = self.tab.app.apply_loaded_session(open, &test_model());
-        self.tab.attach(claimed, None);
-        self.left_behind(left, &mailbox, shown).await;
-    }
-
-    /// The user waits for as long as the work does that ignores its stop.
-    async fn until_let_go(&mut self, id: MakiId) -> Checked {
-        if let Some(left) = self.tab.session().leaving(id) {
-            if self.is_deaf {
-                while end_work(0) {}
-            }
-            self.until(|_| left.is_cancelled()).await?;
-        }
+    /// As with the event loop, a session that works stays open behind the next one.
+    pub(super) async fn start_new(&mut self) -> Checked {
+        let desk = &mut self.tab.desk;
+        // The command takes the place of what was in the box.
+        self.tab.is_touched |= !desk.app.kept().draft.text.is_empty();
+        desk.type_command(NEW_COMMAND);
+        let request = desk.asked.take().ok_or(ASKED_FOR_NONE)?;
+        let wanted = self.tab.wanted().without_a_file();
+        let next = self.open(*request, wanted).await?;
+        let is_idle = self.is_idle();
+        self.go_to(next, is_idle);
+        hosts_go_on();
         Ok(())
     }
 
-    /// Until a host wrote what its session ended with. The writers run on the real clock,
-    /// so each round waits for them too.
-    async fn until(&mut self, ended: impl Fn(&Self) -> bool) -> Checked {
+    /// The user picks another session. It is open behind this one, or he left it, and then it
+    /// opens from its file. Only a blank tab makes way for it.
+    pub(super) async fn load(&mut self, nth: u8) -> Checked {
+        let Some(at) = pick(nth, self.others.len()) else {
+            return Ok(());
+        };
+        let mut next = self.others.remove(at);
+        if !next.is_open() {
+            let id = next.desk.id;
+            self.disk.unblock();
+            self.until_ended(id).await?;
+            // What it still said comes to nobody by now.
+            while self.tap() {}
+            self.hear_plugins()?;
+            if let Some(leaving) = next.leaving.take().filter(|_| next.sealed.is_none()) {
+                let left = leaving.await.map_err(|error| error.to_string())?;
+                ensure(left.is_told, || format!("{NOT_TOLD}: {:?}", left.notes))?;
+            }
+            self.check_ended(&next, End::InTime)
+                .map_err(|why| format!("in a session left: {why}"))?;
+            let Some(had) = self.disk.document(id) else {
+                return Ok(());
+            };
+            next = self.open(resume(id), Wanted::of(&had)).await?;
+        }
+        let is_blank = self.tab.desk.app.is_blank() && self.is_idle();
+        self.go_to(next, is_blank);
+        Ok(())
+    }
+
+    /// A session nobody is on ends by itself once it has no work. Its run and its calls end
+    /// as all else does, which a step moves.
+    pub(super) async fn until_ended(&mut self, id: MakiId) -> Checked {
         for _ in 0..MAX_ROUNDS {
-            if ended(self) {
+            if !self.process.has_open(id).await? {
+                self.disk.writer.flush().await;
                 return Ok(());
             }
-            // A run waits for what plugins answer it.
+            sleep(A_ROUND).await;
             self.hear_plugins()?;
-            sleep(A_TICK).await;
-            self.disk.writer.flush().await;
+            let _ = self.process.script.end(None) || end_work(0);
         }
         Err(NEVER_ENDS.into())
     }
 
-    /// Lets go of every session the way the event loop does as it shuts down, and returns
-    /// the one on screen.
-    async fn shut_down(&mut self, end: End) -> Result<Taken, String> {
+    /// As the event loop ends: each tab says what it still has to say and lets go, and then
+    /// the host ends every session.
+    async fn shut_down(&mut self, end: End, plugins: SessionEndReason) -> Result<Gone, String> {
         if end == End::Hung {
             hosts_fall_behind();
         }
-        self.tab.session().queue.sync_hold(true);
-        self.tab.app.silence_plugins();
-        self.tab.app.leave();
-        self.tab.session().cancel_all();
-        stop_moved(self.tab.session().mailbox());
-        if end == End::Hung {
-            sleep(A_TICK).await;
-        } else {
-            let left: Vec<_> = self.left.iter().map(|left| left.id).collect();
-            let left = left.into_iter();
-            let left: Vec<_> = left
-                .filter_map(|id| self.tab.session().leaving(id))
-                .collect();
-            let ended = self.until(|world| {
-                world.tab.session().is_finished() && left.iter().all(|left| left.is_cancelled())
-            });
-            // The clock is paused, and leaps to any deadline while the disk is at work. So the
-            // rounds stand for the time the event loop waits.
-            ensure(ended.await.is_ok() || self.is_deaf && is_working(), || {
-                NEVER_ENDS.into()
-            })?;
+        let (mut left, mut tabs) = (Vec::new(), Vec::new());
+        for tab in self.tabs_mut().filter(|tab| tab.is_open()) {
+            let desk = &mut tab.desk;
+            desk.queue.sync_hold(true);
+            desk.app.stay();
+            left.push(desk.app.tab_left());
+            desk.app.leave();
+            tabs.push(desk.take_tab().part());
         }
-        let taken = self.tab.app.saved.take().ok_or(NOT_GIVEN_BACK)?;
-        self.phone.host.seal_sessions();
-        // The tab is gone before it heard what is left.
-        while let Ok((session, envelope)) = try_recv(&mut self.tab.session_mut().spoken.rx) {
-            self.overhear(session, &envelope);
+        let parted = join_all(tabs).await.into_iter();
+        let unsent = parted.flat_map(|Left { notes, .. }| notes).collect();
+        let live = self.tabs().filter(|tab| tab.sealed.is_none());
+        live.for_each(|tab| stop_moved(tab.desk.id));
+        let host = Arc::clone(&self.process.host);
+        let mut ended = match end {
+            End::InTime => {
+                let ends = async move { host.shutdown(plugins, SHUTDOWN_LIMIT).await };
+                self.process.served(ends).await
+            }
+            End::Hung => host.shutdown(plugins, HANGS).await,
+        };
+        ensure(ended.all_ended || end == End::Hung, || HELD_UP.into())?;
+        self.hear_plugins()?;
+        while self.tap() {}
+        for tab in &mut left {
+            tab.keep_draft(&mut ended.drafts);
         }
-        Ok(taken)
+        Ok(Gone {
+            left,
+            unsent,
+            mailboxes: ended.mailboxes,
+        })
     }
 
-    /// What the process lets go of is all the world knows, in memory and on disk.
-    async fn quit(&mut self, end: End) -> Result<(Taken, Words), String> {
-        let draft = self.tab.app.kept().draft.text;
-        let (mut left, _, shown) = self.about_to_leave(draft);
-        let taken = self.shut_down(end).await?;
-        if !left.is_untouched {
-            self.check_end(&left, &taken.session, end)
+    /// What the process lets go of is all the world knows.
+    async fn quit(&mut self, end: End, plugins: SessionEndReason) -> Result<Gone, String> {
+        let gone = self.shut_down(end, plugins).await?;
+        self.disk.writer.flush().await;
+        let hears_all = end == End::InTime && self.feed == Feed::Kept;
+        for tab in self.tabs_mut().filter(|tab| tab.sealed.is_none()) {
+            // The other client of one that the user left is gone.
+            tab.is_heard = hears_all && tab.leaving.is_none();
+            if tab.is_heard {
+                tab.desk.phone.look().await;
+            }
+        }
+        for tab in self.tabs() {
+            self.check_ended(tab, end)
                 .map_err(|why| format!("as the process ends: {why}"))?;
         }
-        self.disk.writer.flush().await;
-        if self.disk.is_well() {
-            self.check_on_disk(&taken.session)?;
-        }
-        if !self.left.is_empty() {
-            // What was left is looked at below, so it must have reached the disk.
-            self.disk.unblock();
-        }
-        for mut left in mem::take(&mut self.left) {
-            left.heard = left.heard.filter(|_| end == End::InTime);
-            self.check_end_on_disk(&mut left, end).await?;
-            // The next process can load it, while what still runs here goes on.
-            left.sealed = Some(self.disk.file(left.id));
-            self.left.push(left);
-        }
-        left.heard = None;
-        Ok((taken, shown))
+        Ok(gone)
     }
 
-    /// The process starts over with what the last one hands it: each session from
-    /// memory, and the answers no run read yet.
+    /// The process starts over with what the last one hands it: what opens each tab again, the
+    /// writer, and the answers no run read yet.
     pub(super) async fn reload(&mut self, end: End) -> Checked {
-        let draft = self.tab.app.kept().draft;
-        let (taken, shown) = self.quit(end).await?;
+        let Gone {
+            left,
+            unsent,
+            mailboxes,
+        } = self.quit(end, SessionEndReason::Reload).await?;
         if end == End::Hung {
             self.was_hung = true;
-            // It cut and dropped things the host never heard of.
-            self.overheard.is_back(&taken.session);
+            // Some of them it cut and dropped, and their hosts never heard of it.
+            let stored = self.tabs();
+            let stored = stored.filter_map(|tab| self.disk.document(tab.desk.id));
+            for stored in stored.collect::<Vec<_>>() {
+                self.overheard.is_back(&stored);
+            }
         }
-        self.is_ahead = !taken.is_on_disk;
-        self.stand_up(OpenSession::from(taken), shown).await;
-        same_draft(&draft, &self.tab.app.kept().draft)
+        // The next process can open what the user left, while what still runs here goes on.
+        let disk = &self.disk;
+        for tab in self.others.iter_mut().filter(|tab| tab.sealed.is_none()) {
+            tab.sealed = Some(disk.file(tab.desk.id));
+        }
+        self.next_process();
+        let mut tabs = Vec::new();
+        for left in left {
+            tabs.push(self.reopen(left, &unsent).await?);
+        }
+        hosts_go_on();
+        drop(mailboxes);
+        self.others.retain(|tab| tab.leaving.is_some());
+        self.others.iter_mut().for_each(|tab| tab.nth = 0);
+        let mut tabs = tabs.into_iter();
+        if let Some(tab) = tabs.next() {
+            self.tab = tab;
+        }
+        self.others.extend(tabs);
+        Ok(())
+    }
+
+    /// As whoever goes on after the UI does. A session with a message comes back from its
+    /// file, or from the writer that owes it. Any other starts anew with all the tab had. What
+    /// its user sent is in the box, or he heard that it never went out.
+    async fn reopen(&mut self, left: TabLeft, unsent: &[String]) -> Result<Tab, String> {
+        let TabLeft {
+            id,
+            cwd,
+            config,
+            draft,
+            ..
+        } = left;
+        if let Some(had) = self.disk.document(id) {
+            return self.open(resume(id), Wanted::of(&had)).await;
+        }
+        let is_it = |tab: &&Tab| tab.desk.id == id && tab.leaving.is_none();
+        let before = self.tabs().find(is_it);
+        let (wanted, unsaid) = before
+            .map(|tab| (tab.wanted().without_a_file(), tab.unsaid()))
+            .ok_or(OF_NO_TAB)?;
+        let refused = self.process.censor.dropped();
+        let mut unsaid = unsaid.iter().filter(|text| !refused.contains(*text));
+        let is_told = |text: &String| unsent.iter().any(|note| note.contains(text));
+        let lost = unsaid.find(|text| !draft.text.contains(*text) && !is_told(text));
+        ensure(lost.is_none(), || {
+            format!("{OTHER_BOX} {:?}, without {lost:?}", draft.text)
+        })?;
+        let mut request = new_session(Some(id), cwd);
+        if let OpenSession::New { config: start, .. } = &mut request {
+            *start = config;
+        }
+        let mut tab = self.open(request, wanted).await?;
+        tab.desk.app.input_box.set_input(&draft.text);
+        Ok(tab.with_box(draft.text))
     }
 
     /// The process ends for good, once all is settled.
     pub(super) async fn quit_for_good(&mut self) -> Checked {
-        self.quit(End::InTime).await?;
-        for left in mem::take(&mut self.left) {
-            self.check_sealed(&left)?;
-        }
-        Ok(())
-    }
-
-    /// The file is the document `had`, or as it was opened if nothing was worth a write.
-    pub(super) fn check_on_disk(&self, had: &AppSession) -> Checked {
-        let is_as_opened = self.opened.is_some() && self.opened == self.disk.file(had.id);
-        ensure(
-            is_as_opened || self.opened.is_none() || !self.is_untouched(),
-            || "the file of a session changed that was only opened".into(),
-        )?;
-        let stored = match AppSession::read_only(had.id, &self.disk.storage) {
-            Ok(stored) => stored,
-            Err(error) => {
-                return ensure(had.messages().is_empty(), || format!("no file: {error}"));
-            }
-        };
-        match is_as_opened {
-            true => check_opened(&stored, had),
-            false => check_file(&stored, had),
-        }
-        .map_err(|why| format!("on disk, {why}"))
-    }
-
-    fn is_untouched(&self) -> bool {
-        !self.is_touched && !self.overheard.is_changed(self.tab.app.state.session.id)
+        self.disk.unblock();
+        self.quit(End::InTime, SessionEndReason::Shutdown).await?;
+        let owed = self.disk.writer.owed();
+        ensure(owed.is_empty(), || format!("{NEVER_WRITTEN}: {owed:?}"))
     }
 
     /// The power goes, and the next process opens what the host had written. All
@@ -394,57 +511,41 @@ impl World {
     /// append back.
     pub(super) async fn crash(&mut self, cut: Option<u16>) -> Checked {
         while self.tap() {}
-        let (left, mailbox, shown) = self.about_to_leave(String::new());
-        let id = left.id;
+        let id = self.tab.desk.id;
         let due = self.overheard.moments(id);
         let held = self.overheard.held(id);
-        // One a run took goes out again once the tab hears of its rewind.
-        let sent = self.prompts.iter();
-        let sent = sent.filter(|it| it.is_sent() && !it.awaits_cut && !it.was_dropped);
-        let sent: Vec<_> = sent.map(|prompt| prompt.text.clone()).collect();
-        let censored = self.censor.dropped();
+        let sent: Vec<_> = self.tabs().map(Tab::sent_for_good).collect();
+        let censored = self.process.censor.dropped();
         let is_due = cut.is_none() && self.disk.is_well();
         if is_due {
             sleep(GAP + A_TICK).await;
             self.disk.writer.flush().await;
         }
         let file = self.disk.file(id);
-        let disk = self
-            .disk
-            .crashed(id, cut, self.opened.as_deref().unwrap_or_default());
-        // The tab may have left a session before it heard of a drop there. One that comes
-        // later than this is no reason for a prompt to be missing on that disk.
+        let opened = self.tab.opened.as_deref();
+        let disk = self.disk.crashed(id, cut, opened.unwrap_or_default());
+        // The tab may not have heard of a drop by then. One that comes later than this is no
+        // reason for a prompt to be missing on that disk.
         while self.tap() {}
-        let refused = self.censor.dropped();
-        self.disk.unblock();
-        // Nobody hears the rest.
-        self.tab.session().cancel_all();
-        stop_moved(&mailbox);
-        stop_work();
-        for left in self.left.iter().map(|left| left.id).collect::<Vec<_>>() {
-            self.until_let_go(left).await?;
-        }
-        self.until(|world| world.tab.session().is_finished())
-            .await?;
-        while self.tap() {}
-        for left in mem::take(&mut self.left).iter().filter(|_| is_due) {
-            let Ok(stored) = AppSession::read_only(left.id, &disk.storage) else {
-                continue;
-            };
-            check_alone(&stored)
-                .and_then(|()| check_kept(&stored, &left.prompts, &refused, &left.said))
-                .map_err(|why| format!("in a session left before the crash: {why}"))?;
+        let refused = self.process.censor.dropped();
+        for (tab, sent) in self.tabs().zip(&sent).filter(|_| is_due) {
+            let id = tab.desk.id;
+            if let Some(stored) = disk.stored(id).filter(|_| tab.sealed.is_none()) {
+                let said = self.overheard.said(id).cloned().collect();
+                check_alone(&stored)
+                    .and_then(|()| check_kept(&stored, sent, &refused, &said))
+                    .map_err(|why| format!("after the crash: {why}"))?;
+            }
         }
         let least = if is_due { due } else { (1, 1) };
         let was_empty = self.overheard.was_empty(id, least.0);
         // What only the open repaired is no reason to write.
-        let is_as_opened = least == (1, 1) && self.opened.is_some() && self.opened == file;
-        let open = match OpenSession::load(id, &disk.storage) {
-            Ok(open) => {
-                let stored = &open.session;
-                check_alone(stored)?;
+        let is_as_opened = least == (1, 1) && self.tab.opened.is_some() && self.tab.opened == file;
+        let stored = match AppSession::read_only(id, &disk.storage) {
+            Ok(stored) => {
+                check_alone(&stored)?;
                 if !is_as_opened {
-                    self.overheard.check_was(stored, least)?;
+                    self.overheard.check_was(&stored, least)?;
                 }
                 if is_due {
                     let mut queued = stored.meta.queued_messages.iter();
@@ -452,45 +553,49 @@ impl World {
                     ensure(back.is_none(), || {
                         format!("{back:?} was dropped, and waits")
                     })?;
-                    check_kept(stored, &sent, &refused, &left.said)?;
-                    left.wanted.check_named(stored)?;
+                    self.tab.wanted().check(&stored)?;
                 }
                 if is_due && !was_empty {
-                    let on_disk = Held::of(stored, &disk.storage)?;
+                    let on_disk = Held::of(&stored, &disk.storage)?;
                     on_disk.check(&held)?;
                 }
-                open
+                Some(stored)
             }
             Err(error) => {
                 ensure(error.is_not_found() && (was_empty || !is_due), || {
                     format!("the file does not load: {error}")
                 })?;
-                OpenSession::fresh(&test_model().spec(), CWD, &disk.storage)
+                None
             }
         };
-        self.overheard.is_back(&open.session);
+
+        // Nobody hears the rest.
+        self.disk.unblock();
+        stop_work();
+        self.shut_down(End::InTime, SessionEndReason::Shutdown)
+            .await?;
         self.graves.push(mem::replace(&mut self.disk, disk));
-        self.stand_up(open, shown).await;
-        self.check_restored()
+        self.next_process();
+        self.tab = match stored {
+            Some(stored) => {
+                self.overheard.is_back(&stored);
+                self.open(resume(id), Wanted::of(&stored)).await?
+            }
+            None => {
+                let anew = new_session(None, CWD.into());
+                self.open(anew, Wanted::new(CWD)).await?
+            }
+        };
+        self.others.clear();
+        Ok(())
     }
 
-    /// A new process, with a host and a tab of its own.
-    async fn stand_up(&mut self, open: OpenSession, shown: Words) {
-        let host = self.disk.host(self.feed, self.tail);
-        self.script = self.script.of_the_next_process();
+    fn next_process(&mut self) {
+        let script = self.process.script.of_the_next_process();
+        let censor = self.process.censor.clone();
+        self.process = Process::new(&self.disk, (self.feed, self.tail), script, censor);
         self.is_deaf = false;
         work_ignores_stops(false);
-        (self.tab, self.plugins) = open_tab(&self.disk, &host, &self.script, open);
-        self.phone = Phone::attach(&host, self.session_id()).await;
-        hosts_go_on();
         self.overheard.start_over();
-        self.start_over(shown);
-    }
-}
-
-/// The plugin host stops what moved to the background as the session of `mailbox` ends.
-fn stop_moved(mailbox: &SessionMailbox) {
-    for call in mailbox.outstanding_receipts() {
-        mailbox.cancel_call(&call);
     }
 }

@@ -47,6 +47,7 @@ mod present;
 mod terminal;
 mod terminal_image;
 
+use std::collections::HashMap;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -159,6 +160,17 @@ pub struct TabLeft {
     /// The user has a reason to open it again. A run may have started with no message told
     /// yet.
     pub is_worth_a_return: bool,
+}
+
+impl TabLeft {
+    /// Takes the input box of its session out of `drafts`, as the host of it left them. Only
+    /// that knows which prompts never ran, and no file has those of a session without a
+    /// message.
+    pub fn keep_draft(&mut self, drafts: &mut HashMap<MakiId, Draft>) {
+        if let Some(draft) = drafts.remove(&self.id) {
+            self.draft = draft;
+        }
+    }
 }
 
 /// How a UI ended. Its sessions did not.

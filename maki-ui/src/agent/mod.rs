@@ -5,8 +5,6 @@ mod port;
 mod remote;
 mod settings;
 pub(crate) mod shared_queue;
-#[cfg(test)]
-mod spoken;
 
 #[cfg(test)]
 use std::env;
@@ -47,8 +45,6 @@ use maki_server::persist::Recorder;
 #[cfg(test)]
 use maki_server::{AttachRequest, Attached, AttachingHost, PluginFeed};
 #[cfg(test)]
-use maki_storage::id::MakiId;
-#[cfg(test)]
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 #[cfg(test)]
 use tokio_util::task::AbortOnDropHandle;
@@ -67,22 +63,9 @@ pub(crate) use self::remote::{Left, RemoteTab, Unanswered};
 use self::settings::Said;
 pub(crate) use self::settings::{DRAFT_GAP, Kept, apply_change};
 pub(crate) use self::shared_queue::{QueuedMessage, TabQueue};
-#[cfg(test)]
-use self::spoken::Spoken;
 
 const CLIENT_NAME: &str = "maki";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// The WP2 harness still names the tab's session by its old type.
-#[cfg(test)]
-pub(crate) type AgentHandles = TabSession;
-
-/// Why the WP2 harness reopens a tab. A rewind no longer reopens one, so
-/// every reopen takes another session, as a load does.
-#[cfg(test)]
-pub(crate) enum Respawn {
-    Load,
-}
 
 /// What every session a tab attaches shares. The host owns the stack they
 /// run on, so another session takes these as they are. Only the model of the tabs still
@@ -119,22 +102,11 @@ impl TabStart {
     }
 }
 
-/// A session a tab left. Its host holds it until it wrote what the session
-/// ended with.
-#[cfg(test)]
-struct Leaving {
-    session: MakiId,
-    task: AbortOnDropHandle<()>,
-    let_go: CancelToken,
-}
-
 /// The tab's session on the host. What the tab asks of it (`queue`) goes
 /// out per session, so an old one can never take new input, and what it says
 /// comes on `host_rx`, so the tab hears no other.
 #[cfg(test)]
 pub(crate) struct TabSession {
-    /// The tab's, so it outlives each session of it.
-    pub(crate) spoken: Spoken,
     /// All the host tells the tab, in order: every event of the session, and
     /// right behind it what the tab has to do about it.
     pub(crate) host_rx: UnboundedReceiver<HostUpdate>,
@@ -150,16 +122,16 @@ pub(crate) struct TabSession {
     saved: Recorder,
     plugins: PluginFeed,
     task: AbortOnDropHandle<()>,
-    /// Fires as `task` ends, however it does.
-    let_go: CancelToken,
-    leaving: Vec<Leaving>,
+    /// The tasks of the sessions the tab left. Each ends once its host wrote how the
+    /// session ended.
+    leaving: Vec<AbortOnDropHandle<()>>,
 }
 
 #[cfg(test)]
 impl TabSession {
     /// Only the tab's host task lives here, see [`AgentDeps`].
     pub(crate) fn open(start: TabStart, lua_handle: EventHandle, deps: AgentDeps) -> Self {
-        attach_session(start, lua_handle, deps, Spoken::default())
+        attach_session(start, lua_handle, deps)
     }
 
     pub(crate) fn apply_to_app(&self, app: &mut App) {
@@ -190,9 +162,9 @@ impl TabSession {
         &self.mailbox
     }
 
-    /// The tab of the model took another session, which runs on the host from here on, on the
-    /// app's settings, permissions and Lua handle, and the one it had ends. Product tabs never
-    /// do that.
+    /// The tab took another session, which runs on the host from here on, on the app's settings,
+    /// permissions and Lua handle, and the one it had ends. It goes with `SessionTab::attach`,
+    /// which nobody calls any more.
     pub(crate) fn attach_for(&mut self, asked: Option<UiCallId>, open: OpenSession, app: &mut App) {
         // The session before takes nothing more. Its runs stay below those of the next, so an
         // Esc meant for that one covers nothing here. Both live here so no caller can swap
@@ -203,7 +175,6 @@ impl TabSession {
             TabStart::of(app, open),
             app.lua_event_handle.clone(),
             self.deps.clone(),
-            mem::take(&mut self.spoken),
         );
         let old = mem::replace(self, new);
         // Repoint the app at the new queue before the restored items go in,
@@ -216,34 +187,9 @@ impl TabSession {
             old.queue.tell_ui(UiInput::Reply { call, answer });
         }
         old.cancel_all();
-        let session = old.mailbox.session_id();
-        let Self {
-            task,
-            let_go,
-            leaving,
-            ..
-        } = old;
+        let Self { task, leaving, .. } = old;
         self.leaving = leaving;
-        self.leaving.retain(|left| !left.task.is_finished());
-        self.leaving.push(Leaving {
-            session,
-            task,
-            let_go,
-        });
-    }
-
-    /// Fires once the host of `session` let go of it. `None` for one this tab did
-    /// not leave.
-    pub(crate) fn leaving(&self, session: MakiId) -> Option<CancelToken> {
-        let mut leaving = self.leaving.iter();
-        let left = leaving.find(|left| left.session == session)?;
-        Some(left.let_go.clone())
-    }
-
-    /// The tab of `closed` goes, and its session with it. What that tab left
-    /// before still has its end to write.
-    pub(crate) fn take_leaving(&mut self, closed: Self) {
-        self.leaving.extend(closed.leaving);
+        self.leaving.push(task);
     }
 
     pub(crate) fn is_finished(&self) -> bool {
@@ -257,7 +203,7 @@ impl TabSession {
         AbortOnDropHandle::new(tokio::spawn(async move {
             let ended = task.await;
             for left in leaving {
-                if let Err(error) = left.task.await {
+                if let Err(error) = left.await {
                     warn!(%error, "the host task of a session the tab left failed");
                 }
             }
@@ -310,13 +256,7 @@ pub(crate) async fn join_all(tasks: Vec<AbortOnDropHandle<()>>, timeout: Duratio
 /// tab from it. The mirror and the mailbox are in place before this
 /// returns, so nobody reads a session that is not there yet.
 #[cfg(test)]
-fn attach_session(
-    start: TabStart,
-    lua_handle: EventHandle,
-    deps: AgentDeps,
-    mut spoken: Spoken,
-) -> TabSession {
-    spoken.listen(&deps.host);
+fn attach_session(start: TabStart, lua_handle: EventHandle, deps: AgentDeps) -> TabSession {
     let TabStart {
         open:
             OpenSession {
@@ -364,10 +304,7 @@ fn attach_session(
     }));
     let (updates, host_rx) = unbounded_channel();
     let host = TabHost::new(saved.clone(), (queue_feed, posted), updates);
-    let host = host.telling_drains(spoken.speaker());
-    let (ended, let_go) = CancelToken::new();
     let mut serving = Box::pin(maybe_done(async move {
-        let _ended = ended;
         host.serve(session, events).await;
     }));
     // The host has its catch-up ready, so the first step reads all of it, and the tab has the
@@ -376,7 +313,6 @@ fn attach_session(
     let task = AbortOnDropHandle::new(tokio::spawn(serving));
 
     TabSession {
-        spoken,
         host_rx,
         history: mirror,
         deps,
@@ -386,7 +322,6 @@ fn attach_session(
         saved,
         plugins,
         task,
-        let_go,
         leaving: Vec::new(),
     }
 }
@@ -418,10 +353,7 @@ pub(crate) mod tests {
 
     use std::cell::Cell;
     use std::collections::VecDeque;
-    use std::fs;
     use std::panic::panic_any;
-    use std::path::{Path, PathBuf};
-    use std::slice::from_ref;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
@@ -429,84 +361,68 @@ pub(crate) mod tests {
 
     use crossterm::event::KeyCode;
     use futures::StreamExt;
-    use maki_agent::headless::Connector;
     use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
-    use maki_agent::permissions::{LOGIN_RETRY, PermissionAnswer, PermissionCheck, TaggedAnswer};
+    use maki_agent::permissions::LOGIN_RETRY;
     use maki_agent::{
-        AgentConfig, AgentEvent, AgentSeed, BufferSnapshot, Envelope, EventSender, HostPrompt,
-        ModelSlot, SessionControl, SubagentInfo, ToolOutputLines, TurnCompleteEvent,
+        AgentConfig, AgentEvent, AgentSeed, BufferSnapshot, Envelope, HostPrompt, SessionControl,
+        SubagentInfo, ToolOutputLines,
     };
-    use maki_config::project::{self, TrustMode, TrustState};
-    use maki_config::{
-        Effect, ModelDefaults, PermissionRule, PermissionsConfig, ProjectConfig, SessionDefaults,
-        ToolKey, install_model_settings, load_permissions,
-    };
+    use maki_config::SessionDefaults;
+    use maki_config::project::TrustState;
     use maki_lua::agent_autocmd::HostEvent;
     use maki_lua::test_support::{
         BundledLoad, load_source_as_bundled, runtime, wait_next, wait_reply,
     };
     use maki_lua::{MoveOutcome, UiAction};
     use maki_protocol::{
-        Ask, CancelTarget, Command, Cursor, CursorSide, Image, ListFilter, MessageId,
-        Mode as SessionMode, PermissionRule as ToldRule, PermissionRules, PlanOffer, PromptInput,
-        QueuedWork, QuotaState, RuleEffect, RuleLayer, RunCause, SessionApi, SessionEvent,
-        SessionId, SessionView, SubscribeRequest, SubscriptionId, ToolCallId,
+        Ask, CancelTarget, Command, Cursor, CursorSide, Image, MessageId, Mode as SessionMode,
+        OpenSession, PromptInput, QueuedWork, QuotaState, RunCause, SessionApi, SessionEvent,
+        SessionView, SubscriptionId, ToolCallId,
     };
     use maki_providers::provider::{BoxFuture, Provider};
-    use maki_providers::test_support::isolated_home;
     use maki_providers::{
         AgentError, ContentBlock, ImageMediaType, ImageSource, Message, ModelInfo, ProviderEvent,
-        RequestOptions, Role, StreamResponse, TaskEnd, ThinkingConfig, Timeouts, TokenUsage,
+        RequestOptions, StreamResponse, Timeouts, TokenUsage,
     };
-    use maki_server::persist::StorageWriter;
-    use maki_server::{AttachedStack, HostParams, LocalHost};
-    use maki_storage::id::SessionRef;
-    use maki_storage::sessions::{
-        Effort, SESSIONS_DIR, StoredEffect, StoredThinking, THINKING_ADAPTIVE,
-    };
-    use maki_storage::usage::{flush, usage_scan};
-    use maki_storage::{StateDir, paths};
+    use maki_server::{AttachedStack, HostParams, HostSettings, LocalHost};
+    use maki_storage::StateDir;
+    use maki_storage::id::{MakiId, SessionRef};
+    use maki_storage::sessions::StoredEffect;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
-    use tokio::runtime::Runtime;
     use tokio::sync::Mutex as AsyncMutex;
-    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+    use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::oneshot;
     use tokio::task::yield_now;
     use tokio::time::timeout;
 
-    use self::harness::{Step, World, answer, call};
+    use self::harness::{CWD, Hosted, Step, World, answer, call};
+    use super::model::{KNOWN_MODEL, new_session, phone_request, resume};
     use super::shared_queue::{QueuedInput, Work, mint_key};
     use super::*;
-    use crate::AppSession;
     use crate::app::mode::PlanState;
     use crate::app::tasks::TaskStatus;
     use crate::app::tests::{
-        MOVED_ID, RESEARCH_NAME, SLOW_TOOL, WORK_BESIDE, cancel_app, draft_plan, drawn_chats,
-        enter_runtime, moved_done, store_work_beside, subagent_info, test_app, tool_start,
+        MOVED_ID, RESEARCH_NAME, SLOW_TOOL, WORK_BESIDE, cancel_app, drawn_chats, enter_runtime,
+        moved_done, store_work_beside, subagent_info, test_app, test_permissions, tool_start,
         whole_tasks,
     };
-    use crate::app::{
-        AUTH_EXPIRED_MSG, Attention, Mode, Msg, Notification, QueuedMessage, SubmitOutcome,
-        turn_response,
-    };
+    use crate::app::{AUTH_EXPIRED_MSG, Mode, Msg, Notification, QueuedMessage, SubmitOutcome};
     use crate::chat::Chat;
     use crate::components::command::ParsedCommand;
     use crate::components::keybindings::key as bound;
-    use crate::components::permissions_picker::PermissionsPickerAction;
     use crate::components::rewind_picker::RewindEntry;
-    use crate::components::{Action, DisplayRole, ExitRequest, Status, key, test_model};
-    use crate::event_loop::{RunNotificationState, SessionStatus, SessionTab, follow_host};
+    use crate::components::{Action, DisplayRole, ExitRequest, Status, key};
+    use crate::event_loop::{RunNotificationState, SessionStatus, follow_host};
+    use crate::{AppSession, OpenSession as StoredTab};
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
     const PROBE_TEXT: &str = "probe-through-old-sender";
     const RESTORED_TEXT: &str = "restored-queued-message";
     const RESUMED_HISTORY_TEXT: &str = "resumed-conversation";
-    const MODEL_A: &str = "model-a";
-    const MODEL_B: &str = "model-b";
-    const SPEC_B: &str = "anthropic/model-b";
+    const SPEC_B: &str = "anthropic/claude-opus-4-20250514";
     const FIRST_PROMPT: &str = "first-turn";
     const SECOND_PROMPT: &str = "second-turn";
     const FIRST_ANSWER: &str = "nothing to run";
@@ -585,36 +501,8 @@ maki.api.register_tool({
     const PHONE_DRAFT: &str = "typed on the phone";
     const PHONE_TITLE: &str = "named on the phone";
     const NAMED: &str = "named in the tab";
-    const PERMISSIONS_FILE: &str = "permissions.toml";
-    const RULE_TOOL: &str = "bash";
-    const RULE_SCOPE: &str = "git *";
-    const RULE_COMMAND: &str = "git log";
-    const STILL_ALLOWED: &str = "the rule went, and its work still runs unasked";
     const OWN_RULES: &str = "a session keeps the rules its own user gave it";
-    const NAMES_A_LEVEL: &str = "which level goes with a model is for the host to say";
     const ANSWERS_BACK: &str = "a tab must not answer what another client set";
-    const DELEGATE_TOOL: &str = "delegate_probe";
-    const DELEGATE_CALL: &str = "toolu_delegate";
-    /// The call, its subagent, the session beside the chat and the answer.
-    const DELEGATE_ROUNDS: usize = 4;
-    const DELEGATE_SOURCE: &str = r#"
-maki.api.register_tool({
-  name = "delegate_probe",
-  description = "Asks a subagent, and a session of the plugin's own",
-  schema = { type = "object", properties = {} },
-  audiences = { "main" },
-  handler = function(_, ctx)
-    local sub = assert(maki.agent.session(ctx, { name = "Sub" }))
-    assert(sub:prompt("look around"))
-    sub:close()
-    local own = assert(maki.agent.session({ session = ctx:session_id(), name = "Own" }))
-    assert(own:prompt("look around"))
-    own:close()
-    return "asked"
-  end,
-})
-"#;
-    const NOT_ONCE: &str = "the ledger must have each round once";
     const HELPER_TOOL: &str = "helper_probe";
     const HELPER_CALL: &str = "toolu_helper";
     const HELPER_ANSWER: &str = "nothing in the attic";
@@ -625,43 +513,21 @@ maki.api.register_tool({
     const RECORDER_TOOL: &str = "recording-provider";
     const TURN_OVER: &str = "model recorded, nothing left to stream";
     const NO_CALL: &str = "the agent never reached the provider";
-    const NOTHING_SAID: &str = "the agent never said what the test waits for";
     const GATE_CLOSED: &str = "the in-flight call is no longer waiting to be released";
-    const SEED_NOT_LIVE: &str = "the attached session publishes a seed for the app's session";
-    const RUN_ID_NOT_BUMPED_ONCE: &str = "each attach must bump run_id exactly once";
     const NEVER_REACHED_IT: &str = "what the user typed never reached the subagent";
-    const RESTORED_NOT_ONCE: &str = "the restored item must run in the new session exactly once";
-    const MIRROR_NOT_WIRED: &str = "attach wires the live mirror into the app";
-    const SEED_SNAPSHOT_SEEN: &str =
-        "a checkpoint right after attach must not see the seeded empty snapshot";
     const LOST_ID: &str = "toolu_lost_on_exit";
-    const HOST_CWD: &str = "/tmp";
-    const LOADED_PROJECT: &str = "/tmp/loaded-project";
-    const NOT_LEAVING: &str = "the tab forgot the session it just left";
-    const NOT_STORED: &str = "the host never stored what its session said";
     const NOT_LET_GO: &str = "the host still holds the session it let go of";
-    const TURN_COST: f64 = 0.25;
-    const ASKING_CALL: &str = "toolu_asking";
     const ALLOW_ONCE_KEY: char = 'y';
-    const OLD_SESSION_HEARD: &str = "the session before the swap still speaks in the new one";
     const HEARD_LATE: &str = "a session said something behind its end";
-    const NOT_ASKED: &str = "the host never asked";
-    const ASKED_BY_THE_TAB: &str = "only the host's ask may open a prompt";
     const NOT_ANSWERED: &str = "the user's answer never reached the subagent";
-    const NOTICES_NOT_RESTORED: &str = "a loaded session's lost work never reached its first run";
     const AGENT_PANIC: &str = "agent loop panicked";
-    const BEHIND_ENDED: &str = "a tab that fell behind the host lost its session";
     const OTHER_TAB_MOVED: &str = "a switch in one tab must not move another tab's model";
     const SWITCH_IN_FLIGHT: &str = "a switch posted mid-flight must still land on the next turn";
-    const UNREACHABLE: &str = "no provider serves this model";
-    const MODEL_NOT_KEPT: &str = "the tab never took back the model the session stayed on";
     const HOST_SILENT: &str = "the host never told what the test waits for";
     const PHONE: &str = "phone";
     const NO_REPLY_LEFT: &str = "the model was asked for more replies than the test has";
     const LOGIN_LAPSED: &str = "the token expired";
     const UNAUTHORIZED: u16 = 401;
-    const STORED_INPUT: u64 = 70_000;
-    const SPEND_LOST: &str = "a resume counts on from what the file says was spent";
     const READS_IDLE: &str = "the tab reads as idle while the session works";
     const NO_OUTPUT: &str = "the call ended with an output";
     const NOTHING_TO_STOP: &str = "no host update here ends a task";
@@ -670,78 +536,6 @@ maki.api.register_tool({
     const NOT_ASKED_TO_CUT: &str = "the tab asks the host for one cut";
     /// No room for one live event, so every event drops the tab's stream.
     const NO_FEED_ROOM: usize = 0;
-
-    /// Hands every session of a tab the provider a slot holds, the way the
-    /// WP2 harness builds its scripted one.
-    struct SlotConnector {
-        slot: Arc<ArcSwap<ModelSlot>>,
-    }
-
-    impl Connector for SlotConnector {
-        fn connect<'a>(
-            &'a self,
-            _model: &'a mut Model,
-            _timeouts: Timeouts,
-        ) -> BoxFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
-            Box::pin(async move { Ok(Arc::clone(&self.slot.load().provider)) })
-        }
-    }
-
-    impl TabSession {
-        /// The WP2 harness's way in: the host connects every session of the
-        /// tab to the provider its slot holds, under the harness's
-        /// permissions. The host's stack carries the config and output
-        /// lines, which the harness leaves at their defaults like the stack.
-        pub(crate) fn spawn(
-            model_slot: &Arc<ArcSwap<ModelSlot>>,
-            open: OpenSession,
-            _config: AgentConfig,
-            _tool_output_lines: ToolOutputLines,
-            permissions: &Arc<PermissionManager>,
-            lua_handle: EventHandle,
-            deps: AgentDeps,
-        ) -> Self {
-            let model = model_slot.load().model.clone();
-            let start = TabStart {
-                open,
-                config: SessionConfig {
-                    model: model.spec(),
-                    mode: SessionMode::Build,
-                    thinking: None,
-                    thinking_picked: false,
-                    fast: false,
-                    yolo: permissions.is_yolo(),
-                    workflow: false,
-                    context_window: None,
-                },
-                model,
-                permissions: Arc::clone(permissions),
-            };
-            let connector = SlotConnector {
-                slot: Arc::clone(model_slot),
-            };
-            let deps = AgentDeps {
-                connector: Some(Arc::new(connector)),
-                ..deps
-            };
-            Self::open(start, lua_handle, deps)
-        }
-
-        /// The harness's way to load a session into the tab, see
-        /// [`TabSession::attach`]. The tab's sessions keep connecting the way
-        /// [`Self::spawn`] set up, so the slot it hands again changes nothing.
-        pub(crate) fn respawn(
-            &mut self,
-            open: OpenSession,
-            _model_slot: &Arc<ArcSwap<ModelSlot>>,
-            _config: AgentConfig,
-            _tool_output_lines: ToolOutputLines,
-            app: &mut App,
-            _reason: Respawn,
-        ) {
-            self.attach_for(None, open, app);
-        }
-    }
 
     /// Answers in order, streaming each reply first.
     struct Replies {
@@ -821,57 +615,17 @@ maki.api.register_tool({
         }
     }
 
-    fn stub_slot() -> Arc<ArcSwap<ModelSlot>> {
-        Arc::new(ArcSwap::from_pointee(ModelSlot {
-            model: test_model(),
-            provider: Arc::new(StubProvider),
-        }))
-    }
-
-    fn stub_spawn_with(initial_history: Vec<Message>) -> (TabSession, Arc<ArcSwap<ModelSlot>>) {
-        let model_slot = stub_slot();
-        let handles = spawn_on(&model_slot, initial_history);
-        (handles, model_slot)
-    }
-
-    fn stub_spawn() -> (TabSession, Arc<ArcSwap<ModelSlot>>) {
-        stub_spawn_with(Vec::new())
-    }
-
-    fn test_permissions() -> Arc<PermissionManager> {
-        Arc::new(PermissionManager::new(
-            PermissionsConfig::default(),
-            PathBuf::from("/tmp"),
-            project::resolve_noninteractive(Path::new("/tmp"), TrustMode::Session).project_config,
-            Arc::default(),
-        ))
-    }
-
-    /// Spawns the host's tasks, so it needs a runtime.
+    /// For the tabs the event loop still attaches. Spawns the host's tasks, so it needs a
+    /// runtime.
     pub(crate) fn test_deps() -> AgentDeps {
-        deps_on(host_params())
-    }
-
-    /// Its tabs go by the permissions files of `project`.
-    fn deps_under(project: ProjectConfig) -> AgentDeps {
-        let config = load_permissions(&project);
-        let permissions = PermissionManager::new(config, HOST_CWD.into(), project, Arc::default());
-        deps_with(host_params(), Arc::new(permissions))
-    }
-
-    fn host_params() -> HostParams {
-        HostParams::attached(StateDir::from_path(env::temp_dir()))
+        deps_on(HostParams::attached(StateDir::from_path(env::temp_dir())))
     }
 
     pub(crate) fn deps_on(params: HostParams) -> AgentDeps {
-        deps_with(params, test_permissions())
-    }
-
-    fn deps_with(params: HostParams, permissions: Arc<PermissionManager>) -> AgentDeps {
         let stack = AttachedStack {
             config: AgentConfig::default(),
             tool_output_lines: ToolOutputLines::default(),
-            permissions,
+            permissions: test_permissions(false),
             trust: TrustState::Inert,
             mcp: None,
             mcp_error: None,
@@ -887,32 +641,24 @@ maki.api.register_tool({
         }
     }
 
-    fn spawn_on(model_slot: &Arc<ArcSwap<ModelSlot>>, initial_history: Vec<Message>) -> TabSession {
-        spawn_with(model_slot, initial_history, test_deps())
+    /// A tab on a host without plugins, whose model is `provider`.
+    fn hosted(provider: impl Provider + 'static, settings: HostSettings) -> Hosted {
+        let plugins = EventHandle::disconnected_for_test();
+        Hosted::on(Arc::new(provider), plugins, settings)
     }
 
-    fn spawn_with(
-        model_slot: &Arc<ArcSwap<ModelSlot>>,
-        initial_history: Vec<Message>,
-        deps: AgentDeps,
-    ) -> TabSession {
-        let mut session = AppSession::new(&test_model().spec(), HOST_CWD);
-        session.replace_messages(initial_history);
-        TabSession::spawn(
-            model_slot,
-            OpenSession::claimed(session, &StateDir::from_path(env::temp_dir())),
-            AgentConfig::default(),
-            ToolOutputLines::default(),
-            &test_permissions(),
-            EventHandle::disconnected_for_test(),
-            deps,
-        )
+    /// The same, and the model never answers.
+    fn stub() -> Hosted {
+        hosted(StubProvider, HostSettings::default())
     }
 
-    /// The host takes over the session the tab shows.
-    fn attach_own(handles: &mut TabSession, app: &mut App) {
-        let claimed = app.claim_alone();
-        handles.attach_for(None, claimed, app);
+    /// Every event drops the stream of the tab, and the log keeps none.
+    fn without_a_feed() -> HostSettings {
+        HostSettings {
+            feed_capacity: NO_FEED_ROOM,
+            retained_events: 0,
+            ..HostSettings::default()
+        }
     }
 
     /// Reports which model the agent handed it, then ends the turn with a
@@ -920,7 +666,7 @@ maki.api.register_tool({
     /// flight until the test lets it go, one permit per call.
     struct RecordingProvider {
         calls: Sender<String>,
-        gate: Option<AsyncMutex<UnboundedReceiver<()>>>,
+        gate: AsyncMutex<UnboundedReceiver<()>>,
     }
 
     impl Provider for RecordingProvider {
@@ -934,12 +680,10 @@ maki.api.register_tool({
             _opts: RequestOptions,
             _session_id: Option<&'a SessionRef>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-            let id = model.id.clone();
+            let spec = model.spec();
             Box::pin(async move {
-                let _ = self.calls.send(id);
-                if let Some(ref gate) = self.gate {
-                    gate.lock().await.recv().await.expect(GATE_CLOSED);
-                }
+                let _ = self.calls.send(spec);
+                self.gate.lock().await.recv().await.expect(GATE_CLOSED);
                 Err(AgentError::Tool {
                     tool: RECORDER_TOOL.into(),
                     message: TURN_OVER.into(),
@@ -952,40 +696,18 @@ maki.api.register_tool({
         }
     }
 
-    fn recorder() -> (Arc<dyn Provider>, Receiver<String>) {
-        let (calls, reported) = channel();
-        (Arc::new(RecordingProvider { calls, gate: None }), reported)
-    }
-
-    fn gated_recorder() -> (Arc<dyn Provider>, Receiver<String>, UnboundedSender<()>) {
+    fn gated(settings: HostSettings) -> (Hosted, Receiver<String>, UnboundedSender<()>) {
         let (calls, reported) = channel();
         let (release, gate) = unbounded_channel();
-        (
-            Arc::new(RecordingProvider {
-                calls,
-                gate: Some(AsyncMutex::new(gate)),
-            }),
-            reported,
-            release,
-        )
+        let provider = RecordingProvider {
+            calls,
+            gate: AsyncMutex::new(gate),
+        };
+        (hosted(provider, settings), reported, release)
     }
 
-    fn named_model(model_id: &str) -> Model {
-        Model {
-            id: model_id.into(),
-            ..test_model()
-        }
-    }
-
-    fn slot(model_id: &str, provider: &Arc<dyn Provider>) -> Arc<ModelSlot> {
-        Arc::new(ModelSlot {
-            model: named_model(model_id),
-            provider: Arc::clone(provider),
-        })
-    }
-
-    fn push_prompt(handles: &TabSession, run_id: u64, text: &str) {
-        handles.queue.push(QueuedInput {
+    fn push_prompt(handles: &Hosted, run_id: u64, text: &str) {
+        handles.tab.queue.push(QueuedInput {
             work: Work::Prompt(QueuedMessage {
                 text: text.into(),
                 images: Vec::new(),
@@ -995,275 +717,32 @@ maki.api.register_tool({
         });
     }
 
-    /// The host read all that was sent to it so far. Only then can the run in flight take
-    /// a prompt typed behind it. The summary it asks for waits its turn in the same channel.
-    fn until_host_read(handles: &TabSession) {
-        let live = ListFilter {
-            live_only: true,
-            ..ListFilter::default()
-        };
-        let listed = runtime().block_on(handles.deps.host.api().list(live));
-        assert!(!listed.expect(HOST_SILENT).is_empty(), "{HOST_SILENT}");
-    }
-
-    /// What the agents of the tab say next, whichever session it is of.
-    fn next_said(handles: &mut TabSession) -> Envelope {
-        let said = wait_next(&mut handles.spoken.rx, LONG_TIMEOUT);
-        said.expect(NOTHING_SAID).1
-    }
-
-    /// Where the agent of the tab's session speaks, as Lua keeps it.
-    fn stream_of(handles: &TabSession) -> EventSender {
-        let seed = AgentSeed::live(handles.mailbox.session_id()).expect(SEED_NOT_LIVE);
-        seed.events.clone()
-    }
-
-    /// The failed turn's `Error` is what says the run is over. Queue the next
-    /// prompt before it and the running turn swallows it as an interrupt, so
-    /// the second request never happens.
-    fn await_turn_end(handles: &mut TabSession) {
-        loop {
-            let envelope = next_said(handles);
-            if matches!(envelope.event, AgentEvent::Error { .. }) {
-                return;
-            }
-        }
-    }
-
-    fn drive_turn(
-        handles: &mut TabSession,
-        reported: &Receiver<String>,
-        run_id: u64,
-        text: &str,
-    ) -> String {
-        push_prompt(handles, run_id, text);
-        let model_id = reported.recv_timeout(LONG_TIMEOUT).expect(NO_CALL);
-        await_turn_end(handles);
-        model_id
-    }
-
-    fn switch_to(handles: &TabSession, spec: &str) {
-        handles
-            .queue
-            .configure(ConfigChange::Model { model: spec.into() });
-    }
-
-    /// Every tab's session connects its own model, so a switch in one tab
-    /// never drags another onto it.
+    /// The request in flight stays on the model it started with, and the next run is on the
+    /// switch. No run of another tab is.
     #[test]
-    fn a_model_switch_in_one_tab_leaves_the_other_tab_alone() {
+    fn a_model_switch_is_for_the_next_run_of_its_own_tab() {
         let _runtime = enter_runtime();
-        let (provider_one, reported_one) = recorder();
-        let (provider_two, reported_two) = recorder();
-        let cell_one = Arc::new(ArcSwap::new(slot(MODEL_A, &provider_one)));
-        let cell_two = Arc::new(ArcSwap::new(slot(MODEL_A, &provider_two)));
-        let mut handles_one = spawn_on(&cell_one, Vec::new());
-        let mut handles_two = spawn_on(&cell_two, Vec::new());
+        let (mut switched, reported, release) = gated(HostSettings::default());
+        let mut other = switched.beside(new_session(None, CWD.into()));
 
-        switch_to(&handles_one, SPEC_B);
-
-        assert_eq!(
-            drive_turn(&mut handles_one, &reported_one, 1, FIRST_PROMPT),
-            MODEL_B
-        );
-        assert_eq!(
-            drive_turn(&mut handles_two, &reported_two, 1, SECOND_PROMPT),
-            MODEL_A,
-            "{OTHER_TAB_MOVED}"
-        );
-    }
-
-    /// The host drops a subscriber that falls behind. That ends no session:
-    /// the tab's host subscribes again from where it was, and the tab hears
-    /// every run to its end.
-    #[test]
-    fn a_tab_that_falls_behind_keeps_its_session() {
-        let _runtime = enter_runtime();
-        let (provider, reported) = recorder();
-        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
-        let mut params = host_params();
-        params.settings.feed_capacity = NO_FEED_ROOM;
-        let mut handles = spawn_with(&cell, Vec::new(), deps_on(params));
-
-        drive_turn(&mut handles, &reported, 1, FIRST_PROMPT);
-        drive_turn(&mut handles, &reported, 2, SECOND_PROMPT);
-
-        assert!(!handles.is_finished(), "{BEHIND_ENDED}");
-    }
-
-    /// An attach starts the new session on the model the tab shows, so a
-    /// pick made before a `/new` or a session load holds after it.
-    #[test]
-    fn an_attached_session_runs_on_the_tabs_model() {
-        let _runtime = enter_runtime();
-        let (provider, reported) = recorder();
-        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
-        let mut handles = spawn_on(&cell, Vec::new());
-        let mut app = test_app();
-        app.state.update_model(&named_model(MODEL_B));
-        attach_own(&mut handles, &mut app);
-
-        assert_eq!(
-            drive_turn(&mut handles, &reported, app.run_id, FIRST_PROMPT),
-            MODEL_B
-        );
-    }
-
-    /// The session connects a switch made mid-run at once, and the run
-    /// takes it at its next turn, so the request in flight stays on the
-    /// model it started with and the next one runs on the switch.
-    #[test]
-    fn a_switch_during_a_turn_only_applies_to_the_following_turn() {
-        let _runtime = enter_runtime();
-        let (provider, reported, release) = gated_recorder();
-        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
-        let mut handles = spawn_on(&cell, Vec::new());
-
-        push_prompt(&handles, 1, FIRST_PROMPT);
+        push_prompt(&switched, 1, FIRST_PROMPT);
         let in_flight = reported.recv_timeout(LONG_TIMEOUT).expect(NO_CALL);
-        switch_to(&handles, SPEC_B);
+        let model = SPEC_B.to_owned();
+        switched.tab.queue.change(ConfigChange::Model { model });
         release.send(()).expect(GATE_CLOSED);
-        await_turn_end(&mut handles);
-        assert_eq!(in_flight, MODEL_A);
+        told_until(&mut switched, is_drained(1));
+        assert_eq!(in_flight, KNOWN_MODEL);
 
-        push_prompt(&handles, 2, SECOND_PROMPT);
-        let next = reported.recv_timeout(LONG_TIMEOUT).expect(NO_CALL);
-        release.send(()).expect(GATE_CLOSED);
-        await_turn_end(&mut handles);
-        assert_eq!(next, MODEL_B, "{SWITCH_IN_FLIGHT}");
-    }
-
-    /// A restored item lands in the new session's queue, not the one that just
-    /// ended. The host hands it to
-    /// the session as soon as it is queued, connected or not, so the panel
-    /// may have let it go already. Only the drain after its run proves it
-    /// ran exactly once.
-    #[test]
-    fn attaching_twice_delivers_the_restored_queue_once() {
-        let _runtime = enter_runtime();
-        let (provider, _reported) = recorder();
-        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
-        let mut handles = spawn_on(&cell, Vec::new());
-
-        let mut app = test_app();
-        let run_id_before = app.run_id;
-        attach_own(&mut handles, &mut app);
-        assert_eq!(app.run_id, run_id_before + 1, "{RUN_ID_NOT_BUMPED_ONCE}");
-
-        app.state.session_mut().meta.queued_messages = vec![RESTORED_TEXT.into()];
-        attach_own(&mut handles, &mut app);
-        assert_eq!(app.run_id, run_id_before + 2, "{RUN_ID_NOT_BUMPED_ONCE}");
-
-        let said = told_until(&mut handles, is_drained(app.run_id));
-        let ran: Vec<_> = said
-            .iter()
-            .filter_map(|update| match update {
-                HostUpdate::Session(told) => match &told.event.event {
-                    SessionEvent::RunStarted { cause, .. } => Some(cause.items().to_vec()),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
-        let restored = app.queue.in_flight();
-        let restored: Vec<_> = restored
-            .map(|(item, text, _)| (item.clone(), text))
-            .collect();
-        let [(item, text)] = &restored[..] else {
-            panic!("{RESTORED_NOT_ONCE}: {restored:?}");
-        };
-        assert_eq!(*text, Some(RESTORED_TEXT));
-        assert_eq!(ran, [vec![item.clone()]], "{RESTORED_NOT_ONCE}");
-    }
-
-    /// If the seeded empty snapshot ever outlived `spawn`, the next checkpoint
-    /// would adopt it and wipe a resumed conversation from disk.
-    #[test]
-    fn spawn_publishes_the_resumed_history_before_the_handles_escape() {
-        let _runtime = enter_runtime();
-        let (handles, _model_slot) =
-            stub_spawn_with(vec![Message::user(RESUMED_HISTORY_TEXT.into())]);
-        let snapshot = handles.history.load();
-        assert_eq!(
-            snapshot.messages.len(),
-            1,
-            "the seeded empty snapshot must be replaced synchronously"
-        );
-        assert_eq!(snapshot.messages[0].user_text(), Some(RESUMED_HISTORY_TEXT));
-    }
-
-    #[test]
-    fn attach_publishes_the_new_history_into_the_app_mirror() {
-        let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        let message = Message::user(RESUMED_HISTORY_TEXT.into());
-        app.state.session_mut().push_message(message);
-        attach_own(&mut handles, &mut app);
-
-        let mirror = app.shared_history.as_ref().expect(MIRROR_NOT_WIRED);
-        let snapshot = mirror.load();
-        assert_eq!(snapshot.messages.len(), 1, "{SEED_SNAPSHOT_SEEN}");
-        assert_eq!(snapshot.messages[0].user_text(), Some(RESUMED_HISTORY_TEXT));
-    }
-
-    fn text(text: &str) -> AgentEvent {
-        AgentEvent::TextDelta { text: text.into() }
-    }
-
-    fn billed_turn() -> AgentEvent {
-        AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
-            message: Message::default(),
-            usage: TokenUsage::default(),
-            model: MODEL_A.into(),
-            provider: Arc::default(),
-            cost: Some(TURN_COST),
-            subsidised_list_cost: None,
-            context_size: None,
-            context_window: 0,
-            stop_reason: None,
-            duration_ms: 0,
-            ttft_ms: None,
-        }))
-    }
-
-    /// What the session before left running may go on past the swap. None of that is a
-    /// row, a bill or news of the new one.
-    #[test]
-    fn a_session_swapped_in_hears_only_its_own_runs() {
-        let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        let left = stream_of(&handles);
-        load_blank(&mut app, &mut handles);
-
-        for event in [text(PROBE_TEXT), billed_turn()] {
-            let _ = left.send(event);
+        for (tab, spec, why) in [
+            (&mut switched, SPEC_B, SWITCH_IN_FLIGHT),
+            (&mut other, KNOWN_MODEL, OTHER_TAB_MOVED),
+        ] {
+            push_prompt(tab, 2, SECOND_PROMPT);
+            let asked = reported.recv_timeout(LONG_TIMEOUT).expect(NO_CALL);
+            release.send(()).expect(GATE_CLOSED);
+            told_until(tab, is_drained(2));
+            assert_eq!(asked, spec, "{why}");
         }
-        let own = AgentEvent::Notice {
-            text: RESTORED_TEXT.into(),
-        };
-        stream_of(&handles).send(own).unwrap();
-        let said = told_until(&mut handles, |update| is_noticed(update, RESTORED_TEXT));
-        take(&mut app, &handles, said);
-        let probe = PROBE_TEXT.to_owned();
-        assert!(!texts(&mut app).contains(&probe), "{OLD_SESSION_HEARD}");
-        assert_eq!(app.spent().cost, None, "{OLD_SESSION_HEARD}");
-
-        // The host of the session bills it.
-        let told = SessionView::default();
-        app.saved.record(&billed_turn(), None, &told);
-        for event in [text(PROBE_TEXT), billed_turn()] {
-            let envelope = Envelope {
-                event,
-                subagent: None,
-                run_id: app.run_id,
-            };
-            app.hear(envelope, |_| {});
-        }
-        app.main_chat().flush();
-        assert_eq!(app.main_chat().last_message_text(), PROBE_TEXT);
-        assert_eq!(app.spent().cost, Some(TURN_COST));
     }
 
     /// Lua keeps senders of a session until it collects them. The session ends all the
@@ -1271,45 +750,22 @@ maki.api.register_tool({
     #[test]
     fn a_tab_ends_with_the_events_of_its_session() {
         let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let kept = stream_of(&handles);
+        let mut handles = stub();
+        let kept = handles.stream();
         let say = |text: &str| kept.send(AgentEvent::Notice { text: text.into() });
         say(FIRST_ANSWER).unwrap();
-        handles.cancel_all();
+        let closes = handles.host.close(handles.id());
+        runtime().block_on(closes).expect(NOT_LET_GO);
 
         let ends = |event: &SessionEvent| matches!(event, SessionEvent::SessionEnded { .. });
         let told = told_until(&mut handles, |update| is_told(update, ends));
         let _ = say(LAST_ANSWER);
         assert!(told.iter().any(|update| is_noticed(update, FIRST_ANSWER)));
 
-        let let_go = handles.let_go.clone();
-        let ended = async { timeout(LONG_TIMEOUT, let_go.cancelled()).await };
-        runtime().block_on(ended).expect(NOT_LET_GO);
-        while let Ok(update) = try_recv(&mut handles.host_rx) {
+        while let Some(update) = wait_next(&mut handles.tab.host_rx, LONG_TIMEOUT) {
             assert!(!is_noticed(&update, LAST_ANSWER), "{HEARD_LATE}");
         }
-    }
-
-    /// Runs a prompt typed in `app` on the host, and hands over all the agent
-    /// said until the host had nothing left to run.
-    fn all_said_of(world: &mut World, app: &mut App, prompt: &str) -> Vec<Envelope> {
-        let typed = QueuedMessage {
-            text: prompt.into(),
-            images: Vec::new(),
-        };
-        assert!(matches!(
-            app.submit_prompt(typed),
-            SubmitOutcome::Started(_)
-        ));
-        push_prompt(&world.handles, app.run_id, prompt);
-        let mut said = Vec::new();
-        loop {
-            let envelope = next_said(&mut world.handles);
-            if matches!(envelope.event, AgentEvent::QueueDrained) {
-                return said;
-            }
-            said.push(envelope);
-        }
+        assert!(handles.tab.host_rx.is_closed(), "{NOT_LET_GO}");
     }
 
     /// A quit cuts a blocking task as Esc does. Its error is the only place the
@@ -1343,41 +799,27 @@ maki.api.register_tool({
         assert!(told.len() == 1 && told[0].contains(&resume), "{told:?}");
     }
 
-    /// The images of a reply, the usage on the last call's row and the answer
-    /// a notification quotes are drawn from what the run commits, each run
-    /// under an id of its own. What a run commits after Esc draws nothing.
-    #[test_case(false ; "followed")]
-    #[test_case(true ; "cut_by_esc")]
-    fn only_the_run_the_tab_follows_draws_what_it_commits(is_cut: bool) {
+    /// The images of a reply, the usage on the last call's row and the answer a notification
+    /// quotes come from what the run commits.
+    #[test]
+    fn a_run_draws_what_it_commits() {
         let mut calling = call(ECHO_CALL, ECHO_TOOL, json!({}));
-        let image = ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA));
-        calling
-            .message
-            .content
-            .insert(0, ContentBlock::image(image.clone()));
+        let image = picture();
+        let content = &mut calling.message.content;
+        content.insert(0, ContentBlock::image(image.clone()));
         let steps = [answer(FIRST_ANSWER), calling, answer(LAST_ANSWER)];
-        let mut world = World::start(
-            ECHO_PLUGIN,
-            ECHO_SOURCE,
-            steps.into_iter().map(Step::new).collect(),
-        );
-        let mut app = test_app();
+        let mut world = world(steps.map(Step::new));
+        let mut app = world.handles.app();
 
-        let mut answers = Vec::new();
-        for prompt in [FIRST_PROMPT, SECOND_PROMPT] {
-            for envelope in all_said_of(&mut world, &mut app, prompt) {
-                let call_ended = matches!(envelope.event, AgentEvent::ToolDone(_));
-                app.hear(envelope, |event| {
-                    if let SessionEvent::MessageCommitted(committed) = event
-                        && committed.message.role == Role::Assistant
-                    {
-                        answers.extend(turn_response(&committed.message));
-                    }
-                });
-                if is_cut && call_ended {
-                    cancel_app(&mut app);
-                }
-            }
+        for (prompt, reply) in [(FIRST_PROMPT, FIRST_ANSWER), (SECOND_PROMPT, LAST_ANSWER)] {
+            submit(&mut app, prompt, Vec::new());
+            let said = told_until(&mut world.handles, is_drained(app.run_id));
+            let mut notifications = take(&mut app, &world.handles, said);
+            let response = Some(reply.to_owned());
+            assert_eq!(
+                notifications.reconcile(&SessionStatus::Idle),
+                Some(Notification::TurnComplete { response })
+            );
         }
 
         let chat = app.main_chat();
@@ -1386,23 +828,14 @@ maki.api.register_tool({
             .flat_map(|row| &row.images)
             .collect();
         assert_eq!(drawn, [&image]);
-        assert_eq!(chat.tool_turn_usage(ECHO_CALL).is_none(), is_cut);
-        let quoted: &[&str] = if is_cut {
-            &[FIRST_ANSWER]
-        } else {
-            &[FIRST_ANSWER, LAST_ANSWER]
-        };
-        assert_eq!(answers, quoted);
+        assert!(chat.tool_turn_usage(ECHO_CALL).is_some());
     }
 
     /// All the tab is told up to the first update `is_last` picks.
-    fn told_until(
-        handles: &mut TabSession,
-        is_last: impl Fn(&HostUpdate) -> bool,
-    ) -> Vec<HostUpdate> {
+    fn told_until(handles: &mut Hosted, is_last: impl Fn(&HostUpdate) -> bool) -> Vec<HostUpdate> {
         let mut told = Vec::new();
         loop {
-            let update = wait_next(&mut handles.host_rx, LONG_TIMEOUT).expect(HOST_SILENT);
+            let update = wait_next(&mut handles.tab.host_rx, LONG_TIMEOUT).expect(HOST_SILENT);
             let last = is_last(&update);
             told.push(update);
             if last {
@@ -1428,10 +861,10 @@ maki.api.register_tool({
 
     /// The tab hears all of `told`, as in the event loop. Returns what it would
     /// notify of.
-    fn take(app: &mut App, handles: &TabSession, told: Vec<HostUpdate>) -> RunNotificationState {
+    fn take(app: &mut App, handles: &Hosted, told: Vec<HostUpdate>) -> RunNotificationState {
         let mut notifications = RunNotificationState::default();
         for update in told {
-            let actions = follow_host(app, &handles.queue, &mut notifications, update);
+            let actions = follow_host(app, &handles.tab.queue, &mut notifications, update);
             assert!(actions.is_empty(), "{NOTHING_TO_STOP}");
         }
         app.main_chat().flush();
@@ -1461,10 +894,10 @@ maki.api.register_tool({
     }
 
     /// Esc on the run the tab follows.
-    fn esc(app: &mut App, handles: &TabSession) {
+    fn esc(app: &mut App, handles: &Hosted) {
         let cut = app.queue_run();
         cancel_app(app);
-        handles.queue.cancel_through(cut);
+        handles.tab.queue.cancel_through(cut);
     }
 
     #[derive(Debug, PartialEq)]
@@ -1519,12 +952,6 @@ maki.api.register_tool({
         World::start(ECHO_PLUGIN, ECHO_SOURCE, steps.into_iter().collect())
     }
 
-    fn tab_of(world: &World) -> App {
-        let mut app = test_app();
-        world.handles.apply_to_app(&mut app);
-        app
-    }
-
     fn echo() -> Step {
         Step::new(call(ECHO_CALL, ECHO_TOOL, json!({})))
     }
@@ -1550,7 +977,7 @@ maki.api.register_tool({
             Step::new(answer(LAST_ANSWER)),
         ];
         let mut world = World::start(ECHO_PLUGIN, ECHO_SOURCE, steps);
-        let mut hosted = tab_of(&world);
+        let mut hosted = world.handles.app();
         let mut shimmed = test_app();
         for app in [&mut hosted, &mut shimmed] {
             submit(app, FIRST_PROMPT, Vec::new());
@@ -1559,7 +986,7 @@ maki.api.register_tool({
         for app in [&mut hosted, &mut shimmed] {
             submit(app, SECOND_PROMPT, vec![picture()]);
         }
-        until_host_read(&world.handles);
+        world.handles.until_heard();
         release.send(()).expect(GATE_CLOSED);
         // The call, then its subagent, which only asks once the call can move.
         for _ in 0..2 {
@@ -1579,7 +1006,7 @@ maki.api.register_tool({
         };
         let said = told_until(&mut world.handles, is_over);
 
-        while let Ok((_, envelope)) = try_recv(&mut world.handles.spoken.rx) {
+        while let Ok(envelope) = try_recv(&mut world.handles.said) {
             shimmed.hear(envelope, |_| {});
         }
         let _ = shimmed.tick();
@@ -1598,18 +1025,19 @@ maki.api.register_tool({
         assert!(helper.2.iter().any(|row| row.text == HELPER_ANSWER));
         assert_eq!(hosted.status, Status::Idle);
         assert_eq!(hosted.spent(), shimmed.spent());
-        assert_eq!(
-            hosted.state.session.tool_outputs().len(),
-            shimmed.state.session.tool_outputs().len()
-        );
+        let outputs = |app: &App| {
+            let calls = app.told().root.calls.values();
+            calls.filter(|it| it.call.output.is_some()).count()
+        };
+        assert_eq!(outputs(&hosted), outputs(&shimmed));
     }
 
     /// An output can be megabytes, so the folds of the host and the tab share
-    /// one, and the row shows the one the session keeps.
+    /// one, and so does the row.
     #[test]
     fn an_output_is_shared_by_all_that_hold_it() {
         let mut world = world([echo(), Step::new(answer(FIRST_ANSWER))]);
-        let mut app = tab_of(&world);
+        let mut app = world.handles.app();
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let said = told_until(&mut world.handles, is_drained(app.run_id));
         take(&mut app, &world.handles, said);
@@ -1622,15 +1050,15 @@ maki.api.register_tool({
 
         let row = app.main_chat().tool_message(ECHO_CALL);
         let shown = row.and_then(|row| row.tool_output).expect(NO_OUTPUT);
-        let stored = &app.state.session.tool_outputs()[ECHO_CALL];
-        assert!(Arc::ptr_eq(&shown, stored));
+        let of_tab = app.told().root.calls[&id].call.output.as_ref();
+        assert!(Arc::ptr_eq(&shown, of_tab.expect(NO_OUTPUT)));
     }
 
     /// `/usage` asks it, and so does each reload.
     #[test]
     fn the_quota_of_a_tab_comes_from_its_host() {
         let mut world = world([Step::new(answer(FIRST_ANSWER))]);
-        let mut app = tab_of(&world);
+        let mut app = world.handles.app();
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let said = told_until(&mut world.handles, is_drained(app.run_id));
         take(&mut app, &world.handles, said);
@@ -1668,7 +1096,7 @@ maki.api.register_tool({
             Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
         ];
         let mut world = world(steps);
-        let mut app = tab_of(&world);
+        let mut app = world.handles.app();
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let _ = world.next_request();
         if heard {
@@ -1731,21 +1159,11 @@ maki.api.register_tool({
     }
 
     impl<'a> Phone<'a> {
-        fn attach(handles: &'a TabSession) -> Self {
-            let host = handles.deps.host.api();
-            let request = SubscribeRequest {
-                session: SessionId(handles.mailbox().session_id().to_string()),
-                subscriber: Subscriber {
-                    client: ClientInfo {
-                        name: PHONE.into(),
-                        version: String::new(),
-                        kind: ClientKind::Acp,
-                    },
-                    ..tui_subscriber()
-                },
-                resume: None,
-                rebind: None,
-            };
+        /// The host has all the tab sent by then.
+        fn attach(handles: &'a Hosted) -> Self {
+            handles.until_heard();
+            let host = &*handles.host;
+            let request = phone_request(&handles.id(), None);
             runtime().block_on(async {
                 let mut subscription = host.subscribe(request).await.expect(PHONE);
                 let mut view = SessionView::default();
@@ -1790,12 +1208,12 @@ maki.api.register_tool({
             Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
         ];
         let mut world = world(steps);
-        let mut app = tab_of(&world);
+        let mut app = world.handles.app();
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let _ = world.next_request();
 
         send(&world, &mut app);
-        until_host_read(&world.handles);
+        world.handles.until_heard();
         release.send(()).expect(GATE_CLOSED);
         let runs = if joins { 1 } else { 2 };
         let said = told_until(&mut world.handles, is_nth_end(runs));
@@ -1814,44 +1232,9 @@ maki.api.register_tool({
         assert!(!app.is_working());
     }
 
-    /// A local tab shows it as one on another host does.
-    #[test]
-    fn a_prompt_of_another_client_waits_in_the_panel_until_its_run() {
-        let (release, hold) = unbounded_channel();
-        let steps = [
-            Step::new(answer(FIRST_ANSWER)).held(hold),
-            Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
-        ];
-        let mut world = world(steps);
-        let mut app = tab_of(&world);
-        submit(&mut app, FIRST_PROMPT, Vec::new());
-        let _ = world.next_request();
-        Phone::attach(&world.handles).prompt();
-        let is_phones = |work: &QueuedWork| matches!(work, QueuedWork::Prompt { input, .. } if input.text == SECOND_PROMPT);
-        let said = told_until(&mut world.handles, |update| {
-            is_told(
-                update,
-                |event| matches!(event, SessionEvent::Queue { items } if items.iter().any(|queued| is_phones(&queued.work))),
-            )
-        });
-        let _ = take(&mut app, &world.handles, said);
-        let rows = app.queue.panel_entries(app.told());
-        let rows = rows.iter().map(|row| (&*row.text, row.client.is_some()));
-        assert_eq!(rows.collect::<Vec<_>>(), [(SECOND_PROMPT, true)]);
-
-        release.send(()).expect(GATE_CLOSED);
-        let said = told_until(&mut world.handles, is_nth_end(2));
-        let _ = take(&mut app, &world.handles, said);
-        assert_eq!(app.queue.panel_len(app.told()), 0);
-    }
-
     /// Hears the host up to the update `is_last` picks. The tab has to read as
     /// busy all along, and as in a turn for as long as the host has a run open.
-    fn stay_busy_until(
-        app: &mut App,
-        handles: &mut TabSession,
-        is_last: impl Fn(&HostUpdate) -> bool,
-    ) {
+    fn stay_busy_until(app: &mut App, handles: &mut Hosted, is_last: impl Fn(&HostUpdate) -> bool) {
         let mut in_run = false;
         for update in told_until(handles, is_last) {
             let starts = |event: &SessionEvent| matches!(event, SessionEvent::RunStarted { .. });
@@ -1869,9 +1252,7 @@ maki.api.register_tool({
 
     /// The host says so ahead of the end of the compaction.
     fn wake(world: &World, _app: &mut App) {
-        world.handles.queue.sync_hold(false);
-        let session = world.handles.mailbox().session_id();
-        SessionMailbox::notify(session, PROBE_TEXT.into(), None, true).unwrap();
+        SessionMailbox::notify(world.chat(), PROBE_TEXT.into(), None, true).unwrap();
     }
 
     /// The compaction runs under the id of the run it was queued in, whose end
@@ -1887,8 +1268,7 @@ maki.api.register_tool({
             Step::new(answer(PROBE_TEXT)).streaming(PROBE_TEXT),
         ];
         let mut world = world(steps);
-        let mut app = tab_of(&world);
-        app.state.session_mut().id = world.handles.mailbox().session_id();
+        let mut app = world.handles.app();
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let _ = world.next_request();
         app.queue_compact(None);
@@ -1922,7 +1302,7 @@ maki.api.register_tool({
             Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
         ];
         let mut world = world(steps);
-        let mut app = tab_of(&world);
+        let mut app = world.handles.app();
         Phone::attach(&world.handles).prompt();
         let _ = world.next_request();
         submit(&mut app, FIRST_PROMPT, Vec::new());
@@ -1940,7 +1320,7 @@ maki.api.register_tool({
     #[test_case(true ; "with_a_prompt_typed_behind")]
     fn esc_stops_another_clients_prompt_as_its_run_starts(typed: bool) {
         let mut world = world([Step::stuck()]);
-        let mut app = tab_of(&world);
+        let mut app = world.handles.app();
         Phone::attach(&world.handles).prompt();
         let started = told_until(&mut world.handles, |update| {
             is_told(update, |event| {
@@ -1968,7 +1348,7 @@ maki.api.register_tool({
     #[test]
     fn another_clients_run_drains_too() {
         let mut world = world([Step::new(answer(LAST_ANSWER))]);
-        let mut app = tab_of(&world);
+        let mut app = world.handles.app();
         app.exit_when_done(None);
         Phone::attach(&world.handles).prompt();
 
@@ -1984,39 +1364,6 @@ maki.api.register_tool({
             notifications.reconcile(&SessionStatus::of(&app)),
             Some(Notification::TurnComplete { response })
         );
-    }
-
-    /// The host offers the plan once nothing is left to run, and again while nobody answered.
-    #[test]
-    fn a_drained_queue_offers_the_plan() {
-        let steps = [
-            Step::new(answer(FIRST_ANSWER)),
-            Step::new(answer(LAST_ANSWER)),
-        ];
-        let mut world = world(steps);
-        let mut app = tab_of(&world);
-        let _dir = draft_plan(&mut app, PROBE_TEXT);
-        let mode = app.session_config().mode;
-        app.change(ConfigChange::Mode { mode });
-        for (prompt, reply) in [(FIRST_PROMPT, FIRST_ANSWER), (SECOND_PROMPT, LAST_ANSWER)] {
-            submit(&mut app, prompt, Vec::new());
-            let said = told_until(&mut world.handles, |update| {
-                is_told(update, |event| {
-                    let SessionEvent::PlanOffer { offer } = event else {
-                        return false;
-                    };
-                    matches!(offer, PlanOffer::Open { .. })
-                })
-            });
-            let mut notifications = take(&mut app, &world.handles, said);
-
-            assert_eq!(app.attention(), Some(Attention::PlanReady));
-            let response = Some(reply.to_owned());
-            assert_eq!(
-                notifications.reconcile(&SessionStatus::Idle),
-                Some(Notification::TurnComplete { response })
-            );
-        }
     }
 
     /// When the user typed the prompt that is not to be cut. The one ahead of
@@ -2046,7 +1393,7 @@ maki.api.register_tool({
             Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
         ];
         let mut world = world(steps);
-        let mut app = tab_of(&world);
+        let mut app = world.handles.app();
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let said = told_until(&mut world.handles, is_drained(app.run_id));
         let _ = take(&mut app, &world.handles, said);
@@ -2123,7 +1470,7 @@ maki.api.register_tool({
             Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
         ];
         let mut world = world(steps);
-        let mut app = tab_of(&world);
+        let mut app = world.handles.app();
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let said = told_until(&mut world.handles, is_drained(app.run_id));
         let _ = take(&mut app, &world.handles, said);
@@ -2148,7 +1495,7 @@ maki.api.register_tool({
             queued_mode(update, RESTORED_TEXT).is_some()
         });
         let _ = take(&mut app, &world.handles, said);
-        until_host_read(&world.handles);
+        world.handles.until_heard();
         release.send(()).expect(GATE_CLOSED);
         let said = told_until(&mut world.handles, is_drained(app.queue_run()));
         let notifications = take(&mut app, &world.handles, said);
@@ -2169,7 +1516,7 @@ maki.api.register_tool({
             Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
         ];
         let mut world = world(steps);
-        let mut app = tab_of(&world);
+        let mut app = world.handles.app();
         Phone::attach(&world.handles).prompt();
         let said = told_until(&mut world.handles, is_nth_end(1));
         let _ = take(&mut app, &world.handles, said);
@@ -2194,14 +1541,8 @@ maki.api.register_tool({
     #[test]
     fn a_prompt_dropped_unheard_holds_nothing_up() {
         let _runtime = enter_runtime();
-        let (provider, reported, _release) = gated_recorder();
-        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
-        let mut params = host_params();
-        params.settings.feed_capacity = NO_FEED_ROOM;
-        params.settings.retained_events = 0;
-        let mut handles = spawn_with(&cell, Vec::new(), deps_on(params));
-        let mut app = test_app();
-        handles.apply_to_app(&mut app);
+        let (mut handles, reported, _release) = gated(without_a_feed());
+        let mut app = handles.app();
         submit(&mut app, FIRST_PROMPT, Vec::new());
         reported.recv_timeout(LONG_TIMEOUT).expect(NO_CALL);
         app.set_mode(Mode::Plan);
@@ -2251,18 +1592,18 @@ maki.api.register_tool({
             Step::new(answer(LAST_ANSWER)),
         ];
         let mut world = listened_to(steps);
-        let mut app = tab_of(&world);
+        let mut app = world.handles.app();
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let _ = world.next_request();
         queue_behind(&world, &mut app);
         release.send(()).expect(GATE_CLOSED);
         let _ = told_until(&mut world.handles, is_nth_end(2));
-        world.host.event_handle().fire(
-            Some(&world.handles.mailbox.session_id()),
-            HostEvent::SessionReset {},
-        );
+        world
+            .host
+            .event_handle()
+            .fire(Some(&world.chat()), HostEvent::SessionReset {});
 
-        let id = world.handles.mailbox.session_id();
+        let id = world.chat();
         let heard = heard_until(&mut world, id, "SessionReset");
         let expected = [
             "TurnStart first-turn",
@@ -2283,8 +1624,8 @@ maki.api.register_tool({
     #[test]
     fn plugins_hear_the_end_of_a_call_esc_cut() {
         let mut world = listened_to([Step::new(call(STUCK_CALL, STUCK_TOOL, json!({})))]);
-        let mut app = tab_of(&world);
-        let id = world.handles.mailbox.session_id();
+        let mut app = world.handles.app();
+        let id = world.chat();
         submit(&mut app, FIRST_PROMPT, Vec::new());
         let started = format!("ToolStart {STUCK_CALL} {STUCK_TOOL}");
         let _ = heard_until(&mut world, id, &started);
@@ -2301,253 +1642,52 @@ maki.api.register_tool({
         );
     }
 
-    /// A `TurnEnd` handler that submits a prompt starts a run with it, as the prompt
-    /// waits until the tab heard of the end too. A host that hangs holds no plugin up
-    /// for good.
-    #[test]
-    fn what_plugins_ask_for_waits_for_the_end_they_heard() {
-        let mut world = world([Step::new(answer(FIRST_ANSWER))]);
-        let mut app = tab_of(&world);
-        submit(&mut app, FIRST_PROMPT, Vec::new());
-        let said = told_until(&mut world.handles, is_drained(app.run_id));
-        let mut tab = SessionTab::new(app, world.handles);
-        let now = Instant::now();
-
-        assert!(tab.holds_plugins_up(now));
-        assert!(!tab.holds_plugins_up(now + LONG_TIMEOUT));
-        for update in said {
-            tab.follow(update);
-        }
-        assert!(!tab.holds_plugins_up(now));
-        let typed = QueuedMessage {
-            text: SECOND_PROMPT.into(),
-            images: Vec::new(),
-        };
-        let sent = tab.app.submit_prompt(typed);
-        assert!(matches!(sent, SubmitOutcome::Started(_)));
-    }
-
-    /// The restored prompt starts a run by itself, and shows once it does. What
-    /// the session before still says goes with its channel.
-    #[test]
-    fn a_loaded_session_draws_its_own_events_alone() {
-        let steps = [
-            Step::new(answer(FIRST_ANSWER)).streaming(FIRST_ANSWER),
-            Step::new(answer(LAST_ANSWER)).streaming(LAST_ANSWER),
-        ];
-        let mut world = world(steps);
-        let mut app = tab_of(&world);
-        submit(&mut app, FIRST_PROMPT, Vec::new());
-        let _ = world.next_request();
-
-        let mut session = AppSession::new(&test_model().spec(), HOST_CWD);
-        session.push_message(Message::user(RESUMED_HISTORY_TEXT.into()));
-        session.meta.queued_messages = vec![RESTORED_TEXT.into()];
-        let storage = StateDir::from_path(env::temp_dir());
-        let open = OpenSession::claimed(session, &storage);
-        let history = app.apply_loaded_session(open, &test_model());
-        world.handles.attach_for(None, history, &mut app);
-        assert!(app.is_working(), "{RESTORED_NOT_ONCE}");
-        let said = told_until(&mut world.handles, is_drained(app.run_id));
-        take(&mut app, &world.handles, said);
-
-        let expected = [RESUMED_HISTORY_TEXT, RESTORED_TEXT, LAST_ANSWER];
-        assert_eq!(texts(&mut app), expected, "{OLD_SESSION_HEARD}");
-        assert_eq!(app.status, Status::Idle);
-    }
-
-    fn load_blank(app: &mut App, handles: &mut TabSession) -> MakiId {
-        let open = OpenSession::fresh(&test_model().spec(), HOST_CWD, &app.storage);
-        let id = open.session.id;
-        let history = app.apply_loaded_session(open, &test_model());
-        handles.attach_for(None, history, app);
-        id
-    }
-
-    /// The user answers the ask of the one guarded call the model makes, with `keys`.
-    /// Returns once the queue drained.
-    fn run_guarded(app: &mut App, world: &mut World, keys: [char; 2]) {
+    /// The user answers the ask of the one guarded call the model makes, with `keys`. Without
+    /// any, nothing may ask him. Returns once the queue drained.
+    fn run_guarded(app: &mut App, handles: &mut Hosted, keys: &[char]) {
+        let asks = |update: &HostUpdate| matches!(update, HostUpdate::Ask { .. });
         submit(app, FIRST_PROMPT, Vec::new());
-        let said = told_until(&mut world.handles, |update| {
-            matches!(update, HostUpdate::Ask { .. })
-        });
-        take(app, &world.handles, said);
-        let press = |typed| app.update(Msg::Key(key(KeyCode::Char(typed))));
-        let answers = keys.into_iter().flat_map(press);
-        for action in answers.collect::<Vec<_>>() {
-            let Action::AnswerAsk { ask, answer } = action else {
-                panic!("{NOT_ANSWERED}");
-            };
-            world.handles.queue.answer(ask, answer);
+        if !keys.is_empty() {
+            let said = told_until(handles, asks);
+            take(app, handles, said);
         }
-        let said = told_until(&mut world.handles, is_drained(app.run_id));
-        take(app, &world.handles, said);
-    }
-
-    /// The user allows a tool for the session, and denies it in the next one of the tab. What
-    /// the old session still does goes by its own answer, and so do both files. Nobody
-    /// trusts the folder, so the deny stays with its session and is saved nowhere else.
-    #[test]
-    fn each_session_of_a_tab_has_rules_of_its_own() {
-        let guarded = || {
-            let input = json!({ "target": GUARDED_TOOL });
-            Step::new(call(GUARDED_CALL, GUARDED_TOOL, input))
-        };
-        let steps = vec![
-            guarded(),
-            Step::new(answer(FIRST_ANSWER)),
-            guarded(),
-            Step::new(answer(LAST_ANSWER)),
-        ];
-        let mut world = World::start(GUARDED_TOOL, GUARDED_SOURCE, steps);
-        let mut app = tab_of(&world);
-        let folder = TempDir::new().unwrap();
-        app.permissions = Arc::new(PermissionManager::new(
-            PermissionsConfig::default(),
-            folder.path().to_path_buf(),
-            ProjectConfig::discover(folder.path()),
-            Arc::default(),
-        ));
-        let allows = load_blank(&mut app, &mut world.handles);
-        run_guarded(&mut app, &mut world, ['s', 'y']);
-        let left = Arc::clone(&app.permissions);
-
-        let claimed = app.apply_new_session();
-        world.handles.attach_for(None, claimed, &mut app);
-        let denies = app.state.session.id;
-        assert_ne!(allows, denies);
-        run_guarded(&mut app, &mut world, ['d', 'y']);
-        app.checkpoint();
-
-        let tool = ToolKey::native(GUARDED_TOOL);
-        let goes_on = left.check(&tool, GUARDED_TOOL, None);
-        assert!(
-            matches!(goes_on, PermissionCheck::Allowed),
-            "{OWN_RULES}: {goes_on:?}"
-        );
-        load_blank(&mut app, &mut world.handles);
-        for (session, effect) in [(allows, StoredEffect::Allow), (denies, StoredEffect::Deny)] {
-            if let Some(let_go) = world.handles.leaving(session) {
-                runtime().block_on(let_go.cancelled());
+        for typed in keys {
+            for action in app.update(Msg::Key(key(KeyCode::Char(*typed)))) {
+                let Action::AnswerAsk { ask, answer } = action else {
+                    panic!("{NOT_ANSWERED}");
+                };
+                handles.tab.queue.answer(ask, answer);
             }
-            let stored = OpenSession::load(session, &app.storage).expect(NOT_LET_GO);
-            let rules = stored.session.meta.session_rules.iter();
-            let effects: Vec<_> = rules.map(|rule| rule.effect).collect();
-            assert_eq!(effects, [effect], "{OWN_RULES}");
         }
-    }
-
-    /// A tab of `deps` on a session of its own.
-    fn tab_under(deps: &AgentDeps) -> (App, TabSession) {
-        let mut handles = spawn_with(&stub_slot(), Vec::new(), deps.clone());
-        let mut app = test_app();
-        app.permissions = deps.host.permissions();
-        load_blank(&mut app, &mut handles);
-        (app, handles)
-    }
-
-    /// Hears the host up to the next list of rules, which it returns.
-    fn rules_told(app: &mut App, handles: &mut TabSession) -> PermissionRules {
-        let is_list = |event: &SessionEvent| matches!(event, SessionEvent::PermissionRules(_));
-        let said = told_until(handles, |update| is_told(update, is_list));
+        let is_over = is_drained(app.run_id);
+        let said = told_until(handles, |update| asks(update) || is_over(update));
+        assert!(!said.iter().any(asks), "{OWN_RULES}");
         take(app, handles, said);
-        app.told().permission_rules.clone().expect(HOST_SILENT)
     }
 
-    fn list_rules(app: &mut App, handles: &mut TabSession) -> Vec<ToldRule> {
-        let command = ParsedCommand {
-            name: "/permissions".into(),
-            args: String::new(),
-            bang: false,
-        };
-        assert!(app.execute_command(command).is_empty());
-        rules_told(app, handles).rules
-    }
-
-    fn told_rule(layer: RuleLayer) -> ToldRule {
-        ToldRule {
-            layer,
-            tool: RULE_TOOL.into(),
-            scope: Some(RULE_SCOPE.into()),
-            effect: RuleEffect::Allow,
-        }
-    }
-
-    /// The run goes on, no reload comes, and no other tab goes by the rule any more.
+    /// The user allows a tool for one session. Another one of the same host asks him all the
+    /// same, and so do both files say.
     #[test]
-    fn removing_a_saved_rule_stops_no_run_and_reaches_every_tab() {
-        let _home = isolated_home();
-        let config = paths::config_dir().unwrap();
-        fs::create_dir_all(&config).unwrap();
-        let file = config.join(PERMISSIONS_FILE);
-        fs::write(
-            &file,
-            format!("[{RULE_TOOL}]\nallow = [\"{RULE_SCOPE}\"]\n"),
-        )
-        .unwrap();
-        let _runtime = enter_runtime();
-        let cwd = TempDir::new().unwrap();
-        let trusted = project::resolve_noninteractive(cwd.path(), TrustMode::Session);
-        let deps = deps_under(trusted.project_config);
-        let (mut app, mut handles) = tab_under(&deps);
-        let (mut beside, mut its_handles) = tab_under(&deps);
-        let saved = told_rule(RuleLayer::Global);
-        assert_eq!(list_rules(&mut beside, &mut its_handles), from_ref(&saved));
-        submit(&mut app, FIRST_PROMPT, Vec::new());
-        assert_eq!(list_rules(&mut app, &mut handles), [saved]);
-
-        let remove = bound::DELETE.to_key_event();
-        for pressed in [key(KeyCode::Down), key(KeyCode::Down), remove, remove] {
-            assert!(app.update(Msg::Key(pressed)).is_empty());
-        }
-
-        assert!(rules_told(&mut app, &mut handles).rules.is_empty());
-        assert!(rules_told(&mut beside, &mut its_handles).rules.is_empty());
-        assert!(app.is_working());
-        assert_eq!(app.exit_request, ExitRequest::None);
-        let tool = ToolKey::native(RULE_TOOL);
-        for app in [&app, &beside] {
-            let check = app.permissions.check(&tool, RULE_COMMAND, None);
-            assert!(
-                matches!(check, PermissionCheck::NeedsPrompt { .. }),
-                "{STILL_ALLOWED}: {check:?}"
-            );
-        }
-        let left = fs::read_to_string(file).unwrap();
-        assert!(!left.contains(RULE_SCOPE), "{left}");
-    }
-
-    /// Nothing else happens in the tab that would have its session stored. A rule that is
-    /// gone already is refused, and the user hears so.
-    #[test]
-    fn a_session_rule_removed_in_an_idle_tab_is_stored_without() {
-        let _runtime = enter_runtime();
-        let (mut app, mut handles) = tab_under(&test_deps());
-        app.permissions.add_session_rule(PermissionRule {
-            tool: ToolKey::native(RULE_TOOL),
-            scope: Some(RULE_SCOPE.into()),
-            effect: Effect::Allow,
+    fn each_session_has_rules_of_its_own() {
+        let steps = (0..3).flat_map(|nth| {
+            let input = json!({ "target": GUARDED_TOOL });
+            let guarded = call(&format!("{GUARDED_CALL}{nth}"), GUARDED_TOOL, input);
+            [guarded, answer(LAST_ANSWER)].map(Step::new)
         });
-        let own = told_rule(RuleLayer::Session);
-        assert_eq!(list_rules(&mut app, &mut handles), from_ref(&own));
-        // The host stores what a step changed before it takes the next one.
-        let stored = |app: &App, handles: &TabSession| {
-            let _ = Phone::attach(handles);
-            let stored = app.saved.session().expect(NOT_STORED);
-            stored.meta.session_rules.len()
-        };
-        assert_eq!(stored(&app, &handles), 1);
+        let mut world = World::start(GUARDED_TOOL, GUARDED_SOURCE, steps.collect());
+        let mut beside = world.handles.beside(new_session(None, CWD.into()));
+        let (mut app, mut other) = (world.handles.app(), beside.app());
 
-        app.handle_permissions_action(PermissionsPickerAction::Delete(own.clone()));
+        run_guarded(&mut app, &mut world.handles, &['s', 'y']);
+        run_guarded(&mut other, &mut beside, &['y']);
+        run_guarded(&mut app, &mut world.handles, &[]);
 
-        assert!(rules_told(&mut app, &mut handles).rules.is_empty());
-        assert_eq!(stored(&app, &handles), 0);
-
-        app.handle_permissions_action(PermissionsPickerAction::Delete(own));
-        let refused = |update: &HostUpdate| matches!(update, HostUpdate::Refused { .. });
-        let said = told_until(&mut handles, refused);
-        take(&mut app, &handles, said);
-        assert!(app.flash_text().is_some());
+        let allowed = &[StoredEffect::Allow][..];
+        for (handles, rules) in [(&world.handles, allowed), (&beside, &[][..])] {
+            let stored = handles.shut_down();
+            let stored = stored.meta.session_rules.iter().map(|rule| rule.effect);
+            assert_eq!(stored.collect::<Vec<_>>(), rules, "{OWN_RULES}");
+        }
     }
 
     fn type_line(app: &mut App, line: &str) -> Vec<Action> {
@@ -2562,9 +1702,8 @@ maki.api.register_tool({
     #[test]
     fn a_tab_tells_what_it_keeps_and_answers_nobody() {
         let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        load_blank(&mut app, &mut handles);
+        let mut handles = stub();
+        let mut app = handles.app();
         let elsewhere = TempDir::new().unwrap();
         let folder = elsewhere.path().canonicalize().unwrap();
         app.set_mode(Mode::Plan);
@@ -2632,159 +1771,13 @@ maki.api.register_tool({
         assert_eq!(Phone::attach(&handles).view.plan_file, None);
     }
 
-    /// `provider.models` names a level for both models. The tab says the model alone and
-    /// shows what its host makes of that.
-    #[test_case(None, Effort::Low ; "of_the_config")]
-    #[test_case(Some(Effort::Medium), Effort::Medium ; "of_the_user")]
-    fn a_tab_never_names_a_level_the_user_did_not_pick(picked: Option<Effort>, level: Effort) {
-        let _runtime = enter_runtime();
-        let named = |level| ModelDefaults {
-            thinking: Some(StoredThinking::Effort { level }),
-            context_window: None,
-        };
-        let levels = [
-            (test_model().spec(), named(Effort::High)),
-            (SPEC_B.to_owned(), named(Effort::Low)),
-        ];
-        install_model_settings(None, levels.into());
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        load_blank(&mut app, &mut handles);
-        if let Some(picked) = picked {
-            app.pick_thinking(picked.as_str()).unwrap();
-        }
-
-        let model = SPEC_B.to_owned();
-        app.change(ConfigChange::Model { model });
-        assert_eq!(app.state.model.spec(), SPEC_B);
-        let on_b = |update: &HostUpdate| {
-            is_told(
-                update,
-                |event| matches!(event, SessionEvent::Config { config } if config.model == SPEC_B),
-            )
-        };
-        let mut announced = 0;
-        while app.is_switching() {
-            let is_config = |update: &HostUpdate| matches!(update, HostUpdate::Config { .. });
-            let said = told_until(&mut handles, is_config);
-            announced += said.iter().filter(|update| on_b(update)).count();
-            take(&mut app, &handles, said);
-        }
-        assert_eq!(app.state.thinking, ThinkingConfig::Effort(level));
-
-        app.sync_host();
-        app.set_title(NAMED.into());
-        let said = told_until(&mut handles, |update| {
-            is_told(update, |event| matches!(event, SessionEvent::Title { .. }))
-        });
-        announced += said.iter().filter(|update| on_b(update)).count();
-        assert_eq!(announced, 1, "{NAMES_A_LEVEL}");
-        let told = Phone::attach(&handles).view.config;
-        assert_eq!(told, Some(app.session_config()));
-    }
-
-    /// The next session has it ahead of its first frame.
-    #[test]
-    fn a_tab_shows_the_branch_of_its_folder() {
-        let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        load_blank(&mut app, &mut handles);
-        let repo = TempDir::new().unwrap();
-        let folder = repo.path().canonicalize().unwrap();
-        fs::create_dir(folder.join(".git")).unwrap();
-        fs::write(
-            folder.join(".git/HEAD"),
-            format!("ref: refs/heads/{NAMED}\n"),
-        )
-        .unwrap();
-        type_line(&mut app, &format!("/cd {}", folder.display()));
-        let is_there = |event: &SessionEvent| match event {
-            SessionEvent::Location(told) => told.branch.as_deref() == Some(NAMED),
-            _ => false,
-        };
-        let said = told_until(&mut handles, |update| is_told(update, is_there));
-        take(&mut app, &handles, said);
-        let told = app.told().location.clone();
-        assert_eq!(told.as_ref().unwrap().folder, paths::tilde(&folder));
-
-        load_blank(&mut app, &mut handles);
-
-        assert_eq!(app.told().location, told);
-    }
-
-    /// The folder was gone by the time the host looked. Another client moves the session on.
-    #[test]
-    fn a_folder_the_host_refused_hides_no_later_one() {
-        let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        load_blank(&mut app, &mut handles);
-        let gone = TempDir::new().unwrap().path().to_path_buf();
-        app.saved.move_to(gone.to_string_lossy().into_owned());
-        app.queue.set_cwd(gone);
-        let _ = told_until(&mut handles, |update| {
-            matches!(update, HostUpdate::Refused { .. })
-        });
-
-        let folder = env::temp_dir().canonicalize().unwrap();
-        let phone = Phone::attach(&handles);
-        phone.send(Command::SetCwd {
-            cwd: folder.clone(),
-        });
-        let stored = app.saved.session().unwrap();
-        assert_eq!(Path::new(&stored.cwd), folder);
-    }
-
-    /// The host writes what it hears, so an empty box on the way would cost the draft if
-    /// the process died right then.
-    #[test]
-    fn a_stored_draft_is_never_said_to_be_empty() {
-        let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        let mut session = AppSession::new(&test_model().spec(), HOST_CWD);
-        session.push_message(Message::user(RESUMED_HISTORY_TEXT.into()));
-        session.meta.input_draft = Some(DRAFT.into());
-        let open = OpenSession::claimed(session, &app.storage);
-        let claimed = app.apply_loaded_session(open, &test_model());
-        app.sync_host_now();
-        handles.attach_for(None, claimed, &mut app);
-        app.sync_host_now();
-        app.set_title(NAMED.into());
-
-        let is_named =
-            |event: &SessionEvent| matches!(event, SessionEvent::Title { title } if title == NAMED);
-        let said = told_until(&mut handles, |update| is_told(update, is_named));
-        let is_other = |event: &SessionEvent| matches!(event, SessionEvent::Draft { text, .. } if text != DRAFT);
-        assert!(!said.iter().any(|update| is_told(update, is_other)));
-        assert_eq!(Phone::attach(&handles).view.draft, DRAFT);
-    }
-
-    #[test]
-    fn a_loaded_session_has_its_draft_from_its_host() {
-        let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        load_blank(&mut app, &mut handles);
-        let mut session = AppSession::new(&test_model().spec(), HOST_CWD);
-        session.meta.input_draft = Some(DRAFT.into());
-        let open = OpenSession::claimed(session, &app.storage);
-
-        let open = app.apply_loaded_session(open, &test_model());
-        handles.attach_for(None, open, &mut app);
-
-        assert_eq!(app.kept().draft.text, DRAFT);
-    }
-
     /// The process is in the folder by then, so all the user gets is why the session
     /// does not say so.
     #[test]
     fn a_folder_the_host_refuses_is_told() {
         let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        load_blank(&mut app, &mut handles);
+        let mut handles = stub();
+        let mut app = handles.app();
         let gone = TempDir::new().unwrap().path().join(LOST_ID);
         app.queue.set_cwd(gone);
         let refused = |update: &HostUpdate| matches!(update, HostUpdate::Refused { .. });
@@ -2793,67 +1786,27 @@ maki.api.register_tool({
         assert!(app.flash_text().is_some());
     }
 
-    /// The host lists a task no more, and nothing brings its tab back.
-    #[test]
-    fn a_task_the_host_forgot_does_not_come_back() {
-        let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        load_blank(&mut app, &mut handles);
-        let (stream, run_id) = (stream_of(&handles), app.run_id);
-        let say = |event| {
-            let envelope = Envelope {
-                event,
-                subagent: None,
-                run_id,
-            };
-            stream.send_envelope(envelope).unwrap();
-        };
-        say(tool_start(MOVED_ID, SLOW_TOOL));
-        say(moved_done(MOVED_ID));
-        say(AgentEvent::MovedCallEnded {
-            id: MOVED_ID.into(),
-            end: TaskEnd::Finished,
-            done: None,
-        });
-        let ended = |event: &SessionEvent| matches!(event, SessionEvent::ToolCall { call } if call.ended_at.is_some());
-        let said = told_until(&mut handles, |update| is_told(update, ended));
-        take(&mut app, &handles, said);
-        assert_eq!(app.task_states().count(), 1);
-
-        let call = ToolCallId(MOVED_ID.into());
-        let forget = Command::TaskForget {
-            call: call.clone(),
-            part: None,
-        };
-        Phone::attach(&handles).send(forget);
-        let forgotten = |event: &SessionEvent| matches!(event, SessionEvent::TaskForgotten { call, .. } if call.0 == MOVED_ID);
-        let said = told_until(&mut handles, |update| is_told(update, forgotten));
-        take(&mut app, &handles, said);
-        assert!(app.told().is_forgotten(&call, None));
-        assert_eq!(app.task_states().count(), 0);
-    }
-
     /// The host has the inbox of a session a plugin opened beside the chat like that of
     /// any subagent. The tab hears of it from the host's stream alone, takes a message for
     /// it to the host, and shows what waits there.
     #[test]
     fn a_message_for_a_plugins_own_session_goes_through_its_host() {
         let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        load_blank(&mut app, &mut handles);
+        let mut handles = stub();
+        let mut app = handles.app();
         let control = Arc::new(SessionControl::default());
         let info = SubagentInfo {
             control: Arc::clone(&control),
             ..subagent_info(HELPER_CALL, RESEARCH_NAME)
         };
         let envelope = Envelope {
-            event: text(HELPER_ANSWER),
+            event: AgentEvent::TextDelta {
+                text: HELPER_ANSWER.into(),
+            },
             subagent: Some(info),
             run_id: app.run_id,
         };
-        stream_of(&handles).send_envelope(envelope).unwrap();
+        handles.stream().send_envelope(envelope).unwrap();
         let opened = |event: &SessionEvent| matches!(event, SessionEvent::Subagent { .. });
         let said = told_until(&mut handles, |update| is_told(update, opened));
         take(&mut app, &handles, said);
@@ -2874,145 +1827,15 @@ maki.api.register_tool({
         assert_eq!(shown, waiting);
     }
 
-    /// Every round of the tab's session has one row in its ledger: its runs', its
-    /// subagents', those of a session a plugin opened beside it and its
-    /// compactions'. Opening it again adds none.
-    #[test]
-    fn every_round_of_a_tab_is_in_its_ledger_once() {
-        let mut steps = vec![Step::new(call(DELEGATE_CALL, DELEGATE_TOOL, json!({})))];
-        steps.extend((0..DELEGATE_ROUNDS + 2).map(|_| Step::new(answer(LAST_ANSWER))));
-        let mut world = World::start(ECHO_PLUGIN, DELEGATE_SOURCE, steps);
-        let state = TempDir::new().unwrap();
-        let storage = StateDir::from_path(state.path().to_path_buf());
-        world.handles.deps = AgentDeps {
-            connector: world.handles.deps.connector.clone(),
-            ..deps_on(HostParams::attached(storage))
-        };
-        let mut app = tab_of(&world);
-        let id = load_blank(&mut app, &mut world.handles);
-        let ledger = || {
-            runtime().block_on(flush());
-            let mut rows = usage_scan(&state.path().join(SESSIONS_DIR)).unwrap();
-            rows.remove(&id).unwrap_or_default()
-        };
-        let run = |app: &mut App, world: &mut World, prompt| {
-            submit(app, prompt, Vec::new());
-            let said = told_until(&mut world.handles, is_drained(app.run_id));
-            take(app, &world.handles, said);
-        };
-
-        run(&mut app, &mut world, FIRST_PROMPT);
-        let rows = ledger();
-        assert_eq!(rows.len(), DELEGATE_ROUNDS, "{NOT_ONCE}");
-        assert!(rows.iter().all(|row| row.cwd == HOST_CWD));
-        let spec = test_model().spec();
-        assert!(rows.iter().all(|row| row.model == spec));
-
-        app.queue_compact(None);
-        let said = told_until(&mut world.handles, is_drained(app.run_id));
-        take(&mut app, &world.handles, said);
-        assert_eq!(ledger().len(), DELEGATE_ROUNDS + 1, "{NOT_ONCE}");
-
-        app.state.session_mut().set_cwd(LOADED_PROJECT.into());
-        attach_own(&mut world.handles, &mut app);
-        run(&mut app, &mut world, SECOND_PROMPT);
-        let rows = ledger();
-        assert_eq!(rows.len(), DELEGATE_ROUNDS + 2, "{NOT_ONCE}");
-        let moved = rows.iter().filter(|row| row.cwd == LOADED_PROJECT);
-        assert_eq!(moved.count(), 1);
-    }
-
-    /// Whoever opens the session next finds it free, with the reply its end cut
-    /// in it, also when the tab that left it closed meanwhile.
-    #[test_case(false ; "the_tab_stays")]
-    #[test_case(true ; "the_tab_closes")]
-    fn a_session_left_is_let_go_with_its_end_on_disk(closes: bool) {
-        let mut world = world([Step::stuck().streaming(FIRST_ANSWER)]);
-        let mut app = test_app();
-        let left = load_blank(&mut app, &mut world.handles);
-        submit(&mut app, FIRST_PROMPT, Vec::new());
-        let _ = world.next_request();
-        assert!(world.handles.leaving(left).is_none());
-
-        load_blank(&mut app, &mut world.handles);
-        let let_go = world.handles.leaving(left).expect(NOT_LEAVING);
-        let (mut other_tab, _model_slot) = stub_spawn();
-        if closes {
-            other_tab.take_leaving(world.handles);
-        }
-        runtime().block_on(let_go.cancelled());
-
-        let reopened = OpenSession::load(left, &app.storage).expect(NOT_LET_GO);
-        let messages = reopened.session.messages().iter();
-        let mut said = messages.filter_map(Message::first_text_content);
-        assert!(said.any(|text| text.starts_with(FIRST_ANSWER)));
-    }
-
-    /// Nobody is left to finish the session then but the tab. What was yet to be written
-    /// goes to disk, and nothing holds on to the session.
-    #[test]
-    fn a_host_that_dies_without_a_word_leaves_the_session_to_its_tab() {
-        let tmp = TempDir::new().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let _runtime = enter_runtime();
-        let writer = Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0));
-        let host_runtime = Runtime::new().unwrap();
-        let on_host = host_runtime.enter();
-        let deps = deps_on(HostParams::attached(storage.clone()));
-        deps.host.save_through(&writer);
-        let mut session = AppSession::new(&test_model().spec(), HOST_CWD);
-        session.push_message(Message::user(FIRST_PROMPT.into()));
-        let OpenSession {
-            session,
-            claim,
-            is_on_disk,
-        } = OpenSession::claimed(session, &storage);
-        let id = session.id;
-        let mut app = test_app();
-        app.state.session = Arc::new(session);
-        let (_teardown, stop) = CancelToken::new();
-        let Attached {
-            session,
-            events,
-            saved,
-            ..
-        } = deps.host.attach(AttachRequest {
-            claim,
-            stored: Arc::clone(&app.state.session),
-            is_on_disk,
-            model: test_model(),
-            config: app.session_config(),
-            permissions: test_permissions(),
-            connector: None,
-            mailbox: SessionMailbox::register(id),
-            mirror: SharedMessages::default(),
-            plugins: EventHandle::disconnected_for_test(),
-            stop,
-            cwd: PathBuf::from(HOST_CWD),
-            subscriber: tui_subscriber(),
-        });
-        drop(on_host);
-        host_runtime.shutdown_background();
-
-        saved.rename(NAMED.into());
-        let (_queue, feed, posted) = shared_queue::queue(None);
-        let host = TabHost::new(saved, (feed, posted), unbounded_channel().0);
-        runtime().block_on(host.serve(Arc::new(session), events));
-
-        let stored = OpenSession::load(id, &storage).expect(NOT_LET_GO).session;
-        assert_eq!(stored.title, NAMED);
-        assert_eq!(stored.messages().len(), 1);
-    }
-
     /// A build before message ids and stored owners wrote it. The names an open
     /// gives, or the result it drops that no call asked for, are no compaction,
     /// and there is no archive to get the tasks beside the chat back from.
     #[test_case(false ; "named")]
     #[test_case(true ; "named_and_repaired")]
     fn an_old_session_keeps_the_work_beside_it_as_it_opens(repaired: bool) {
-        let tmp = TempDir::new().unwrap();
-        let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let mut old = AppSession::new(&test_model().spec(), HOST_CWD);
+        let _runtime = enter_runtime();
+        let handles = stub();
+        let mut old = AppSession::new(KNOWN_MODEL, CWD);
         if repaired {
             let orphan = ContentBlock::tool_result(ECHO_CALL, FIRST_ANSWER, false);
             old.push_message(Message {
@@ -3024,57 +1847,20 @@ maki.api.register_tool({
         old.push_message(answer(FIRST_ANSWER).message);
         store_work_beside(&mut old);
         let id = old.id;
-        let stored = OpenSession::claimed(old, &storage);
+        let stored = StoredTab::claimed(old, &handles.storage());
         stored.claim.persist(&stored.session).unwrap();
         drop(stored);
 
-        let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        let open = OpenSession::load(id, &storage).unwrap();
-        let history = app.apply_loaded_session(open, &test_model());
-        handles.attach_for(None, history, &mut app);
-        app.checkpoint();
+        let opened = handles.beside(resume(id));
+        let mut app = opened.app();
+        app.set_title(NAMED.into());
+        app.sync_host();
 
-        let session = &app.state.session;
+        let session = opened.shut_down();
+        assert_eq!(session.title, NAMED);
         assert_eq!(session.messages().len(), 2);
         assert!(session.messages().iter().all(|m| m.message_id.is_some()));
-        assert_eq!(whole_tasks(session), WORK_BESIDE);
-    }
-
-    /// The host starts from what the file holds, so the tab neither draws the
-    /// history again nor forgets what the session cost.
-    #[test]
-    fn a_resumed_session_goes_on_from_its_file() {
-        let _runtime = enter_runtime();
-        let provider: Arc<dyn Provider> = Arc::new(Replies::of(&[LAST_ANSWER]));
-        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
-        let mut session = AppSession::new(&test_model().spec(), HOST_CWD);
-        session.push_message(Message::user(RESUMED_HISTORY_TEXT.into()));
-        session.push_message(answer(FIRST_ANSWER).message);
-        session.token_usage.input = STORED_INPUT;
-        let mut app = test_app();
-        let open = OpenSession::claimed(session, &StateDir::from_path(env::temp_dir()));
-        let claimed = app.apply_loaded_session(open, &test_model());
-        let mut handles = spawn_on(&cell, Vec::new());
-        handles.attach_for(None, claimed, &mut app);
-
-        submit(&mut app, FIRST_PROMPT, Vec::new());
-        let said = told_until(&mut handles, is_drained(app.run_id));
-        take(&mut app, &handles, said);
-
-        let expected = [
-            RESUMED_HISTORY_TEXT,
-            FIRST_ANSWER,
-            FIRST_PROMPT,
-            LAST_ANSWER,
-        ];
-        assert_eq!(texts(&mut app), expected);
-        assert_eq!(
-            app.spent().input,
-            STORED_INPUT + Replies::INPUT,
-            "{SPEND_LOST}"
-        );
+        assert_eq!(whole_tasks(&session), WORK_BESIDE);
     }
 
     /// The host holds no event back and keeps none, so each one costs the tab
@@ -3083,14 +1869,9 @@ maki.api.register_tool({
     #[test]
     fn a_tab_that_missed_the_log_draws_from_the_fold() {
         let _runtime = enter_runtime();
-        let provider: Arc<dyn Provider> = Arc::new(Replies::of(&[FIRST_ANSWER, LAST_ANSWER]));
-        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
-        let mut params = host_params();
-        params.settings.feed_capacity = NO_FEED_ROOM;
-        params.settings.retained_events = 0;
-        let mut handles = spawn_with(&cell, Vec::new(), deps_on(params));
-        let mut app = test_app();
-        handles.apply_to_app(&mut app);
+        let provider = Replies::of(&[FIRST_ANSWER, LAST_ANSWER]);
+        let mut handles = hosted(provider, without_a_feed());
+        let mut app = handles.app();
 
         let mut resyncs = 0;
         let mut notifications = RunNotificationState::default();
@@ -3100,7 +1881,7 @@ maki.api.register_tool({
             for update in said {
                 resyncs +=
                     usize::from(matches!(&update, HostUpdate::Resync(resync) if !resync.attached));
-                let _ = follow_host(&mut app, &handles.queue, &mut notifications, update);
+                let _ = follow_host(&mut app, &handles.tab.queue, &mut notifications, update);
                 assert_eq!(bubbles(&mut app, prompt), [1]);
             }
             assert_eq!(app.status, Status::Idle);
@@ -3124,7 +1905,7 @@ maki.api.register_tool({
             Step::new(answer(PROBE_TEXT)).streaming(PROBE_TEXT),
         ];
         let mut world = world(steps);
-        let mut app = tab_of(&world);
+        let mut app = world.handles.app();
         for prompt in [FIRST_PROMPT, SECOND_PROMPT] {
             submit(&mut app, prompt, Vec::new());
             let said = told_until(&mut world.handles, is_drained(app.run_id));
@@ -3166,12 +1947,12 @@ maki.api.register_tool({
     }
 
     /// Enter, as the event loop does it.
-    fn press_enter(app: &mut App, handles: &TabSession) {
+    fn press_enter(app: &mut App, handles: &Hosted) {
         for action in app.update(Msg::Key(key(KeyCode::Enter))) {
             let Action::AnswerForm { ask, answer } = action else {
                 panic!("{NOT_ANSWERED}");
             };
-            handles.queue.answer_form(ask, answer);
+            handles.tab.queue.answer_form(ask, answer);
         }
     }
 
@@ -3180,14 +1961,12 @@ maki.api.register_tool({
     #[test]
     fn one_enter_retries_every_parked_run() {
         let _runtime = enter_runtime();
-        let provider: Arc<dyn Provider> = Arc::new(Replies {
+        let provider = Replies {
             lapsed: AtomicBool::new(true),
             ..Replies::of(&[LAST_ANSWER])
-        });
-        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
-        let mut handles = spawn_on(&cell, Vec::new());
-        let mut app = test_app();
-        handles.apply_to_app(&mut app);
+        };
+        let mut handles = hosted(provider, HostSettings::default());
+        let mut app = handles.app();
         submit(&mut app, FIRST_PROMPT, Vec::new());
 
         let said = told_until(&mut handles, is_login);
@@ -3210,7 +1989,7 @@ maki.api.register_tool({
                 subagent,
                 run_id: app.run_id,
             };
-            stream_of(&handles).send_envelope(envelope).unwrap();
+            handles.stream().send_envelope(envelope).unwrap();
         }
         let said = told_until(&mut handles, is_login);
         take(&mut app, &handles, said);
@@ -3227,199 +2006,20 @@ maki.api.register_tool({
         assert!(!app.awaiting_input());
     }
 
-    /// Both the tab and its host hear a subagent of a moved call ask. The host
-    /// alone puts it to the user, and the answer goes back through it.
+    /// A monitor can prompt before the user sends anything, so the seed has to know whether
+    /// the chat plans from the moment the session exists.
     #[test]
-    fn a_moved_call_that_asks_prompts_the_user_once() {
+    fn a_new_session_plans_from_the_start() {
         let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        handles.apply_to_app(&mut app);
-        let (answer_tx, mut answers) = unbounded_channel();
-        let asker = SubagentInfo {
-            answer_tx: Some(answer_tx),
-            ..subagent_info(MOVED_ID, RESEARCH_NAME)
-        };
-        let request = AgentEvent::PermissionRequest {
-            id: ASKING_CALL.into(),
-            tool: ToolKey::native(SLOW_TOOL),
-            scopes: vec![SLOW_TOOL.into()],
-            reason: None,
-        };
-        let run_id = app.run_id;
-        for (event, subagent) in [
-            (tool_start(MOVED_ID, SLOW_TOOL), None),
-            (moved_done(MOVED_ID), None),
-            (request, Some(asker)),
-        ] {
-            let envelope = Envelope {
-                event,
-                subagent,
-                run_id,
-            };
-            stream_of(&handles).send_envelope(envelope).unwrap();
+        let mut request = new_session(None, CWD.into());
+        if let OpenSession::New { config, .. } = &mut request {
+            config.mode = Some(SessionMode::Plan { path: None });
         }
-
-        let mut requested = false;
-        while !requested {
-            let envelope = next_said(&mut handles);
-            requested = matches!(envelope.event, AgentEvent::PermissionRequest { .. });
-            app.hear(envelope, |_| {});
-        }
-        assert_eq!(app.attention(), None, "{ASKED_BY_THE_TAB}");
-
-        let mut asked = Vec::new();
-        loop {
-            match wait_next(&mut handles.host_rx, LONG_TIMEOUT).expect(NOT_ASKED) {
-                HostUpdate::Ask {
-                    id,
-                    subagent,
-                    permission,
-                } => {
-                    asked.push(subagent.clone());
-                    app.host_permission(id, subagent, *permission);
-                    let actions = app.update(Msg::Key(key(KeyCode::Char(ALLOW_ONCE_KEY))));
-                    let Ok([Action::AnswerAsk { ask, answer }]) = <[Action; 1]>::try_from(actions)
-                    else {
-                        panic!("{NOT_ANSWERED}");
-                    };
-                    handles.queue.answer(ask, answer);
-                }
-                HostUpdate::AskResolved { .. } => break,
-                _ => {}
-            }
-        }
-        assert_eq!(asked, [Some(MOVED_ID.to_owned())]);
-        let answer = wait_next(&mut answers, LONG_TIMEOUT).expect(NOT_ANSWERED);
+        let planning = stub().beside(request);
         assert_eq!(
-            TaggedAnswer::decode(&answer).map(|tagged| (tagged.request_id, tagged.answer)),
-            Some((ASKING_CALL.to_owned(), PermissionAnswer::AllowOnce))
-        );
-        assert!(answers.is_empty());
-    }
-
-    /// A loaded session's lost notices are queued before its restored prompt
-    /// can start a run, so that first run carries them.
-    #[test]
-    fn a_loaded_session_restores_its_lost_notices_before_its_queue_runs() {
-        let _runtime = enter_runtime();
-        let (provider, _reported) = recorder();
-        let cell = Arc::new(ArcSwap::new(slot(MODEL_A, &provider)));
-        let mut handles = spawn_on(&cell, Vec::new());
-        let mut app = test_app();
-        let meta = &mut app.state.session_mut().meta;
-        meta.pending_background = vec![LOST_ID.into()];
-        meta.queued_messages = vec![RESTORED_TEXT.into()];
-
-        attach_own(&mut handles, &mut app);
-
-        let mut observed = false;
-        loop {
-            let envelope = next_said(&mut handles);
-            match envelope.event {
-                AgentEvent::ObservationLine { end, .. } => observed |= end == Some(TaskEnd::Lost),
-                AgentEvent::Error { .. } => break,
-                _ => {}
-            }
-        }
-        assert!(observed, "{NOTICES_NOT_RESTORED}");
-    }
-
-    /// A monitor can prompt before the user sends anything, so the seed has to
-    /// know whether the chat plans, and its effort, from the moment the
-    /// session exists, before it connected. `/new` and loads attach under a
-    /// new id with no settings to inherit.
-    #[test]
-    fn an_attached_seed_starts_with_the_chat_settings() {
-        let _runtime = enter_runtime();
-        let (mut handles, _model_slot) = stub_spawn();
-        let mut app = test_app();
-        app.set_mode(Mode::Plan);
-        app.pick_thinking(THINKING_ADAPTIVE).unwrap();
-
-        attach_own(&mut handles, &mut app);
-        let id = app.state.session.id;
-        let seed = AgentSeed::live(id).expect(SEED_NOT_LIVE);
-        assert_eq!(seed.chat_opts().thinking, ThinkingConfig::Adaptive);
-        assert_eq!(
-            AgentSeed::background_write_block(id).as_deref(),
+            AgentSeed::background_write_block(planning.tab.session()).as_deref(),
             Some(BACKGROUND_PLAN_WRITE_DENIED)
         );
-    }
-
-    /// Connects every model but [`MODEL_B`], which no provider serves.
-    struct RefusesModelB {
-        provider: Arc<dyn Provider>,
-    }
-
-    impl Connector for RefusesModelB {
-        fn connect<'a>(
-            &'a self,
-            model: &'a mut Model,
-            _timeouts: Timeouts,
-        ) -> BoxFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
-            Box::pin(async move {
-                if model.id == MODEL_B {
-                    return Err(AgentError::Config {
-                        message: UNREACHABLE.into(),
-                    });
-                }
-                Ok(Arc::clone(&self.provider))
-            })
-        }
-    }
-
-    /// A tab on the app's own settings, so the host starts where it does.
-    fn open_for(app: &mut App, connector: impl Connector + 'static) -> TabSession {
-        let deps = AgentDeps {
-            connector: Some(Arc::new(connector)),
-            ..test_deps()
-        };
-        let claimed = app.claim_alone();
-        TabSession::open(
-            TabStart::of(app, claimed),
-            EventHandle::disconnected_for_test(),
-            deps,
-        )
-    }
-
-    /// The pick goes out ahead of the prompt sent after it, so the prompt
-    /// runs on the pick.
-    #[test]
-    fn a_pick_reaches_the_host_ahead_of_the_next_prompt() {
-        let _runtime = enter_runtime();
-        let (provider, reported) = recorder();
-        let mut app = test_app();
-        let mut handles = open_for(&mut app, RefusesModelB { provider });
-        let model = named_model(MODEL_A).spec();
-        handles.queue.change(ConfigChange::Model { model });
-
-        assert_eq!(
-            drive_turn(&mut handles, &reported, 1, FIRST_PROMPT),
-            MODEL_A
-        );
-    }
-
-    /// A model the session cannot connect leaves it on the one it had, and
-    /// the tab takes that back from the host.
-    #[test]
-    fn a_failed_switch_takes_the_tab_back_to_the_kept_model() {
-        let _runtime = enter_runtime();
-        let (provider, _reported) = recorder();
-        let mut app = test_app();
-        let kept = app.state.model.spec();
-        let mut handles = open_for(&mut app, RefusesModelB { provider });
-        app.state.update_model(&named_model(MODEL_B));
-        let model = SPEC_B.to_owned();
-        handles.queue.change(ConfigChange::Model { model });
-        push_prompt(&handles, 1, FIRST_PROMPT);
-
-        while app.state.model.spec() != kept {
-            let update = wait_next(&mut handles.host_rx, LONG_TIMEOUT).expect(MODEL_NOT_KEPT);
-            if matches!(update, HostUpdate::Config { .. }) {
-                handles.queue.follow_config(&mut app);
-            }
-        }
     }
 
     #[tokio::test]

@@ -166,7 +166,8 @@ impl App {
         }
     }
 
-    /// What opens the tab again in the next UI of the process.
+    /// What opens the tab again in the next UI of the process. Its host knows what waited, see
+    /// [`TabLeft::keep_draft`].
     pub(crate) fn tab_left(&self) -> TabLeft {
         TabLeft {
             id: self.state.id,

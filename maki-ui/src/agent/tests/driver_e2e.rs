@@ -1,30 +1,24 @@
-//! The TUI's agent driver seen from outside: what Esc, steering, the queue,
-//! opening another session and quitting do to the runs a tab's loop serves.
-//! Each scenario checks what the model reads, what the tab shows and what
-//! the session file keeps, so it holds for whatever drives the loop.
+//! The host's driver seen from a tab: what Esc, steering, the queue and quitting do to the
+//! runs. Each scenario checks what the model reads and what the session file keeps, so it
+//! holds for whatever drives the agent.
 
-use maki_agent::{AgentEvent, DoneReason, RunOrigin};
-use maki_providers::{ContentBlock, Message, Role, StreamResponse};
+use maki_agent::{AgentEvent, DoneReason};
+use maki_providers::{Role, StreamResponse};
 use serde_json::json;
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
-
-use crate::AppSession;
-use crate::components::test_model;
 
 use super::harness::{GATE_CLOSED, SeenRequest, Step, World, answer, assert_append_only, call};
 
 const PLUGIN: &str = "driver_e2e";
 const HANG_TOOL: &str = "drv_hang";
 const HANG_ID: &str = "toolu_hang";
-/// The id a restored queue and a prompt typed while maki wakes up both carry,
-/// before the tab starts a run of its own.
+/// What the tab is on before it starts a run of its own.
 const EARLIEST_RUN: u64 = 0;
 const FIRST_RUN: u64 = 1;
 /// A run the tab started while the loop was still on the first one.
 const NEWER_RUN: u64 = 2;
-/// Esc, or a fresh loop under the tab, moves the tab past the run it left,
-/// and the next prompt starts one more.
+/// Esc moves the tab past the run it left, and the next prompt starts one more.
 const AFTER_ESC: u64 = FIRST_RUN + 2;
 const FIRST_PROMPT: &str = "run the build";
 const FIRST_ANSWER: &str = "the build started";
@@ -35,15 +29,12 @@ const NEXT_ANSWER: &str = "it passed";
 const STALE_TYPED: &str = "and then deploy";
 const BURST: [&str; 3] = ["also run clippy", "skip the docs", "then report back"];
 const DRAFT: &str = "then tag the release";
-const LOADED_PROMPT: &str = "what changed since yesterday?";
-const LOADED_ANSWER: &str = "two crates moved";
-const LOADED_CWD: &str = "/tmp";
 const KEPT_PARTIAL: &str = "the model never read the reply the user saw before Esc";
 const CALL_UNANSWERED: &str = "the cancelled call has no result, so the request would be refused";
 const QUEUE_REVIVED: &str =
     "the session file would bring back messages the loop already took or dropped";
 const DRAFT_LOST: &str = "the session file lost what the user left in the input box";
-const RAN_AFTER_TEARDOWN: &str = "work reached the model after its loop was torn down";
+const RAN_AFTER_TEARDOWN: &str = "work reached the model after its session ended";
 
 /// `drv_hang` stands in for a long command that only Esc ends. Like bash it
 /// returns at once and keeps a job, so a cancel finishes it without waiting
@@ -79,29 +70,7 @@ fn start(steps: Vec<Step>) -> World {
     World::start(PLUGIN, PLUGIN_SRC, steps)
 }
 
-fn prompted(origin_run: u64, text: &str) -> RunOrigin {
-    RunOrigin::Prompt {
-        input: origin_run,
-        text: text.into(),
-    }
-}
-
-/// A session saved earlier, one finished turn long.
-fn earlier_session() -> AppSession {
-    let mut session = AppSession::new(&test_model().spec(), LOADED_CWD);
-    session.push_message(Message::user(LOADED_PROMPT.into()));
-    session.push_message(Message {
-        role: Role::Assistant,
-        content: vec![ContentBlock::Text {
-            text: LOADED_ANSWER.into(),
-        }],
-        ..Default::default()
-    });
-    session
-}
-
-/// What every Esc ends with: the loop outlives the run it cancelled, the tab
-/// shows the next run but never the end of the cancelled one, and the next
+/// What every Esc ends with: the session outlives the run it cancelled, and the next
 /// prompt reaches the model on top of what that run left behind.
 #[track_caller]
 fn serve_after_esc(world: &mut World, cancelled: &SeenRequest) -> SeenRequest {
@@ -116,7 +85,6 @@ fn serve_after_esc(world: &mut World, cancelled: &SeenRequest) -> SeenRequest {
         world.done_reasons(),
         [DoneReason::Cancelled, DoneReason::EndTurn]
     );
-    assert_eq!(world.shown_done_reasons(), [DoneReason::EndTurn]);
     world.assert_settled();
     next
 }
@@ -168,9 +136,9 @@ fn esc_drops_work_queued_under_its_run_and_batches_newer_work() {
     let mut world = start(vec![Step::stuck(), Step::new(answer(NEXT_ANSWER))]);
     world.prompt(FIRST_RUN, FIRST_PROMPT);
     let cancelled = world.next_request();
-    world.queue_typed(FIRST_RUN, STALE_TYPED);
+    world.prompt(FIRST_RUN, STALE_TYPED);
     for text in BURST {
-        world.queue_typed(NEWER_RUN, text);
+        world.prompt(NEWER_RUN, text);
     }
     world.cancel(FIRST_RUN);
     let batch = world.next_request();
@@ -181,18 +149,11 @@ fn esc_drops_work_queued_under_its_run_and_batches_newer_work() {
         batch.prompts(),
         [FIRST_PROMPT, BURST[0], BURST[1], BURST[2]]
     );
-    assert_eq!(
-        world.origins(),
-        [
-            prompted(FIRST_RUN, FIRST_PROMPT),
-            prompted(NEWER_RUN, BURST[2]),
-        ]
-    );
+    assert_eq!(world.started_with(), [FIRST_PROMPT, BURST[2]]);
     assert_eq!(
         world.done_reasons(),
         [DoneReason::Cancelled, DoneReason::EndTurn]
     );
-    assert_eq!(world.shown_done_reasons(), [DoneReason::EndTurn]);
     world.assert_settled();
     let quit = world.quit();
     quit.assert_saved(&batch, NEXT_ANSWER);
@@ -218,9 +179,8 @@ fn a_prompt_esc_beat_to_the_loop_never_runs(escs: &[u64], beaten_run: u64) {
     world.wait_idle();
 
     assert_eq!(only.prompts(), [NEXT_PROMPT]);
-    assert_eq!(world.origins(), [prompted(AFTER_ESC, NEXT_PROMPT)]);
+    assert_eq!(world.started_with(), [NEXT_PROMPT]);
     assert_eq!(world.done_reasons(), [DoneReason::EndTurn]);
-    assert_eq!(world.shown_done_reasons(), [DoneReason::EndTurn]);
     world.assert_settled();
     world.quit().assert_saved(&only, NEXT_ANSWER);
 }
@@ -247,10 +207,9 @@ fn a_late_esc_leaves_the_live_run_alone(late_esc: u64) {
     assert_append_only(&first, &live);
     assert_eq!(live.prompts(), [FIRST_PROMPT, NEXT_PROMPT]);
     assert_eq!(
-        world.shown_done_reasons(),
+        world.done_reasons(),
         [DoneReason::EndTurn, DoneReason::EndTurn]
     );
-    assert_eq!(world.done_reasons(), world.shown_done_reasons());
     world.assert_settled();
     world.quit().assert_saved(&live, NEXT_ANSWER);
 }
@@ -269,7 +228,7 @@ fn messages_typed_mid_run_steer_it_in_one_request() {
     world.prompt(FIRST_RUN, FIRST_PROMPT);
     let first = world.next_request();
     for text in BURST {
-        world.queue_typed(FIRST_RUN, text);
+        world.prompt(FIRST_RUN, text);
     }
     world.type_draft(DRAFT);
     release_model.send(()).expect(GATE_CLOSED);
@@ -282,7 +241,7 @@ fn messages_typed_mid_run_steer_it_in_one_request() {
         [FIRST_PROMPT, BURST[0], BURST[1], BURST[2]]
     );
     assert_eq!(world.consumed(), BURST);
-    assert_eq!(world.origins(), [prompted(FIRST_RUN, FIRST_PROMPT)]);
+    assert_eq!(world.started_with(), [FIRST_PROMPT]);
     assert_eq!(world.done_reasons(), [DoneReason::EndTurn]);
     world.assert_settled();
     let quit = world.quit();
@@ -298,54 +257,15 @@ fn messages_typed_mid_run_steer_it_in_one_request() {
     );
 }
 
-/// Opening another session mid-run hands the tab to a fresh loop. The run
-/// the old loop was on ends unseen, and the next prompt reaches the model on
-/// the opened session's transcript, which is what the file then keeps.
+/// The end of a host cuts the run in flight without waiting out the call it was in. Nothing
+/// reaches the model after it, not even a prompt that raced it.
 #[test]
-fn opening_a_session_mid_run_serves_it_on_a_fresh_loop() {
-    let mut world = start(vec![Step::stuck(), Step::new(answer(NEXT_ANSWER))]);
-    world.prompt(FIRST_RUN, FIRST_PROMPT);
-    let _abandoned = world.next_request();
-    world.open_session(earlier_session());
-    world.prompt(AFTER_ESC, NEXT_PROMPT);
-    let next = world.next_request();
-    // The old loop may still report its own end and `QueueDrained` after
-    // this. Only an `EndTurn` belongs to the new run.
-    world.wait_for(|event| {
-        matches!(
-            event,
-            AgentEvent::Done {
-                reason: DoneReason::EndTurn,
-                ..
-            }
-        )
-    });
-    world.wait_idle();
-
-    assert_eq!(next.prompts(), [LOADED_PROMPT, NEXT_PROMPT]);
-    assert_eq!(
-        world.origins(),
-        [
-            prompted(FIRST_RUN, FIRST_PROMPT),
-            prompted(AFTER_ESC, NEXT_PROMPT),
-        ]
-    );
-    assert_eq!(world.shown_done_reasons(), [DoneReason::EndTurn]);
-    world.assert_settled();
-    world.quit().assert_saved(&next, NEXT_ANSWER);
-}
-
-/// Teardown ends the run in flight and the loop with it, without waiting out
-/// the call it was in. Nothing reaches the model after it, not even a prompt
-/// that raced it.
-#[test]
-fn a_torn_down_loop_ends_and_starts_nothing_else() {
+fn a_session_that_ends_starts_nothing_else() {
     let mut world = start(vec![Step::new(hang_call())]);
     world.prompt(FIRST_RUN, FIRST_PROMPT);
     let _ = world.next_request();
     world.wait_movable(HANG_ID);
-    world.handles.cancel_all();
-    world.prompt(AFTER_ESC, NEXT_PROMPT);
+    world.prompt(NEWER_RUN, NEXT_PROMPT);
 
     assert_eq!(world.quit().untaken_requests, 0, "{RAN_AFTER_TEARDOWN}");
 }

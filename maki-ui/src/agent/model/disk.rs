@@ -1,23 +1,16 @@
-//! What outlives a tab and its host: the files, and the writer of the process.
+//! What outlives the hosts of a process: the files, and the one writer of them all.
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use maki_agent::permissions::PermissionManager;
-use maki_agent::{AgentConfig, HostPrompt, ToolOutputLines};
-use maki_config::project::{self, TrustMode, TrustState};
-use maki_config::{PermissionsConfig, SessionDefaults};
-use maki_providers::Timeouts;
-use maki_server::testing::sessions::{block, copy_dir, log_in, state_dir, tear, unblock};
-use maki_server::{AttachedStack, AttachingHost};
+use maki_server::testing::sessions::{Held, block, copy_dir, log_in, state_dir, tear, unblock};
 use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use tempfile::TempDir;
 use tokio::sync::mpsc::unbounded_channel;
 
-use super::Feed;
-use super::world::CWD;
+use crate::AppSession;
 use crate::app::tests::enter_runtime;
 use crate::storage_writer::StorageWriter;
 
@@ -48,37 +41,6 @@ impl Disk {
         }
     }
 
-    pub(super) fn host(&self, feed: Feed, tail: u32) -> Arc<AttachingHost> {
-        let permissions = Arc::new(PermissionManager::new(
-            PermissionsConfig {
-                yolo: true,
-                ..PermissionsConfig::default()
-            },
-            PathBuf::from(CWD),
-            project::resolve_noninteractive(CWD.as_ref(), TrustMode::Session).project_config,
-            Arc::default(),
-        ));
-        let stack = AttachedStack {
-            config: AgentConfig {
-                compaction_keep_recent: tail,
-                ..AgentConfig::default()
-            },
-            tool_output_lines: ToolOutputLines::default(),
-            permissions,
-            trust: TrustState::Inert,
-            mcp: None,
-            mcp_error: None,
-            timeouts: Timeouts::default(),
-            model_policy: Arc::default(),
-            defaults: SessionDefaults::default(),
-            host_prompt: HostPrompt::default(),
-            commands: Arc::default(),
-        };
-        let host = AttachingHost::new(feed.params(self.storage.clone()), stack);
-        host.save_through(&self.writer);
-        Arc::new(host)
-    }
-
     fn log(&self, id: MakiId) -> PathBuf {
         log_in(self.state.path(), id)
     }
@@ -86,6 +48,28 @@ impl Disk {
     /// The file of the session as it is.
     pub(super) fn file(&self, id: MakiId) -> Option<Vec<u8>> {
         fs::read(self.log(id)).ok()
+    }
+
+    /// The session as whoever opens it next gets it: from the writer as long as that owes it
+    /// to the disk, else from its file.
+    pub(super) fn document(&self, id: MakiId) -> Option<Arc<AppSession>> {
+        let owed = self.writer.unsaved(id).map(|(session, _)| session);
+        owed.or_else(|| Some(Arc::new(self.stored(id)?)))
+    }
+
+    pub(super) fn stored(&self, id: MakiId) -> Option<AppSession> {
+        AppSession::read_only(id, &self.storage).ok()
+    }
+
+    /// What the file of the session, its archive and the writer have between them.
+    pub(super) fn held(&self, id: MakiId) -> Held {
+        let stored = self.stored(id);
+        let held = stored.map(|stored| Held::of(&stored, &self.storage));
+        let mut held = held.and_then(Result::ok).unwrap_or_default();
+        if let Some(had) = self.document(id) {
+            held.add(&had);
+        }
+        held
     }
 
     /// Every rewrite of the file of `id` fails.

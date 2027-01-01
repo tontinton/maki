@@ -270,6 +270,12 @@ impl RemoteTab {
         app
     }
 
+    /// The host answered all that the tab posted so far.
+    #[cfg(test)]
+    pub(crate) async fn until_heard(&self) {
+        self.port.outbox.drained().await;
+    }
+
     /// The tab hears no more of the session: it left, the session is over or its host is
     /// gone for good.
     pub(crate) fn is_finished(&self) -> bool {

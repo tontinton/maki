@@ -84,6 +84,7 @@ pub struct ScriptedStack {
     connector: Arc<dyn Connector>,
     registry: Arc<ToolRegistry>,
     model_policy: Arc<ModelPolicy>,
+    config: AgentConfig,
     /// The trust store its sessions go by. `None` trusts every folder.
     consults: Option<StateDir>,
 }
@@ -100,8 +101,15 @@ impl ScriptedStack {
             connector: Arc::new(connector),
             registry,
             model_policy: Arc::new(policy),
+            config: AgentConfig::default(),
             consults: None,
         }
+    }
+
+    /// A compaction keeps the last `tail` tokens as they are.
+    pub fn keeping(mut self, tail: u32) -> Self {
+        self.config.compaction_keep_recent = tail;
+        self
     }
 
     /// Its policy refuses `model`, and no other.
@@ -130,7 +138,7 @@ impl SessionFactory for ScriptedStack {
         Ok(SessionSetup {
             model: ScriptedProvider::model(),
             registry: Arc::clone(&self.registry),
-            config: AgentConfig::default(),
+            config: self.config.clone(),
             tool_output_lines: ToolOutputLines::default(),
             permissions: None,
             permissions_config: PermissionsConfig::default(),

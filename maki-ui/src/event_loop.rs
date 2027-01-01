@@ -2368,15 +2368,14 @@ mod tests {
     use crate::agent::Told;
     use crate::app::tests::{
         MOVED_ID, answer_permission, app_with_moved_call, ask_tool_permission, end_moved_call,
-        end_turn, open_question_float, own_host, streaming_app, test_app, test_permissions,
+        end_turn, open_question_float, own_client, streaming_app, test_app,
     };
 
     use crate::components::Status;
     use crossterm::event::KeyCode;
     use maki_agent::TaskEnd;
-    use maki_config::DEFAULT_INPUT_HISTORY_SIZE;
-    use maki_lua::SessionEndReason;
     use maki_lua::test_support::runtime;
+    use maki_lua::{EventHandle, SessionEndReason};
     use maki_protocol::{
         CommittedMessage, DoneReason, EndReason, Failure, FailureKind, ListFilter, MessageId,
         RunId, SameProcess, Seq, Sequenced, SessionTotals,
@@ -2833,16 +2832,7 @@ mod tests {
                 ..HostParams::new(Arc::new(stack), storage.clone())
             }));
             let ctx = SpawnCtx {
-                client: Client {
-                    storage,
-                    storage_writer: writer,
-                    ui_config: UiConfig::default(),
-                    input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
-                    picker_memory: Arc::default(),
-                    host: None,
-                    link: SameProcess.state(),
-                    own_host: Some(own_host(test_permissions(false))),
-                },
+                client: own_client(storage, writer, EventHandle::detached()),
                 api: Arc::clone(&host) as _,
                 way: Arc::new(SameProcess),
                 is_away: false,

@@ -822,11 +822,7 @@ impl App {
             #[cfg(test)]
             saved: Recorder::default(),
             link: Link::always_up(),
-            #[cfg(not(test))]
             own_host: None,
-            // A tab that a test builds by hand plays one of this process.
-            #[cfg(test)]
-            own_host: Some(tests::own_host(Arc::clone(&permissions))),
             next: None,
             first: None,
             storage_writer,

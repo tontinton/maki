@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::mem;
@@ -314,7 +313,9 @@ async fn run_ui(boot: Bootstrap, mut legacy_notice: Option<String>) -> Result<()
 
         let goes_on = matches!(&left, Ok(left) if matches!(left.exit, Ok(Exit::Reload(_))));
         let Shutdown {
-            mailboxes, drafts, ..
+            mailboxes,
+            mut drafts,
+            ..
         } = end_host(&host, &factory.mcp, goes_on).await;
         drop(host);
         if !goes_on {
@@ -351,7 +352,9 @@ async fn run_ui(boot: Bootstrap, mut legacy_notice: Option<String>) -> Result<()
             }
         };
         let started = Instant::now();
-        keep_drafts(&mut tabs, drafts);
+        for tab in &mut tabs {
+            tab.keep_draft(&mut drafts);
+        }
         let mut last_good = stack.config.clone();
         // With what answers and removals changed since it was loaded.
         last_good.permissions = permissions.saved_config();
@@ -404,15 +407,6 @@ async fn end_host(host: &LocalHost, mcp: &SharedMcp, goes_on: bool) -> Shutdown 
     mcp.shutdown().await;
     drop(servers);
     ended
-}
-
-/// The host knows best which prompts never ran, so what is in each box comes from there.
-fn keep_drafts(tabs: &mut [TabLeft], mut drafts: HashMap<MakiId, Draft>) {
-    for tab in tabs {
-        if let Some(draft) = drafts.remove(&tab.id) {
-            tab.draft = draft;
-        }
-    }
 }
 
 /// The session of the tab on screen, if a later maki can go on with it.

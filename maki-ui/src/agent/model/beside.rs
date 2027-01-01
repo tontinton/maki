@@ -25,7 +25,7 @@ use maki_server::testing::sessions::{Checked, Hunt, ensure, traced};
 use maki_server::testing::{
     ScriptedProvider, Turn, Watch, guarded_call, local_host, scripted_host,
 };
-use maki_server::{AttachingHost, HostSettings, LocalHost};
+use maki_server::{HostSettings, LocalHost};
 use maki_storage::StateDir;
 use maki_storage::sessions::StoredMode;
 use proptest::collection::vec;
@@ -42,8 +42,10 @@ use super::Step::{
     self, Call, EndWork, Fail, Finish, ForgetTask, Form, Overload, PhonePrompt, Reload, Rest,
     Rewind, Say, Type, TypeCompact,
 };
-use super::wire::{KNOWN_MODEL, Laptop, open_tab};
-use super::world::{A_WHILE, CWD, World};
+use super::desk::A_WHILE;
+use super::process::KNOWN_MODEL;
+use super::wire::{Laptop, open_tab};
+use super::world::{CWD, World};
 use super::{CASES_VAR, MAX_SHRINKS, MAX_STEPS, SEED_VAR, play_until, quiet_step};
 use crate::agent::host::DROPPED_ON;
 use crate::agent::remote::{DELETED, NOT_REOPENED, RemoteTab};
@@ -107,39 +109,22 @@ const PLAN_FORM: &str = "Plan complete";
 const PLAN_PROMPT: &str = "Implement the plan at";
 const NO_PLAN: &str = "plan mode has a file to plan in";
 
-/// What runs the sessions.
-trait Runs: Send + Sync {
-    fn api(&self) -> &LocalHost;
-}
-
-impl Runs for AttachingHost {
-    fn api(&self) -> &LocalHost {
-        self.api()
-    }
-}
-
-impl Runs for LocalHost {
-    fn api(&self) -> &LocalHost {
-        self
-    }
-}
-
 /// A host as `maki serve` offers it, which can restart.
 struct Served {
-    runs: Mutex<Arc<dyn Runs>>,
+    runs: Mutex<Arc<LocalHost>>,
     /// The answer to whoever subscribes.
     refuses: Mutex<Option<ApiError>>,
 }
 
 impl Served {
-    fn new(runs: Arc<dyn Runs>) -> Self {
+    fn new(runs: Arc<LocalHost>) -> Self {
         Self {
             runs: Mutex::new(runs),
             refuses: Mutex::default(),
         }
     }
 
-    fn now(&self) -> Arc<dyn Runs> {
+    fn now(&self) -> Arc<LocalHost> {
         Arc::clone(&self.runs.lock().unwrap())
     }
 
@@ -155,11 +140,11 @@ impl Served {
 #[async_trait]
 impl SessionApi for Served {
     async fn open(&self, req: OpenSession) -> Result<SessionInfo, ApiError> {
-        self.now().api().open(req).await
+        self.now().open(req).await
     }
 
     async fn list(&self, filter: ListFilter) -> Result<Vec<SessionSummary>, ApiError> {
-        self.now().api().list(filter).await
+        self.now().list(filter).await
     }
 
     async fn send(
@@ -168,30 +153,30 @@ impl SessionApi for Served {
         key: CommandKey,
         cmd: Command,
     ) -> Result<CommandAck, ApiError> {
-        self.now().api().send(sub, key, cmd).await
+        self.now().send(sub, key, cmd).await
     }
 
     async fn subscribe(&self, req: SubscribeRequest) -> Result<Subscription, ApiError> {
         if let Some(error) = self.refuses.lock().unwrap().clone() {
             return Err(error);
         }
-        self.now().api().subscribe(req).await
+        self.now().subscribe(req).await
     }
 
     async fn detach(&self, sub: &SubscriptionId) -> Result<(), ApiError> {
-        self.now().api().detach(sub).await
+        self.now().detach(sub).await
     }
 
     async fn close(&self, id: SessionId) -> Result<SessionTotals, ApiError> {
-        self.now().api().close(id).await
+        self.now().close(id).await
     }
 
     async fn delete(&self, id: SessionId) -> Result<(), ApiError> {
-        self.now().api().delete(id).await
+        self.now().delete(id).await
     }
 
     fn info(&self) -> HostInfo {
-        self.now().api().info()
+        self.now().info()
     }
 }
 
@@ -209,8 +194,8 @@ struct Seat {
 
 impl Seat {
     async fn beside(world: &World) -> Self {
-        let host = Arc::new(Served::new(Arc::clone(&world.phone.host) as _));
-        let session = SessionId(world.tab.app.state.session.id.to_string());
+        let host = Arc::new(Served::new(Arc::clone(&world.process.host)));
+        let session = SessionId(world.tab.desk.id.to_string());
         let pipes = Pipes::new(host, REMOTE_LATENCY);
         Self::at(pipes, &session, CWD.as_ref()).await
     }
@@ -452,7 +437,7 @@ fn a_remote_tab_draws_what_a_local_one_does(leaves_rows: bool, steps: &[Step]) {
         }
         world.catch_up(A_MOMENT).await?;
         there.catch_up().await;
-        let (local, remote) = (screens(&mut world.tab.app), screens(&mut there.app));
+        let (local, remote) = (screens(&mut world.tab.desk.app), screens(&mut there.app));
         ensure_alike("one from the start", local, remote)?;
         there.laptop.check().await?;
 
@@ -461,7 +446,7 @@ fn a_remote_tab_draws_what_a_local_one_does(leaves_rows: bool, steps: &[Step]) {
         if leaves_rows {
             world.take(Reload).await?;
         }
-        let (mut local, mut remote) = (screens(&mut world.tab.app), screens(&mut late.app));
+        let (mut local, mut remote) = (screens(&mut world.tab.desk.app), screens(&mut late.app));
         forget_the_unsaid(&mut local);
         forget_the_unsaid(&mut remote);
         ensure_alike("one that came late", local, remote)
@@ -477,16 +462,16 @@ fn a_remote_tab_draws_what_a_local_one_does(leaves_rows: bool, steps: &[Step]) {
 fn a_plan_of_the_host_opens_the_form(is_far: bool) {
     let checked = play_until(Feed::Kept, 0, &[], async |mut world| {
         let mut there = Seat::beside(&world).await;
-        world.tab.app.set_mode(Mode::Plan);
-        world.wanted.mode = Some(StoredMode::Plan);
-        let path = world.tab.app.state.plan.path().expect(NO_PLAN);
+        world.tab.desk.app.set_mode(Mode::Plan);
+        world.tab.want(|wanted| wanted.mode = StoredMode::Plan);
+        let path = world.tab.desk.app.state.plan.path().expect(NO_PLAN);
         fs::write(path, PLAN).expect(NO_PLAN);
         for step in [Type, Rest, Finish, Rest] {
             world.take(step).await?;
             world.note_sent();
         }
         there.catch_up().await;
-        for app in [&mut world.tab.app, &mut there.app] {
+        for app in [&mut world.tab.desk.app, &mut there.app] {
             assert_eq!(app.attention(), Some(Attention::PlanReady));
             let screen = drawn(app, SCREEN).join("\n");
             for shown in [PLAN_FORM, PLAN_STEP] {
@@ -498,7 +483,7 @@ fn a_plan_of_the_host_opens_the_form(is_far: bool) {
             if is_far {
                 there.press(code);
             } else {
-                assert!(world.tab.app.update(Msg::Key(key(code))).is_empty());
+                assert!(world.tab.desk.app.update(Msg::Key(key(code))).is_empty());
             }
         }
         // The host hands the plan over, then the run asks the plugins for their part of the
@@ -507,7 +492,7 @@ fn a_plan_of_the_host_opens_the_form(is_far: bool) {
             there.catch_up().await;
             world.catch_up(A_MOMENT).await?;
         }
-        for app in [&mut world.tab.app, &mut there.app] {
+        for app in [&mut world.tab.desk.app, &mut there.app] {
             assert_eq!(app.attention(), None);
             assert_eq!(app.state.mode, Mode::Build);
             assert!(!drawn(app, SCREEN).join("\n").contains(PLAN_FORM));
@@ -532,7 +517,7 @@ fn play(steps: &[Step]) -> Checked {
             world.catch_up(A_WHILE).await?;
             there.catch_up().await;
             world.catch_up(Duration::ZERO).await?;
-            let (local, remote) = (screens(&mut world.tab.app), screens(&mut there.app));
+            let (local, remote) = (screens(&mut world.tab.desk.app), screens(&mut there.app));
             let alike = ensure_alike("one from the start", local, remote);
             alike.map_err(|why| format!("after step {at}, {step:?}: {why}"))?;
         }
@@ -633,31 +618,6 @@ async fn seated_here(script: Vec<Turn>, model: Option<&str>) -> (Arc<LocalHost>,
         .expect(NOT_OPENED);
     let seat = Seat::here(host.clone(), &session.id, state.path()).await;
     (host, seat, state)
-}
-
-/// Said in one go, so neither has an answer as the next one goes out. The list of what was
-/// sent is empty again with the answers, as such a host leaves none out.
-#[tokio::test(start_paused = true)]
-async fn a_tab_of_this_process_opens_by_a_request() {
-    let replies = [REPLY, NEXT_REPLY, LAST_REPLY].map(Turn::Text);
-    let (host, mut here, _state) = seated_here(replies.into(), None).await;
-    for line in [FIRST, SECOND] {
-        for typed in line.chars() {
-            here.press(KeyCode::Char(typed));
-        }
-        here.press(KeyCode::Enter);
-    }
-    here.catch_up().await;
-    here.catch_up().await;
-
-    let chat = here.chat();
-    let (first, second) = (chat.find(FIRST), chat.find(SECOND));
-    assert!(first.is_some() && first < second, "{chat}");
-    assert!(chat.contains(REPLY), "{chat}");
-    assert!(here.waiting().is_empty());
-    here.check(&host).await;
-    let left = here.tab.leave().await;
-    assert!(left.is_told && left.notes.is_empty());
 }
 
 /// Each asks its host for the other session and goes on where it is.
@@ -1012,7 +972,7 @@ async fn a_tab_goes_on_after_its_host_restarted(is_away: bool) {
     assert_eq!(there.app.input_box.buffer.value(), SECOND);
     assert_eq!(there.app.session_config(), before);
     let session = SessionId(there.app.state.session.id.to_string());
-    let mut watch = Watch::attach(served.now().api(), &session, tui_subscriber()).await;
+    let mut watch = Watch::attach(&*served.now(), &session, tui_subscriber()).await;
     watch.ready();
     assert_eq!(watch.view.draft, SECOND);
     drop(watch);
@@ -1034,7 +994,7 @@ async fn a_session_without_an_answer_outlives_its_host() {
     let session = opened.expect(NOT_OPENED).id;
     let pipes = Pipes::new(served.clone(), REMOTE_LATENCY);
     let mut there = Seat::at(Arc::clone(&pipes), &session, state.path()).await;
-    let watch = Watch::attach(served.now().api(), &session, tui_subscriber()).await;
+    let watch = Watch::attach(&*served.now(), &session, tui_subscriber()).await;
     let workflow = Command::Config {
         change: ConfigChange::Workflow { on: true },
     };
@@ -1060,7 +1020,7 @@ async fn a_session_without_an_answer_outlives_its_host() {
 
     assert!(!there.tab.is_finished(), "{:?}", there.tab.why_over());
     assert!(there.chat().contains(REPLY), "{}", there.chat());
-    let mut watch = Watch::attach(served.now().api(), &session, tui_subscriber()).await;
+    let mut watch = Watch::attach(&*served.now(), &session, tui_subscriber()).await;
     watch.ready();
     let transcript = watch.view.root.transcript.iter();
     let said = transcript.filter_map(|told| told.message.user_text());
