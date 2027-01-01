@@ -479,7 +479,7 @@ impl World {
             let app = &tab.desk.app;
             let is_put_off = app.awaiting_input() || self.is_deaf || open_run(app.told()).is_some();
             let mailbox = SessionMailbox::open(tab.desk.id);
-            let is_due = mailbox.is_ok_and(|mailbox| mailbox.is_due());
+            let is_due = mailbox.is_ok_and(|mailbox| mailbox.is_due(true));
             ensure(!is_due || is_put_off, || NEVER_WOKEN.into())?;
             self.check_stored(tab)?;
         }

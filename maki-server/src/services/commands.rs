@@ -14,7 +14,7 @@ use maki_agent::command::{
 use maki_agent::headless::SessionInput;
 use maki_agent::mcp::McpHandle;
 use maki_agent::{
-    AgentInput, AgentMode, ImageSource, InputSource, McpPromptInfo, McpPromptRef,
+    AgentInput, AgentMode, CompactTrigger, ImageSource, InputSource, McpPromptInfo, McpPromptRef,
     McpSnapshotReader, SessionDefaults,
 };
 use maki_protocol::CommandInfo;
@@ -132,7 +132,10 @@ impl SessionCommands {
                 Some(name) => return Err(format!("{COMMAND_GONE}: {COMMAND_PREFIX}{name}")),
                 None => prompt_input("", content(Attached::All), None),
             },
-            Some(Invocation::Compact { instructions }) => SessionInput::Compact(instructions),
+            Some(Invocation::Compact { instructions }) => SessionInput::Compaction {
+                trigger: CompactTrigger::Manual(instructions),
+                workflow: defaults.workflow,
+            },
             Some(Invocation::Prompt { message }) => {
                 prompt_input(&message, content(Attached::AfterCommand), None)
             }

@@ -312,8 +312,8 @@ mod tests {
     use maki_lua::{Interaction, NO_UI_ERR, PluginHost};
     use maki_protocol::{
         AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, ConfigChange,
-        ExcludedTools, OpenSession, Policy, PromptInput, QuestionMode, SessionApi, SessionEvent,
-        SessionId, StartConfig, Subscriber,
+        ExcludedTools, OpenSession, Policy, PromptInput, QuestionMode, RunCause, SessionApi,
+        SessionEvent, SessionId, StartConfig, Subscriber,
     };
     use maki_storage::StateDir;
     use tempfile::TempDir;
@@ -359,6 +359,15 @@ maki.api.register_tool({
   handler = function() return (maki.json.encode({ heard = heard })) end,
 })
 "#;
+    const NOTIFIES: &str = r#"
+local is_done = false
+maki.api.create_autocmd("TurnEnd", { callback = function(ev)
+  if not is_done then
+    is_done = true
+    assert(maki.session.notify("look again", { session = ev.data.session_id, wake = true }))
+  end
+end })
+"#;
     const CLIENT: &str = "read-tests";
     const PROMPT: &str = "go";
     const REPLY: &str = "done";
@@ -384,6 +393,10 @@ maki.api.register_tool({
 
     impl Rig {
         fn new(turns: Vec<Turn>, has_ui: bool) -> Self {
+            Self::with(READS, turns, has_ui)
+        }
+
+        fn with(source: &str, turns: Vec<Turn>, has_ui: bool) -> Self {
             let (cwd, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
             let registry = Arc::new(ToolRegistry::new());
             let interaction = match has_ui {
@@ -391,7 +404,7 @@ maki.api.register_tool({
                 false => Interaction::None,
             };
             let mut plugins = PluginHost::start(Arc::clone(&registry), interaction, true).unwrap();
-            plugins.load_source(PLUGIN, READS).unwrap();
+            plugins.load_source(PLUGIN, source).unwrap();
             let provider = ScriptedProvider::new(turns);
             let stack = ScriptedStack::with_registry(provider, Arc::clone(&registry));
             let storage = StateDir::from_path(state.path().to_path_buf());
@@ -566,6 +579,26 @@ maki.api.register_tool({
         let read = parsed(output.expect(NO_OUTPUT));
         assert_eq!(read["id"], session.0.as_str(), "{read}");
         assert_eq!(read["status"], STATUS_WORKING, "{read}");
+    }
+
+    /// Under `maki -p`, whose input ended long before.
+    #[tokio::test]
+    async fn what_a_handler_starts_at_the_last_turn_still_runs() {
+        let script = vec![Turn::Text(REPLY), Turn::Text(REPLY)];
+        let rig = Rig::with(NOTIFIES, script, false);
+        let keep_alive = BackgroundMode::KeepAlive {
+            wait_ms: LONG_WAIT_MS,
+        };
+        let (_, mut watch) = rig.open(keep_alive).await;
+        rig.send(&watch, prompt()).await;
+        rig.send(&watch, Command::EndInput).await;
+        ended(&mut watch).await;
+
+        let causes: Vec<_> = watch.view.root.runs.iter().map(|run| &run.cause).collect();
+        assert!(
+            matches!(causes[..], [RunCause::Prompt { .. }, RunCause::Wake]),
+            "{causes:?}"
+        );
     }
 
     /// Code that runs for no session, as a timer does, means the one session of its process.

@@ -699,7 +699,7 @@ fn always_on_example_compacts_an_idle_session_in_the_background() {
         json!({ "session_id": &sid, "context_size": IDLE_CONTEXT_SIZE }),
     );
     runtime()
-        .block_on(async { timeout(TIMEOUT, mailbox.next_compact()).await })
+        .block_on(async { timeout(TIMEOUT, mailbox.due(false)).await })
         .expect(NO_REQUEST);
     assert!(quiet_mailbox.take_compact().is_none(), "{SMALL_REQUESTED}");
 

@@ -53,8 +53,8 @@ static LIVE_TASKS: LazyLock<Mutex<HashMap<(MakiId, String), SessionMailbox>>> =
 struct LiveSession {
     mailbox: Mutex<Mailbox>,
     seed: Mutex<Weak<AgentSeed>>,
-    /// Fires on every change a waiter of [`SessionMailbox::next_wake`] or
-    /// [`SessionMailbox::due`] waits for.
+    /// Fires on every change that [`SessionMailbox::next_wake`],
+    /// [`SessionMailbox::due`] or [`SessionMailbox::rests`] waits for.
     changed: Notify,
     /// The model calls running now, a moved one until its work settles, by
     /// call id, so a host stops one of them and nothing else.
@@ -644,29 +644,30 @@ impl SessionMailbox {
         });
     }
 
-    /// Waits for a queued compaction and takes it. Cancel safe: the take and
-    /// the return happen in one poll.
-    pub async fn next_compact(&self) -> CompactRequest {
+    /// Whether something in here starts a run of an idle session: a compaction, and
+    /// a notice that wakes if `wakes`.
+    pub fn is_due(&self, wakes: bool) -> bool {
+        self.own()
+            .is_some_and(|mailbox| mailbox.compact.is_some() || wakes && mailbox.wakes())
+    }
+
+    /// Waits until something [is due](Self::is_due), and takes nothing.
+    pub async fn due(&self, wakes: bool) {
         loop {
             let notified = self.live.changed.notified();
-            if let Some(request) = self.take_compact() {
-                return request;
+            if self.is_due(wakes) {
+                return;
             }
             notified.await;
         }
     }
 
-    /// Whether a wake or a compaction is queued, which starts a run of an idle session.
-    pub fn is_due(&self) -> bool {
-        self.own()
-            .is_some_and(|mailbox| mailbox.compact.is_some() || mailbox.wakes())
-    }
-
-    /// Waits until something [is due](Self::is_due), and takes nothing.
-    pub async fn due(&self) {
+    /// Waits until no background work is out and none of its results wakes.
+    pub async fn rests(&self) {
         loop {
             let notified = self.live.changed.notified();
-            if self.is_due() {
+            let Backlog { running, wake } = self.backlog();
+            if !running && !wake {
                 return;
             }
             notified.await;
@@ -723,12 +724,12 @@ impl SessionMailbox {
 
     /// The user stopped what [is due](Self::is_due), or the run on its way to it. The
     /// notices wait for his next prompt, and nothing compacts.
-    pub fn drop_due(&self) {
+    pub fn drop_due(&self, wakes: bool) {
         let Some(mut mailbox) = self.own() else {
             return;
         };
         mailbox.compact = None;
-        for queued in &mut mailbox.pending {
+        for queued in mailbox.pending.iter_mut().filter(|_| wakes) {
             queued.wake = false;
             queued.claimed = false;
         }
@@ -998,22 +999,11 @@ impl SessionMailbox {
         });
     }
 
-    /// The notices of the next wake, waiting for one while background work
-    /// is outstanding. `None` once nothing is out and nothing woke: quiet
-    /// notices stay queued for whatever run comes next.
+    /// The notices of the next wake, waiting for one while background work is
+    /// out, for an agent whose caller waits on its answer. Once nothing is out,
+    /// no later run of it would read a quiet notice, like the cut output of a
+    /// call the user stopped, so that is its last wake, and then `None`.
     pub async fn next_wake(&self) -> Option<Vec<Message>> {
-        self.wait_for_wake(false).await
-    }
-
-    /// [`Self::next_wake`] for an agent whose caller waits on its answer.
-    /// Once nothing is out, no later run of it would read a quiet notice,
-    /// like the cut output of a call the user stopped, so that is its last
-    /// wake.
-    pub async fn next_wake_before_answer(&self) -> Option<Vec<Message>> {
-        self.wait_for_wake(true).await
-    }
-
-    async fn wait_for_wake(&self, take_quiet: bool) -> Option<Vec<Message>> {
         loop {
             let notified = self.live.changed.notified();
             {
@@ -1022,7 +1012,7 @@ impl SessionMailbox {
                     return Some(mailbox.take());
                 }
                 if mailbox.outstanding.is_empty() {
-                    return (take_quiet && !mailbox.pending.is_empty()).then(|| mailbox.take());
+                    return (!mailbox.pending.is_empty()).then(|| mailbox.take());
                 }
             }
             notified.await;
@@ -1379,11 +1369,11 @@ mod tests {
         new.settle(TASK_ID, result(true));
         SessionMailbox::request_compact(id, None).unwrap();
 
-        assert!(!old.is_due());
+        assert!(!old.is_due(true));
         assert!(!old.claim_wake());
         assert!(old.take_compact_or_close().is_none());
         assert!(old.drain().is_empty());
-        old.drop_due();
+        old.drop_due(true);
         old.close();
         assert!(!old.track(KEPT_TASK_ID));
         assert!(new.track(OTHER_TASK_ID));
@@ -1484,10 +1474,10 @@ mod tests {
             assert!(mailbox.claim_wake());
         }
 
-        mailbox.drop_due();
+        mailbox.drop_due(true);
         mailbox.give_back_wake();
 
-        assert!(!mailbox.is_due());
+        assert!(!mailbox.is_due(true));
         assert!(mailbox.has_notices());
     }
 
@@ -1707,7 +1697,7 @@ mod tests {
         mailbox.forget(TASK_ID);
 
         assert!(!mailbox.claim_wake());
-        assert!(mailbox.next_wake().await.is_none());
+        assert!(mailbox.rests().now_or_never().is_some());
     }
 
     #[test]
@@ -1926,10 +1916,8 @@ mod tests {
     #[tokio::test]
     async fn next_wake_waits_while_work_is_outstanding() {
         let mailbox = SessionMailbox::register(MakiId::generate());
-        SessionMailbox::notify(mailbox.session_id(), QUIET_NOTICE.into(), None, false).unwrap();
-        assert!(mailbox.next_wake().await.is_none());
-
         mailbox.track(TASK_ID);
+        SessionMailbox::notify(mailbox.session_id(), QUIET_NOTICE.into(), None, false).unwrap();
         let mut wake = Box::pin(mailbox.next_wake());
         assert!(wake.as_mut().now_or_never().is_none());
 
@@ -1942,17 +1930,36 @@ mod tests {
         assert!(mailbox.next_wake().await.is_none());
     }
 
+    /// A quiet notice waits for whatever run comes next.
     #[tokio::test]
-    async fn next_wake_before_answer_takes_a_quiet_last_result() {
+    async fn a_mailbox_rests_once_no_work_is_out_and_nothing_wakes() {
         let mailbox = SessionMailbox::register(MakiId::generate());
         mailbox.track(TASK_ID);
-        let mut wake = Box::pin(mailbox.next_wake_before_answer());
+        let mut rests = Box::pin(mailbox.rests());
+        assert!(rests.as_mut().now_or_never().is_none());
+
+        mailbox.settle(TASK_ID, result(true));
+        assert!(rests.as_mut().now_or_never().is_none());
+        assert!(mailbox.claim_wake());
+        assert!(mailbox.rests().now_or_never().is_some());
+
+        mailbox.track(OTHER_TASK_ID);
+        assert!(rests.as_mut().now_or_never().is_none());
+        mailbox.settle(OTHER_TASK_ID, result(false));
+        rests.await;
+    }
+
+    #[tokio::test]
+    async fn next_wake_takes_a_quiet_last_result() {
+        let mailbox = SessionMailbox::register(MakiId::generate());
+        mailbox.track(TASK_ID);
+        let mut wake = Box::pin(mailbox.next_wake());
         assert!(wake.as_mut().now_or_never().is_none());
 
         mailbox.settle(TASK_ID, result(false));
         let woken = wake.await.unwrap();
         assert_eq!(woken.iter().map(text).collect::<Vec<_>>(), [NOTICE_BODY]);
-        assert!(mailbox.next_wake_before_answer().await.is_none());
+        assert!(mailbox.next_wake().await.is_none());
     }
 
     #[test]
@@ -2266,20 +2273,20 @@ mod tests {
         parent_mailbox.close();
     }
 
-    #[tokio::test]
-    async fn queuing_a_compaction_wakes_next_compact() {
+    /// For a session whose results ride the next prompt.
+    #[test]
+    fn a_result_is_due_only_where_it_wakes() {
         let id = MakiId::generate();
         let mailbox = SessionMailbox::register(id);
-        let mut next = Box::pin(mailbox.next_compact());
-        assert!(next.as_mut().now_or_never().is_none());
+        SessionMailbox::notify(id, NOTICE_BODY.into(), None, true).unwrap();
+        assert!(!mailbox.is_due(false));
 
-        SessionMailbox::request_compact(id, Some(COMPACT_INSTRUCTIONS.to_owned())).unwrap();
+        SessionMailbox::request_compact(id, None).unwrap();
+        assert!(mailbox.is_due(false));
+        mailbox.drop_due(false);
 
-        assert_eq!(
-            next.await.instructions.as_deref(),
-            Some(COMPACT_INSTRUCTIONS)
-        );
-        assert!(mailbox.take_compact().is_none());
+        assert!(!mailbox.is_due(false));
+        assert!(mailbox.is_due(true));
     }
 
     #[test_case(|id| SessionMailbox::notify(id, NOTICE_BODY.into(), None, true) ; "a_wake")]
@@ -2288,14 +2295,14 @@ mod tests {
     async fn what_is_due_stays_queued(queue: fn(MakiId) -> Result<(), MailboxError>) {
         let id = MakiId::generate();
         let mailbox = SessionMailbox::register(id);
-        let mut due = Box::pin(mailbox.due());
+        let mut due = Box::pin(mailbox.due(true));
         SessionMailbox::notify(id, QUIET_NOTICE.into(), None, false).unwrap();
         assert!(due.as_mut().now_or_never().is_none());
 
         queue(id).unwrap();
 
         due.await;
-        assert!(mailbox.due().now_or_never().is_some());
+        assert!(mailbox.due(true).now_or_never().is_some());
     }
 
     #[test]

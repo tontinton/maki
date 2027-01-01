@@ -17,8 +17,8 @@ use futures::future::BoxFuture;
 use maki_agent::headless::Canceller;
 use maki_agent::{ModelSlot, SessionDefaults, SessionEndReason, SessionSpend};
 use maki_protocol::{
-    ApiError, AskResolver, DropReason, EndReason, MessageId, ProjectAnswers, RunRecord,
-    SessionEvent, SessionId, SessionTotals,
+    ApiError, AskResolver, BackgroundMode, DropReason, EndReason, MessageId, ProjectAnswers,
+    RunRecord, SessionEvent, SessionId, SessionTotals,
 };
 use maki_providers::Message;
 use maki_storage::{StateDir, now_millis};
@@ -31,7 +31,7 @@ pub use self::commands::stored_title;
 use self::events::{is_piece, tell_spend};
 use self::plan::Plan;
 use self::queue::InHand;
-use self::wake::due;
+use self::wake::{LastRuns, due};
 use super::acks::Acks;
 use super::btws::Btws;
 use super::hosted::Request;
@@ -90,8 +90,8 @@ type Finish = Pin<Box<dyn Future<Output = thread::Result<()>> + Send>>;
 /// answer.
 enum Lifecycle {
     Running(Box<SessionRuntime>),
-    /// The runtime went to `finish`. `stop` cuts its wait for background
-    /// work short, and is spent once sent.
+    /// The runtime went to `finish`. `stop` cuts what it still runs short, and
+    /// is spent once sent.
     Finishing {
         finish: Finish,
         stop: Option<oneshot::Sender<SessionEndReason>>,
@@ -177,11 +177,9 @@ pub(super) struct Driver {
     hand: InHand,
     /// `SubagentSend` finds one through the fold's `Origin`.
     inboxes: Inboxes,
-    /// See [`BackgroundMode::Wake`].
-    ///
-    /// [`BackgroundMode::Wake`]: maki_protocol::BackgroundMode::Wake
-    wakes: bool,
+    background: BackgroundMode,
     input_ended: bool,
+    last: LastRuns,
     /// See [`HostSettings::ends_left`].
     ends_left: bool,
     /// The last client left for good, and nobody opened the session since.
@@ -216,6 +214,7 @@ impl Driver {
             let deadline = self.next_deadline();
             let mailbox = self.waking_mailbox();
             let untold = self.untold_mailbox();
+            let wakes = self.takes_wakes();
             tokio::select! {
                 biased;
                 envelope = self.events.next(), if !self.events_ended => match envelope {
@@ -272,9 +271,11 @@ impl Driver {
                         self.stop(SessionEndReason::Shutdown, EndReason::Shutdown);
                     }
                 },
-                () = due(mailbox.as_ref()), if mailbox.is_some() => self.start_wake(),
+                // Ahead of a wake, which must not outrun the deadline of the last runs.
+                () = self.last.due() => self.end_or_wait(),
+                () = due(mailbox.as_ref(), wakes), if mailbox.is_some() => self.start_wake(),
                 // Told below, like every change of it.
-                () = due(untold.as_ref()), if untold.is_some() => {}
+                () = due(untold.as_ref(), wakes), if untold.is_some() => {}
                 () = until(deadline) => self.on_deadline(),
                 () = self.projection.changed() => {
                     let projected = self.projection.sample();
@@ -420,18 +421,6 @@ impl Driver {
             .filter(|record| record.ended.is_none())
     }
 
-    fn end_if_drained(&mut self) {
-        if self.input_ended
-            && self.hand.dispatched.is_none()
-            && self.log.view.queue.is_empty()
-            && !self.root_running()
-            && self.shells.is_idle()
-        {
-            self.end_reason.get_or_insert(EndReason::Completed);
-            self.begin_finishing();
-        }
-    }
-
     /// Nobody needs a session any more that all left and that has no work.
     fn end_if_left(&mut self) {
         if self.is_left && self.runtime().is_some() && !self.is_busy() {
@@ -439,9 +428,7 @@ impl Driver {
         }
     }
 
-    /// Hands the runtime to `finish`, which ends its input and waits for its
-    /// background work per its `BackgroundMode`, unless a stop comes first. The
-    /// user's commands end with it.
+    /// Hands the runtime to `finish`, which ends it. The user's commands end with it.
     fn begin_finishing(&mut self) {
         self.give_back_wake();
         self.shells.cancel_all();

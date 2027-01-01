@@ -7,14 +7,13 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::mem;
 use std::panic::{AssertUnwindSafe, resume_unwind};
-use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures::FutureExt;
 use maki_agent::headless::{
-    self, BackgroundMode as AgentBackground, BatchKey, Canceller, Connector, InteractiveHandle,
-    InteractiveParams, SessionClosed, SessionInput, SessionSetup, no_prompt_slots,
+    self, BatchKey, Canceller, Connector, InteractiveHandle, InteractiveParams, SessionClosed,
+    SessionInput, SessionSetup, no_prompt_slots,
 };
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::QUESTION_TOOL_NAME;
@@ -227,7 +226,7 @@ impl SessionRuntime {
             prompt_slots: lua
                 .as_ref()
                 .map_or_else(no_prompt_slots, LuaSession::prompt_slots),
-            background: agent_background(&policy.background),
+            background: policy.background != BackgroundMode::Blocking,
             setup,
             connector,
             interrupts: Arc::clone(&steering) as Arc<dyn InterruptSource>,
@@ -331,8 +330,9 @@ impl SessionRuntime {
         self.handle.model_tx.send(model).map_err(|_| SessionClosed)
     }
 
-    pub(crate) fn switch_mode(&self, mode: AgentMode) {
-        self.handle.switch_mode(mode);
+    /// Of the work in the background. A prompt says its own.
+    pub(crate) fn switch_mode(&self, mode: &AgentMode) {
+        self.handle.chat.set_mode(mode);
     }
 
     /// Takes effect at the next run, `None` lifting the cap.
@@ -361,41 +361,25 @@ impl SessionRuntime {
         &self.handle.session_id
     }
 
-    /// Ends the input once the run of the last input sent ended and the
-    /// handlers of that ending ran, so a compaction a `TurnEnd` handler
-    /// requests still runs. A session whose events ended answers nothing
-    /// more, which ends the wait too.
-    async fn end_input(&mut self) {
-        let last_sent = self.handle.input_tx.last_sent();
-        let answered = self
-            .answered
-            .wait_for(|answered| *answered >= last_sent)
-            .await
-            .is_ok();
-        if answered && let Some(lua) = &self.lua {
-            lua.dispatched().await;
+    /// Returns once the handlers of all that plugins heard so far ran.
+    pub(crate) fn dispatched(&self) -> impl Future<Output = ()> + Send + use<> {
+        let lua = self.lua.clone();
+        async move {
+            if let Some(lua) = lua {
+                lua.dispatched().await;
+            }
         }
-        self.handle.input_tx.end();
     }
 
-    /// Ends the input once every run it was sent answered, then waits for
-    /// the session to end, never bounded: one with work left would drop
-    /// prompts already queued. Unless {stop} resolves first: then the
-    /// session stops at once, waits at most [`CLOSE_GRACE`], and plugins hear
-    /// the reason {stop} gave. A keep-alive session can wait long for its
-    /// background work, and a host still has to be able to close it
-    /// meanwhile.
+    /// Ends the input and waits for what was sent to run, never bounded. Unless
+    /// {stop} resolves first: then the session stops at once, waits at most
+    /// [`CLOSE_GRACE`], and plugins hear the reason {stop} gave.
     ///
     /// Once this returns the session spends and says nothing more, so what its
     /// host stores then has the full bill and whatever a stopped run left (its
     /// cut-off note). A panic of the session goes on unwinding, but only then.
     pub(crate) async fn finish(mut self, stop: impl Future<Output = SessionEndReason>) {
-        let mut stop = pin!(stop);
-        let stopped = tokio::select! {
-            biased;
-            reason = &mut stop => Some(reason),
-            () = self.end_input() => None,
-        };
+        self.handle.input_tx.end();
         let Self {
             handle: InteractiveHandle {
                 mut task, mailbox, ..
@@ -407,13 +391,10 @@ impl SessionRuntime {
         } = self;
         // `Ok` with what the session left once it ended on its own, `Err`
         // with the reason a stop gave.
-        let ended = match stopped {
-            Some(reason) => Err(reason),
-            None => tokio::select! {
-                biased;
-                reason = &mut stop => Err(reason),
-                ended = &mut task => Ok(ended),
-            },
+        let ended = tokio::select! {
+            biased;
+            reason = stop => Err(reason),
+            ended = &mut task => Ok(ended),
         };
         let (torn_down, reason) = match ended {
             Ok(ended) => {
@@ -525,17 +506,6 @@ pub fn background_after_input(wait: Option<Duration>) -> BackgroundMode {
     })
 }
 
-fn agent_background(mode: &BackgroundMode) -> AgentBackground {
-    match mode {
-        BackgroundMode::Blocking => AgentBackground::Blocking,
-        BackgroundMode::Detached => AgentBackground::Detached,
-        BackgroundMode::Wake => AgentBackground::Hosted,
-        BackgroundMode::KeepAlive { wait_ms } => {
-            AgentBackground::KeepAlive(Duration::from_millis(*wait_ms))
-        }
-    }
-}
-
 fn excluded_tools(policy: &Policy) -> Vec<String> {
     let question =
         (!matches!(policy.questions, QuestionMode::Ask)).then(|| QUESTION_TOOL_NAME.to_owned());
@@ -551,9 +521,8 @@ mod tests {
     use maki_agent::tools::test_support::stub_ctx;
     use maki_agent::tools::{LocalTools, ToolRegistry};
     use maki_agent::{
-        AgentConfig, AgentEvent, AgentInput, BackgroundNotice, CancelToken, DoneReason, HostPrompt,
-        InputSource, PermissionsConfig, RunOrigin, SessionMailbox, TaskEnd, ToolOutput,
-        ToolOutputLines, event_stream,
+        AgentConfig, AgentEvent, AgentInput, CancelToken, DoneReason, HostPrompt, InputSource,
+        PermissionsConfig, RunOrigin, ToolOutput, ToolOutputLines, event_stream,
     };
     use maki_config::SessionDefaults;
     use maki_config::project::{self, TrustMode};
@@ -588,8 +557,6 @@ mod tests {
     /// What `TurnEnd` calls a run that hit [`NO_TURNS`], cancelled or not.
     const MAX_TURNS_REASON: &str = "max_turns";
     const PROMPT: &str = "start the build";
-    const TASK_ID: &str = "toolu_bg";
-    const NOTICE_BODY: &str = "build finished";
     const LONG_WAIT_MS: u64 = 3_600_000;
     const RUN_ID: u64 = 7;
     const ANSWERED_INPUT: InputId = 3;
@@ -632,8 +599,6 @@ maki.api.register_tool({
   handler = function() return table.concat(asked, ";") end,
 })
 "#;
-    const WAKES_AFTER_INPUT_END: &str =
-        "a keep-alive session must run a woken turn once its input ended";
     const AGENT_SENDS_ON: &str =
         "a frontend that stopped reading must not fail what the agent sends";
     const PASSED_UNHELD: &str = "a read could miss the event its handler heard of";
@@ -766,35 +731,6 @@ maki.api.register_tool({
         )
     }
 
-    fn keep_alive() -> Policy {
-        policy(
-            BackgroundMode::KeepAlive {
-                wait_ms: LONG_WAIT_MS,
-            },
-            QuestionMode::Excluded,
-        )
-    }
-
-    fn tracking_a_task(session: MakiId) -> SessionMailbox {
-        let mailbox = SessionMailbox::open(session).unwrap();
-        mailbox.track(TASK_ID);
-        mailbox
-    }
-
-    /// Settles the tracked task with a result that wakes the model.
-    fn wake(mailbox: &SessionMailbox) {
-        mailbox.settle(
-            TASK_ID,
-            Some(BackgroundNotice {
-                markdown: false,
-                text: NOTICE_BODY.into(),
-                display: None,
-                wake: true,
-                end: TaskEnd::Finished,
-            }),
-        );
-    }
-
     /// What [`LISTENER`] logs for a run whose `TurnEnd` read its own session.
     fn own_turn_end() -> String {
         format!("TurnEnd:{MAX_TURNS_REASON}:true")
@@ -802,18 +738,6 @@ maki.api.register_tool({
 
     fn own_turn() -> String {
         format!("TurnStart;{}", own_turn_end())
-    }
-
-    async fn run_origins(mut events: RuntimeEvents) -> Vec<RunOrigin> {
-        let mut origins = Vec::new();
-        while let Some(envelope) = events.next().await {
-            if let AgentEvent::RunStarted { origin } = envelope.event
-                && envelope.subagent.is_none()
-            {
-                origins.push(origin);
-            }
-        }
-        origins
     }
 
     async fn run_started(events: &mut RuntimeEvents) {
@@ -977,33 +901,9 @@ maki.api.register_tool({
         assert_eq!(asked, [id.as_str(), id.as_str()].join(";"));
     }
 
-    #[tokio::test]
-    async fn a_keep_alive_policy_wakes_a_turn_once_the_input_ended() {
-        let tmp = TempDir::new().unwrap();
-        let params = params(&tmp, scripted(), keep_alive(), None);
-        let id = params.setup.resumed.id.id();
-        let (mut session, events) = SessionRuntime::spawn(params).await;
-        let mailbox = tracking_a_task(id);
-        session.send(prompt()).unwrap();
-
-        let ending = async {
-            session.end_input().await;
-            wake(&mailbox);
-        };
-        let ((), origins) = tokio::join!(ending, run_origins(events));
-
-        assert!(
-            matches!(
-                origins.as_slice(),
-                [RunOrigin::Prompt { .. }, RunOrigin::Woken { .. }]
-            ),
-            "{WAKES_AFTER_INPUT_END}: {origins:?}"
-        );
-    }
-
     /// `-p` stops reading at the first error, a subagent's too. The session
-    /// must go on rather than fail its next send: the turn a result wakes
-    /// once the input ended still runs, and plugins hear all of it.
+    /// must go on rather than fail its next send: the next turn still runs,
+    /// and plugins hear all of it.
     #[test]
     fn a_frontend_that_stops_reading_leaves_the_session_running() {
         let Listening {
@@ -1014,14 +914,12 @@ maki.api.register_tool({
         let tmp = TempDir::new().unwrap();
 
         let log = runtime().block_on(async {
-            let params = params(&tmp, scripted(), keep_alive(), Some(lua));
-            let id = params.setup.resumed.id.id();
-            let (mut session, events) = SessionRuntime::spawn(params).await;
-            let mailbox = tracking_a_task(id);
+            let policy = policy(BackgroundMode::Blocking, QuestionMode::Excluded);
+            let params = params(&tmp, scripted(), policy, Some(lua));
+            let (session, events) = SessionRuntime::spawn(params).await;
             session.send(prompt()).unwrap();
             drop(events);
-            session.end_input().await;
-            wake(&mailbox);
+            session.send(prompt()).unwrap();
             session.finish(pending()).await;
             read_probe(&registry, READ_LOG_TOOL).await
         });

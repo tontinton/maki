@@ -71,6 +71,7 @@ impl Driver {
                     self.rewound(cut.emptied, cut.context_size);
                 }
                 self.dispatch();
+                self.end_if_drained();
             }
         }
     }
@@ -133,6 +134,9 @@ impl Driver {
                     let went_well = went_well(outcome);
                     let withdrawn = self.router.withdraw_thread(origin.as_ref());
                     let root = origin.is_none();
+                    if root {
+                        self.note_turn_end(outcome);
+                    }
                     // Work already handed over keeps what may join its run.
                     if root && self.hand.dispatched.is_none() {
                         self.end_wake();

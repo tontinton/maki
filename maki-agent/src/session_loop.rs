@@ -141,7 +141,7 @@ async fn next_wake(
             biased;
             () = session.cancelled() => None,
             () = control.wait_nonempty() => Some(Vec::new()),
-            wake = mailbox.next_wake_before_answer() => wake,
+            wake = mailbox.next_wake() => wake,
         }
     };
     let woken = race(caller, wake).await.ok_or(CutShort::Cancelled)?;

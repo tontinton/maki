@@ -33,7 +33,8 @@ impl Driver {
     }
 
     fn is_ending(&self) -> bool {
-        matches!(self.lifecycle, Lifecycle::Finishing { .. }) && self.log.view.background.is_empty()
+        let is_last = self.input_ended || matches!(self.lifecycle, Lifecycle::Finishing { .. });
+        is_last && self.log.view.background.is_empty()
     }
 
     /// Whether work is lost, or never happens, if the process ends now. This is the

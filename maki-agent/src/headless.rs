@@ -4,19 +4,18 @@
 )]
 use std::future::{self, Future};
 use std::iter;
-use std::mem;
 use std::panic;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
+use maki_providers::Timeouts;
 use maki_providers::model::Model;
 use maki_providers::provider::{self, BoxFuture, Provider};
-use maki_providers::{Message, Timeouts};
 use maki_storage::id::SessionRef;
 use maki_storage::usage::UsageLog;
 use maki_storage::{blocking, eprintln};
@@ -25,7 +24,7 @@ use thiserror::Error;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinError;
-use tokio::time::{sleep_until, timeout};
+use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, warn};
 
@@ -41,7 +40,7 @@ use crate::tools::{
 use crate::types::EventSender;
 use crate::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentSeed,
-    ChatSettings, CompactRequest, DoneReason, EarlierInput, EventStreamGuard, InputId, InputSource,
+    ChatSettings, DoneReason, EarlierInput, EventStreamGuard, InputId, InputSource,
     InterruptSource, McpHandle, McpSession, ModelSlot, PermissionsConfig, RunOrigin, RunTotals,
     SessionEvents, SessionMailbox, SessionSpend, SharedMessages, ToolDeferral, ToolOutputLines,
     chat_options, event_stream,
@@ -51,33 +50,9 @@ const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const UNREPORTED_HEAD: &str = "background task result(s) never reached the model before";
 const UNREPORTED_TAIL: &str = "Tasks still running are stopped, and resuming this session \
      tells the model their results are lost.";
-const LAPSED_CAUSE: &str = "--background-timeout ran out";
 const STOPPED_CAUSE: &str = "the session stopped";
-const FAILED_CAUSE: &str = "the last run failed";
 /// How the notice of a switch that left the session on its model starts.
 pub const SWITCH_FAILED: &str = "Could not switch to";
-
-/// What a session does with tool calls that move off their turn.
-#[derive(Clone, Debug)]
-pub enum BackgroundMode {
-    /// No seed is published, so nothing can move and every call blocks.
-    Blocking,
-    /// Results ride the next prompt. Closing the session stops the work.
-    Detached,
-    /// Like [`Self::Detached`], for a host that starts the runs its results wake
-    /// and those of the compactions plugins ask for. The session runs one only
-    /// if it is still queued as the input ends.
-    Hosted,
-    /// Like [`Self::Detached`], and once the input ends the session stays up
-    /// to this long, running a turn for each result that wakes it.
-    KeepAlive(Duration),
-}
-
-impl BackgroundMode {
-    fn seeded(&self) -> bool {
-        !matches!(self, Self::Blocking)
-    }
-}
 
 /// Registered before the first run, so the receipts a stored session left
 /// unsettled come back as lost notices that run reads. Somebody may have held it since
@@ -95,126 +70,17 @@ fn open_mailbox(resumed: &Resumed) -> SessionMailbox {
 /// session's life. Without one no call can move.
 fn publish_seed(
     mailbox: &SessionMailbox,
-    background: &BackgroundMode,
+    background: bool,
     seed: impl FnOnce() -> AgentSeed,
 ) -> Option<Arc<AgentSeed>> {
-    background.seeded().then(|| mailbox.publish_seed(seed()))
+    background.then(|| mailbox.publish_seed(seed()))
 }
 
-fn warn_unreported(unreported: usize, cause: &str) {
+/// Tells the user that `unreported` results die with the session that ends.
+pub fn warn_unreported(unreported: usize, cause: &str) {
     warn!(unreported, cause, "background results unreported");
     if unreported > 0 {
         eprintln!("warning: {unreported} {UNREPORTED_HEAD} {cause}. {UNREPORTED_TAIL}");
-    }
-}
-
-/// Holds a session open once its input ends while background work is out,
-/// so each result can still wake the model. One deadline covers the whole
-/// wait, so a chain of wakes cannot keep the process up for good.
-struct KeepAlive {
-    mailbox: SessionMailbox,
-    modes: UnboundedReceiver<AgentMode>,
-    /// `false` leaves them to the host while input may still come.
-    takes_compactions: bool,
-    /// `None` when the session ends with its input.
-    wait: Option<Duration>,
-    deadline: Option<Instant>,
-    next: AfterInput,
-}
-
-/// What the session does once its input ends.
-enum AfterInput {
-    End,
-    /// Wakes turns under the last run's settings.
-    Wake(AgentInput),
-    /// Ends, warning about what never reached the model.
-    Fail,
-}
-
-impl KeepAlive {
-    fn new(
-        mailbox: SessionMailbox,
-        background: BackgroundMode,
-        modes: UnboundedReceiver<AgentMode>,
-    ) -> Self {
-        let wait = match background {
-            BackgroundMode::KeepAlive(wait) => Some(wait),
-            BackgroundMode::Blocking | BackgroundMode::Detached | BackgroundMode::Hosted => None,
-        };
-        Self {
-            mailbox,
-            modes,
-            takes_compactions: !matches!(background, BackgroundMode::Hosted),
-            wait,
-            deadline: None,
-            next: AfterInput::End,
-        }
-    }
-
-    fn follow(&mut self, input: &AgentInput) {
-        if self.wait.is_some() {
-            self.next = AfterInput::Wake(woken_input(input));
-        }
-    }
-
-    /// Nobody is left to retry a run that failed once the input ends, and a
-    /// woken turn would most likely fail the same way. A later prompt arms
-    /// the keep-alive again.
-    fn fail(&mut self) {
-        if matches!(self.next, AfterInput::Wake(_)) {
-            self.next = AfterInput::Fail;
-        }
-    }
-
-    /// The host switched after the last run, so a woken turn runs in the
-    /// mode it switched to.
-    fn follow_mode_switches(&mut self) {
-        if let Some(mode) = iter::from_fn(|| self.modes.try_recv().ok()).last()
-            && let AfterInput::Wake(next) = &mut self.next
-        {
-            next.mode = mode;
-        }
-    }
-
-    /// The notices of the next wake, or `None` once nothing is out and
-    /// nothing woke, or the deadline passed.
-    async fn wake(&mut self) -> Option<Vec<Message>> {
-        let wait = self.wait?;
-        let deadline = *self.deadline.get_or_insert_with(|| Instant::now() + wait);
-        let mailbox = &self.mailbox;
-        // This also counts results that came in but would wake a turn
-        // past the deadline: they die with the process all the same.
-        let lapsed = || {
-            warn_unreported(mailbox.unsettled().len(), LAPSED_CAUSE);
-            None
-        };
-        // Lapsed first: a wake queued during the last turn is ready at once.
-        // A deadline already behind us is checked against the clock, since
-        // the timer only reports it after a trip through the driver.
-        if Instant::now() >= deadline {
-            return lapsed();
-        }
-        tokio::select! {
-            biased;
-            () = sleep_until(deadline.into()) => lapsed(),
-            wake = mailbox.next_wake() => wake,
-        }
-    }
-
-    /// The next woken turn, or `None` once the session may end. What still
-    /// runs at a lapse dies with the process, and the session meta keeps its
-    /// receipts.
-    async fn next_input(&mut self) -> Option<AgentInput> {
-        let mut input = match mem::replace(&mut self.next, AfterInput::End) {
-            AfterInput::End => return None,
-            AfterInput::Fail => {
-                warn_unreported(self.mailbox.unsettled().len(), FAILED_CAUSE);
-                return None;
-            }
-            AfterInput::Wake(input) => input,
-        };
-        input.preamble = self.wake().await?;
-        Some(input)
     }
 }
 
@@ -223,14 +89,9 @@ enum Next {
     /// Prompts a host queued, answered by one run, each message under the
     /// key the host gave it.
     Batch(InputId, Batch),
-    /// Started by the host, or by the session itself with `None`.
-    Woken(Option<InputId>, AgentInput),
-    /// A host's compaction: a `/compact` with its guidance, or a plugin's
-    /// request the host queued itself. When the host names a workflow, the
-    /// frame left behind carries that one instead of the last turn's.
-    Compact(InputId, CompactTrigger, Option<bool>),
-    /// A plugin's request, which answers no input.
-    Requested(CompactRequest),
+    Woken(InputId, AgentInput),
+    /// Under this workflow.
+    Compact(InputId, CompactTrigger, bool),
 }
 
 /// What the session does next: a run, or a rewind between two runs.
@@ -244,13 +105,8 @@ impl Step {
         Self::Run(Box::new(match input {
             SessionInput::Prompt(input) => Next::Prompt(id, input),
             SessionInput::Batch(batch) => Next::Batch(id, batch),
-            SessionInput::Woken(input) => Next::Woken(Some(id), input),
-            SessionInput::Compact(guidance) => {
-                Next::Compact(id, CompactTrigger::Manual(guidance), None)
-            }
-            SessionInput::Compaction { trigger, workflow } => {
-                Next::Compact(id, trigger, Some(workflow))
-            }
+            SessionInput::Woken(input) => Next::Woken(id, input),
+            SessionInput::Compaction { trigger, workflow } => Next::Compact(id, trigger, workflow),
             SessionInput::Rewind { through } => return Self::Rewind(through),
         }))
     }
@@ -258,13 +114,12 @@ impl Step {
 
 impl Next {
     /// The host input whose cancel ends this run.
-    fn input(&self) -> Option<InputId> {
+    fn input(&self) -> InputId {
         match self {
-            Self::Prompt(input, ..) | Self::Batch(input, _) | Self::Compact(input, ..) => {
-                Some(*input)
-            }
-            Self::Woken(input, _) => *input,
-            Self::Requested(_) => None,
+            Self::Prompt(input, _)
+            | Self::Batch(input, _)
+            | Self::Woken(input, _)
+            | Self::Compact(input, ..) => *input,
         }
     }
 
@@ -279,14 +134,12 @@ impl Next {
                 text: batch.text.clone(),
             },
             Self::Woken(input, agent_input) => RunOrigin::Woken {
-                input: *input,
+                input: Some(*input),
                 text: agent_input.message.clone(),
             },
-            Self::Compact(_, CompactTrigger::Requested(_), _) | Self::Requested(_) => {
-                RunOrigin::Requested {
-                    input: self.input(),
-                }
-            }
+            Self::Compact(input, CompactTrigger::Requested(_), _) => RunOrigin::Requested {
+                input: Some(*input),
+            },
             Self::Compact(input, ..) => RunOrigin::Compact { input: *input },
         }
     }
@@ -302,7 +155,6 @@ impl Next {
     fn into_work(self) -> Work {
         match self {
             Self::Compact(_, trigger, workflow) => Work::Compact(trigger, workflow),
-            Self::Requested(request) => Work::Compact(CompactTrigger::Requested(request), None),
             Self::Prompt(_, input) => Work::Turn(input, None),
             Self::Woken(_, input) => Work::Turn(input, None),
             Self::Batch(_, batch) => Work::Turn(batch.input, batch.key),
@@ -310,95 +162,41 @@ impl Next {
     }
 }
 
-/// What a run does: a compaction, under the workflow a host named if it
-/// did, or a turn on its input, with the key its prompt joins under.
+/// What a run does: a compaction under a workflow, or a turn on its input,
+/// with the key its prompt joins under.
 enum Work {
-    Compact(CompactTrigger, Option<bool>),
+    Compact(CompactTrigger, bool),
     Turn(AgentInput, Option<String>),
 }
 
-/// Where an interactive session's turns come from.
+/// Where a session's runs come from. It starts none by itself.
 struct Inputs {
     host: UnboundedReceiver<(InputId, SessionInput)>,
-    keep_alive: KeepAlive,
+    mailbox: SessionMailbox,
     /// Ends the session at once, whatever is still out.
     stop: CancelToken,
 }
 
 impl Inputs {
-    /// While prompts can come, results ride them and nothing wakes a turn.
-    /// Once they end, the keep-alive wakes turns, in the mode the host last
-    /// switched to. Every prompt carries the mode current when it was sent,
-    /// so the last switch is never older than the last prompt.
-    ///
-    /// While prompts can come, a plugin's compaction request runs as soon as
-    /// it is queued, after any input the host already sent, unless the host
-    /// starts those itself ([`BackgroundMode::Hosted`]). A request queued
-    /// during a run is the run's to take. One still queued when the session
-    /// would end runs before it does, and once the session ends a request
-    /// is refused instead of queued.
-    ///
-    /// The stop wins over an input that is ready in the same poll, so a
-    /// stopped session never takes notices it would not deliver.
+    /// What was sent before the input ended still runs. The stop wins over an
+    /// input that is ready in the same poll.
     async fn next(&mut self) -> Option<Step> {
-        let Self {
-            host,
-            keep_alive,
-            stop,
-        } = self;
-        let next = async {
-            let asked = tokio::select! {
-                biased;
-                asked = host.recv() => asked.map(|(id, asked)| Step::asked(id, asked)),
-                request = keep_alive.mailbox.next_compact(), if keep_alive.takes_compactions => {
-                    Some(Step::Run(Box::new(Next::Requested(request))))
-                }
-            };
-            if asked.is_some() {
-                return asked;
-            }
-            keep_alive.follow_mode_switches();
-            let next = match keep_alive.next_input().await {
-                Some(woken) => Some(Next::Woken(None, woken)),
-                None => keep_alive
-                    .mailbox
-                    .take_compact_or_close()
-                    .map(Next::Requested),
-            };
-            next.map(|next| Step::Run(Box::new(next)))
-        };
         let next = tokio::select! {
             biased;
-            () = stop.cancelled() => None,
-            next = next => next,
+            () = self.stop.cancelled() => None,
+            asked = self.host.recv() => asked,
         };
         if next.is_none() {
-            keep_alive.mailbox.close();
+            self.mailbox.close();
         }
-        next
+        next.map(|(id, asked)| Step::asked(id, asked))
     }
 
     /// What never reached the model dies with the process once stopped.
     fn warn_if_stopped(&self) {
         if self.stop.is_cancelled() {
-            warn_unreported(self.keep_alive.mailbox.unsettled().len(), STOPPED_CAUSE);
+            warn_unreported(self.mailbox.unsettled().len(), STOPPED_CAUSE);
         }
-    }
-}
-
-/// Nobody prompted this turn: the notices it is woken with are all it says.
-fn woken_input(like: &AgentInput) -> AgentInput {
-    AgentInput {
-        message: String::new(),
-        mode: like.mode.clone(),
-        images: Vec::new(),
-        preamble: Vec::new(),
-        earlier: Vec::new(),
-        thinking: like.thinking,
-        fast: like.fast,
-        workflow: like.workflow,
-        prompt: None,
-        source: like.source,
     }
 }
 
@@ -660,10 +458,10 @@ pub struct InteractiveParams {
     /// Asked before every run, so plugins answer for the session as it is
     /// then.
     pub prompt_slots: PromptSlots,
-    /// While input is open, results ride the next prompt, or a run the host
-    /// starts with [`SessionInput::Woken`]. Only [`BackgroundMode::KeepAlive`]
-    /// wakes the model on its own, and only once the input has ended.
-    pub background: BackgroundMode,
+    /// Whether tool calls may move off their turn. Their results ride the next
+    /// prompt, or a run the host starts with [`SessionInput::Woken`]. `false`
+    /// publishes no seed, so every call blocks.
+    pub background: bool,
     /// `None` builds providers from the process's registry.
     pub connector: Option<Arc<dyn Connector>>,
     /// What a run in flight may take at a turn boundary, out of the host's
@@ -683,19 +481,16 @@ pub struct InteractiveParams {
 /// unless the session is stopped.
 pub enum SessionInput {
     Prompt(AgentInput),
-    /// A `/compact` with the user's guidance for the summary, cancelled by
-    /// [`Canceller::cancel`]. It ends in `Done` with
-    /// [`DoneReason::Compact`] (an empty transcript too, untouched), `Done`
-    /// with [`DoneReason::Cancelled`], or `Error`.
-    Compact(Option<String>),
     /// Prompts a host took off its own queue together, so one run and one
     /// request answer them all, or one prompt a host queued under a key.
     Batch(Batch),
     /// A run nobody prompted, for the results of background work in the mailbox.
     Woken(AgentInput),
-    /// A compaction a host queued, a plugin's request included, with the
-    /// workflow the session is in: the frame it leaves behind carries the
-    /// tools the next run sends.
+    /// A `/compact`, or what a plugin asked for, with the workflow the
+    /// session is in: the frame it leaves behind carries the tools the next
+    /// run sends. It ends in `Done` with [`DoneReason::Compact`] (an empty
+    /// transcript too, untouched), `Done` with [`DoneReason::Cancelled`], or
+    /// `Error`.
     Compaction {
         trigger: CompactTrigger,
         workflow: bool,
@@ -877,10 +672,9 @@ pub struct InteractiveHandle {
     /// The session's cap on its model's context window, read as each run
     /// starts. `None` lifts it.
     pub context_cap: watch::Sender<Option<u32>>,
-    /// Send through [`Self::switch_mode`], which also tells background work.
-    pub mode_tx: UnboundedSender<AgentMode>,
-    /// Background work reads the chat's thinking and mode from here. A run does not say them:
-    /// its prompt may have waited since before the last switch.
+    /// Background work reads the chat's thinking and mode from here, so a switch to plan mode
+    /// blocks its next write at once. A run does not say them: its prompt may have waited
+    /// since before the last switch.
     pub chat: Arc<ChatSettings>,
     pub session_id: SessionRef,
     pub permissions: Arc<PermissionManager>,
@@ -900,16 +694,6 @@ pub struct InteractiveHandle {
     pub kept_model: watch::Receiver<String>,
     /// The session's transcript as it stands, which its host writes from.
     pub transcript: SharedMessages,
-}
-
-impl InteractiveHandle {
-    /// A switch between prompts reaches background work at once, so a switch
-    /// to plan mode blocks its next write, and a turn that work wakes once
-    /// the input ended runs in the new mode.
-    pub fn switch_mode(&self, mode: AgentMode) {
-        self.chat.set_mode(&mode);
-        let _ = self.mode_tx.send(mode);
-    }
 }
 
 pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle, SessionEvents) {
@@ -935,7 +719,7 @@ async fn spawn_with_vars(
     let permissions = params.take_up_permissions();
     let spec = ContextSpec {
         host_prompt: params.host_prompt,
-        background: background.seeded(),
+        background,
         excluded_tools,
         ..ContextSpec::new(
             params.config.clone(),
@@ -967,7 +751,6 @@ async fn spawn_with_vars(
     let (model_tx, model_rx) = unbounded_channel::<Model>();
     let (live, connection) = watch::channel(None);
     let (kept, kept_model) = watch::channel(params.model.spec());
-    let (mode_tx, mode_rx) = unbounded_channel::<AgentMode>();
     let (context_cap_tx, context_cap) = watch::channel(
         params
             .resumed
@@ -1007,7 +790,7 @@ async fn spawn_with_vars(
             model: model.clone(),
             provider: Arc::clone(&provider),
         }));
-        let seed = publish_seed(&mailbox, &background, || {
+        let seed = publish_seed(&mailbox, background, || {
             AgentSeed::new(
                 session_ref_clone.clone(),
                 Arc::clone(&slot),
@@ -1047,7 +830,7 @@ async fn spawn_with_vars(
             base_tx,
             inputs: Inputs {
                 host: input_rx,
-                keep_alive: KeepAlive::new(mailbox.clone(), background, mode_rx),
+                mailbox: mailbox.clone(),
                 stop: params.stop,
             },
             cancels: cancel_rx,
@@ -1082,7 +865,6 @@ async fn spawn_with_vars(
             canceller,
             model_tx,
             context_cap: context_cap_tx,
-            mode_tx,
             chat,
             session_id: session_ref,
             permissions,
@@ -1392,7 +1174,7 @@ impl Driver {
             self.track.report_under(run_id);
             let run = RunScope::open(event_tx.clone(), next.origin());
             let (trigger, cancel) = self.inputs.stop.child();
-            let cancel_task = relay_cancel(&self.cancels, trigger, next.input());
+            let cancel_task = relay_cancel(&self.cancels, trigger, Some(next.input()));
             let ended = self.serve(next, event_tx, &cancel).await;
             cancel_task.abort();
             let _ = cancel_task.await;
@@ -1457,8 +1239,6 @@ impl Driver {
             while answers.try_recv().is_ok() {}
         }
 
-        self.inputs.keep_alive.follow(&input);
-
         // Outlives `agent` and drops at the end, so readers hear of the whole
         // turn before the next input is read.
         let mut turn = self.track.turn(model.spec(), &input);
@@ -1508,17 +1288,13 @@ impl Driver {
             Err(e) => Err(e),
         };
         drop(agent);
-        if result.is_err() {
-            self.inputs.keep_alive.fail();
-        }
         (result, ledger.totals())
     }
 }
 
 /// One compaction on the session's own model and frame. [`agent::compact`]
 /// sends the `Done` it ends with, a cancel's too, and then returns `Ok`, so
-/// the caller only ends a run that failed. Without a {workflow} of its own
-/// the frame keeps the one the last turn ran under.
+/// the caller only ends a run that failed.
 #[allow(clippy::too_many_arguments)]
 async fn compact_session(
     track: &mut SessionTrack,
@@ -1534,7 +1310,7 @@ async fn compact_session(
     timeouts: Timeouts,
     model_policy: &ModelPolicy,
     trigger: CompactTrigger,
-    workflow: Option<bool>,
+    workflow: bool,
     mailbox: &SessionMailbox,
 ) -> (Result<DoneReason, AgentError>, RunTotals) {
     // A cancelled lookup falls back to the session model, which `compact`
@@ -1550,7 +1326,6 @@ async fn compact_session(
         .unwrap_or_else(|_| (Arc::clone(provider), model.clone()));
     let mut turn = track.turn_as_before(model.spec());
     let ledger = turn.ledger();
-    let workflow = workflow.unwrap_or_else(|| turn.workflow());
     let run = turn.run_params(event_tx, Arc::clone(context));
     let hooks = AgentHooks {
         registry,
@@ -1690,7 +1465,8 @@ mod tests {
     };
     use maki_providers::provider::BoxFuture;
     use maki_providers::{
-        AgentError, ContentBlock, ModelInfo, ProviderEvent, Role, StopReason, StreamResponse,
+        AgentError, ContentBlock, Message, ModelInfo, ProviderEvent, Role, StopReason,
+        StreamResponse,
     };
     use maki_storage::id::MakiId;
     use maki_storage::sessions::StoredThinking;
@@ -1711,8 +1487,8 @@ mod tests {
     use crate::tools::test_support::{mock_tool, stub_seed};
     use crate::tools::{DescriptionContext, ParseError, Tool, ToolInvocation, ToolSource};
     use crate::{
-        BackgroundNotice, Envelope, ExtractedCommand, ImageMediaType, ImageSource, InputSource,
-        RunTracker, TaskEnd,
+        BackgroundNotice, CompactRequest, Envelope, ExtractedCommand, ImageMediaType, ImageSource,
+        InputSource, RunTracker, TaskEnd,
     };
 
     const RUN_ID: u64 = 7;
@@ -1725,9 +1501,7 @@ mod tests {
     const OPEN_GUARD: Duration = Duration::from_secs(30);
     const MUTE: &str = "mute";
     const HELD_UP: &str = "an open waits for a plugin";
-    const WAITS_FOR_WORK: &str = "the keep-alive must wait while a receipt is outstanding";
     const ENDS_WHEN_IDLE: &str = "nothing out and nothing woke: the session may end";
-    const KEPT_FOR_META: &str = "a lapsed task stays unsettled, so the session meta keeps it";
     const STREAM_ENDED: &str = "the stream must end with the run, not with teardown";
     const SHUTDOWN_WEDGED: &str = "shutting down must send the MCP shutdown and wait for its ack";
     const TEARDOWN_AFTER_TRACK: &str =
@@ -1739,13 +1513,7 @@ mod tests {
     const STILL_WORKING: &str = "await_stopped must not return while the task still works";
     const TASK_DROPPED: &str = "await_stopped dropped a task that had work left";
     const PROMPT_ARRIVES: &str = "a sent prompt is the next input";
-    const PROMPT_ANSWERED_BY_ERROR: &str = "a failed switch answers a prompt with its error";
-    const NO_WAKE_WHILE_OPEN: &str = "a result must ride the next prompt while input is open";
-    const WAKES_AFTER_INPUT_END: &str = "a waking result runs a turn once the input ended";
-    const WOKEN_NOTICES_KEPT: &str = "a woken turn's notices must survive a failed switch";
-    const RUNS_IN_CURRENT_MODE: &str = "a woken turn must run in the mode the host switched to";
     const STOP_ENDS_SESSION: &str = "a stop must end the session without another turn";
-    const FAILED_RUN_ENDS_SESSION: &str = "a failed run must not be woken once the input ended";
     const STALE_CANCEL_IGNORED: &str =
         "a cancel made before a run that answers no input must not end it";
     const LIVE_CANCEL_ENDS_TURN: &str = "a cancel sent during the turn must end it";
@@ -1779,7 +1547,6 @@ mod tests {
     const GUIDANCE: &str = "keep the API decisions";
     const EMPTY_COMPACT_ENDS: &str = "an empty transcript must end its compaction with no request";
     const PROMPT_AFTER_COMPACT: &str = "the prompt after a compaction must run as its own turn";
-    const COMPACT_HAS_NO_INPUT: &str = "a compaction carries no agent input";
     const REWIND_OPENS_NO_RUN: &str = "a rewind is no run";
     const REWIND_THROUGH: &str = "m-kept";
     const REWIND_OUT_OF_ORDER: &str = "a rewind must take its place among the inputs sent";
@@ -1795,15 +1562,11 @@ mod tests {
         "prompts and compactions must end in the order sent, those queued at input end too";
     const CANCEL_ENDS_COMPACTION: &str =
         "a cancel during the listing must end the compaction once, as cancelled";
-    const FAILED_COMPACT_KEEPS_WAKE: &str =
-        "a failed compaction must leave the keep-alive waking the result";
-    const IDLE_REQUEST_COMPACTS: &str =
-        "an idle session must compact a plugin's request without a prompt";
+    const REQUEST_COMPACTS: &str = "the session must compact what a plugin asked for";
     const EACH_RUN_ENDS_ONCE: &str = "every run must end once, under the origin it opened with";
     const OPENS_WITH_ORIGIN: &str = "every event must belong to a run that opened with its origin";
     const CANCEL_REACHES_SENT_INPUTS: &str =
         "a cancel must end every input sent before it and the run in flight, and nothing after";
-    const REQUEST_OUTLIVES_INPUT: &str = "a request queued when the input ends must still run";
     const LAYER_SUMMARY: &str = "the layer's summary";
     const LAYER_PLUGIN: &str = "layer";
     const KEYLESS_SLUG: &str = "keyless";
@@ -1818,12 +1581,6 @@ mod tests {
     const NEXT_DAY: &str = "2025-03-02";
     const ANSWER: &str = "done";
     const ONLY_APPENDS: &str = "a request keeps all that went out before it";
-    const LEFT_TO_THE_HOST: &str = "a hosted session starts no run by itself while input may come";
-    const REQUESTED: RunOrigin = RunOrigin::Requested { input: None };
-    const WOKEN: RunOrigin = RunOrigin::Woken {
-        input: None,
-        text: String::new(),
-    };
 
     type Listed = BoxFuture<'static, Result<Vec<ModelInfo>, AgentError>>;
 
@@ -2059,6 +1816,17 @@ mod tests {
         }
     }
 
+    fn requested_by(input: InputId) -> RunOrigin {
+        RunOrigin::Requested { input: Some(input) }
+    }
+
+    fn woken_by(input: InputId) -> RunOrigin {
+        RunOrigin::Woken {
+            input: Some(input),
+            text: String::new(),
+        }
+    }
+
     fn prompted(input: InputId) -> RunOrigin {
         RunOrigin::Prompt {
             input,
@@ -2069,7 +1837,7 @@ mod tests {
     async fn spawn_listing_session(
         tmp: &TempDir,
         model: Model,
-        background: BackgroundMode,
+        background: bool,
     ) -> (InteractiveHandle, SessionEvents) {
         spawn_resumed_listing_session(tmp, model, background, None).await
     }
@@ -2078,7 +1846,7 @@ mod tests {
     async fn spawn_resumed_listing_session(
         tmp: &TempDir,
         model: Model,
-        background: BackgroundMode,
+        background: bool,
         context_cap: Option<u32>,
     ) -> (InteractiveHandle, SessionEvents) {
         spawn_session_on(
@@ -2096,7 +1864,7 @@ mod tests {
     async fn spawn_session_on(
         tmp: &TempDir,
         model: Model,
-        background: BackgroundMode,
+        background: bool,
         registry: Arc<ToolRegistry>,
         max_turns: u32,
         context_cap: Option<u32>,
@@ -2115,7 +1883,7 @@ mod tests {
     fn params_on(
         tmp: &TempDir,
         model: Model,
-        background: BackgroundMode,
+        background: bool,
         registry: Arc<ToolRegistry>,
         max_turns: u32,
         context_cap: Option<u32>,
@@ -2272,7 +2040,7 @@ mod tests {
             ..params_on(
                 tmp,
                 Model::from_spec(OPENED_ON).unwrap(),
-                BackgroundMode::Blocking,
+                false,
                 Arc::new(ToolRegistry::new()),
                 ONE_TURN,
                 None,
@@ -2301,7 +2069,7 @@ mod tests {
         switch: Option<AgentMode>,
     ) -> (InteractiveHandle, SessionEvents, Arc<AgentSeed>) {
         let mut params = InteractiveParams {
-            background: BackgroundMode::Hosted,
+            background: true,
             mode,
             ..gated_params(tmp, model)
         };
@@ -2310,7 +2078,7 @@ mod tests {
         let id = handle.session_id.id();
         assert!(AgentSeed::live(id).is_none(), "{NO_SEED_YET}");
         if let Some(mode) = switch {
-            handle.switch_mode(mode);
+            handle.chat.set_mode(&mode);
         }
         let connected = handle.connection.wait_for(Option::is_some);
         drop(timeout(RELAY_WAIT, connected).await.unwrap().unwrap());
@@ -2347,7 +2115,7 @@ mod tests {
         let (handle, mut events, _seed) = seeded(&tmp, &model, AgentMode::Build, None).await;
 
         handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
-        handle.switch_mode(plan_mode());
+        handle.chat.set_mode(&plan_mode());
         next_done(&mut events).await;
 
         let blocked = AgentSeed::background_write_block(handle.session_id.id());
@@ -2498,8 +2266,7 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let (handle, mut events) =
-            spawn_listing_session(&tmp, plugin_model(ANSWERING_SLUG), BackgroundMode::Blocking)
-                .await;
+            spawn_listing_session(&tmp, plugin_model(ANSWERING_SLUG), false).await;
 
         for _ in 0..2 {
             handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
@@ -2530,7 +2297,7 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let (handle, mut events) =
-            spawn_listing_session(&tmp, plugin_model(FAILING_SLUG), BackgroundMode::Detached).await;
+            spawn_listing_session(&tmp, plugin_model(FAILING_SLUG), true).await;
         let slot_window = || {
             AgentSeed::live(handle.session_id.id())
                 .expect(SEED_PUBLISHED)
@@ -2589,7 +2356,7 @@ mod tests {
             .unwrap();
         let tmp = TempDir::new().unwrap();
         let model = Model::from_spec(OPENED_ON).unwrap();
-        let (mode, registry) = (BackgroundMode::Blocking, Arc::new(registry));
+        let (mode, registry) = (false, Arc::new(registry));
 
         let opening = spawn_session_on(&tmp, model, mode, registry, NO_TURNS, None);
         let (handle, _events) = timeout(OPEN_GUARD, opening).await.expect(HELD_UP);
@@ -2606,13 +2373,9 @@ mod tests {
         plugin::commit_load();
 
         let tmp = TempDir::new().unwrap();
-        let (handle, mut events) = spawn_resumed_listing_session(
-            &tmp,
-            plugin_model(CAPPED_SLUG),
-            BackgroundMode::Detached,
-            Some(CONTEXT_CAP),
-        )
-        .await;
+        let (handle, mut events) =
+            spawn_resumed_listing_session(&tmp, plugin_model(CAPPED_SLUG), true, Some(CONTEXT_CAP))
+                .await;
         for _ in 0..2 {
             handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
             next_done(&mut events).await;
@@ -2633,16 +2396,12 @@ mod tests {
         plugin::commit_load();
 
         let tmp = TempDir::new().unwrap();
-        let (handle, mut events) = spawn_listing_session(
-            &tmp,
-            plugin_model(COMPACTING_SLUG),
-            BackgroundMode::Blocking,
-        )
-        .await;
+        let (handle, mut events) =
+            spawn_listing_session(&tmp, plugin_model(COMPACTING_SLUG), false).await;
 
         handle
             .input_tx
-            .send(SessionInput::Compact(Some(GUIDANCE.into())))
+            .send(compact(Some(GUIDANCE.into())))
             .unwrap();
         assert_eq!(
             next_done(&mut events).await,
@@ -2657,11 +2416,10 @@ mod tests {
         );
     }
 
-    /// A plugin asks an idle session to compact while the host can still
-    /// send. The layer writes the summary itself, so no provider is needed,
-    /// and it holds on until a prompt is queued behind the compaction.
+    /// The layer writes the summary itself, so no provider is needed, and it
+    /// holds on until a prompt is queued behind the compaction.
     #[tokio::test]
-    async fn an_idle_session_compacts_a_request_that_answers_no_prompt() {
+    async fn what_a_plugin_asked_for_compacts_ahead_of_the_prompt_behind_it() {
         plugin::begin_load();
         let _listed = register_listed(COMPACTING_SLUG, lists_window);
         plugin::commit_load();
@@ -2690,7 +2448,7 @@ mod tests {
         let (handle, mut events) = spawn_session_on(
             &tmp,
             plugin_model(COMPACTING_SLUG),
-            BackgroundMode::Blocking,
+            false,
             registry,
             NO_TURNS,
             None,
@@ -2700,10 +2458,10 @@ mod tests {
         let mut runs = Runs::default();
         runs.until_ending(&mut events).await;
 
-        SessionMailbox::request_compact(handle.session_id.id(), Some(GUIDANCE.into())).unwrap();
+        handle.input_tx.send(requested(Some(GUIDANCE))).unwrap();
         let (reason, instructions) = timeout(RELAY_WAIT, job_rx.recv())
             .await
-            .expect(IDLE_REQUEST_COMPACTS)
+            .expect(REQUEST_COMPACTS)
             .unwrap();
         assert_eq!(reason, CompactReason::Requested);
         assert!(instructions.is_some_and(|text| text.contains(GUIDANCE)));
@@ -2731,14 +2489,14 @@ mod tests {
                     AgentEvent::CompactionDone { .. }
                 ]
             ),
-            "{IDLE_REQUEST_COMPACTS}"
+            "{REQUEST_COMPACTS}"
         );
         assert_eq!(
             runs.runs,
             [
                 (prompted(1), vec![Some(DoneReason::MaxTurns)]),
-                (REQUESTED, vec![Some(DoneReason::Compact)]),
-                (prompted(2), vec![Some(DoneReason::MaxTurns)]),
+                (requested_by(2), vec![Some(DoneReason::Compact)]),
+                (prompted(3), vec![Some(DoneReason::MaxTurns)]),
             ],
             "{EACH_RUN_ENDS_ONCE}"
         );
@@ -2759,8 +2517,8 @@ mod tests {
     #[test_case(
         CancelAt::QueuedBehindRequestedCompaction,
         vec![
-            (REQUESTED, vec![Some(DoneReason::Cancelled)]),
-            (prompted(2), vec![Some(DoneReason::Cancelled)]),
+            (requested_by(2), vec![Some(DoneReason::Cancelled)]),
+            (prompted(3), vec![Some(DoneReason::Cancelled)]),
         ] ;
         "queued_behind_requested_compaction"
     )]
@@ -2793,7 +2551,7 @@ mod tests {
         let (handle, mut events) = spawn_session_on(
             &tmp,
             plugin_model(REFUSING_SLUG),
-            BackgroundMode::Blocking,
+            false,
             registry,
             ONE_TURN,
             None,
@@ -2805,10 +2563,10 @@ mod tests {
 
         match cancel_at {
             CancelAt::QueuedBehindRequestedCompaction => {
-                SessionMailbox::request_compact(handle.session_id.id(), None).unwrap();
+                handle.input_tx.send(requested(None)).unwrap();
                 timeout(RELAY_WAIT, job_rx.recv())
                     .await
-                    .expect(IDLE_REQUEST_COMPACTS)
+                    .expect(REQUEST_COMPACTS)
                     .unwrap();
                 handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
                 handle.canceller.cancel();
@@ -2852,7 +2610,7 @@ mod tests {
         Opening::Woken,
         vec![
             (prompted(1), vec![Some(DoneReason::MaxTurns)]),
-            (WOKEN, vec![Some(DoneReason::MaxTurns)]),
+            (woken_by(2), vec![Some(DoneReason::MaxTurns)]),
         ] ;
         "woken"
     )]
@@ -2863,7 +2621,7 @@ mod tests {
     )]
     #[test_case(
         Opening::RequestedCompact,
-        vec![(REQUESTED, vec![Some(DoneReason::Compact)])] ;
+        vec![(requested_by(1), vec![Some(DoneReason::Compact)])] ;
         "requested_compact"
     )]
     #[test_case(Opening::FailedSwitch, vec![(prompted(1), vec![None])] ; "failed_switch")]
@@ -2871,7 +2629,7 @@ mod tests {
         Opening::WokenFailedSwitch,
         vec![
             (prompted(1), vec![Some(DoneReason::MaxTurns)]),
-            (WOKEN, vec![Some(DoneReason::MaxTurns)]),
+            (woken_by(2), vec![Some(DoneReason::MaxTurns)]),
         ] ;
         "woken_failed_switch"
     )]
@@ -2886,32 +2644,26 @@ mod tests {
         plugin::commit_load();
 
         let tmp = TempDir::new().unwrap();
-        let (handle, mut events) = spawn_listing_session(
-            &tmp,
-            plugin_model(COMPACTING_SLUG),
-            BackgroundMode::KeepAlive(LONG_WAIT),
-        )
-        .await;
+        let (handle, mut events) =
+            spawn_listing_session(&tmp, plugin_model(COMPACTING_SLUG), true).await;
         let mut runs = Runs::default();
         match opening {
             Opening::Prompt => {
                 handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
             }
             Opening::Woken | Opening::WokenFailedSwitch => {
-                let mailbox = SessionMailbox::open(handle.session_id.id()).unwrap();
-                mailbox.track(TASK_ID);
                 handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
                 runs.until_ending(&mut events).await;
                 if matches!(opening, Opening::WokenFailedSwitch) {
                     handle.model_tx.send(plugin_model(KEYLESS_SLUG)).unwrap();
                 }
-                settle_waking(&mailbox);
+                handle.input_tx.send(woken()).unwrap();
             }
             Opening::ManualCompact => {
-                handle.input_tx.send(SessionInput::Compact(None)).unwrap();
+                handle.input_tx.send(compact(None)).unwrap();
             }
             Opening::RequestedCompact => {
-                SessionMailbox::request_compact(handle.session_id.id(), None).unwrap();
+                handle.input_tx.send(requested(None)).unwrap();
             }
             Opening::FailedSwitch => {
                 handle.model_tx.send(plugin_model(KEYLESS_SLUG)).unwrap();
@@ -2927,57 +2679,6 @@ mod tests {
         );
     }
 
-    /// A prompt the host already sent runs before a plugin's request, and a
-    /// request still queued when the input ends runs before the session does.
-    #[tokio::test]
-    async fn a_request_waits_for_sent_prompts_and_outlives_the_input() {
-        let id = MakiId::generate();
-        let mailbox = SessionMailbox::register(id);
-        let (mut inputs, prompt_tx, _mode_tx) =
-            inputs_for(&mailbox, BackgroundMode::Blocking, CancelToken::none());
-        let requested =
-            |next: Option<Step>| matches!(next.map(Step::into_run), Some(Next::Requested(_)));
-
-        prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
-        SessionMailbox::request_compact(id, None).unwrap();
-        assert!(
-            matches!(
-                inputs.next().await.map(Step::into_run),
-                Some(Next::Prompt(..))
-            ),
-            "{PROMPT_ARRIVES}"
-        );
-        assert!(requested(inputs.next().await), "{IDLE_REQUEST_COMPACTS}");
-
-        SessionMailbox::request_compact(id, None).unwrap();
-        drop(prompt_tx);
-        assert!(requested(inputs.next().await), "{REQUEST_OUTLIVES_INPUT}");
-        assert!(inputs.next().await.is_none(), "{ENDS_WHEN_IDLE}");
-    }
-
-    /// Its host starts the compactions plugins ask for. One the host never got to
-    /// still runs, and what comes later is refused.
-    #[tokio::test]
-    async fn a_hosted_session_compacts_by_itself_only_as_its_input_ends() {
-        let id = MakiId::generate();
-        let mailbox = SessionMailbox::register(id);
-        let (mut inputs, prompt_tx, _mode_tx) =
-            inputs_for(&mailbox, BackgroundMode::Hosted, CancelToken::none());
-
-        SessionMailbox::request_compact(id, None).unwrap();
-        settle_waking(&mailbox);
-        assert!(inputs.next().now_or_never().is_none(), "{LEFT_TO_THE_HOST}");
-
-        drop(prompt_tx);
-        let last = inputs.next().await.map(Step::into_run);
-        assert!(
-            matches!(last, Some(Next::Requested(_))),
-            "{REQUEST_OUTLIVES_INPUT}"
-        );
-        assert!(inputs.next().await.is_none(), "{ENDS_WHEN_IDLE}");
-        assert!(SessionMailbox::request_compact(id, None).is_err());
-    }
-
     /// The host took them out of the mailbox, so nothing else would tell them.
     #[tokio::test]
     async fn a_woken_run_cancelled_before_it_starts_keeps_its_notices() {
@@ -2988,29 +2689,19 @@ mod tests {
         let (handle, mut events) = spawn_session_on(
             &tmp,
             plugin_model(COMPACTING_SLUG),
-            BackgroundMode::Hosted,
+            true,
             Arc::new(ToolRegistry::new()),
             ONE_TURN,
             None,
         )
         .await;
-        let woken = AgentInput {
-            message: String::new(),
-            preamble: vec![Message::observation(NOTICE_BODY.into())],
-            ..prompt_in(AgentMode::Build)
-        };
-
-        handle.input_tx.send(SessionInput::Woken(woken)).unwrap();
+        handle.input_tx.send(woken()).unwrap();
         handle.canceller.cancel();
         drop(handle.input_tx);
 
-        let hosted = RunOrigin::Woken {
-            input: Some(1),
-            text: String::new(),
-        };
         assert_eq!(
             Runs::default().until_closed(&mut events).await,
-            [(hosted, vec![Some(DoneReason::Cancelled)])]
+            [(woken_by(1), vec![Some(DoneReason::Cancelled)])]
         );
         let kept = &handle.transcript.load().messages[0];
         assert_eq!(kept.first_text_content(), Some(NOTICE_BODY));
@@ -3021,8 +2712,7 @@ mod tests {
     #[tokio::test]
     async fn a_rewind_takes_its_place_among_the_inputs() {
         let mailbox = SessionMailbox::register(MakiId::generate());
-        let (mut inputs, prompt_tx, _mode_tx) =
-            inputs_for(&mailbox, BackgroundMode::Blocking, CancelToken::none());
+        let (mut inputs, prompt_tx) = inputs_for(&mailbox, CancelToken::none());
         let prompted =
             |step: Option<Step>| matches!(step.map(Step::into_run), Some(Next::Prompt(..)));
 
@@ -3050,8 +2740,7 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let (handle, mut events) =
-            spawn_listing_session(&tmp, plugin_model(REFUSING_SLUG), BackgroundMode::Blocking)
-                .await;
+            spawn_listing_session(&tmp, plugin_model(REFUSING_SLUG), false).await;
 
         handle.input_tx.rewind(Some(REWIND_THROUGH.into())).unwrap();
         drop(handle.input_tx);
@@ -3106,12 +2795,11 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let (handle, mut events) =
-            spawn_listing_session(&tmp, plugin_model(REFUSING_SLUG), BackgroundMode::Blocking)
-                .await;
+            spawn_listing_session(&tmp, plugin_model(REFUSING_SLUG), false).await;
 
         for _ in 0..2 {
             handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
-            handle.input_tx.send(SessionInput::Compact(None)).unwrap();
+            handle.input_tx.send(compact(None)).unwrap();
         }
         drop(handle.input_tx);
 
@@ -3136,9 +2824,9 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let (handle, mut events) =
-            spawn_listing_session(&tmp, plugin_model(HANGING_SLUG), BackgroundMode::Blocking).await;
+            spawn_listing_session(&tmp, plugin_model(HANGING_SLUG), false).await;
 
-        handle.input_tx.send(SessionInput::Compact(None)).unwrap();
+        handle.input_tx.send(compact(None)).unwrap();
         timeout(RELAY_WAIT, hung.recv())
             .await
             .expect(LISTING_DUE)
@@ -3150,38 +2838,6 @@ mod tests {
             endings_until_closed(&mut events).await,
             [Some(DoneReason::Cancelled)],
             "{CANCEL_ENDS_COMPACTION}"
-        );
-    }
-
-    /// The result settles after both runs, so only a wake can deliver it, and
-    /// a disarmed keep-alive would end the session after the `Error`.
-    #[tokio::test]
-    async fn a_failed_compaction_leaves_the_keep_alive_armed() {
-        plugin::begin_load();
-        let _listed = register_refusing(REFUSING_SLUG);
-        plugin::commit_load();
-
-        let tmp = TempDir::new().unwrap();
-        let (handle, mut events) = spawn_listing_session(
-            &tmp,
-            plugin_model(REFUSING_SLUG),
-            BackgroundMode::KeepAlive(LONG_WAIT),
-        )
-        .await;
-        let mailbox = SessionMailbox::open(handle.session_id.id()).unwrap();
-        mailbox.track(TASK_ID);
-
-        handle.input_tx.send(prompt_in(AgentMode::Build)).unwrap();
-        assert_eq!(next_ending(&mut events).await, Some(DoneReason::MaxTurns));
-        handle.input_tx.send(SessionInput::Compact(None)).unwrap();
-        assert_eq!(next_ending(&mut events).await, None);
-        settle_waking(&mailbox);
-        drop(handle.input_tx);
-
-        let woken = endings_until_closed(&mut events).await;
-        assert!(
-            matches!(woken.as_slice(), [Some(_)]),
-            "{FAILED_COMPACT_KEEPS_WAKE}"
         );
     }
 
@@ -3357,7 +3013,7 @@ mod tests {
         cancelled: bool,
     ) {
         let (sender, canceller, receiver) = input_channel();
-        sender.send(prompt_input()).unwrap();
+        sender.send(prompt_in(AgentMode::Build)).unwrap();
         canceller.cancel();
         let (trigger, cancel) = CancelToken::none().child();
         let _relay = relay_cancel(&receiver.cancels, trigger, input);
@@ -3375,12 +3031,12 @@ mod tests {
     #[tokio::test]
     async fn a_cancel_during_the_run_ends_it(input: Option<InputId>) {
         let (sender, canceller, receiver) = input_channel();
-        sender.send(prompt_input()).unwrap();
+        sender.send(prompt_in(AgentMode::Build)).unwrap();
         canceller.cancel();
         let (trigger, cancel) = CancelToken::none().child();
         let relay = relay_cancel(&receiver.cancels, trigger, input);
 
-        sender.send(prompt_input()).unwrap();
+        sender.send(prompt_in(AgentMode::Build)).unwrap();
         canceller.cancel();
         relay.await.unwrap();
         assert!(cancel.is_cancelled(), "{LIVE_CANCEL_ENDS_TURN}");
@@ -3444,12 +3100,35 @@ mod tests {
         assert!(Batch::of(Vec::new()).is_none());
     }
 
-    fn prompt_input() -> AgentInput {
-        prompt_in(plan_mode())
-    }
-
     fn plan_mode() -> AgentMode {
         AgentMode::Plan(PLAN_PATH.into())
+    }
+
+    /// With a notice of its own, as the mailbox of a test is empty.
+    fn woken() -> SessionInput {
+        SessionInput::Woken(AgentInput {
+            message: String::new(),
+            preamble: vec![Message::observation(NOTICE_BODY.into())],
+            ..prompt_in(AgentMode::Build)
+        })
+    }
+
+    fn compact(guidance: Option<String>) -> SessionInput {
+        SessionInput::Compaction {
+            trigger: CompactTrigger::Manual(guidance),
+            workflow: false,
+        }
+    }
+
+    fn requested(instructions: Option<&str>) -> SessionInput {
+        let request = CompactRequest {
+            instructions: instructions.map(str::to_owned),
+            deferred: false,
+        };
+        SessionInput::Compaction {
+            trigger: CompactTrigger::Requested(request),
+            workflow: false,
+        }
     }
 
     fn prompt_in(mode: AgentMode) -> AgentInput {
@@ -3475,19 +3154,14 @@ mod tests {
         );
     }
 
-    fn inputs_for(
-        mailbox: &SessionMailbox,
-        background: BackgroundMode,
-        stop: CancelToken,
-    ) -> (Inputs, InputSender, UnboundedSender<AgentMode>) {
+    fn inputs_for(mailbox: &SessionMailbox, stop: CancelToken) -> (Inputs, InputSender) {
         let (prompt_tx, _canceller, receiver) = input_channel();
-        let (mode_tx, modes) = unbounded_channel();
         let inputs = Inputs {
             host: receiver.inputs,
-            keep_alive: KeepAlive::new(mailbox.clone(), background, modes),
+            mailbox: mailbox.clone(),
             stop,
         };
-        (inputs, prompt_tx, mode_tx)
+        (inputs, prompt_tx)
     }
 
     impl Step {
@@ -3497,116 +3171,6 @@ mod tests {
                 Self::Rewind(_) => panic!("{REWIND_OPENS_NO_RUN}"),
             }
         }
-    }
-
-    impl Next {
-        fn into_input(self) -> AgentInput {
-            match self {
-                Self::Prompt(_, input) | Self::Woken(_, input) => input,
-                Self::Batch(_, batch) => batch.input,
-                Self::Compact(..) | Self::Requested(_) => panic!("{COMPACT_HAS_NO_INPUT}"),
-            }
-        }
-    }
-
-    /// While the host can still prompt, a result rides its next prompt. Once
-    /// the input ends, the result wakes a turn of its own, and that turn's
-    /// notices are already out of the mailbox, so a failed model switch must
-    /// not skip it the way it skips a prompt.
-    #[tokio::test]
-    async fn only_input_end_wakes_a_turn_and_a_failed_switch_keeps_it() {
-        let mailbox = SessionMailbox::register(MakiId::generate());
-        let (mut inputs, prompt_tx, _mode_tx) = inputs_for(
-            &mailbox,
-            BackgroundMode::KeepAlive(LONG_WAIT),
-            CancelToken::none(),
-        );
-        mailbox.track(TASK_ID);
-
-        prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
-        let prompt = inputs.next().await.expect(PROMPT_ARRIVES).into_run();
-        assert!(
-            !prompt.survives_failed_switch(),
-            "{PROMPT_ANSWERED_BY_ERROR}"
-        );
-        inputs.keep_alive.follow(&prompt.into_input());
-
-        settle_waking(&mailbox);
-        assert!(
-            inputs.next().now_or_never().is_none(),
-            "{NO_WAKE_WHILE_OPEN}"
-        );
-
-        drop(prompt_tx);
-        let woken = inputs.next().await.expect(WAKES_AFTER_INPUT_END).into_run();
-        assert!(woken.survives_failed_switch(), "{WOKEN_NOTICES_KEPT}");
-        let woken = woken.into_input();
-        assert_eq!(woken.preamble.len(), 1);
-        assert_eq!(woken.preamble[0].first_text_content(), Some(NOTICE_BODY));
-    }
-
-    /// The host switched to plan mode after its last prompt, then ended its input.
-    #[tokio::test]
-    async fn a_woken_turn_runs_in_the_mode_switched_to_after_the_last_prompt() {
-        let id = MakiId::generate();
-        let mailbox = SessionMailbox::register(id);
-        let background = BackgroundMode::KeepAlive(LONG_WAIT);
-        let (mut inputs, prompt_tx, mode_tx) =
-            inputs_for(&mailbox, background, CancelToken::none());
-        mailbox.track(TASK_ID);
-
-        let woken = async {
-            prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
-            let prompt = inputs
-                .next()
-                .await
-                .expect(PROMPT_ARRIVES)
-                .into_run()
-                .into_input();
-            inputs.keep_alive.follow(&prompt);
-
-            mode_tx.send(plan_mode()).unwrap();
-            drop(prompt_tx);
-            settle_waking(&mailbox);
-            inputs
-                .next()
-                .await
-                .expect(WAKES_AFTER_INPUT_END)
-                .into_run()
-                .into_input()
-        }
-        .await;
-
-        assert_eq!(woken.mode, plan_mode(), "{RUNS_IN_CURRENT_MODE}");
-    }
-
-    /// `-p` is this with one prompt. A failed run is never woken again, so
-    /// the session ends at once, and the result it would have woken with
-    /// stays unsettled for the warning and the session meta.
-    #[tokio::test]
-    async fn a_failed_run_ends_the_session_once_the_input_ends() {
-        let mailbox = SessionMailbox::register(MakiId::generate());
-        let (mut inputs, prompt_tx, _mode_tx) = inputs_for(
-            &mailbox,
-            BackgroundMode::KeepAlive(LONG_WAIT),
-            CancelToken::none(),
-        );
-        mailbox.track(TASK_ID);
-
-        prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
-        drop(prompt_tx);
-        let prompt = inputs
-            .next()
-            .await
-            .expect(PROMPT_ARRIVES)
-            .into_run()
-            .into_input();
-        inputs.keep_alive.follow(&prompt);
-        inputs.keep_alive.fail();
-
-        settle_waking(&mailbox);
-        assert!(inputs.next().await.is_none(), "{FAILED_RUN_ENDS_SESSION}");
-        assert_eq!(mailbox.unsettled(), [TASK_ID], "{KEPT_FOR_META}");
     }
 
     #[test]
@@ -3631,123 +3195,29 @@ mod tests {
         assert!(open_mailbox(&resumed).track(TASK_ID));
     }
 
-    #[test_case(BackgroundMode::Blocking, false ; "blocking")]
-    #[test_case(BackgroundMode::Detached, true ; "detached")]
-    #[test_case(BackgroundMode::Hosted, true ; "hosted")]
-    #[test_case(BackgroundMode::KeepAlive(LONG_WAIT), true ; "keep_alive")]
-    fn only_blocking_publishes_no_seed(background: BackgroundMode, seeded: bool) {
+    #[test_case(false ; "every_call_blocks")]
+    #[test_case(true ; "calls_may_move")]
+    fn only_a_session_whose_calls_may_move_publishes_a_seed(background: bool) {
         let id = MakiId::generate();
         let mailbox = SessionMailbox::register(id);
 
-        let seed = publish_seed(&mailbox, &background, || stub_seed(id));
+        let seed = publish_seed(&mailbox, background, || stub_seed(id));
 
-        assert_eq!(seed.is_some(), seeded);
-        assert_eq!(AgentSeed::live(id).is_some(), seeded);
+        assert_eq!(seed.is_some(), background);
+        assert_eq!(AgentSeed::live(id).is_some(), background);
     }
 
+    /// A stopped session takes nothing it would not deliver, and no receipt either.
     #[tokio::test]
-    async fn keep_alive_runs_a_woken_turn_after_a_settled_receipt_then_ends() {
+    async fn a_stop_wins_over_a_ready_input() {
         let mailbox = SessionMailbox::register(MakiId::generate());
-        let mut keep_alive = KeepAlive::new(
-            mailbox.clone(),
-            BackgroundMode::KeepAlive(LONG_WAIT),
-            unbounded_channel().1,
-        );
-        mailbox.track(TASK_ID);
-        keep_alive.follow(&prompt_input());
-
-        let woken = {
-            let mut next = pin!(keep_alive.next_input());
-            assert!(next.as_mut().now_or_never().is_none(), "{WAITS_FOR_WORK}");
-            settle_waking(&mailbox);
-            next.await.expect(WAKES_AFTER_INPUT_END)
-        };
-
-        assert!(woken.message.is_empty());
-        assert_eq!(woken.mode, plan_mode());
-        assert_eq!(woken.preamble.len(), 1);
-        assert_eq!(woken.preamble[0].first_text_content(), Some(NOTICE_BODY));
-
-        keep_alive.follow(&woken);
-        assert!(keep_alive.next_input().await.is_none(), "{ENDS_WHEN_IDLE}");
-    }
-
-    /// With a zero wait the deadline has passed by the first wake. A wake
-    /// queued while the last turn ran is ready at once too, and it must not
-    /// outrun the deadline, or a chain of them would keep the process up.
-    #[test_case(false ; "while_work_is_still_out")]
-    #[test_case(true ; "over_a_queued_wake")]
-    #[tokio::test]
-    async fn keep_alive_lapses(wake_queued: bool) {
-        let mailbox = SessionMailbox::register(MakiId::generate());
-        mailbox.track(TASK_ID);
-        if wake_queued {
-            settle_waking(&mailbox);
-        }
-        let mut keep_alive = KeepAlive::new(
-            mailbox.clone(),
-            BackgroundMode::KeepAlive(Duration::ZERO),
-            unbounded_channel().1,
-        );
-        keep_alive.follow(&prompt_input());
-
-        assert!(keep_alive.next_input().await.is_none());
-        assert_eq!(mailbox.unsettled(), [TASK_ID], "{KEPT_FOR_META}");
-    }
-
-    #[tokio::test]
-    async fn a_stop_ends_the_keep_alive_wait_while_work_is_out() {
-        let mailbox = SessionMailbox::register(MakiId::generate());
-        mailbox.track(TASK_ID);
         let (trigger, stop) = CancelToken::new();
-        let (mut inputs, prompt_tx, _mode_tx) =
-            inputs_for(&mailbox, BackgroundMode::KeepAlive(LONG_WAIT), stop);
-        drop(prompt_tx);
-        inputs.keep_alive.follow(&prompt_input());
-
-        let mut next = pin!(inputs.next());
-        assert!(next.as_mut().now_or_never().is_none(), "{WAITS_FOR_WORK}");
-        trigger.cancel();
-        assert!(next.await.is_none(), "{STOP_ENDS_SESSION}");
-        assert_eq!(mailbox.unsettled(), [TASK_ID], "{KEPT_FOR_META}");
-    }
-
-    /// A stopped session takes nothing it would not deliver: no prompt still
-    /// queued, and no woken notices, which then stay unsettled for the meta.
-    #[test_case(true ; "a_queued_prompt")]
-    #[test_case(false ; "a_queued_wake")]
-    #[tokio::test]
-    async fn a_stop_wins_over_a_ready_input(prompt_queued: bool) {
-        let mailbox = SessionMailbox::register(MakiId::generate());
-        mailbox.track(TASK_ID);
-        let (trigger, stop) = CancelToken::new();
-        let (mut inputs, prompt_tx, _mode_tx) =
-            inputs_for(&mailbox, BackgroundMode::KeepAlive(LONG_WAIT), stop);
-        if prompt_queued {
-            prompt_tx.send(prompt_input()).unwrap();
-        } else {
-            drop(prompt_tx);
-            inputs.keep_alive.follow(&prompt_input());
-        }
-        settle_waking(&mailbox);
+        let (mut inputs, prompt_tx) = inputs_for(&mailbox, stop);
+        prompt_tx.send(prompt_in(AgentMode::Build)).unwrap();
         trigger.cancel();
 
         assert!(inputs.next().await.is_none(), "{STOP_ENDS_SESSION}");
-        assert_eq!(mailbox.unsettled(), [TASK_ID], "{KEPT_FOR_META}");
-    }
-
-    /// ACP's mode: results ride the next prompt, and nothing holds the
-    /// session open once its input ends.
-    #[tokio::test]
-    async fn detached_never_keeps_the_session_alive() {
-        let mailbox = SessionMailbox::register(MakiId::generate());
-        mailbox.track(TASK_ID);
-        let mut keep_alive =
-            KeepAlive::new(mailbox, BackgroundMode::Detached, unbounded_channel().1);
-
-        keep_alive.follow(&prompt_input());
-
-        assert!(keep_alive.next_input().await.is_none());
+        assert!(!mailbox.track(TASK_ID));
     }
 
     /// Within its grace a task with work left runs to completion.

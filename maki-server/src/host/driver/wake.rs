@@ -1,32 +1,136 @@
 //! The runs nobody sent: one a background result wakes, and the compaction a
 //! plugin asked for. The user goes first, so they wait for all the user has
-//! under way, and for any client that holds them.
+//! under way, and for any client that holds them. Once the input ended they are
+//! all that keeps the session up.
 
 use std::future::pending;
+use std::time::Duration;
 
-use maki_agent::headless::{SessionInput, batch_key};
-use maki_agent::{AgentInput, CompactTrigger, InputId, SessionMailbox};
-use maki_protocol::{Ask, QueueItemId, RunCause, SessionEvent};
+use maki_agent::headless::{SessionInput, batch_key, warn_unreported};
+use maki_agent::{AgentInput, Backlog, CompactRequest, CompactTrigger, InputId, SessionMailbox};
+use maki_protocol::{
+    Ask, BackgroundMode, EndReason, QueueItemId, RunCause, RunOutcome, SessionEvent,
+};
+use maki_providers::provider::BoxFuture;
+use tokio::time::{Instant, sleep_until};
 use tracing::info;
 
 use super::Driver;
 use super::clients::source;
 use super::queue::Dispatch;
 use crate::host::{agent_mode, mint};
-use crate::runtime::JoinKey;
+use crate::runtime::{JoinKey, SessionRuntime};
+
+const LAPSED_CAUSE: &str = "--background-timeout ran out";
+const FAILED_CAUSE: &str = "the last run failed";
+
+/// What a session still waits for once its input ended and ran.
+#[derive(Default)]
+pub(super) struct LastRuns {
+    /// The handlers of the last end, which may ask for more, and then the background work.
+    awaited: Option<BoxFuture<'static, ()>>,
+    /// When the background work has to be done. One for all of it, so a chain of wakes
+    /// cannot keep the process up for good.
+    deadline: Option<Instant>,
+    /// Whether the last turn failed. Nobody is left to try again then, and a woken one
+    /// would most likely fail the same way.
+    has_failed: bool,
+}
+
+impl LastRuns {
+    /// Resolves once [`Driver::end_or_wait`] has to look again. Cancel safe.
+    pub(super) async fn due(&mut self) {
+        match &mut self.awaited {
+            Some(awaited) => awaited.await,
+            None => pending().await,
+        }
+        self.awaited = None;
+    }
+}
 
 impl Driver {
-    /// Where a wake may come from now. `None` while the session starts no run by
-    /// itself.
+    /// Whether a result starts a run of an idle session now. A compaction always does.
+    pub(super) fn takes_wakes(&self) -> bool {
+        let is_in_time = || self.last.deadline.is_some_and(|end| Instant::now() < end);
+        match self.background {
+            BackgroundMode::Wake => !self.input_ended,
+            BackgroundMode::KeepAlive { .. } => !self.last.has_failed && is_in_time(),
+            BackgroundMode::Blocking | BackgroundMode::Detached => false,
+        }
+    }
+
+    /// Whether all the input there will ever be has run.
+    fn is_drained(&self) -> bool {
+        let is_empty = self.log.view.queue.is_empty() && self.shells.is_idle();
+        self.input_ended && is_empty && self.is_idle()
+    }
+
+    /// The handlers of the last end come first, as they may ask for another run.
+    pub(super) fn end_if_drained(&mut self) {
+        if self.is_drained() {
+            let told = self.runtime().map(SessionRuntime::dispatched);
+            self.last.awaited = told.map(|told| Box::pin(told) as BoxFuture<'static, ()>);
+        }
+    }
+
+    /// Ends the session, unless a run is left to start or to wait for.
+    pub(super) fn end_or_wait(&mut self) {
+        if !self.is_drained() {
+            return;
+        }
+        if let Some(awaited) = self.background_work() {
+            self.last.awaited = Some(awaited);
+        } else if !self.start_compaction(SessionMailbox::take_compact_or_close) {
+            self.end_reason.get_or_insert(EndReason::Completed);
+            self.begin_finishing();
+        }
+    }
+
+    /// The work that [`BackgroundMode::KeepAlive`] stays up for. What still runs at the
+    /// deadline dies with the process, and the file keeps its receipts.
+    fn background_work(&mut self) -> Option<BoxFuture<'static, ()>> {
+        let BackgroundMode::KeepAlive { wait_ms } = self.background else {
+            return None;
+        };
+        let mailbox = self.runtime()?.mailbox().clone();
+        let until = || Instant::now() + Duration::from_millis(wait_ms);
+        let deadline = *self.last.deadline.get_or_insert_with(until);
+        if !self.takes_wakes() {
+            let cause = match self.last.has_failed {
+                true => FAILED_CAUSE,
+                false => LAPSED_CAUSE,
+            };
+            warn_unreported(mailbox.unsettled().len(), cause);
+            return None;
+        }
+        let Backlog { running, wake } = mailbox.backlog();
+        (running || wake).then(|| {
+            Box::pin(async move {
+                tokio::select! {
+                    () = sleep_until(deadline) => {}
+                    () = mailbox.rests() => {}
+                }
+            }) as BoxFuture<'static, ()>
+        })
+    }
+
+    /// Ahead of the word that the root run ends. A compaction is no turn.
+    pub(super) fn note_turn_end(&mut self, outcome: &RunOutcome) {
+        let run = self.open_root_run();
+        if run.is_some_and(|run| !matches!(run.cause, RunCause::Compact { .. })) {
+            self.last.has_failed = matches!(outcome, RunOutcome::Error(_));
+        }
+    }
+
+    /// Where a wake may come from now. `None` while no run may start.
     pub(super) fn waking_mailbox(&self) -> Option<SessionMailbox> {
         let mailbox = self.wake_source()?;
         // A subagent parked on a login keeps nobody else waiting.
         let mut asks = self.log.view.asks.iter();
         let is_waited_for = asks.any(|pending| !matches!(pending.ask, Ask::Auth { .. }));
-        let is_free = self.is_idle()
-            && self.log.view.queue.is_empty()
-            && !is_waited_for
-            && !self.log.wakes_are_held();
+        // Nobody puts off the end of a session whose input ended.
+        let is_put_off = !self.input_ended && (is_waited_for || self.log.wakes_are_held());
+        let is_free = self.is_idle() && self.log.view.queue.is_empty() && !is_put_off;
         is_free.then(|| mailbox.clone())
     }
 
@@ -38,10 +142,9 @@ impl Driver {
         self.wake_source().filter(|_| !is_told).cloned()
     }
 
-    /// `None` once the session starts no run by itself any more.
+    /// `None` once the session starts no run any more.
     fn wake_source(&self) -> Option<&SessionMailbox> {
-        let may_run = self.wakes && !self.input_ended && !self.events_ended;
-        let runtime = self.runtime().filter(|_| may_run)?;
+        let runtime = self.runtime().filter(|_| !self.events_ended)?;
         Some(runtime.mailbox())
     }
 
@@ -52,7 +155,9 @@ impl Driver {
         let is_said = self.log.view.wakes;
         let dispatched = self.hand.dispatched.as_ref();
         dispatched.is_some_and(|dispatch| is_said || dispatch.cause == RunCause::Wake)
-            || self.wake_source().is_some_and(SessionMailbox::is_due)
+            || self
+                .wake_source()
+                .is_some_and(|mailbox| mailbox.is_due(self.takes_wakes()))
     }
 
     /// Tells the clients if [`Self::has_wake`] changed. An open run may still read
@@ -70,20 +175,14 @@ impl Driver {
     /// claimed only as it is handed over, so a session that closes meanwhile claims
     /// nothing.
     pub(super) fn start_wake(&mut self) {
-        let workflow = self.defaults().workflow;
-        let compaction = self.hand_from_mailbox(|mailbox| {
-            let trigger = CompactTrigger::Requested(mailbox.take_compact()?);
-            Some(SessionInput::Compaction { trigger, workflow })
-        });
-        if let Some(input) = compaction {
-            let item = QueueItemId(mint());
-            self.started_alone(input, RunCause::Compact { item }, None);
+        if self.start_compaction(SessionMailbox::take_compact) {
             return;
         }
         // The host never keeps a mode it cannot run. If it did, this must not
         // try again forever.
         let Ok(mode) = agent_mode(&self.mode()) else {
-            self.wakes = false;
+            self.background = BackgroundMode::Detached;
+            self.end_if_drained();
             return;
         };
         // What its user types joins the run, as if the user had sent it.
@@ -103,6 +202,24 @@ impl Driver {
         }
     }
 
+    /// `false` when `take` found none, or the session takes nothing any more.
+    fn start_compaction(
+        &mut self,
+        take: impl FnOnce(&SessionMailbox) -> Option<CompactRequest>,
+    ) -> bool {
+        let workflow = self.defaults().workflow;
+        let compaction = self.hand_from_mailbox(|mailbox| {
+            let trigger = CompactTrigger::Requested(take(mailbox)?);
+            Some(SessionInput::Compaction { trigger, workflow })
+        });
+        let Some(input) = compaction else {
+            return false;
+        };
+        let item = QueueItemId(mint());
+        self.started_alone(input, RunCause::Compact { item }, None);
+        true
+    }
+
     /// The session ends, maybe under a run that has yet to read the result it was woken
     /// for, as while it waits for an MCP server. Then whoever takes the mailbox over
     /// starts one again. Not for a run that a client stopped, see [`Self::end_wake`].
@@ -117,8 +234,8 @@ impl Driver {
 
     /// A client stopped all before the run of what is due could start.
     pub(super) fn drop_due(&self) {
-        if self.wake_source().is_some() {
-            self.with_own_mailbox(SessionMailbox::drop_due);
+        if let Some(mailbox) = self.wake_source() {
+            mailbox.drop_due(self.takes_wakes());
         }
     }
 
@@ -152,9 +269,9 @@ impl Driver {
     }
 }
 
-pub(super) async fn due(mailbox: Option<&SessionMailbox>) {
+pub(super) async fn due(mailbox: Option<&SessionMailbox>, wakes: bool) {
     match mailbox {
-        Some(mailbox) => mailbox.due().await,
+        Some(mailbox) => mailbox.due(wakes).await,
         None => pending().await,
     }
 }
@@ -164,19 +281,18 @@ mod tests {
     use std::future::ready;
     use std::path::Path;
     use std::sync::Arc;
-    use std::time::Duration;
 
     use futures::{FutureExt, StreamExt};
     use maki_agent::headless::Connector;
     use maki_agent::tools::ToolRegistry;
     use maki_agent::{BackgroundNotice, TaskEnd};
     use maki_protocol::{
-        AskKinds, BackgroundMode, CancelTarget, ClientInfo, ClientKind, Command, CommandKey,
-        ConfigChange, Cursor, CursorSide, ExcludedTools, OpenSession, Policy, PromptInput,
-        QuestionMode, RunOutcome, SessionApi, SessionId, SessionView, StartConfig,
-        SubscribeRequest, Subscriber, Subscription,
+        AskKinds, CancelTarget, ClientInfo, ClientKind, Command, CommandKey, ConfigChange, Cursor,
+        CursorSide, ExcludedTools, Mode, OpenSession, Policy, PromptInput, QuestionMode,
+        SessionApi, SessionId, SessionView, StartConfig, SubscribeRequest, Subscriber,
+        Subscription,
     };
-    use maki_providers::provider::{BoxFuture, Provider};
+    use maki_providers::provider::Provider;
     use maki_providers::{AgentError, Model, Timeouts};
     use maki_storage::StateDir;
     use serde_json::json;
@@ -208,6 +324,11 @@ mod tests {
     /// Too short for anything a clock has the host do.
     const A_TICK: Duration = Duration::from_millis(1);
     const ONCE: &str = "the model reads a result once";
+    const LONG_WAIT: Duration = Duration::from_secs(60 * 60);
+    const NEVER_ENDED: &str = "the session stays up although nothing keeps it";
+    const GAVE_UP: &str = "the session ended ahead of its background work";
+    const KEPT: &str = "a result nobody read is still owed, so the next open tells the model";
+    const TOO_LATE: &str = "a request no run can take any more has to fail";
     const UNSAID: &str = "the session reads as idle ahead of a woken run";
 
     /// A client of a session that wakes, and all it folded.
@@ -220,11 +341,15 @@ mod tests {
 
     impl Client {
         async fn open(host: LocalHost, cwd: &Path) -> Self {
+            Self::open_with(host, cwd, BackgroundMode::Wake).await
+        }
+
+        async fn open_with(host: LocalHost, cwd: &Path, background: BackgroundMode) -> Self {
             let open = OpenSession::New {
                 id: None,
                 cwd: cwd.to_path_buf(),
                 policy: Policy {
-                    background: BackgroundMode::Wake,
+                    background,
                     questions: QuestionMode::Excluded,
                     tools: ExcludedTools::default(),
                 },
@@ -290,6 +415,33 @@ mod tests {
                     return outcome;
                 }
             }
+        }
+
+        /// A session whose first turn ran, and left [`CALL`] in the background.
+        async fn with_work_out(host: LocalHost, cwd: &Path, background: BackgroundMode) -> Self {
+            let mut client = Self::open_with(host, cwd, background).await;
+            client.mailbox().track(CALL);
+            client.prompt(FIRST).await;
+            client.run_ended().await;
+            client
+        }
+
+        fn mailbox(&self) -> SessionMailbox {
+            SessionMailbox::open(session_ref(&self.session).unwrap().id()).unwrap()
+        }
+
+        async fn heard_all(&mut self) {
+            while let Some(told) = self.subscription.events.next().await {
+                self.view.apply(&told);
+            }
+        }
+
+        /// What ran once the session ended by itself.
+        async fn ended(&mut self) -> Vec<RunCause> {
+            let over = timeout(LONG_WAIT, self.heard_all()).await;
+            over.expect(NEVER_ENDED);
+            let runs = self.view.root.runs.iter();
+            runs.map(|run| run.cause.clone()).collect()
         }
 
         /// Until the next run starts. Whether the host had said that something waits.
@@ -566,5 +718,183 @@ mod tests {
         client.send(SECOND, Command::HoldWakes { on: false }).await;
         client.run_ended().await;
         client.check(&[RunCause::Wake]).await;
+    }
+
+    fn keep_alive(wait: Duration) -> BackgroundMode {
+        let wait_ms = u64::try_from(wait.as_millis()).unwrap();
+        BackgroundMode::KeepAlive { wait_ms }
+    }
+
+    fn settle(mailbox: &SessionMailbox) {
+        let notice = BackgroundNotice {
+            text: RESULT.into(),
+            display: None,
+            wake: true,
+            end: TaskEnd::Finished,
+            markdown: false,
+        };
+        mailbox.settle(CALL, Some(notice));
+    }
+
+    /// While input may come, a result waits for the next prompt. After that no hold puts its
+    /// run off, as the session would end without it.
+    #[test_case(true ; "one_that_was_there_before")]
+    #[test_case(false ; "one_that_comes_after")]
+    #[tokio::test(start_paused = true)]
+    async fn a_result_wakes_a_run_once_the_input_ended(is_early: bool) {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let model = ScriptedProvider::new(vec![Turn::Text(REPLY), Turn::Text(REPLY)]);
+        let host = connecting(model.clone(), &state);
+        let mut client = Client::with_work_out(host, cwd.path(), keep_alive(LONG_WAIT)).await;
+        client.send(FOURTH, Command::HoldWakes { on: true }).await;
+        let mailbox = client.mailbox();
+        if is_early {
+            settle(&mailbox);
+            sleep(A_WHILE).await;
+            assert_eq!(model.requests(), 1);
+        }
+
+        client.send(SECOND, Command::EndInput).await;
+        if !is_early {
+            assert!(
+                timeout(A_WHILE, client.heard_all()).await.is_err(),
+                "{GAVE_UP}"
+            );
+            settle(&mailbox);
+        }
+
+        assert_eq!(client.ended().await, [prompted(FIRST), RunCause::Wake]);
+        assert!(mailbox.unsettled().is_empty());
+    }
+
+    /// A wake that came in during the last turn must not outrun the deadline, or a chain of
+    /// them would keep the process up.
+    #[test_case(A_WHILE, false ; "while_work_is_still_out")]
+    #[test_case(Duration::ZERO, true ; "over_a_queued_wake")]
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_background_work_has_an_end(wait: Duration, is_settled: bool) {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let model = ScriptedProvider::new(vec![Turn::Text(REPLY)]);
+        let host = connecting(model, &state);
+        let mut client = Client::with_work_out(host, cwd.path(), keep_alive(wait)).await;
+        let mailbox = client.mailbox();
+        if is_settled {
+            settle(&mailbox);
+        }
+
+        client.send(SECOND, Command::EndInput).await;
+        if !is_settled {
+            let early = timeout(wait / 2, client.heard_all()).await;
+            assert!(early.is_err(), "{GAVE_UP}");
+        }
+
+        assert_eq!(client.ended().await, [prompted(FIRST)]);
+        assert_eq!(mailbox.unsettled(), [CALL], "{KEPT}");
+    }
+
+    /// Nobody is left to try again, and a woken turn would most likely fail the same way.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_turn_is_the_last_one_once_the_input_ended() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let model = ScriptedProvider::new(vec![Turn::Refuse(REFUSED)]);
+        let host = connecting(model, &state);
+        let mut client = Client::with_work_out(host, cwd.path(), keep_alive(LONG_WAIT)).await;
+        let mailbox = client.mailbox();
+        settle(&mailbox);
+
+        client.send(SECOND, Command::EndInput).await;
+
+        assert_eq!(client.ended().await, [prompted(FIRST)]);
+        assert_eq!(mailbox.unsettled(), [CALL], "{KEPT}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_compaction_leaves_the_results_their_run() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let script = vec![Turn::Text(REPLY), Turn::Refuse(REFUSED), Turn::Text(REPLY)];
+        let host = connecting(ScriptedProvider::new(script), &state);
+        let mut client = Client::with_work_out(host, cwd.path(), keep_alive(LONG_WAIT)).await;
+        let instructions = None;
+        client.send(SECOND, Command::Compact { instructions }).await;
+        let outcome = client.run_ended().await;
+        assert!(matches!(outcome, RunOutcome::Error(_)), "{outcome:?}");
+        settle(&client.mailbox());
+
+        client.send(THIRD, Command::EndInput).await;
+
+        assert_eq!(client.ended().await.last(), Some(&RunCause::Wake));
+    }
+
+    /// The switch came after the last prompt.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_after_the_input_goes_by_the_mode_of_then() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let model = ScriptedProvider::new(vec![Turn::Text(REPLY), Turn::Text(REPLY)]);
+        let host = connecting(model, &state);
+        let mut client = Client::with_work_out(host, cwd.path(), keep_alive(LONG_WAIT)).await;
+        let mode = Mode::Plan { path: None };
+        let change = ConfigChange::Mode { mode };
+        client.send(SECOND, Command::Config { change }).await;
+        settle(&client.mailbox());
+
+        client.send(THIRD, Command::EndInput).await;
+
+        assert_eq!(client.ended().await, [prompted(FIRST), RunCause::Wake]);
+        let mut told = client.view.root.transcript.iter();
+        assert!(told.any(|committed| committed.message.is_context_update()));
+    }
+
+    /// As an editor has it: the results ride the next prompt, and none comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_detached_session_ends_with_its_input() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let host = connecting(ScriptedProvider::new(vec![Turn::Text(REPLY)]), &state);
+        let mut client = Client::with_work_out(host, cwd.path(), BackgroundMode::Detached).await;
+
+        client.send(SECOND, Command::EndInput).await;
+
+        assert_eq!(client.ended().await, [prompted(FIRST)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_close_ends_the_wait_for_background_work() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let host = connecting(ScriptedProvider::new(vec![Turn::Text(REPLY)]), &state);
+        let mut client = Client::with_work_out(host, cwd.path(), keep_alive(LONG_WAIT)).await;
+        let mailbox = client.mailbox();
+        client.send(SECOND, Command::EndInput).await;
+
+        client.host.close(client.session.clone()).await.unwrap();
+
+        assert_eq!(client.ended().await, [prompted(FIRST)]);
+        assert_eq!(mailbox.unsettled(), [CALL], "{KEPT}");
+    }
+
+    /// Under every frontend, and also as the last run of a session.
+    #[test_case(BackgroundMode::Blocking, false ; "print")]
+    #[test_case(BackgroundMode::Detached, false ; "acp")]
+    #[test_case(BackgroundMode::Detached, true ; "as_the_input_ends")]
+    #[tokio::test(start_paused = true)]
+    async fn what_a_plugin_compacts_waits_for_no_prompt(
+        background: BackgroundMode,
+        has_ended: bool,
+    ) {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let host = connecting(ScriptedProvider::new(Vec::new()), &state);
+        let mut client = Client::open_with(host, cwd.path(), background).await;
+        let mailbox = client.mailbox();
+        SessionMailbox::request_compact(mailbox.session_id(), None).unwrap();
+        if !has_ended {
+            client.run_ended().await;
+        }
+        client.send(FIRST, Command::EndInput).await;
+
+        let causes = client.ended().await;
+        assert!(
+            matches!(causes[..], [RunCause::Compact { .. }]),
+            "{causes:?}"
+        );
+        let late = SessionMailbox::request_compact(mailbox.session_id(), None);
+        assert!(late.is_err(), "{TOO_LATE}");
     }
 }

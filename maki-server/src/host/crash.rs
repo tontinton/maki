@@ -1459,7 +1459,7 @@ impl World {
     /// it from in a session that rests.
     fn is_due(&self) -> bool {
         let mailbox = SessionMailbox::open(self.id());
-        self.wakes && mailbox.is_ok_and(|mailbox| mailbox.due().now_or_never().is_some())
+        self.wakes && mailbox.is_ok_and(|mailbox| mailbox.due(true).now_or_never().is_some())
     }
 
     /// The model answers all it is asked, every work ends, and the disk works.

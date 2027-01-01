@@ -11,8 +11,8 @@ use maki_agent::session::{Resumed, StoredSession};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_lua::sanitize_message;
 use maki_protocol::{
-    ApiError, BackgroundMode, MessageId, Mode, QuestionMode, SessionConfig, SessionEvent,
-    SessionId, SessionInfo, SessionTotals, ToolInfo,
+    ApiError, MessageId, Mode, QuestionMode, SessionConfig, SessionEvent, SessionId, SessionInfo,
+    SessionTotals, ToolInfo,
 };
 use maki_providers::model::Model;
 use maki_storage::StateDir;
@@ -24,6 +24,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use super::commands::offered;
 use super::events::tell_spend;
 use super::queue::InHand;
+use super::wake::LastRuns;
 use super::{Driver, Lifecycle, Plan, Pricing};
 use crate::asks::{AskRouter, question_tool};
 use crate::host::acks::Acks;
@@ -157,7 +158,7 @@ impl LocalHost {
         let quotas = Quotas::new(setup.timeouts);
         let window = setup.model.context_window;
         let context_window = context_cap.map_or(window, |cap| cap.min(window));
-        let wakes = matches!(start.policy.background, BackgroundMode::Wake);
+        let background = start.policy.background.clone();
         let registry = Arc::clone(&setup.registry);
         let tool_output_lines = setup.tool_output_lines;
         let is_stored = stored.is_some();
@@ -339,8 +340,9 @@ impl LocalHost {
             acks: Acks::default(),
             draft_acks: Acks::default(),
             inboxes: Inboxes::default(),
-            wakes,
+            background,
             input_ended: false,
+            last: LastRuns::default(),
             ends_left: settings.ends_left,
             is_left: false,
             end_reason: None,

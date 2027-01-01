@@ -62,7 +62,7 @@ impl Driver {
             ConfigChange::Mode { mode } => {
                 let mode = runnable_mode(mode, path)?;
                 let mode = with_plan_file(mode, &self.storage)?;
-                runtime.switch_mode(agent_mode(&mode)?);
+                runtime.switch_mode(&agent_mode(&mode)?);
                 config.mode = mode;
             }
             // A session toggle, like `/yolo`, never `--yolo` or a saved rule.
