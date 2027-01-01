@@ -364,13 +364,13 @@ impl HostWindows {
 impl App {
     /// `event` is in the fold already.
     pub(super) fn follow_ui(&mut self, event: &UiEvent) {
+        let is_here = self.own_host.is_some();
         match event {
             UiEvent::Open(OpenWindow { win, to, .. }) => {
                 if self.queue.tab.is_for_tab(to.as_ref())
                     && let Some(told) = told(&self.view, win)
                 {
                     let floats = &mut self.float_mgr;
-                    let is_here = self.own_host.is_some();
                     self.host_windows
                         .open(told, is_here, Typing::default(), floats);
                 }
@@ -389,7 +389,7 @@ impl App {
                 };
                 let floats = &mut self.float_mgr;
                 if bound.is_some() {
-                    floats.set_keys(window.id, claims(told, self.own_host.is_some()));
+                    floats.set_keys(window.id, claims(told, is_here));
                 }
                 if config.is_some() {
                     let config = dressed(told, host.as_deref(), window.note);

@@ -1028,8 +1028,10 @@ impl<'t> EventLoop<'t> {
             Action::EditInputInEditor => {
                 let current_text = self.sessions[idx].app.input_box.buffer.value().to_owned();
                 let stop = self.stop.clone();
-                let edit = |tui: &mut Tui| terminal::edit_temp_content(&current_text, tui, &stop);
-                match self.lend_terminal(edit) {
+                let is_stopped = || stop.is_cancelled();
+                match self.lend_terminal(|tui| {
+                    terminal::edit_temp_content(&current_text, tui, is_stopped)
+                }) {
                     Ok(edited) if edited == current_text => {}
                     Ok(edited) => self.sessions[idx].app.input_box.rewrite_input(&edited),
                     Err(e) => self.sessions[idx].app.flash(e),

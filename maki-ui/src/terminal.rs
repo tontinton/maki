@@ -25,7 +25,6 @@ use crossterm::event::{DisableFocusChange, EnableFocusChange};
 use crossterm::terminal::{
     self, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use maki_agent::CancelToken;
 use maki_config::{AgentConfig, NotificationMethod};
 use maki_lua::{CursorShape, CursorStyle, GRAMMAR_THREAD_NAME};
 use maki_storage::id::MakiId;
@@ -1048,7 +1047,7 @@ pub(crate) fn ctrl_h_is_backspace() -> bool {
 pub(crate) fn edit_temp_content(
     content: &str,
     terminal: &mut Tui,
-    stop: &CancelToken,
+    is_stopped: impl Fn() -> bool,
 ) -> Result<String, String> {
     let tmp = tempfile::Builder::new()
         .prefix("maki-input-")
@@ -1058,20 +1057,24 @@ pub(crate) fn edit_temp_content(
 
     std::fs::write(tmp.path(), content).map_err(|e| format!("Failed to write temp file: {e}"))?;
 
-    open_in_editor(tmp.path(), terminal, stop)?;
+    open_in_editor(tmp.path(), terminal, is_stopped)?;
 
     std::fs::read_to_string(tmp.path()).map_err(|e| format!("Failed to read edited content: {e}"))
 }
 
-/// The exit code of `editor`, or `-1`. Waits for it no longer than `leaves` once maki has to
-/// `stop`, and goes on with what it saved by then.
-fn wait_for(editor: &mut Child, stop: &CancelToken, leaves: Duration) -> io::Result<i32> {
+/// The exit code of `editor`, or `-1`. Waits for it no longer than `leaves` once maki `is_stopped`,
+/// and goes on with what it saved by then.
+fn wait_for(
+    editor: &mut Child,
+    is_stopped: impl Fn() -> bool,
+    leaves: Duration,
+) -> io::Result<i32> {
     let mut stopped_at: Option<Instant> = None;
     loop {
         if let Some(status) = editor.try_wait()? {
             return Ok(status.code().unwrap_or(-1));
         }
-        if stop.is_cancelled() && stopped_at.get_or_insert_with(Instant::now).elapsed() >= leaves {
+        if is_stopped() && stopped_at.get_or_insert_with(Instant::now).elapsed() >= leaves {
             return Ok(-1);
         }
         thread::sleep(EDITOR_POLL);
@@ -1081,7 +1084,7 @@ fn wait_for(editor: &mut Child, stop: &CancelToken, leaves: Duration) -> io::Res
 pub(crate) fn open_in_editor(
     path: &Path,
     terminal: &mut Tui,
-    stop: &CancelToken,
+    is_stopped: impl Fn() -> bool,
 ) -> Result<i32, String> {
     let editor = env::var("VISUAL")
         .or_else(|_| env::var("EDITOR"))
@@ -1102,7 +1105,7 @@ pub(crate) fn open_in_editor(
         .stdout(std::process::Stdio::inherit())
         .stderr(stderr::terminal())
         .spawn()
-        .and_then(|mut editor| wait_for(&mut editor, stop, EDITOR_LEAVES));
+        .and_then(|mut editor| wait_for(&mut editor, is_stopped, EDITOR_LEAVES));
 
     resume(terminal);
 
@@ -1596,14 +1599,11 @@ mod tests {
     #[test_case("60", true, -1 ; "one_that_stays_holds_up_no_end")]
     #[test_case("0", false, 0 ; "one_that_is_closed_says_how")]
     fn an_editor_is_waited_for(seconds: &str, is_stopped: bool, code: i32) {
-        let (trigger, stop) = CancelToken::new();
-        if is_stopped {
-            trigger.cancel();
-        }
         let mut editor = std::process::Command::new("sleep");
         let mut editor = editor.arg(seconds).spawn().unwrap();
 
-        assert_eq!(wait_for(&mut editor, &stop, Duration::ZERO).unwrap(), code);
+        let waited = wait_for(&mut editor, || is_stopped, Duration::ZERO);
+        assert_eq!(waited.unwrap(), code);
 
         let _ = editor.kill();
         let _ = editor.wait();

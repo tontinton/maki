@@ -773,6 +773,31 @@ mod tests {
         assert_eq!(**last, notice(ATTACHED_AT));
     }
 
+    /// Another client closes the session while the user is in a shell there. No fold comes any more.
+    #[tokio::test]
+    async fn an_app_far_behind_hears_that_its_session_ended() {
+        let mut tab = Tab::new([]);
+        let stale = SessionEvent::Title { title: SAID.into() };
+        let missed = iter::repeat_n(at(ATTACHED_AT, stale), 2 * HELD_MAX);
+        let ended = SessionEvent::SessionEnded {
+            reason: EndReason::Closed,
+            failure: None,
+            totals: SessionTotals::default(),
+        };
+        let ended = at(ATTACHED_AT, ended);
+        tab.queue.reads(false);
+
+        let events = stream::iter(missed.chain([ended.clone()])).boxed();
+        assert!(!tab.task.listen(events).await);
+        tab.task.finish(false).await;
+
+        let over = tab.task.over.get();
+        assert!(matches!(over, Some(Over::Session(why)) if why == CLOSED));
+        let told: Vec<_> = iter::from_fn(|| tab.updates.try_recv().ok()).collect();
+        let last = told.last();
+        assert!(matches!(last, Some(HostUpdate::Session(last)) if **last == ended));
+    }
+
     /// Another client closed the session, and the tab is about to hear of that.
     #[tokio::test]
     async fn a_prompt_behind_the_last_word_of_a_tab_is_kept() {

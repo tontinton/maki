@@ -14,7 +14,6 @@ pub(crate) use unix::show;
 use {
     crate::app::ByUser,
     crate::backend::Tui,
-    maki_agent::CancelToken,
     maki_protocol::{SessionApi, SubscriptionId, TerminalProgram},
 };
 
@@ -26,7 +25,7 @@ pub(crate) async fn show(
     _client: &SubscriptionId,
     _program: TerminalProgram,
     _by_user: ByUser,
-    _stop: &CancelToken,
+    _stop: impl AsyncFn(),
 ) -> Result<i32, String> {
     Err("not on Windows".into())
 }
@@ -42,7 +41,6 @@ mod unix {
 
     use crossterm::event;
     use crossterm::terminal::{enable_raw_mode, size};
-    use maki_agent::CancelToken;
     use maki_protocol::{
         ApiError, Bytes, OpenTerminal, SessionApi, SubscriptionId, Terminal, TerminalInput,
         TerminalOutput, TerminalProgram, TerminalSize, plain_line,
@@ -93,9 +91,11 @@ mod unix {
         // The keyboard modes of both screens, and the other screen. Not by 1049, which would
         // move the cursor to where it was before the shell.
         "\x1b[<99u\x1b[?1047l\x1b[<99u\x1b[>4m\x1b[?9001l",
-        // Origin, margins, wrap, a locked keyboard, insert, two characters for an Enter, and the
-        // modes of the cursor keys and the keypad.
-        "\x1b[?6l\x1b[?69l\x1b7\x1b[r\x1b8\x1b[?7h\x1b[2l\x1b[4l\x1b[20l\x1b[?1l\x1b>",
+        // Origin and margins, which put the cursor in the corner, so it is saved around them. That
+        // can turn an origin on again, which does nothing without margins. Wrap, a locked
+        // keyboard, insert, two characters for an Enter, and the modes of the cursor keys and the
+        // keypad.
+        "\x1b7\x1b[?6l\x1b[?69l\x1b[r\x1b8\x1b[?7h\x1b[2l\x1b[4l\x1b[20l\x1b[?1l\x1b>",
         // The character sets, the colors and a link.
         "\x1b(B\x1b)B\x1b*B\x1b+B\x0f\x1b[0m\x1b[?5l\x1b]8;;\x1b\\",
         // The palette, the colors of text, background and cursor, and the shape of that.
@@ -107,14 +107,14 @@ mod unix {
     );
 
     /// Returns the exit code, or why there is none, in plain words. Nobody but the user can ask for
-    /// it, see [`ByUser`].
+    /// it, see [`ByUser`]. `stop` is ready once maki has to end.
     pub(crate) async fn show(
         screen: &mut Tui,
         host: &dyn SessionApi,
         client: &SubscriptionId,
         program: TerminalProgram,
         _by_user: ByUser,
-        stop: &CancelToken,
+        stop: impl AsyncFn(),
     ) -> Result<i32, String> {
         // Ahead of all else, so a refusal leaves the screen alone.
         let keyboard = keyboard()?;
@@ -122,10 +122,14 @@ mod unix {
         let mut typed = Typed::default();
         forget_typed();
         terminal::lend();
+        let mut is_stopped = false;
         let ended = match enable_raw_mode() {
             Ok(()) => tokio::select! {
                 ended = run(host, client, program, &keyboard, &mut typed) => ended,
-                () = stop.cancelled() => Err(STOPPED.into()),
+                () = stop() => {
+                    is_stopped = true;
+                    Err(STOPPED.into())
+                }
             },
             Err(error) => Err(error.to_string()),
         };
@@ -133,11 +137,11 @@ mod unix {
         if ended == Ok(0) && !typed.is_in_a_line() {
             // The terminal answers in order, so this takes what programs in there still asked.
             let _ = tty_probe::query(&[]);
-        } else if !stop.is_cancelled() {
+        } else if !is_stopped {
             let _ = print(over(is_login, &ended).as_bytes());
             tokio::select! {
                 () = until_enter(async || read_keys(&keyboard).await) => {}
-                () = stop.cancelled() => {}
+                () = stop() => {}
             }
         }
         forget_typed();

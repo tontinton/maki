@@ -208,9 +208,9 @@ mod tests {
         Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CallState, CancelTarget, Command,
         CommandAck, CommandInfo, CommittedMessage, ConfigChange, ContextFill, CursorSide,
         FileSearch, LinkState, Location, MessageId, Mode, ModelInfo, ModelList, OpenSession,
-        PermissionAnswer, PermissionAsk, PermissionRule, PermissionRules, PlanAct, PlanFile,
-        ProjectAnswers, PromptInput, Question, QuestionOption, QueueItem, QueueItemId, QueuedWork,
-        RejectCode, RuleEffect, RuleLayer, Sequenced, SessionConfig, ShellEnd, ShellId,
+        PendingAsk, PermissionAnswer, PermissionAsk, PermissionRule, PermissionRules, PlanAct,
+        PlanFile, ProjectAnswers, PromptInput, Question, QuestionOption, QueueItem, QueueItemId,
+        QueuedWork, RejectCode, RuleEffect, RuleLayer, Sequenced, SessionConfig, ShellEnd, ShellId,
         ShellUpdate, StartConfig, SubscriptionId, TerminalProgram, ToolBodyPatch, ToolCall,
         ToolCallId, ToolStatus, UiCallId,
     };
@@ -1390,6 +1390,42 @@ mod tests {
         there.app.update(Msg::Key(key(KeyCode::Char('y'))));
         let answer = PermissionAnswer::AllowOnce;
         assert_eq!(there.answered(), AskAnswer::Permission { answer });
+    }
+
+    /// The model asks while he is in a shell there. The tab hears of it once he is back, or finds
+    /// it in the fold if it missed too much. The `y` can still be meant for the shell.
+    #[test_case(false ; "that_the_tab_heard_of")]
+    #[test_case(true ; "that_is_in_the_fold")]
+    fn a_prompt_that_came_during_a_terminal_shows_and_takes_no_blind_key(is_behind: bool) {
+        let mut there = There::open(view_with(config()));
+        there.app.back_from_terminal();
+        let permission = Ask::Permission(Box::new(PermissionAsk {
+            tool_call: ToolCallId(CALL.into()),
+            tool: BASH.into(),
+            raw_input: Default::default(),
+            scopes: vec!["ls".into()],
+            reason: None,
+            project_answers: ProjectAnswers::Saved,
+        }));
+        match is_behind {
+            true => there.app.resync(Box::new(SessionView {
+                asks: vec![PendingAsk {
+                    id: ask(),
+                    ask: permission,
+                    origin: None,
+                }],
+                ..view_with(config())
+            })),
+            false => there.raise(permission),
+        }
+
+        there.app.update(Msg::Key(key(KeyCode::Char('y'))));
+
+        let is_answer = |post: &Command| matches!(post, Command::Answer { .. });
+        assert!(!there.posts().iter().any(is_answer));
+        let screen = there.screen();
+        assert!(screen.contains("Permission Required"), "{screen}");
+        assert!(there.app.input_box.buffer.value().is_empty());
     }
 
     /// `/trust` helps here, and only where it loads nothing. Anywhere else that yes runs

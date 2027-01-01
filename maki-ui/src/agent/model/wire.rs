@@ -71,6 +71,7 @@ use super::{
     CASES_VAR, Feed, MAX_SHRINKS, MAX_STEPS, PICKS, SEED_VAR, TRACE_VAR, TURNS, any_feed,
     on_one_thread,
 };
+use crate::agent::notes::HOST_RESTARTED;
 use crate::agent::remote::{Left, RemoteTab};
 use crate::agent::shared_queue::{QueuedInput, Work as Queued};
 use crate::agent::tui_subscriber;
@@ -105,6 +106,7 @@ const NOT_OPENED: &str = "the host opens a session";
 const NEVER_NOTICED: &str = "the tab takes the next host for the last one";
 const NOT_IN_ONE_PLACE: &str = "times in the chat and the input";
 const ERASED_IS_BACK: &str = "stands in the input, though the user has no such draft";
+const LOST_UNTOLD: &str = "was picked, went with the host, and nobody said so";
 const RUNS_BY_ITSELF: &str = "the next host runs by itself what waited";
 const NEVER_RESTS: &str = "it never comes to rest";
 const OUT_OF_TURN: &str = "the prompts ran in another order than they were typed";
@@ -376,7 +378,22 @@ impl Wire {
             NEVER_NOTICED.into()
         })?;
         let aside = self.tab.aside();
+        let is_stored = self.is_stored();
         let app = &mut self.tab.app;
+        if !is_stored {
+            // No file has the settings of a blank session, so the next host gets what its tab
+            // heard of.
+            let shown = app.state.config.thinking.as_deref();
+            let is_shown = |picked: &&str| shown == Some(*picked);
+            let is_kept = self.picked.as_ref().is_none_or(is_shown);
+            let is_told = app
+                .flash_text()
+                .is_some_and(|it| it.contains(HOST_RESTARTED));
+            ensure(is_kept || is_told, || {
+                format!("{:?} {LOST_UNTOLD}", self.picked)
+            })?;
+            self.picked = self.picked.filter(is_shown);
+        }
         app.awaits_reopen();
         let had: Words = boxed(app).collect();
         let left = TabLeft {
@@ -747,6 +764,7 @@ fn a_remote_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, Draft, Draft, Rest, Unplug, Erase, Restart] ; "a_draft_edited_as_the_host_restarts")]
 #[test_case(Feed::Kept, &[Type, Rest, Finish, Rest, Draft, Rest, Unplug, Erase, Restart] ; "a_draft_taken_out_as_the_host_restarts")]
 #[test_case(Feed::Kept, &[Type, Rest, Call(MovedTask), Rest, DraftAside, Draft, Restart] ; "a_word_to_a_subagent_as_the_host_restarts")]
+#[test_case(Feed::Kept, &[PickThinking(0), Run(7), Restart] ; "a_level_picked_in_a_blank_tab_as_the_host_restarts")]
 fn a_remote_tab_stays_in_step(feed: Feed, steps: &[Step]) {
     for latency in [NO_LATENCY, REMOTE_LATENCY] {
         if let Err(why) = play(feed, latency, steps) {

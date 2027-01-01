@@ -45,7 +45,8 @@ impl EventLoop<'_> {
         let is_login = program == TerminalProgram::Login;
         let ended = {
             let _pause = self.input.pause();
-            let (host, stop) = (&*self.ctx.api, &self.stop);
+            let host = &*self.ctx.api;
+            let stop = async || self.stop.cancelled().await;
             remote_terminal::show(self.terminal, host, client, program, by_user, stop).await
         };
         self.read_hosts(true);
@@ -65,7 +66,8 @@ impl EventLoop<'_> {
     /// app) when the editor could not be launched.
     fn open_editor(&mut self, idx: usize, path: &Path) -> i32 {
         let stop = self.stop.clone();
-        match self.lend_terminal(|tui| terminal::open_in_editor(path, tui, &stop)) {
+        let is_stopped = || stop.is_cancelled();
+        match self.lend_terminal(|tui| terminal::open_in_editor(path, tui, is_stopped)) {
             Ok(code) => code,
             Err(e) => {
                 self.sessions[idx].app.flash(e);

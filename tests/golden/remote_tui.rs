@@ -60,6 +60,8 @@ const RESUMES: &str = "maki --remote box:";
 const READY: &str = "[BUILD]";
 const PASSWORD: &str = "me@box's password:";
 const TYPED_AHEAD: &str = "hunter2";
+/// A password that is typed on after the end of what asked for it.
+const HALF_TYPED: &str = "hunt";
 /// Says what colors there are, so nothing asks the terminal and reads what was typed.
 const COLORS: (&str, &str) = ("COLORTERM", "truecolor");
 /// The first answer, the call and its answer, and the last one.
@@ -92,8 +94,9 @@ const CONNECT_AGAIN: &str = "Enter: connect again";
 const TERMINAL_LINE: &str = "/terminal\r";
 const LEAVE_SHELL: &str = "exit\r";
 const FAIL_SHELL: &str = "exit 3\r";
-const FAILED: &str = "ended with code 3";
-/// When somebody presses Enter again that did nothing.
+/// The line goes on, and can be wider than the terminal.
+const BACK_BY_ENTER: &str = "Press Enter to go back";
+/// When somebody presses a key again that did nothing.
 const NEXT_TRY: Duration = Duration::from_millis(200);
 /// The shell works it out, so its echo does not have it.
 const SUM: &str = "echo $((6 * 7))-there\r";
@@ -102,6 +105,12 @@ const SUMMED: &str = "42-there";
 const BREAKS: &str = r"printf '\033[?1049h\033[?1005h\033[?1h'; stty -echo";
 /// Where a terminal may switch to its other screen without the cursor, or with it.
 const OTHER_SCREEN: [&str; 2] = ["1047", "1049"];
+/// A line goes on in the next row. Every terminal starts with that on.
+const WRAPS: &str = "7";
+/// Where rows count from. To switch it puts the cursor in the corner, on or off.
+const ORIGIN: &str = "6";
+const SAVE_CURSOR: &str = "7";
+const RESTORE_CURSOR: &str = "8";
 /// The cursor and the end of a frame, which maki switches as it draws.
 const OF_A_FRAME: [&str; 2] = ["25", "2026"];
 const COMES_BACK: &str = "`exit` goes back to the chat";
@@ -110,6 +119,7 @@ const PROFILE: &str = ".profile";
 const LOGIN_COMMAND: &str = "/login";
 const LOGIN_SHELL: [&str; 2] = ["/bin/sh", "-l"];
 const LEFT_ON: &str = "the terminal is not as it was before the shell";
+const OVERWRITTEN: &str = "maki wrote over what the shell printed";
 const SHELL_STAYED: &str = "the shell outlived its terminal";
 const UNSENT: &str = "Not sent, still in the input: ";
 const CTRL_C: &str = "\u{3}";
@@ -146,6 +156,8 @@ struct Screen {
     cells: Vec<char>,
     row: usize,
     column: usize,
+    /// Where the cursor was as somebody saved that.
+    saved: (usize, usize),
     /// The start of a sequence the last read cut.
     cut: String,
     /// The last [`RESUME_REPORT`].
@@ -165,9 +177,10 @@ impl Screen {
             cells: vec![' '; COLUMNS * ROWS],
             row: 0,
             column: 0,
+            saved: (0, 0),
             cut: String::new(),
             resume: String::new(),
-            modes: BTreeSet::new(),
+            modes: BTreeSet::from([WRAPS.into()]),
             is_asked: false,
             is_closed: false,
             ended: false,
@@ -222,6 +235,11 @@ impl Screen {
         if sequence.starts_with(RESUME_REPORT) {
             sequence.clone_into(&mut self.resume);
         }
+        match sequence {
+            SAVE_CURSOR => self.saved = (self.row, self.column),
+            RESTORE_CURSOR => (self.row, self.column) = self.saved,
+            _ => {}
+        }
         let Some(sequence) = sequence.strip_prefix('[') else {
             return;
         };
@@ -236,6 +254,8 @@ impl Screen {
         let at = self.row * COLUMNS + self.column.min(COLUMNS - 1);
         match end {
             "H" => (self.row, self.column) = (number().min(ROWS - 1), number().min(COLUMNS - 1)),
+            // New margins put it in the corner.
+            "r" => (self.row, self.column) = (0, 0),
             "n" => self.is_asked = true,
             "J" => self.cells.fill(' '),
             "K" => self.cells[at..(self.row + 1) * COLUMNS].fill(' '),
@@ -249,6 +269,9 @@ impl Screen {
                 true => OTHER_SCREEN[0],
                 false => mode,
             };
+            if mode == ORIGIN {
+                (self.row, self.column) = (0, 0);
+            }
             match is_on {
                 true => self.modes.insert(mode.to_owned()),
                 false => self.modes.remove(mode),
@@ -346,11 +369,11 @@ impl Tui {
         self.until(text, |screen| screen.text().contains(text))
     }
 
-    /// Presses Enter until one does it, as some may not count yet.
-    fn enters_until(&mut self, what: &str, is: impl Fn(&Screen) -> bool) {
+    /// Presses `key` until one does it, as some may not count yet.
+    fn presses_until(&mut self, key: &str, what: &str, is: impl Fn(&Screen) -> bool) {
         let started = Instant::now();
         loop {
-            self.types(ENTER);
+            self.types(key);
             let (screen, changed) = &*self.shown;
             let screen = screen.lock().unwrap_or_else(PoisonError::into_inner);
             let (screen, waited) = changed
@@ -1227,7 +1250,7 @@ fn a_shell_of_the_host_answers_and_the_chat_comes_back() {
     assert_eq!(far.modes(), modes, "{LEFT_ON}");
     far.types(SECOND);
     // One right behind the shell may still be for that, so it sends nothing.
-    far.enters_until(SECOND_ANSWER, |screen| {
+    far.presses_until(ENTER, SECOND_ANSWER, |screen| {
         screen.text().contains(SECOND_ANSWER)
     });
     far.types(EXIT_LINE);
@@ -1239,26 +1262,78 @@ fn a_shell_of_the_host_answers_and_the_chat_comes_back() {
     assert!(!asked.contains(SUMMED), "{LEAKED}: {asked}");
 }
 
-/// He types on as his shell ends by itself, here a password and its Enter.
-#[test]
-fn what_he_types_as_his_shell_ends_never_reaches_the_chat() {
+/// He types on as his shell ends, by itself or with its host, here a password and its Enter.
+#[test_case(None ; "by_itself")]
+#[test_case(Some(Signal::TERM) ; "with_a_host_that_was_stopped")]
+#[test_case(Some(Signal::KILL) ; "with_a_host_that_was_killed")]
+fn what_he_types_as_his_shell_ends_never_reaches_the_chat(host_dies: Option<Signal>) {
     let sandbox = Sandbox::new();
     let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
     let remote = Remote::new(&sandbox, &provider);
     let mut far = answered(remote.command(&sandbox, &provider));
+    until_on_disk(&sandbox);
     let modes = far.modes();
     far.types(TERMINAL_LINE);
     far.shows(COMES_BACK);
 
-    far.types(FAIL_SHELL);
-    far.shows(FAILED);
+    match host_dies {
+        None => far.types(FAIL_SHELL),
+        Some(signal) => {
+            far.types(HALF_TYPED);
+            far.shows(HALF_TYPED);
+            kill_process(remote.hosts()[0], signal).expect(NEVER_ENDED);
+        }
+    }
+    let text = far.shows(BACK_BY_ENTER);
+    assert!(
+        text.find(COMES_BACK) < text.find(BACK_BY_ENTER),
+        "{OVERWRITTEN}: {text}"
+    );
     far.types(&format!("{TYPED_AHEAD}{ENTER}"));
 
-    far.enters_until("the chat", |screen| screen.modes == modes);
+    far.presses_until(ENTER, "the chat", |screen| screen.modes == modes);
+    if host_dies.is_some() {
+        far.shows(CUT_OFF);
+    }
     far.shows(FIRST_ANSWER);
     let text = far.shows(READY);
-    assert!(!text.contains(TYPED_AHEAD), "{LEAKED}: {text}");
+    assert!(!text.contains(HALF_TYPED), "{LEAKED}: {text}");
     assert_eq!(provider.requests().len(), 1, "{LEAKED}");
+}
+
+/// The run goes on while he is in a shell. What it asks waits for him, and a `y` that he typed for
+/// the shell is no answer.
+#[test]
+fn what_the_model_asks_during_a_shell_waits_for_the_user() {
+    let sandbox = Sandbox::new();
+    let (call, calls) = gate();
+    let input = json!({"command": "echo hi", "description": "Say hi"});
+    let provider = ScriptedProvider::start(vec![
+        Turn::Gated {
+            gate: call,
+            then: Box::new(Turn::tool(CALL, BASH_TOOL, input)),
+        },
+        Turn::Text(SECOND_ANSWER),
+    ]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut command = remote.command(&sandbox, &provider);
+    command.args([REMOTE_FLAG, HOST, "-m", MODEL]);
+    let mut far = Tui::start(command);
+    far.shows(READY);
+    far.types(&format!("{SECOND}{ENTER}"));
+    calls.await_request();
+    far.types(TERMINAL_LINE);
+    far.shows(COMES_BACK);
+
+    calls.open();
+    far.types(&format!("{LEAVE_SHELL}{YES}"));
+    far.shows(BACK_BY_ENTER);
+
+    far.presses_until(ENTER, ASKS, |screen| screen.text().contains(ASKS));
+    assert_eq!(provider.requests().len(), 1, "{LEAKED}");
+    far.presses_until(YES, SECOND_ANSWER, |screen| {
+        screen.text().contains(SECOND_ANSWER)
+    });
 }
 
 /// The window of the user closes, or its maki is killed, with the shell still at its prompt.
