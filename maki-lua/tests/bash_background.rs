@@ -158,7 +158,6 @@ impl Run {
                 ctx.call = Some(scope);
                 ctx.mailbox = Some(mailbox);
                 ctx.output_mode = ToolOutputMode::Compact;
-                ctx.config.rtk = false;
                 ctx.registry = Arc::clone(&reg);
                 // A batch dispatches its children through the permission
                 // check, and this chat has nobody to answer a prompt.

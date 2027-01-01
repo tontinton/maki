@@ -5,12 +5,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::iter;
 use std::net::TcpListener;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::path::Path;
-#[cfg(unix)]
-use std::process::Command;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
@@ -93,12 +87,6 @@ const CALL_ID: &str = "output-test";
 const PROMPT_PLUGIN: &str = "guard";
 const ALLOW_EVERY_PROMPT: &str =
     r#"maki.api.set_slot("permission.prompt", function() return { decision = "allow" } end)"#;
-#[cfg(unix)]
-const RTK_FIXTURE_DIR: &str = "MAKI_TEST_RTK_DIR";
-#[cfg(unix)]
-const RTK_LOG: &str = "MAKI_TEST_RTK_LOG";
-#[cfg(unix)]
-const RTK_COMMAND: &str = "printf original";
 const RELAY: &str = r#"
 maki.api.register_tool({
     name = "relay_read",
@@ -146,7 +134,6 @@ fn setup() -> (Arc<ToolRegistry>, PluginHost, ToolContext) {
         .unwrap();
     let mut ctx = stub_ctx(&AgentMode::Build);
     ctx.registry = Arc::clone(&registry);
-    ctx.config.rtk = false;
     ctx.config.max_output_bytes = MODEL_BYTES;
     ctx.config.max_output_lines = MODEL_LINES;
     (registry, host, ctx)
@@ -805,70 +792,4 @@ fn webfetch_legacy_bytes_stay_within_the_output_budget(format: &str) {
     server.join().unwrap();
     assert!(output.contains("[truncated"));
     assert!(output.len() < MODEL_BYTES * 2);
-}
-
-#[test]
-#[cfg(unix)]
-fn programmatic_bash_skips_automatic_rtk_rewriting() {
-    if let Some(dir) = env::var_os(RTK_FIXTURE_DIR) {
-        let (_registry, _host, mut ctx) = setup();
-        ctx.config.rtk = true;
-        assert_eq!(
-            run(&ctx, "bash", json!({ "command": RTK_COMMAND })).unwrap(),
-            "rewritten"
-        );
-        let log_path = Path::new(&dir).join("calls.txt");
-        let before = fs::read_to_string(&log_path).unwrap();
-        assert!(before.contains("--version"));
-        assert!(before.contains("rewrite"));
-        assert_eq!(
-            python(&ctx, &format!("print(await bash(command={RTK_COMMAND:?}))"))
-                .unwrap()
-                .trim(),
-            "original"
-        );
-        assert_eq!(fs::read_to_string(&log_path).unwrap(), before);
-        assert_eq!(
-            python(&ctx, "print(await bash(command='rtk emit'))")
-                .unwrap()
-                .trim(),
-            "explicit"
-        );
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let rtk = dir.path().join("rtk");
-    fs::write(
-        &rtk,
-        r#"#!/bin/sh
-printf '%s\n' "$*" >> "$MAKI_TEST_RTK_LOG"
-case "$1" in
-  --version) printf 'rtk fixture\n' ;;
-  rewrite) printf 'printf rewritten\n' ;;
-  emit) printf 'explicit\n' ;;
-  *) exit 1 ;;
-esac
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&rtk, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut paths = vec![dir.path().to_owned()];
-    paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
-    let output = Command::new(env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "programmatic_bash_skips_automatic_rtk_rewriting",
-            "--nocapture",
-        ])
-        .env(RTK_FIXTURE_DIR, dir.path())
-        .env(RTK_LOG, dir.path().join("calls.txt"))
-        .env("PATH", env::join_paths(paths).unwrap())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }

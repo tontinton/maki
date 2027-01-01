@@ -53,7 +53,6 @@ fn setup(output_mode: ToolOutputMode) -> (PluginHost, ToolContext) {
     let mut ctx = stub_ctx(&AgentMode::Build);
     ctx.registry = registry;
     ctx.output_mode = output_mode;
-    ctx.config.rtk = false;
     ctx.config.max_output_bytes = MODEL_BYTES;
     ctx.config.max_output_lines = MODEL_LINES;
     (host, ctx)

@@ -6414,7 +6414,6 @@ fn bash_finishes_without_waiting_for_highlighting(command: &str) {
     .unwrap();
     let (trigger, token) = CancelToken::new();
     let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
-    ctx.config.rtk = false;
     ctx.cancel = token;
 
     let result = exec_with_ctx(
@@ -6444,9 +6443,6 @@ fn cancelled_bash_keeps_streamed_output_as_partial() {
             Some(BASH_CANCEL_ID),
         );
         ctx.cancel = token;
-        // The rtk probe costs up to two 2s job waits before the command even
-        // starts: pointless here, and a flake risk under load.
-        ctx.config.rtk = false;
         let input = json!({ "command": BASH_PARTIAL_CMD });
         result_tx
             .send(exec_with_ctx(&reg, "bash", input, &ctx))
@@ -10421,7 +10417,6 @@ fn bash_reply(command: &str, config: impl FnOnce(&mut maki_config::AgentConfig))
         bash,
     )])));
     let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
-    ctx.config.rtk = false;
     config(&mut ctx.config);
     ctx.tool_filter = Arc::new(ToolFilter::from_config(&ctx.config, &ctx.model, &[]));
     ctx.registry = Arc::clone(&reg);
@@ -10504,7 +10499,6 @@ fn bash_cd_hint_steps_aside_for_arguments_that_are_not_plain_paths(template: &st
 fn bash_adds_no_file_tool_note_unless_the_option_is_on() {
     let (reg, _host) = builtins_host();
     let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
-    ctx.config.rtk = false;
     ctx.tool_filter = Arc::new(ToolFilter::from_config(&ctx.config, &ctx.model, &[]));
     ctx.registry = Arc::clone(&reg);
     let reply = exec_with_ctx(&reg, "bash", json!({ "command": "cat /dev/null" }), &ctx)
