@@ -1,4 +1,5 @@
 use super::agent_events::ANSWER_LOST;
+use super::host::PluginEnds;
 use super::mouse::FLASH_COPIED;
 use super::session::{FORK_EMPTY_MSG, turn_writers};
 use super::view::NO_INPUT_TAB_HINT;
@@ -44,7 +45,9 @@ use maki_agent::{
     ToolStartEvent, TurnCompleteEvent, result_notice,
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
-use maki_config::{PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig};
+use maki_config::{
+    AgentConfig, PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
+};
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
     RequestProbe, TestBinding, keymap_reader_from, probed_event_handle, runtime, set_mode,
@@ -212,6 +215,17 @@ pub(crate) fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
             .project_config,
         Arc::default(),
     ))
+}
+
+/// What a tab has if its host is in this process.
+pub(crate) fn own_host(permissions: Arc<PermissionManager>) -> Arc<OwnHost> {
+    Arc::new(OwnHost {
+        permissions,
+        model_policy: Arc::default(),
+        config: AgentConfig::default(),
+        trust: TrustState::Inert,
+        plugins: PluginEnds::none(),
+    })
 }
 
 fn build_app_with_session(
@@ -12033,7 +12047,7 @@ fn trust_command_records_the_folder_and_reloads(gated: bool) {
         )
     };
     let folder = state.grantable().unwrap().folder.clone();
-    app.trust = state;
+    trusts(&mut app, state);
 
     app.execute_command(cmd(TRUST));
 
@@ -12045,13 +12059,18 @@ fn trust_command_records_the_folder_and_reloads(gated: bool) {
     assert_eq!(app.status_bar.flash_text().unwrap(), expected_flash);
 }
 
+fn trusts(app: &mut App, trust: TrustState) {
+    let own = app.own_host.as_mut().and_then(Arc::get_mut).unwrap();
+    own.trust = trust;
+}
+
 /// Nothing to grant is not a reason to tear the session down: the user would
 /// lose the chat to a no-op.
 #[test_case(TrustState::Inert, NOTHING_TO_TRUST_MSG ; "nothing_to_trust")]
 #[test_case(TrustState::Trusted, ALREADY_TRUSTED_MSG ; "already_trusted")]
 fn trust_command_without_a_question_flashes_and_stays(state: TrustState, expected_flash: &str) {
     let (_state, _storage, _writer, mut app) = tempdir_app();
-    app.trust = state;
+    trusts(&mut app, state);
 
     let actions = app.execute_command(cmd(TRUST));
 

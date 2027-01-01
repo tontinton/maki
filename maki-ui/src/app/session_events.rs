@@ -17,7 +17,7 @@ use maki_protocol::{
 };
 use maki_providers::{ContentBlock, TokenUsage};
 
-use super::elsewhere::as_told;
+use super::mode::as_told;
 use super::session::{cut_calls, messages_of};
 use super::shell::{show_again, with_shells};
 use super::tasks::{TaskOutcome, TaskParent, tool_owner};

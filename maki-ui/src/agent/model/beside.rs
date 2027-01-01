@@ -48,7 +48,7 @@ use super::{CASES_VAR, MAX_SHRINKS, MAX_STEPS, SEED_VAR, play_until, quiet_step}
 use crate::agent::host::DROPPED_ON;
 use crate::agent::remote::{DELETED, NOT_REOPENED, RemoteTab};
 use crate::agent::{CLIENT_NAME, tui_subscriber};
-use crate::app::elsewhere::policy;
+use crate::app::session::policy;
 use crate::app::tests::drawn_chats;
 use crate::app::{App, Attention, Mode, Msg};
 use crate::components::keybindings::key::{FORK, POP_QUEUE};

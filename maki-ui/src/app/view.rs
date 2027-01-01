@@ -481,7 +481,10 @@ impl App {
             thinking_label: opts.thinking.status_label(),
             fast: opts.fast,
             workflow: self.state.workflow,
-            restricted: self.trust.question().is_some(),
+            restricted: self
+                .own_host
+                .as_ref()
+                .is_some_and(|own| own.trust.question().is_some()),
             yolo: self.permissions.is_yolo(),
             plugin_segments: clean_hints(&self.view.ui_lists.segments),
         };

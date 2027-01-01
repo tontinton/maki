@@ -1,20 +1,24 @@
 use std::borrow::Cow;
 use std::mem;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::agent::apply_change;
 use crate::theme;
 use maki_protocol::{
-    ConfigChange, Mode as SessionMode, PlanAct, PlanFile, PlanOffer, SessionConfig,
+    ConfigChange, Mode as SessionMode, PlanAct, PlanFile, PlanOffer, SessionConfig, SessionView,
 };
-use maki_providers::Model;
+use maki_providers::model::FastSupport;
+use maki_providers::{FactSources, Model, ModelFamily, ModelPricing, ModelTier, ThinkingSupport};
 use maki_storage::StateDir;
 use maki_storage::plans;
+use maki_storage::sessions::THINKING_OFF;
 use ratatui::style::{Color, Modifier, Style};
 
-use super::elsewhere::{as_told, unknown_model};
 use super::session_state::Asked;
 use super::{Action, App};
+
+const SPEC_SEPARATOR: char = '/';
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -108,9 +112,57 @@ impl PlanState {
     }
 }
 
+/// A model no catalog of this machine has. Until the host says what it can do nothing is
+/// ruled out, and a window of zero reads as unknown.
+pub(super) fn unknown_model(spec: &str) -> Model {
+    let (provider, id) = spec.split_once(SPEC_SEPARATOR).unwrap_or(("", spec));
+    Model {
+        id: id.to_owned(),
+        provider: Arc::from(provider),
+        tier: ModelTier::Medium,
+        family: ModelFamily::Generic,
+        supports_tool_examples_override: None,
+        thinking_override: Some(ThinkingSupport::Yes),
+        supports_vision_override: Some(true),
+        supports_fast_override: Some(FastSupport::Supported),
+        pricing: ModelPricing::ZERO,
+        subsidised_by: None,
+        discovered_free: false,
+        max_output_tokens: None,
+        turn_output_tokens: None,
+        context_window: 0,
+        thinking_fields: None,
+        sources: FactSources::default(),
+    }
+}
+
 /// The model `spec` as far as this build knows it.
 fn model_of(spec: &str) -> Model {
     Model::from_spec(spec).unwrap_or_else(|_| unknown_model(spec))
+}
+
+/// `model` with what the host says of it over what this build knows.
+pub(super) fn as_told(mut model: Model, view: &SessionView) -> Model {
+    let spec = model.spec();
+    let Some(told) = view.models.models.iter().find(|told| told.spec == spec) else {
+        return model;
+    };
+    if let Some(window) = told.context_window {
+        model.context_window = window;
+    }
+    if let Some(levels) = &told.levels {
+        let thinks = !levels.is_empty();
+        let always = thinks && levels.iter().all(|level| level != THINKING_OFF);
+        model.thinking_override = ThinkingSupport::from_flags(Some(thinks), always);
+    }
+    if let Some(fast) = told.fast {
+        model.supports_fast_override = Some(match fast {
+            true => FastSupport::Supported,
+            false => FastSupport::Unsupported,
+        });
+    }
+    model.supports_vision_override = told.images.or(model.supports_vision_override);
+    model
 }
 
 impl App {
@@ -178,10 +230,9 @@ impl App {
     }
 
     pub(super) fn enter_plan(&mut self) {
-        // Another host names the file itself, and tells it with its settings.
-        if self.elsewhere.is_none() {
-            self.state.plan.allocate_path(&self.storage);
-        }
+        // The host names the file, and tells it with its settings.
+        #[cfg(test)]
+        self.name_plan_alone();
         self.state.mode = Mode::Plan;
     }
 
@@ -277,6 +328,17 @@ impl App {
         }
         if config.yolo != self.permissions.is_yolo() {
             self.permissions.set_session_yolo(Some(config.yolo));
+        }
+    }
+
+    /// The window the host measures against, which goes by its catalog and its settings. Those of
+    /// a host in this process are known here, and a new cap shows ahead of the next turn, which
+    /// is when a host tells of it.
+    pub(super) fn take_told_window(&mut self) {
+        if self.own_host.is_none()
+            && let Some(context) = &self.view.context
+        {
+            self.state.take_window(context.window);
         }
     }
 

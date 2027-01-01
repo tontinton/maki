@@ -24,9 +24,7 @@ use maki_server::{
 use maki_storage::id::MakiId;
 use maki_storage::sessions::SAVE_FAILED;
 use maki_storage::{StateDir, eprintln};
-use maki_ui::{
-    AppSession, EventLoopParams, Exit, HostKind, LeftUi, OpenedTab, OwnHost, PluginEnds, TabLeft,
-};
+use maki_ui::{AppSession, EventLoopParams, Exit, LeftUi, OpenedTab, OwnHost, PluginEnds, TabLeft};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::FAILURE_EXIT_CODE;
@@ -262,7 +260,7 @@ async fn run_ui(boot: Bootstrap, mut legacy_notice: Option<String>) -> Result<()
         let left = match opened {
             Ok((tabs, notices)) => {
                 let plugins = &stack.plugin_host;
-                let own = OwnHost {
+                let own_host = OwnHost {
                     permissions: Arc::clone(&permissions),
                     model_policy,
                     config: stack.config.agent.clone(),
@@ -272,14 +270,15 @@ async fn run_ui(boot: Bootstrap, mut legacy_notice: Option<String>) -> Result<()
                         keymaps: plugins.keymap_reader(),
                         input_rules: plugins.input_rules_reader(),
                         events: plugins.event_handle(),
-                        asks,
-                        waker: plugins.ui_waker(),
                     },
                 };
                 let params = EventLoopParams {
                     host: Arc::clone(&host) as _,
                     link: Arc::new(SameProcess),
-                    kind: HostKind::Here(Box::new(own)),
+                    host_name: None,
+                    own_host: Some(own_host),
+                    asks,
+                    waker: plugins.ui_waker(),
                     tabs,
                     focused,
                     needs_login: stack.model_error.is_some(),

@@ -24,15 +24,10 @@ use crossterm::event::{
     Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
 };
 use futures::future::{LocalBoxFuture, join, join_all, select_all};
-use maki_agent::permissions::PermissionManager;
-use maki_agent::{AgentConfig, CancelToken, UiWaker};
-use maki_config::project::TrustState;
+use maki_agent::{CancelToken, UiWaker};
 use maki_config::{ModelPolicy, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
-use maki_lua::{
-    EventHandle, InputMode, InputRequest, InputRulesReader, Key, KeymapReader, LuaCommandReader,
-    PackCommand, PackPreparation, UiAction, UiReply,
-};
+use maki_lua::{InputMode, InputRequest, Key, PackCommand, PackPreparation, UiAction, UiReply};
 use maki_protocol::{
     ApiError, CompactionStage, ConfigChange, HostLink, LinkState, OpenSession as HostedSession,
     RunCause, RunOutcome, SessionApi, SessionEvent, SessionId, SessionInfo, SessionView,
@@ -43,9 +38,7 @@ use maki_providers::provider::login_model;
 use maki_providers::{Model, ModelError, ModelTier, Role};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, MakiIdParseError};
-use maki_storage::input_history::InputHistory;
 use maki_storage::model::{persist_model, push_recent, read_expanded_providers, read_recents};
-use maki_storage::paths::project_root;
 use ratatui::layout::Rect;
 use serde_json::json;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -61,10 +54,11 @@ use crate::OpenSession;
 #[cfg(test)]
 use crate::agent::TabSession;
 use crate::agent::{HostUpdate, Left, RemoteTab, TabQueue};
-use crate::app::elsewhere::{STAYED_MSG, policy, unknown_model};
+use crate::app::next::STAYED_MSG;
 use crate::app::plugin_calls::EditedCopy;
+use crate::app::session::policy;
 use crate::app::{
-    App, Attention, Client, Msg, NOT_HERE_MSG, Notification, QueuedMessage, normalize_preview,
+    App, Attention, Client, Msg, Notification, OwnHost, QueuedMessage, normalize_preview,
     turn_response,
 };
 use crate::appearance::{self, Background};
@@ -74,12 +68,12 @@ use crate::components::command::ParsedCommand;
 use crate::components::input::Submission;
 use crate::components::keybindings::key;
 use crate::components::model_picker::PickerMemory;
-use crate::components::{Action, ExitRequest, Reach, Reply};
+use crate::components::{Action, ExitRequest, Reply};
 use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
 use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
-use crate::{AppSession, Exit, LeftUi, OpenedTab, TabLeft};
+use crate::{Exit, LeftUi, OpenedTab, TabLeft};
 
 use crate::storage_writer::{Draft, StorageWriter};
 use crate::terminal::{
@@ -105,7 +99,7 @@ const OPENING_MSG: &str = "Opening a session...";
 const BACK_ON: &str = "Back on";
 const NO_NEXT: &str = "no other session";
 const GOES_ON: &str = "The session goes on there. Quit, and maki says how to come back to it";
-const IS_OVER_ON: &str = "The session is over on";
+const IS_OVER: &str = "The session is over";
 const STARTS_ANOTHER: &str = "/new starts another";
 const LEAVING_OFFLINE: &str = "Leaving, waiting up to 3s for";
 const UNSENT_DRAFT: &str = "Not sent, still in the input";
@@ -122,7 +116,16 @@ pub struct EventLoopParams {
     pub host: Arc<dyn SessionApi>,
     /// The way to it.
     pub link: Arc<dyn HostLink>,
-    pub kind: HostKind,
+    /// As the screen names it, for a user who has to know which machine it is on. `None` for
+    /// one in this process.
+    pub host_name: Option<String>,
+    /// Only for a host in this process. Without it nothing of this machine's stack is there:
+    /// no plugin, no provider and no session file.
+    pub own_host: Option<OwnHost>,
+    /// What plugins of this process ask of the input box and the terminal. The host answers
+    /// all else.
+    pub asks: UnboundedReceiver<UiAction>,
+    pub waker: UiWaker,
     /// At least one.
     pub tabs: Vec<OpenedTab>,
     pub focused: usize,
@@ -149,49 +152,6 @@ pub struct EventLoopParams {
     pub max_log_bytes: u64,
     /// Quits as the user does.
     pub stop: CancelToken,
-}
-
-/// Whose process the host is in.
-pub enum HostKind {
-    /// This one, with all that the UI shares with it.
-    Here(Box<OwnHost>),
-    /// Another one, by the name the status bar has for it. Nothing of this machine's stack is
-    /// there: no plugin, no provider and no session file.
-    There(String),
-}
-
-pub struct OwnHost {
-    /// What every session starts with. Each tab goes by a fork.
-    pub permissions: Arc<PermissionManager>,
-    pub model_policy: Arc<ModelPolicy>,
-    pub config: AgentConfig,
-    /// What `/trust` would grant and what the `[restricted]` indicator reports.
-    pub trust: TrustState,
-    pub plugins: PluginEnds,
-}
-
-/// How the UI reaches the plugins of its process.
-pub struct PluginEnds {
-    pub commands: LuaCommandReader,
-    pub keymaps: KeymapReader,
-    pub input_rules: InputRulesReader,
-    pub events: EventHandle,
-    /// What they ask of the input box and the terminal. The host answers all else.
-    pub asks: UnboundedReceiver<UiAction>,
-    pub waker: UiWaker,
-}
-
-impl PluginEnds {
-    fn none() -> Self {
-        Self {
-            commands: LuaCommandReader::empty(),
-            keymaps: KeymapReader::empty(),
-            input_rules: InputRulesReader::empty(),
-            events: EventHandle::detached(),
-            asks: unbounded_channel().1,
-            waker: UiWaker::default(),
-        }
-    }
 }
 
 /// A waiting session carries what it waits on, so the two cannot disagree,
@@ -736,104 +696,36 @@ pub(crate) fn follow_host(
     Vec::new()
 }
 
-/// Where the sessions of all tabs run.
-enum Backend {
-    /// In this process. Each tab starts from these rules, as its session does.
-    Here(Arc<PermissionManager>),
-    /// Another one, by the name the status bar has for it.
-    There(Arc<str>),
-}
-
 /// Why a tab on `host` hears no more of its session, which `told` says if anything does.
-fn why_over(host: &str, link: &LinkState, told: Option<&str>) -> String {
+fn why_over(host: Option<&str>, link: &LinkState, told: Option<&str>) -> String {
     match link {
         LinkState::Gone(ApiError::Transport { message }) => {
             format!("{}. {GOES_ON}", message.trim_end_matches('.'))
         }
         LinkState::Gone(error) => format!("{error}. {GOES_ON}"),
         LinkState::Up | LinkState::Down { .. } => {
+            let on = host.map(|host| format!(" on {host}")).unwrap_or_default();
             let why = told.map(|why| format!(": {why}")).unwrap_or_default();
-            format!("{IS_OVER_ON} {host}{why}. {STARTS_ANOTHER}")
+            format!("{IS_OVER}{on}{why}. {STARTS_ANOTHER}")
         }
     }
 }
 
 /// Everything needed to put a tab on a session.
 struct SpawnCtx {
-    storage: StateDir,
-    ui_config: UiConfig,
-    input_history_size: usize,
-    lua_command_reader: LuaCommandReader,
-    keymap_reader: KeymapReader,
-    input_rules_reader: InputRulesReader,
-    lua_event_handle: EventHandle,
-    picker_memory: Arc<PickerMemory>,
-    storage_writer: Arc<StorageWriter>,
-    trust: TrustState,
+    client: Client,
     /// The host of all tabs, for what is of no session and to open another one.
     api: Arc<dyn SessionApi>,
     /// The way to it.
     way: Arc<dyn HostLink>,
-    link: watch::Receiver<LinkState>,
     /// The user was told that it is out of reach.
     is_away: bool,
-    backend: Backend,
-    model_policy: Arc<ModelPolicy>,
 }
 
 impl SpawnCtx {
-    /// `None` if the sessions run on another host. A tab of one never asks for what needs
-    /// this, see [`Action::reach`].
-    fn here(&self) -> Option<&Arc<PermissionManager>> {
-        match &self.backend {
-            Backend::Here(permissions) => Some(permissions),
-            Backend::There(_) => None,
-        }
-    }
-
-    /// The app of a tab on the `session` of this process that runs in `cwd`.
-    fn app_here(&self, permissions: &PermissionManager, session: MakiId, cwd: &Path) -> App {
-        let mut blank = AppSession::new("", &cwd.to_string_lossy());
-        blank.id = session;
-        let folder = env::current_dir().unwrap_or_else(|_| cwd.to_path_buf());
-        let project = project_root(&folder);
-        let mut app = App::new(
-            &unknown_model(""),
-            &mut blank,
-            self.storage.clone(),
-            Arc::clone(&self.picker_memory),
-            self.lua_command_reader.clone(),
-            self.keymap_reader.clone(),
-            self.input_rules_reader.clone(),
-            Arc::clone(&self.storage_writer),
-            self.ui_config.clone(),
-            InputHistory::load(&self.storage, project, self.input_history_size),
-            Arc::new(permissions.fork()),
-            self.lua_event_handle.clone(),
-        );
-        app.trust = self.trust.clone();
-        app
-    }
-
     /// A tab on a session that a request opened.
     fn tab_on(&self, (tab, view, SessionInfo { cwd, .. }): OnHost) -> Tab {
-        let app = match &self.backend {
-            Backend::Here(permissions) => {
-                let app = self.app_here(permissions, tab.session(), &cwd);
-                tab.shown_in(app, view)
-            }
-            Backend::There(name) => {
-                let client = Client {
-                    storage: self.storage.clone(),
-                    storage_writer: Arc::clone(&self.storage_writer),
-                    ui_config: self.ui_config.clone(),
-                    input_history_size: self.input_history_size,
-                    host: Arc::clone(name),
-                    link: self.link.clone(),
-                };
-                tab.app(&cwd, view, client)
-            }
-        };
+        let app = tab.app(&cwd, view, self.client.clone());
         // A yolo goes along to the next session only once the tab knows that none is a deny.
         tab.queue.read_permission_rules();
         Tab::new(app, tab)
@@ -846,6 +738,23 @@ impl SpawnCtx {
         }
         tab.app.send_waiting(&first.waiting);
         tab
+    }
+
+    /// What the host is to switch to, as the user picked `spec`. Kept for the next `maki` only
+    /// if the host is in this process, as no other one has the models of this machine.
+    fn pick_model(&self, spec: String) -> Result<String, String> {
+        let Some(own) = &self.client.own_host else {
+            return Ok(spec);
+        };
+        let model = resolve_model(&own.model_policy, &spec)?.spec();
+        let memory = &self.client.picker_memory;
+        memory.record_recent(&spec, &own.model_policy);
+        let picked = model.clone();
+        self.client.storage_writer.persist(move |dir| {
+            persist_model(dir, &picked);
+            push_recent(dir, &spec);
+        });
+        Ok(model)
     }
 }
 
@@ -1130,7 +1039,10 @@ impl<'t> EventLoop<'t> {
         let EventLoopParams {
             host,
             link,
-            kind,
+            host_name,
+            own_host,
+            asks,
+            waker,
             tabs: _,
             focused,
             needs_login,
@@ -1152,61 +1064,30 @@ impl<'t> EventLoop<'t> {
         apply_theme(&ui_config, &mut startup_warnings);
         warm_up();
 
-        let (backend, plugins, trust, model_policy, picker_memory, program_resume) = match kind {
-            HostKind::Here(own) => {
-                let OwnHost {
-                    permissions,
-                    model_policy,
-                    config,
-                    trust,
-                    plugins,
-                } = *own;
-                let recent = read_recents(&storage).into_iter();
-                let recent = recent.filter(|spec| model_policy.allows(spec)).collect();
-                let memory = PickerMemory::new(recent, read_expanded_providers(&storage));
-                // The command a terminal would run again is one for this machine.
-                let resume = ProgramResumeReporter::new(&config);
-                let backend = Backend::Here(permissions);
-                (backend, plugins, trust, model_policy, memory, resume)
-            }
-            HostKind::There(name) => {
-                let (backend, memory) = (Backend::There(name.into()), PickerMemory::default());
-                let plugins = PluginEnds::none();
-                (
-                    backend,
-                    plugins,
-                    TrustState::Inert,
-                    Arc::default(),
-                    memory,
-                    None,
-                )
-            }
-        };
-        let PluginEnds {
-            commands,
-            keymaps,
-            input_rules,
-            events,
-            asks,
-            waker,
-        } = plugins;
+        let own_host = own_host.map(Arc::new);
+        let picker_memory = own_host.as_ref().map(|own| {
+            let recent = read_recents(&storage).into_iter();
+            let recent = recent.filter(|spec| own.model_policy.allows(spec));
+            PickerMemory::new(recent.collect(), read_expanded_providers(&storage))
+        });
+        // The command a terminal would run again is one for this machine.
+        let program_resume = own_host
+            .as_ref()
+            .and_then(|own| ProgramResumeReporter::new(&own.config));
         let ctx = SpawnCtx {
-            storage,
-            ui_config,
-            input_history_size,
-            lua_command_reader: commands,
-            keymap_reader: keymaps,
-            input_rules_reader: input_rules,
-            lua_event_handle: events,
-            picker_memory: Arc::new(picker_memory),
-            storage_writer,
-            trust,
+            client: Client {
+                storage,
+                storage_writer,
+                ui_config,
+                input_history_size,
+                picker_memory: Arc::new(picker_memory.unwrap_or_default()),
+                host: host_name.map(Arc::from),
+                link: link.state(),
+                own_host,
+            },
             api: host,
-            link: link.state(),
             way: link,
             is_away: false,
-            backend,
-            model_policy,
         };
 
         let tabs = opened.into_iter().map(|first| ctx.first_tab(first));
@@ -1248,7 +1129,7 @@ impl<'t> EventLoop<'t> {
             app.open_alert(alert);
         }
 
-        let ui_config = &ctx.ui_config;
+        let ui_config = &ctx.client.ui_config;
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications).await;
         let program_status = ui_config.program_status.then(ProgramStatusReporter::new);
         let (warn_tx, warn_rx) = unbounded_channel();
@@ -1308,11 +1189,11 @@ impl<'t> EventLoop<'t> {
         let started = Instant::now();
         let exit = self.focused_app().exit_request.clone();
         let is_slow = self.focused_app().link_trouble().is_some();
-        if let Backend::There(name) = &self.ctx.backend
+        if let Some(host) = &self.ctx.client.host
             && is_slow
-            && !matches!(*self.ctx.link.borrow(), LinkState::Gone(_))
+            && !matches!(*self.ctx.client.link.borrow(), LinkState::Gone(_))
         {
-            let leaving = format!("{LEAVING_OFFLINE} {name}");
+            let leaving = format!("{LEAVING_OFFLINE} {host}");
             self.focused_app().flash(leaving);
             let _ = self.paint();
         }
@@ -1330,7 +1211,7 @@ impl<'t> EventLoop<'t> {
         // Nobody reads it any more, and a handler that asks for something would wait in vain.
         self.ui_action_rx.close();
         self.openings.clear();
-        let ends = self.ctx.here().is_some();
+        let ends = self.ctx.client.own_host.is_some();
         let tabs = mem::take(&mut self.sessions).into_iter();
         let (tabs, leaving): (Vec<_>, Vec<_>) = tabs.map(|tab| tab.leave(ends)).unzip();
         let behind = join_all(mem::take(&mut self.left));
@@ -1479,7 +1360,7 @@ impl<'t> EventLoop<'t> {
             () = decor_worker::wakes().woken() => Wake::Decor,
             Some(warning) = self.warn_rx.recv() => Wake::Warn(warning),
             preparation = pack_done(&mut self.pack) => Wake::Pack(Box::new(preparation)),
-            () = link_changed(&mut self.ctx.link) => Wake::Link,
+            () = link_changed(&mut self.ctx.client.link) => Wake::Link,
             opened = opened_there(&mut self.openings) => Wake::OpenedThere(Box::new(opened)),
             () = self.stop.cancelled() => Wake::Stop,
             wake = session_wake(&mut self.sessions) => wake,
@@ -1513,7 +1394,7 @@ impl<'t> EventLoop<'t> {
     /// paint, or an idle loop lets it expire unseen.
     fn watch_cwd(&mut self) -> Dirty {
         // The sessions of another host do not run in the folder of this process.
-        if self.ctx.here().is_none() {
+        if self.ctx.client.own_host.is_none() {
             return Dirty::NO;
         }
         let lost = env::current_dir().is_err();
@@ -2050,7 +1931,9 @@ impl<'t> EventLoop<'t> {
 
     fn reread_model(&mut self, idx: usize) {
         let spec = self.sessions[idx].app.state.model.spec();
-        if let Ok(model) = resolve_model(&self.ctx.model_policy, &spec) {
+        if let Some(own) = &self.ctx.client.own_host
+            && let Ok(model) = resolve_model(&own.model_policy, &spec)
+        {
             self.sessions[idx].app.state.update_model(&model);
         }
     }
@@ -2070,26 +1953,8 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Whether a tab on another host leaves `action` be, and the user heard why.
-    fn is_refused_there(&mut self, idx: usize, action: &Action) -> bool {
-        if self.ctx.here().is_some() {
-            return false;
-        }
-        let app = &mut self.sessions[idx].app;
-        let needs_no_session = matches!(
-            action,
-            Action::OpenElsewhere { .. } | Action::ListFiles { .. }
-        );
-        match action.reach() {
-            Reach::NotYet => app.flash(NOT_HERE_MSG.into()),
-            Reach::Host if app.is_over() && !needs_no_session => app.refuse_as_over(),
-            Reach::Same | Reach::Host => return false,
-        }
-        true
-    }
-
     fn handle_action(&mut self, idx: usize, action: Action) {
-        if self.is_refused_there(idx, &action) {
+        if !self.sessions[idx].app.meets(action.needs()) {
             return;
         }
         match action {
@@ -2213,19 +2078,10 @@ impl<'t> EventLoop<'t> {
     /// Opening an old session must not change what the next `maki` starts on.
     fn change_model(&mut self, idx: usize, spec: String) {
         self.sessions[idx].login = None;
-        let model = match resolve_model(&self.ctx.model_policy, &spec) {
-            Ok(model) => model.spec(),
-            Err(error) => return self.focused_app().flash(error),
-        };
-        let picked = model.clone();
-        self.sessions[idx].app.change(ConfigChange::Model { model });
-        self.ctx
-            .picker_memory
-            .record_recent(&spec, &self.ctx.model_policy);
-        self.ctx.storage_writer.persist(move |dir| {
-            persist_model(dir, &picked);
-            push_recent(dir, &spec);
-        });
+        match self.ctx.pick_model(spec) {
+            Ok(model) => self.sessions[idx].app.change(ConfigChange::Model { model }),
+            Err(error) => self.focused_app().flash(error),
+        }
     }
 
     /// Prepares a package command as a task.
@@ -2234,12 +2090,15 @@ impl<'t> EventLoop<'t> {
     /// and input for as long as the slowest remote takes, so the answer comes
     /// back as a wake instead.
     fn start_pack(&mut self, idx: usize, command: PackCommand) {
+        let Some(own) = &self.ctx.client.own_host else {
+            return;
+        };
         if self.pack.is_some() {
             self.sessions[idx].app.flash(PACK_BUSY_ERR.to_owned());
             return;
         }
         self.sessions[idx].app.flash(PACK_PREPARING.to_owned());
-        let handle = self.ctx.lua_event_handle.clone();
+        let handle = own.plugins.events.clone();
         self.pack = Some(tokio::spawn(async move {
             match handle.package_context().await {
                 Ok(context) => maki_lua::prepare_pack_command(&command, &context).await,
@@ -2272,7 +2131,10 @@ impl<'t> EventLoop<'t> {
         match builtin.default_model {
             Some(spec) => self.change_model(idx, spec.to_owned()),
             None => {
-                let policy = Arc::clone(&self.ctx.model_policy);
+                let Some(own) = &self.ctx.client.own_host else {
+                    return;
+                };
+                let policy = Arc::clone(&own.model_policy);
                 let lookup = tokio::spawn(async move { login_model(&slug, &policy).await });
                 self.sessions[idx].login = Some(AbortOnDropHandle::new(lookup));
             }
@@ -2281,6 +2143,7 @@ impl<'t> EventLoop<'t> {
 
     fn persist_tiers(&self, overrides: BTreeMap<ModelTier, String>) {
         self.ctx
+            .client
             .storage_writer
             .persist(move |dir| model_registry::persist_overrides(dir, &overrides));
     }
@@ -2429,11 +2292,11 @@ impl EventLoop<'_> {
     }
 
     fn note_link(&mut self) {
-        let Backend::There(name) = &self.ctx.backend else {
+        let Some(host) = &self.ctx.client.host else {
             return;
         };
-        let back = format!("{BACK_ON} {name}");
-        let is_up = *self.ctx.link.borrow_and_update() == LinkState::Up;
+        let back = format!("{BACK_ON} {host}");
+        let is_up = *self.ctx.client.link.borrow_and_update() == LinkState::Up;
         if is_up && mem::take(&mut self.ctx.is_away) {
             self.focused_app().flash(back);
         } else {
@@ -2443,13 +2306,11 @@ impl EventLoop<'_> {
 
     /// The tabs whose sessions ended, or whose host is gone for good.
     fn end_lost_sessions(&mut self) {
-        let Backend::There(name) = &self.ctx.backend else {
-            return;
-        };
+        let Client { host, link, .. } = &self.ctx.client;
         let is_lost = |rt: &&mut Tab| rt.has_ended() && !rt.app.is_over();
         for rt in self.sessions.iter_mut().filter(is_lost) {
             rt.notifications.reset();
-            let why = why_over(name, &self.ctx.link.borrow(), rt.end.why_over());
+            let why = why_over(host.as_deref(), &link.borrow(), rt.end.why_over());
             rt.app.lose_session(why);
         }
     }
@@ -2507,11 +2368,13 @@ mod tests {
     use crate::agent::Told;
     use crate::app::tests::{
         MOVED_ID, answer_permission, app_with_moved_call, ask_tool_permission, end_moved_call,
-        end_turn, open_question_float, streaming_app, test_app, test_permissions,
+        end_turn, open_question_float, own_host, streaming_app, test_app, test_permissions,
     };
 
     use crate::components::Status;
+    use crossterm::event::KeyCode;
     use maki_agent::TaskEnd;
+    use maki_config::DEFAULT_INPUT_HISTORY_SIZE;
     use maki_lua::SessionEndReason;
     use maki_lua::test_support::runtime;
     use maki_protocol::{
@@ -2521,6 +2384,9 @@ mod tests {
     use maki_providers::Message;
     use maki_server::testing::{EXCLUDED_MODEL, ScriptedProvider, ScriptedStack, Turn};
     use maki_server::{HostParams, HostSettings, LocalHost};
+    use maki_storage::input_history::InputHistory;
+    use maki_storage::model::read_model;
+    use maki_storage::paths::project_root;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::oneshot;
@@ -2931,6 +2797,8 @@ mod tests {
     const REPLY: &str = "done";
     const TYPED: &str = "half a thought";
     const KNOWN_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
+    const HOSTS_MODEL: &str = "hosts-plugin/secret-1";
+    const HOST: &str = "box";
     /// A prompt and its answer.
     const A_TURN: usize = 2;
     const CAP: u32 = 50_000;
@@ -2965,22 +2833,19 @@ mod tests {
                 ..HostParams::new(Arc::new(stack), storage.clone())
             }));
             let ctx = SpawnCtx {
+                client: Client {
+                    storage,
+                    storage_writer: writer,
+                    ui_config: UiConfig::default(),
+                    input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
+                    picker_memory: Arc::default(),
+                    host: None,
+                    link: SameProcess.state(),
+                    own_host: Some(own_host(test_permissions(false))),
+                },
                 api: Arc::clone(&host) as _,
                 way: Arc::new(SameProcess),
-                link: SameProcess.state(),
                 is_away: false,
-                backend: Backend::Here(test_permissions(false)),
-                model_policy: Arc::default(),
-                storage,
-                ui_config: UiConfig::default(),
-                input_history_size: 0,
-                lua_command_reader: LuaCommandReader::empty(),
-                keymap_reader: KeymapReader::empty(),
-                input_rules_reader: InputRulesReader::empty(),
-                lua_event_handle: EventHandle::disconnected_for_test(),
-                picker_memory: Arc::default(),
-                storage_writer: writer,
-                trust: TrustState::Inert,
             };
             Self { ctx, host, dir }
         }
@@ -3229,6 +3094,64 @@ mod tests {
             };
             timeout(LOGIN_GUARD, ends).await.expect(STILL_THERE);
         });
+    }
+
+    /// The next tab there has it by the Up arrow, whichever folder maki started in.
+    #[test]
+    fn a_tab_keeps_what_was_typed_under_the_folder_of_its_session() {
+        runtime().block_on(async {
+            let rig = Rig::new();
+            let mut tab = rig.first().await;
+            tab.app.input_box.set_input(TYPED);
+            drop(tab.app.update(Msg::Key(KeyCode::Enter.into())));
+
+            tab.app.save_input_history();
+
+            let Client {
+                storage,
+                input_history_size,
+                ..
+            } = &rig.ctx.client;
+            let project = project_root(&tab.app.state.cwd);
+            assert!(!InputHistory::load(storage, project, *input_history_size).is_empty());
+        });
+    }
+
+    /// The next `maki` here could not run a model of another host.
+    #[test_case(true, KNOWN_MODEL, Ok(KNOWN_MODEL), true ; "of_this_process")]
+    #[test_case(true, HOSTS_MODEL, Err(()), false ; "nobody_here_knows")]
+    #[test_case(false, KNOWN_MODEL, Ok(KNOWN_MODEL), false ; "of_another_host")]
+    #[test_case(false, HOSTS_MODEL, Ok(HOSTS_MODEL), false ; "only_another_host_knows")]
+    fn a_picked_model_is_kept_only_for_an_own_host(
+        is_own: bool,
+        spec: &str,
+        picked: Result<&str, ()>,
+        is_kept: bool,
+    ) {
+        runtime().block_on(async {
+            let mut rig = Rig::new();
+            rig.ctx.client.own_host = rig.ctx.client.own_host.filter(|_| is_own);
+
+            let model = rig.ctx.pick_model(spec.to_owned());
+
+            assert_eq!(model.as_deref().map_err(|_| ()), picked);
+            let Client {
+                storage,
+                storage_writer,
+                ..
+            } = &rig.ctx.client;
+            let _ = storage_writer.flush().await;
+            let kept = is_kept.then(|| spec.to_owned());
+            assert_eq!(read_model(storage), kept);
+            assert_eq!(read_recents(storage), Vec::from_iter(kept));
+        });
+    }
+
+    /// Only the user of another machine has to know which one it is.
+    #[test_case(Some(HOST), "The session is over on box: it failed. /new starts another" ; "on_another_host")]
+    #[test_case(None, "The session is over: it failed. /new starts another" ; "in_this_process")]
+    fn the_chat_says_why_a_session_is_over(host: Option<&str>, said: &str) {
+        assert_eq!(why_over(host, &LinkState::Up, Some("it failed")), said);
     }
 
     fn with_draft(app: &mut App) {

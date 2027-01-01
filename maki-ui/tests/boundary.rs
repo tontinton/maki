@@ -19,26 +19,21 @@ const CRATES: &[(&str, usize)] = &[
     ("maki-markdown", 6),
     ("maki-otel", 1),
     ("maki-protocol", 36),
-    ("maki-providers", 25),
+    ("maki-providers", 24),
     ("maki-server", 7),
-    ("maki-storage", 22),
+    ("maki-storage", 21),
 ];
 
-/// How often product code tells a host in this process from another one: the variants, fields
-/// and flags that say it, the helpers that only pass it on, and the two types a new way to say
-/// it would have to hold. Not seen are a flag copied into a local, and a bool from outside.
-/// `Reach::` alone may grow, by one for a command that comes with a merge of main.
+/// How often product code tells a host in this process from another one: by what it shares
+/// with that, by the name the screen has only for another one, and by what needs the first. Not
+/// seen are a flag copied into a local, and a bool from outside. `Needs::OwnHost` alone may grow,
+/// by one for a command that comes with a merge of main.
 const WHERE_THE_HOST_IS: &[(&str, usize)] = &[
-    ("Here(", 6),
-    ("There(", 10),
-    ("Reach::", 32),
-    ("RemoteHost", 0),
-    ("RemoteTab", 8),
-    (".elsewhere", 15),
-    (".cannot_open(", 3),
-    (".here(", 3),
-    (".is_over(", 9),
-    (".why_over(", 6),
+    (".own_host", 22),
+    (".client.host", 2),
+    (".link.host", 2),
+    ("Needs::OwnHost", 12),
+    (".meets(", 4),
 ];
 
 const TEST_ONLY: [&str; 2] = ["#[cfg(test)]", "#[cfg(all(test"];

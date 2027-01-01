@@ -264,13 +264,19 @@ impl HostWindows {
         };
     }
 
-    fn open(&mut self, told: &OpenWindow, typing: Typing, floats: &mut FloatManager) {
+    fn open(
+        &mut self,
+        told: &OpenWindow,
+        is_here: bool,
+        typing: Typing,
+        floats: &mut FloatManager,
+    ) {
         // Two under one id, and closing it would leave one behind.
         if let Some(window) = self.take(&told.win) {
             floats.close(window.id);
         }
         let config = dressed(told, self.host.as_deref(), None);
-        let keys = claims(told, self.host.is_none());
+        let keys = claims(told, is_here);
         let id = floats.open(config, clean_lines(&told.lines), keys, told.focus);
         if let Some(line) = told.cursor {
             floats.put_cursor(id, line as usize);
@@ -361,8 +367,8 @@ impl HostWindows {
         Some(&window.typing.on_its_way.as_ref()?.command)
     }
 
-    fn due_flash(&mut self) -> Option<(String, bool)> {
-        let is_due = |at: Instant| self.host.is_none() || at.elapsed() >= FLASH_GAP;
+    fn due_flash(&mut self, is_here: bool) -> Option<(String, bool)> {
+        let is_due = |at: Instant| is_here || at.elapsed() >= FLASH_GAP;
         let is_due = self.flashed_at.is_none_or(is_due);
         let flash = self.flash.take_if(|_| is_due)?;
         self.flashed_at = Some(Instant::now());
@@ -379,7 +385,9 @@ impl App {
                     && let Some(told) = told(&self.view, win)
                 {
                     let floats = &mut self.float_mgr;
-                    self.host_windows.open(told, Typing::default(), floats);
+                    let is_here = self.own_host.is_some();
+                    self.host_windows
+                        .open(told, is_here, Typing::default(), floats);
                 }
             }
             UiEvent::Change {
@@ -396,7 +404,7 @@ impl App {
                 };
                 let floats = &mut self.float_mgr;
                 if bound.is_some() {
-                    floats.set_keys(window.id, claims(told, host.is_none()));
+                    floats.set_keys(window.id, claims(told, self.own_host.is_some()));
                 }
                 if config.is_some() {
                     let config = dressed(told, host.as_deref(), window.note);
@@ -441,7 +449,7 @@ impl App {
     }
 
     fn show_due_flash(&mut self) -> bool {
-        let flash = self.host_windows.due_flash();
+        let flash = self.host_windows.due_flash(self.own_host.is_some());
         let is_due = flash.is_some();
         // A session in the background has something to say, and the user looks elsewhere.
         let windows = &self.host_windows;
@@ -475,7 +483,9 @@ impl App {
             }
             let known = before.iter().position(|window| window.win == told.win);
             let typing = known.map(|at| before.remove(at).typing).unwrap_or_default();
-            self.host_windows.open(told, typing, &mut self.float_mgr);
+            let is_here = self.own_host.is_some();
+            self.host_windows
+                .open(told, is_here, typing, &mut self.float_mgr);
         }
         for window in before {
             self.return_typing(window.focus, window.typing);

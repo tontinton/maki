@@ -10,17 +10,18 @@ mod agent_events;
 mod alone;
 mod btw;
 mod commands;
-pub(crate) mod elsewhere;
+pub(crate) mod host;
 pub(crate) mod host_lists;
 mod host_windows;
 mod image_paste;
 pub(crate) mod mode;
 mod mouse;
+pub(crate) mod next;
 mod plan_form;
 pub(crate) mod plugin_calls;
 mod plugin_picker;
 mod queue;
-mod session;
+pub(crate) mod session;
 mod session_events;
 pub(crate) mod session_state;
 pub(crate) mod shell;
@@ -66,7 +67,7 @@ use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
 use crate::components::usage_modal::UsageModal;
 use crate::components::{
-    Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
+    Action, DisplayMessage, DisplayRole, ExitRequest, Needs, Overlay, RetryInfo, Status, is_ctrl,
 };
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
@@ -106,9 +107,10 @@ use tokio::sync::oneshot;
 pub(crate) use crate::agent::QueuedMessage;
 #[cfg(test)]
 use agent_events::TabProjection;
-pub(crate) use elsewhere::Client;
-pub(crate) use elsewhere::NOT_HERE_MSG;
-use elsewhere::{Elsewhere, Next};
+use host::Link;
+#[cfg(test)]
+pub(crate) use host::NOT_HERE_MSG;
+pub(crate) use host::{Client, OwnHost};
 use host_lists::HostLists;
 use host_windows::HostWindows;
 pub(crate) use host_windows::clean;
@@ -118,6 +120,7 @@ use image_paste::READING_CLIPBOARD_MSG;
 pub(crate) use mode::{Mode, PlanState};
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
+use next::Next;
 #[cfg(test)]
 use plan_form::PlanAction;
 use plan_form::{Implement, PlanAnswers};
@@ -676,10 +679,6 @@ pub struct App {
     pub(crate) alone: alone::Alone,
 
     pub(crate) storage: StateDir,
-    /// The folder trust state this run was started with. Frozen at startup on
-    /// purpose: a kind the project adds mid-session is not something the user
-    /// was shown, so `/trust` must not cover it and the next start asks.
-    pub(crate) trust: TrustState,
     /// The side question the modal shows, and where its answer goes.
     pub(crate) btw: Option<(BtwId, UnboundedSender<BtwEvent>)>,
     /// Like `saved`, `plugins` and `mailbox`, of a tab the model of the tabs attached.
@@ -689,9 +688,9 @@ pub struct App {
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
     #[cfg(test)]
     pub(crate) saved: Recorder,
-    /// `Some` for a session of another host, of which the tab knows what that host told
-    /// ([`Self::view`]) and nothing else.
-    pub(super) elsewhere: Option<Elsewhere>,
+    link: Link,
+    /// Only if the host of the session is in this process, see [`Self::meets`].
+    pub(crate) own_host: Option<Arc<OwnHost>>,
     /// `Some` while the host opens the session this tab goes to.
     next: Option<Next>,
     /// The next session starts with the plan of this one.
@@ -815,7 +814,6 @@ impl App {
             #[cfg(test)]
             projection: agent_events::projection(),
             storage,
-            trust: TrustState::Inert,
             btw: None,
             #[cfg(test)]
             shared_history: None,
@@ -823,7 +821,12 @@ impl App {
             mouse_paste_rx: vec![],
             #[cfg(test)]
             saved: Recorder::default(),
-            elsewhere: None,
+            link: Link::always_up(),
+            #[cfg(not(test))]
+            own_host: None,
+            // A tab that a test builds by hand plays one of this process.
+            #[cfg(test)]
+            own_host: Some(tests::own_host(Arc::clone(&permissions))),
             next: None,
             first: None,
             storage_writer,
@@ -1663,8 +1666,14 @@ impl App {
                 ThemePickerAction::Closed => vec![],
             }),
             KeyboardOwner::ModelPicker => Some(match self.model_picker.handle_key(key) {
-                action if self.elsewhere.is_some() => self.pick_elsewhere(action),
-                ModelPickerAction::Consumed => vec![],
+                ModelPickerAction::AssignTier(..)
+                | ModelPickerAction::UnassignTier(..)
+                | ModelPickerAction::Login(_)
+                    if !self.meets(Needs::OwnHost) =>
+                {
+                    vec![]
+                }
+                ModelPickerAction::Consumed | ModelPickerAction::Close => vec![],
                 ModelPickerAction::Select(spec) => {
                     vec![Action::ChangeModel(spec)]
                 }
@@ -1675,11 +1684,14 @@ impl App {
                     vec![Action::UnassignTier(spec, tier)]
                 }
                 // Saved right here instead of going through an `Action`. A fold
-                // only changes how the picker looks, and the writer lives here.
+                // only changes how the picker looks, and the writer lives here. The
+                // providers of another host would take the place of those here.
                 ModelPickerAction::Folded => {
-                    let slugs = self.model_picker.expanded_providers();
-                    self.storage_writer
-                        .persist(move |dir| persist_expanded_providers(dir, &slugs));
+                    if self.own_host.is_some() {
+                        let slugs = self.model_picker.expanded_providers();
+                        self.storage_writer
+                            .persist(move |dir| persist_expanded_providers(dir, &slugs));
+                    }
                     vec![]
                 }
                 ModelPickerAction::Login(slug) => {
@@ -1687,7 +1699,6 @@ impl App {
                     let action = self.login_picker.open_for(self.storage.clone(), &slug);
                     self.handle_login_picker_action(action)
                 }
-                ModelPickerAction::Close => vec![],
             }),
             KeyboardOwner::LoginPicker => {
                 let action = self.login_picker.handle_key(key);
@@ -2085,7 +2096,7 @@ impl App {
     /// of another host cannot keep the user from stopping a run.
     fn dispatch_on_screen_windows(&mut self, pressed: &Pressed) -> bool {
         let is_kept = match pressed {
-            Pressed::Key(key, _) => self.host_windows.host.is_some() && self.reserved_by_host(*key),
+            Pressed::Key(key, _) => self.own_host.is_none() && self.reserved_by_host(*key),
             Pressed::Paste(_) => false,
         };
         !is_kept && self.send_claimed_key(pressed)
@@ -2489,9 +2500,9 @@ impl App {
 
     /// Those of this session that end with it. On another host they go on.
     pub(crate) fn background_here(&self) -> usize {
-        match self.elsewhere {
-            Some(_) => 0,
-            None => self.running_background_tasks().count(),
+        match self.own_host {
+            Some(_) => self.running_background_tasks().count(),
+            None => 0,
         }
     }
 
@@ -2533,9 +2544,10 @@ impl App {
     /// `maki trust` lives outside the TUI, so without this a "not now" or a
     /// `.maki/` created mid-session is unrecoverable without quitting.
     fn trust_folder(&mut self) -> Vec<Action> {
-        let Some(question) = self.trust.grantable().cloned() else {
-            let reason = match self.trust {
-                TrustState::Trusted => ALREADY_TRUSTED_MSG,
+        let trust = self.own_host.as_ref().map(|own| &own.trust);
+        let Some(question) = trust.and_then(TrustState::grantable).cloned() else {
+            let reason = match trust {
+                Some(TrustState::Trusted) => ALREADY_TRUSTED_MSG,
                 _ => NOTHING_TO_TRUST_MSG,
             };
             self.flash(reason.into());

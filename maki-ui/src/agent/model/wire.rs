@@ -94,7 +94,7 @@ use crate::agent::remote::{Left, REOPEN_PAUSE, REOPENS_MAX, RemoteTab};
 use crate::agent::shared_queue::{QueuedInput, Work as Queued};
 use crate::agent::{HostUpdate, tui_subscriber};
 use crate::app::tests::{enter_runtime, open_pack_review};
-use crate::app::{App, Client, Msg, QueuedMessage, SubmitOutcome, elsewhere};
+use crate::app::{App, Client, Msg, QueuedMessage, SubmitOutcome, session};
 use crate::components::{Action, Status, key};
 use crate::event_loop::{RunNotificationState, SessionStatus, follow_host};
 use crate::storage_writer::StorageWriter;
@@ -1246,7 +1246,7 @@ impl Wire {
 fn policy() -> Policy {
     Policy {
         questions: QuestionMode::Excluded,
-        ..elsewhere::policy()
+        ..session::policy()
     }
 }
 
@@ -1304,12 +1304,14 @@ impl Laptop {
 
     pub(super) fn client(&self, link: watch::Receiver<LinkState>) -> Client {
         Client {
-            host: HOST.into(),
+            host: Some(HOST.into()),
+            own_host: None,
             link,
             storage: self.storage.clone(),
             storage_writer: Arc::clone(&self.writer),
             ui_config: UiConfig::default(),
             input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
+            picker_memory: Arc::default(),
         }
     }
 

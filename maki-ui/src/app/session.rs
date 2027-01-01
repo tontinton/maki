@@ -15,8 +15,9 @@ use crate::text_buffer::Writers;
 use maki_agent::session::tool_use_ids;
 use maki_lua::{PluginPermissions, PluginReach};
 use maki_protocol::{
-    CommandKey, CommittedMessage, Cursor, CursorSide, DraftWriters, PermissionRule, PlanFile,
-    RuleEffect, RuleLayer, StartConfig,
+    BackgroundMode, CommandKey, CommittedMessage, Cursor, CursorSide, DraftWriters, ExcludedTools,
+    Mode as SessionMode, OpenSession, PermissionRule, PlanFile, Policy, QuestionMode, RuleEffect,
+    RuleLayer, SessionConfig, SessionId, StartConfig,
 };
 use maki_providers::Message;
 use maki_server::last_cut;
@@ -25,7 +26,7 @@ use maki_storage::sessions::{DEFAULT_TITLE, SessionMeta, StoredTokenUsage, Store
 
 use crate::TabLeft;
 
-use super::elsewhere::start_config;
+use super::plan_form::Implement;
 use super::{App, MAIN_CHAT, Mode, PendingRewind, Sending, Status};
 
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
@@ -86,6 +87,30 @@ pub(super) fn cut_calls<'a>(
         cut.extend(messages.filter_map(|it| Some(it.settles()?.task.clone())));
     }
     cut
+}
+
+/// What a tab opens a session with. A result starts a run by itself, also once everybody
+/// left.
+pub fn policy() -> Policy {
+    Policy {
+        background: BackgroundMode::Wake,
+        questions: QuestionMode::Ask,
+        tools: ExcludedTools::default(),
+    }
+}
+
+/// To open a session on the settings another one has, or had before its host restarted. A
+/// level nobody picked follows the config of the host there too.
+pub(crate) fn start_config(told: SessionConfig) -> StartConfig {
+    StartConfig {
+        model: Some(told.model),
+        mode: Some(told.mode),
+        thinking: told.thinking.filter(|_| told.thinking_picked),
+        fast: Some(told.fast),
+        workflow: Some(told.workflow),
+        yolo: Some(told.yolo),
+        context_window: told.context_window,
+    }
 }
 
 impl App {
@@ -166,6 +191,77 @@ impl App {
         StartConfig {
             yolo: yolo.filter(|on| !(*on && may_deny)),
             ..start_config(self.session_config())
+        }
+    }
+
+    pub(super) fn new_session(&mut self) -> Vec<Action> {
+        if let Some(why) = self.cannot_open() {
+            self.flash(why.into());
+            return vec![];
+        }
+        vec![self.open_next(|cwd, config| OpenSession::New {
+            id: None,
+            cwd,
+            policy: policy(),
+            config,
+            mcp_servers: Vec::new(),
+        })]
+    }
+
+    /// `/new` for the user's answer to a plan, which goes ahead of all he types meanwhile.
+    pub(super) fn start_over_with(&mut self, first: Implement) -> Vec<Action> {
+        let actions = self.new_session();
+        if actions.is_empty() {
+            self.keep_draft(&first.prompt);
+        } else {
+            self.first = Some(first);
+        }
+        actions
+    }
+
+    /// A copy of all that is on screen. With `entry` it stops right before that prompt and
+    /// has it as its draft.
+    pub(crate) fn fork_session(&mut self, entry: Option<RewindEntry>) -> Vec<Action> {
+        if let Some(why) = self.cannot_open() {
+            self.flash(why.into());
+            return vec![];
+        }
+        let at = match &entry {
+            // Another client may have cut the prompt while the picker was open.
+            Some(entry) if entry.turn_index > 0 => self.cursor_before(entry.turn_index),
+            Some(_) => None,
+            None => self.cursor_behind_all(),
+        };
+        let Some(at) = at else {
+            self.flash(FORK_EMPTY_MSG.into());
+            return vec![];
+        };
+        let source = SessionId(self.state.id.to_string());
+        let mut action = self.open_next(|_, config| OpenSession::Fork {
+            source,
+            id: None,
+            cwd: None,
+            at: Some(at),
+            policy: policy(),
+            config,
+            mcp_servers: Vec::new(),
+        });
+        if let Action::OpenElsewhere { draft, .. } = &mut action {
+            *draft = entry.map(|entry| entry.prompt_text);
+        }
+        vec![action]
+    }
+
+    /// Another session of the same host, on the settings of this one.
+    fn open_next(&self, request: impl FnOnce(PathBuf, StartConfig) -> OpenSession) -> Action {
+        let mut config = self.own_config();
+        if let Some(SessionMode::Plan { path }) = &mut config.mode {
+            // It gets a file of its own.
+            *path = None;
+        }
+        Action::OpenElsewhere {
+            request: Box::new(request(self.state.cwd.clone(), config)),
+            draft: None,
         }
     }
 

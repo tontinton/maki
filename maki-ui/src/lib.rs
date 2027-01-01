@@ -16,7 +16,7 @@ mod clock;
 mod color_compat;
 mod components;
 mod decor_worker;
-pub use components::Reach;
+pub use components::Needs;
 pub use components::command::{BUILTIN_COMMANDS, BuiltinCommand, PluginAccess, SUBMITS_PROMPT};
 pub use components::keybindings;
 mod highlight;
@@ -38,7 +38,8 @@ pub mod update;
 pub mod wrap;
 
 mod agent;
-pub use app::elsewhere::policy as tab_policy;
+pub use app::host::{OwnHost, PluginEnds};
+pub use app::session::policy as tab_policy;
 mod backend;
 mod event_loop;
 mod input;
@@ -196,7 +197,7 @@ pub fn terminal_width() -> Option<u16> {
     crossterm::terminal::size().ok().map(|(w, _)| w)
 }
 
-pub use event_loop::{EventLoopParams, HostKind, OwnHost, PluginEnds};
+pub use event_loop::EventLoopParams;
 pub use terminal::set_resume_token;
 
 /// Leaves the plain terminal alone until each tab has its session, so the user can read why
@@ -213,8 +214,8 @@ pub async fn run(mut params: EventLoopParams, initial_prompt: Option<String>) ->
         });
     };
     let opened = opened.map_err(|error| eyre!(error.describe(&params.host.info())))?;
-    if matches!(params.kind, HostKind::There(_)) {
-        // Not sooner, as such a host decides how long the user looks at the plain terminal, and
+    if params.own_host.is_none() {
+        // Not sooner, as another host decides how long the user looks at the plain terminal, and
         // he may have typed a password for it.
         tty_probe::forget_typed();
     }

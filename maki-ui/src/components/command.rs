@@ -13,7 +13,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
-use crate::components::Reach;
+use crate::components::Needs;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -69,8 +69,7 @@ pub struct BuiltinCommand {
     /// handler can be reached by a bang it ignores.
     pub bang: bool,
     pub plugin_access: PluginAccess,
-    /// What it does on a tab whose session runs on another host.
-    pub reach: Reach,
+    pub needs: Needs,
 }
 
 pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
@@ -80,7 +79,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: usize::MAX,
         bang: false,
         plugin_access: SUBMITS_PROMPT,
-        reach: Reach::Host,
+        needs: Needs::Session,
     },
     BuiltinCommand {
         name: "/new",
@@ -88,7 +87,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: true,
         plugin_access: WRITES_SESSION,
-        reach: Reach::Host,
+        needs: Needs::Nothing,
     },
     BuiltinCommand {
         name: "/fork",
@@ -96,7 +95,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: WRITES_SESSION,
-        reach: Reach::Host,
+        needs: Needs::Nothing,
     },
     BuiltinCommand {
         name: "/help",
@@ -104,7 +103,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
-        reach: Reach::Same,
+        needs: Needs::Nothing,
     },
     BuiltinCommand {
         name: "/usage",
@@ -112,7 +111,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
-        reach: Reach::Same,
+        needs: Needs::Nothing,
     },
     BuiltinCommand {
         name: "/queue",
@@ -120,7 +119,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
-        reach: Reach::Same,
+        needs: Needs::Nothing,
     },
     BuiltinCommand {
         name: "/model",
@@ -128,7 +127,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
-        reach: Reach::Host,
+        needs: Needs::Session,
     },
     BuiltinCommand {
         name: "/theme",
@@ -136,7 +135,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
-        reach: Reach::Same,
+        needs: Needs::Nothing,
     },
     BuiltinCommand {
         name: "/mcp",
@@ -144,7 +143,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
-        reach: Reach::Host,
+        needs: Needs::Session,
     },
     BuiltinCommand {
         name: "/login",
@@ -152,7 +151,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
-        reach: Reach::NotYet,
+        needs: Needs::OwnHost,
     },
     BuiltinCommand {
         name: "/cd",
@@ -160,7 +159,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 1,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
-        reach: Reach::NotYet,
+        needs: Needs::OwnHost,
     },
     BuiltinCommand {
         name: "/btw",
@@ -168,7 +167,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: usize::MAX,
         bang: false,
         plugin_access: STARTS_TURNS,
-        reach: Reach::Host,
+        needs: Needs::Session,
     },
     BuiltinCommand {
         name: "/yolo",
@@ -176,7 +175,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,
-        reach: Reach::Host,
+        needs: Needs::Session,
     },
     BuiltinCommand {
         name: "/fast",
@@ -184,7 +183,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
-        reach: Reach::Host,
+        needs: Needs::Session,
     },
     BuiltinCommand {
         name: "/context",
@@ -192,7 +191,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 2,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
-        reach: Reach::Host,
+        needs: Needs::Session,
     },
     BuiltinCommand {
         name: "/workflow",
@@ -200,7 +199,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
-        reach: Reach::Host,
+        needs: Needs::Session,
     },
     BuiltinCommand {
         name: "/exit",
@@ -208,7 +207,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::Open,
-        reach: Reach::Same,
+        needs: Needs::Nothing,
     },
     BuiltinCommand {
         name: "/reload",
@@ -216,7 +215,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: true,
         plugin_access: PluginAccess::Open,
-        reach: Reach::NotYet,
+        needs: Needs::OwnHost,
     },
     BuiltinCommand {
         name: "/trust",
@@ -224,7 +223,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,
-        reach: Reach::NotYet,
+        needs: Needs::OwnHost,
     },
     BuiltinCommand {
         name: "/permissions",
@@ -232,7 +231,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,
-        reach: Reach::Host,
+        needs: Needs::Session,
     },
     BuiltinCommand {
         name: "/packupdate",
@@ -240,7 +239,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 2,
         bang: true,
         plugin_access: PluginAccess::UserOnly,
-        reach: Reach::NotYet,
+        needs: Needs::OwnHost,
     },
     BuiltinCommand {
         name: "/packdel",
@@ -248,9 +247,17 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 1,
         bang: true,
         plugin_access: PluginAccess::UserOnly,
-        reach: Reach::NotYet,
+        needs: Needs::OwnHost,
     },
 ];
+
+/// One that is neither built in nor offered by the host is known to the plugins of this process
+/// alone.
+pub(crate) fn needs_of(name: &str) -> Needs {
+    let mut builtins = BUILTIN_COMMANDS.iter();
+    let builtin = builtins.find(|builtin| builtin.name == name);
+    builtin.map_or(Needs::OwnHost, |builtin| builtin.needs)
+}
 
 pub struct ParsedCommand {
     pub name: String,

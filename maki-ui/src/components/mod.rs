@@ -385,29 +385,30 @@ pub enum Action {
     Suspend,
 }
 
-/// Where a command or an [`Action`] lands on a tab whose session runs on another host.
+/// What has to be there for a command or an [`Action`], see [`App::meets`](crate::app::App::meets).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reach {
-    /// About this terminal and the text in it, as on any tab.
-    Same,
-    /// The host does it.
-    Host,
-    /// It acts on this machine, and the host cannot be asked for it yet. So the tab says
-    /// so and does nothing.
-    NotYet,
+pub enum Needs {
+    /// Not even a session that goes on.
+    Nothing,
+    /// The session takes it, so that must not be over.
+    Session,
+    /// It acts on this machine, which is the right one only for a host in this process.
+    OwnHost,
 }
 
 impl Action {
     /// The event loop asks this before it acts. No wildcard, or a new one could act on the
     /// wrong machine.
-    pub(crate) fn reach(&self) -> Reach {
+    pub(crate) fn needs(&self) -> Needs {
         match self {
             Self::ManualExit
+            | Self::OpenElsewhere { .. }
             | Self::OpenSession { .. }
+            | Self::ListFiles { .. }
             | Self::Flash(_)
             | Self::EditForPlugin { .. }
             | Self::EditInputInEditor
-            | Self::Suspend => Reach::Same,
+            | Self::Suspend => Needs::Nothing,
             Self::SendMessage(_)
             | Self::ShellCommand { .. }
             | Self::CancelAgent { .. }
@@ -416,17 +417,15 @@ impl Action {
             | Self::Rewind(_)
             | Self::AnswerAsk { .. }
             | Self::AnswerForm { .. }
-            | Self::OpenElsewhere { .. }
-            | Self::ListFiles { .. }
+            | Self::ChangeModel(_)
             | Self::Compact(_)
-            | Self::Btw(_) => Reach::Host,
-            Self::ChangeModel(_)
-            | Self::RebuildModel
+            | Self::Btw(_) => Needs::Session,
+            Self::RebuildModel
             | Self::RefreshProvider { .. }
             | Self::AssignTier(..)
             | Self::UnassignTier(..)
             | Self::OpenUrl(_)
-            | Self::PreparePack(_) => Reach::NotYet,
+            | Self::PreparePack(_) => Needs::OwnHost,
         }
     }
 }

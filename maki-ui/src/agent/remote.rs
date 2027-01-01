@@ -37,7 +37,7 @@ use super::port::{Acked, SessionPort};
 use super::settings::Said;
 use super::shared_queue::{Start, TabQueue, mint_key, queue};
 use super::tui_subscriber;
-use crate::app::elsewhere::{policy, start_config};
+use crate::app::session::{policy, start_config};
 use crate::app::{App, Client};
 
 /// The wait after a subscribe a host in reach refused, as while it restarts the session.
@@ -260,16 +260,11 @@ impl RemoteTab {
         self.session
     }
 
-    /// The app of a tab on another host, which runs the session in `cwd`, with `view` as
-    /// [`Self::open`] returned it.
+    /// The app of the tab, whose host runs the session in `cwd`, with `view` as [`Self::open`]
+    /// returned it.
     pub(crate) fn app(&self, cwd: &Path, view: SessionView, client: Client) -> App {
         let unanswered = Arc::clone(&self.port.unanswered);
-        let app = App::elsewhere(self.session, cwd, client, unanswered);
-        self.shown_in(app, view)
-    }
-
-    /// `app` with the session of the tab in it.
-    pub(crate) fn shown_in(&self, mut app: App, view: SessionView) -> App {
+        let mut app = App::on(self.session(), cwd, client, unanswered);
         app.queue.set_shared(self.queue.clone());
         app.show_told(view);
         app
@@ -716,13 +711,14 @@ mod tests {
     use super::super::port::Acked;
     use super::super::shared_queue::{Posted, QueueFeed};
     use super::*;
-    use crate::app::elsewhere::{YOLO_NOT_TAKEN_MSG, model_not_taken, policy};
+    use crate::app::host::{YOLO_NOT_TAKEN_MSG, model_not_taken};
+    use crate::app::session::policy;
     use crate::app::tests::{enter_runtime, open_pack_review, plugin_writes, test_app};
     use crate::app::{Mode as AppMode, Msg, NOT_HERE_MSG, QueuedMessage};
     use crate::components::command::BUILTIN_COMMANDS;
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{
-        Action, ActionDiscriminants, DisplayRole, Reach, Status, buffer_text, key,
+        Action, ActionDiscriminants, DisplayRole, Needs, Status, buffer_text, key,
     };
     use crate::storage_writer::StorageWriter;
 
@@ -771,6 +767,7 @@ mod tests {
     const WRONG_MACHINE: &str = "acts on the machine of the tab";
     const BLANK: &str = "the test opens a new app on it";
     const NOT_RUN: &str = "the user typed a shell line";
+    const NO_PICK: &str = "the user picked a model";
     const SHOWN_LINE: &str = "! make";
     const HIDDEN_LINE: &str = "!! make";
     const MAKE: &str = "make";
@@ -891,8 +888,10 @@ mod tests {
                 storage_writer: Arc::new(writer),
                 ui_config: UiConfig::default(),
                 input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
-                host: HOST.into(),
+                picker_memory: Arc::default(),
+                host: Some(HOST.into()),
                 link: link.subscribe(),
+                own_host: None,
             };
             let unanswered = Arc::<Unanswered>::default();
             let (queue, feed, posted) = queue(Some(Start {
@@ -901,7 +900,7 @@ mod tests {
                 said: super::said(&view),
             }));
             let id = SESSION.parse().unwrap();
-            let mut app = App::elsewhere(id, Path::new(CWD), client, Arc::clone(&unanswered));
+            let mut app = App::on(id, Path::new(CWD), client, Arc::clone(&unanswered));
             app.queue.set_shared(queue.clone());
             app.show_told(view);
             Self {
@@ -969,7 +968,16 @@ mod tests {
             for typed in "secret".chars() {
                 self.app.update(Msg::Key(key(KeyCode::Char(typed))));
             }
-            self.app.update(Msg::Key(key(KeyCode::Enter)));
+            self.pick_model();
+        }
+
+        /// Enter in the model picker, and what the event loop does about it.
+        fn pick_model(&mut self) {
+            let actions = self.app.update(Msg::Key(key(KeyCode::Enter)));
+            let Ok([Action::ChangeModel(model)]) = <[Action; 1]>::try_from(actions) else {
+                panic!("{NO_PICK}");
+            };
+            self.app.change(ConfigChange::Model { model });
         }
 
         /// Enter on `line`, and what the event loop does about it.
@@ -1038,19 +1046,20 @@ mod tests {
         }
     }
 
-    /// Whether the event loop acts on this machine for it, whatever [`Action::reach`] says.
+    /// Whether the event loop acts on this machine for it, whatever [`Action::needs`] says.
     /// No wildcard, so a new one has to pick.
     fn acts_here(action: &Action) -> bool {
         match action {
-            Action::ChangeModel(_)
-            | Action::RebuildModel
+            Action::RebuildModel
             | Action::RefreshProvider { .. }
             | Action::AssignTier(..)
             | Action::UnassignTier(..)
             | Action::OpenUrl(_)
             | Action::PreparePack(_) => true,
             // The editor gets the text of the input box, which is of this machine, or a copy.
-            Action::EditInputInEditor
+            // A model is kept here only for an own host, see `SpawnCtx::pick_model`.
+            Action::ChangeModel(_)
+            | Action::EditInputInEditor
             | Action::EditForPlugin { .. }
             | Action::SendMessage(_)
             | Action::ShellCommand { .. }
@@ -1185,7 +1194,7 @@ mod tests {
         for typed in "sonnet".chars() {
             there.app.update(Msg::Key(key(KeyCode::Char(typed))));
         }
-        assert!(there.app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+        there.pick_model();
         let model = KNOWN_MODEL.to_owned();
         assert_eq!(there.changes(), [ConfigChange::Model { model }]);
         assert_eq!(there.changes(), []);
@@ -1292,9 +1301,10 @@ mod tests {
     }
 
     /// The host names the plan file, and no file of this machine is taken for it.
-    #[test]
-    fn the_host_picks_the_plan_file() {
-        let mut there = There::open(view_with(config()));
+    #[test_case(There::open ; "on_another_host")]
+    #[test_case(There::here ; "in_this_process")]
+    fn the_host_picks_the_plan_file(open: fn(SessionView) -> There) {
+        let mut there = open(view_with(config()));
         there.app.update(Msg::Key(key(KeyCode::Tab)));
         let plan = |path: Option<&str>| Mode::Plan {
             path: path.map(PathBuf::from),
@@ -1389,7 +1399,7 @@ mod tests {
                     "{name} {args} {WRONG_MACHINE}"
                 );
                 let is_run = args.split_whitespace().count() <= command.max_args;
-                if command.reach == Reach::NotYet && is_run && (command.bang || !bang) {
+                if command.needs == Needs::OwnHost && is_run && (command.bang || !bang) {
                     assert_eq!(there.flash(), NOT_HERE_MSG, "{name}");
                     assert!(actions.is_empty(), "{name}");
                     assert_eq!(there.app.exit_request, crate::components::ExitRequest::None);
@@ -2084,7 +2094,7 @@ mod tests {
         ]
     }
 
-    /// The event loop does nothing for one that is [`Reach::NotYet`].
+    /// Without an own host the event loop does nothing but say so.
     #[test]
     fn whatever_acts_on_this_machine_is_refused() {
         let actions = one_of_each();
@@ -2092,9 +2102,12 @@ mod tests {
         let missing = ActionDiscriminants::iter().filter(|it| !covered.contains(it));
         assert_eq!(missing.collect::<Vec<_>>(), [], "{NOT_COVERED}");
         for action in &actions {
-            let is_refused = action.reach() == Reach::NotYet;
+            let mut there = There::open(view_with(config()));
+            let is_refused = !there.app.meets(action.needs());
             let name = ActionDiscriminants::from(action);
             assert_eq!(is_refused, acts_here(action), "{name:?}");
+            let said = if is_refused { NOT_HERE_MSG } else { "" };
+            assert_eq!(there.flash(), said, "{name:?}");
         }
     }
 
@@ -2206,11 +2219,13 @@ mod tests {
     }
 
     /// Nobody reads what a tab posts then, so nothing may look sent.
-    #[test]
-    fn a_session_that_is_over_takes_nothing() {
-        let mut there = There::open(running_call());
+    #[test_case(There::open ; "on_another_host")]
+    #[test_case(There::here ; "in_this_process")]
+    fn a_session_that_is_over_takes_nothing(open: fn(SessionView) -> There) {
+        let mut there = open(running_call());
         there.app.lose_session(REASON.into());
         assert!(!there.app.is_working());
+        assert!(there.app.link_trouble().is_some());
         assert!(there.screen().contains(REASON));
         for line in [PROMPT, "/compact", "/btw what"] {
             there.app.input_box.set_input(line);

@@ -22,13 +22,13 @@ use maki_acp::daemon::{self, HostDialer, Launcher, Place, canonical};
 use maki_acp::remote_host::{DialedReader, DialedWriter};
 use maki_acp::router::{plain_line, plain_text, quoted};
 use maki_acp::{AttachParams, Dialer, RELAYED_ENV, RemoteHost};
-use maki_agent::CancelToken;
 use maki_agent::child_guard::sigkill_process_group;
+use maki_agent::{CancelToken, UiWaker};
 use maki_protocol::{ApiError, StartConfig};
 use maki_server::persist::StorageWriter;
 use maki_storage::last_remote::{persist_last_remote, read_last_remote};
 use maki_storage::{StateDir, paths};
-use maki_ui::{EventLoopParams, HostKind, LeftUi};
+use maki_ui::{EventLoopParams, LeftUi};
 use rustix::process::{Pid, Signal, kill_process, setsid};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 use tokio::io::{
@@ -646,7 +646,10 @@ async fn open_tui(
     Ok(EventLoopParams {
         link: Arc::clone(&host) as _,
         host,
-        kind: HostKind::There(target.host().to_owned()),
+        host_name: Some(target.host().to_owned()),
+        own_host: None,
+        asks: unbounded_channel().1,
+        waker: UiWaker::default(),
         tabs: vec![session.info.into()],
         focused: 0,
         needs_login: false,

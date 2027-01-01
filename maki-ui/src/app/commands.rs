@@ -14,9 +14,9 @@ use super::{
     YOLO_OFF_MSG, YOLO_ON_MSG,
 };
 use crate::agent::shared_queue::mint_key;
-use crate::components::command::ParsedCommand;
+use crate::components::command::{ParsedCommand, needs_of};
 use crate::components::permissions_picker::PermissionsPickerAction;
-use crate::components::{Action, ExitRequest, Status};
+use crate::components::{Action, ExitRequest, Needs, Status};
 
 impl App {
     /// Entry point for `maki.api.run_command`: splits a command line into the
@@ -55,14 +55,12 @@ impl App {
     fn execute_at(&mut self, cmd: ParsedCommand, depth: u8) -> Vec<Action> {
         let offered = self.command_palette.offered(&cmd.name);
         let is_of_a_plugin = offered.is_some_and(|command| command.plugin);
-        if offered.is_some() && self.is_over() {
-            self.flash(self.why_over().into());
+        let needs = match offered {
+            Some(_) => Needs::Session,
+            None => needs_of(&cmd.name),
+        };
+        if !self.meets(needs) {
             return vec![];
-        }
-        if offered.is_none()
-            && let Some(actions) = self.execute_elsewhere(&cmd)
-        {
-            return actions;
         }
         match cmd.name.as_str() {
             "/compact" => {
@@ -284,6 +282,8 @@ impl App {
                 self.flash(self.context_status());
                 return vec![];
             }
+            // It writes a settings file.
+            ["model", ..] if !self.meets(Needs::OwnHost) => return vec![],
             ["model", arg] => return self.cmd_context_model(arg),
             [arg] if arg != "model" => arg,
             _ => {

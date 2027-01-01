@@ -90,9 +90,10 @@ impl App {
     }
 
     /// Whether `key` is an `@` that starts a word, which goes into the box and opens the
-    /// file picker over it. Where plugins reach the box, one of them completes it there.
+    /// file picker over it. A plugin in the process of its host reaches the box and completes
+    /// it there.
     pub(super) fn starts_mention(&mut self, key: KeyEvent) -> bool {
-        if self.elsewhere.is_none() {
+        if self.own_host.is_some() {
             return false;
         }
         let is_typed = key.code == KeyCode::Char(MENTION)

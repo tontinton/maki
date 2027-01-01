@@ -166,8 +166,8 @@ impl App {
     }
 
     /// What the chat input does with a paste no one else took: a line that is
-    /// an image path attaches the image, otherwise the text goes in. On a tab of another
-    /// host a path of no file here is one there, so it stays text.
+    /// an image path attaches the image, otherwise the text goes in. Without an own host
+    /// a path of no file here is one there, so it stays text.
     pub(super) fn builtin_paste(&mut self, text: &str) {
         // A finished tab has no input box, so the paste goes to the main
         // chat, the way typed keys do.
@@ -178,7 +178,7 @@ impl App {
         let mut any_image = false;
         for line in text.lines() {
             if let Some((path, media_type)) = image::try_parse_image_path(line)
-                && (self.elsewhere.is_none() || path.is_file())
+                && (self.own_host.is_some() || path.is_file())
             {
                 self.start_file_image_paste(path, media_type);
                 any_image = true;
@@ -396,5 +396,15 @@ impl App {
                 Rect::new(a.x, a.y, a.width.saturating_sub(1), a.height)
             })
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+impl App {
+    pub(crate) fn thumb_of_the_form(&self) -> Option<(u16, u16)> {
+        let mut targets = self.scroll_targets.iter();
+        let form = targets.find(|target| target.owner == ScrollOwner::Form)?;
+        let mut rows = form.area.rows().map(|row| row.y);
+        Some((form.area.x, rows.find(|row| form.holds_thumb(*row))?))
     }
 }

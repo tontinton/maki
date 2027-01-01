@@ -460,6 +460,14 @@ impl App {
         self.follow(Told { event, run: None }, |_| {});
     }
 
+    /// The one thing of plan mode that a tab does itself whose session was not opened by a
+    /// request.
+    pub(super) fn name_plan_alone(&mut self) {
+        if !self.alone.is_hosted || self.mailbox.is_some() {
+            self.state.plan.allocate_path(&self.storage);
+        }
+    }
+
     fn plan_on_disk(&self) -> Option<String> {
         fs::read_to_string(self.state.plan.path()?).ok()
     }

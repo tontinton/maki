@@ -79,7 +79,7 @@ impl App {
                 session: session.clone(),
                 focus: *focus,
             },
-            UiAsk::Edit { text: None, .. } if self.host_windows.host.is_some() => {
+            UiAsk::Edit { text: None, .. } if self.own_host.is_none() => {
                 let why = NO_TEXT.to_owned();
                 return self.answer_call(call, UiAnswer::Refused { why });
             }
