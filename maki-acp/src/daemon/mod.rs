@@ -21,7 +21,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use color_eyre::eyre::{Context, bail};
 use maki_agent::child_guard::sigkill_process_group;
-use maki_protocol::{Ending, ListFilter, SessionSummary};
+use maki_protocol::{ListFilter, SessionSummary, Stays};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -68,12 +68,9 @@ pub struct Status {
 
 impl Status {
     /// What it says to [`Wants::EndIfIdle`].
-    pub(crate) fn ending(self) -> Ending {
-        match (self.is_busy, self.unsaved.is_empty()) {
-            (false, _) => Ending::Ends,
-            (true, true) => Ending::Works,
-            (true, false) => Ending::Unsaved(self.unsaved),
-        }
+    pub(crate) fn stays(self) -> Option<Stays> {
+        let unsaved = self.unsaved;
+        self.is_busy.then_some(Stays { unsaved })
     }
 }
 
@@ -186,25 +183,26 @@ pub async fn live_sessions(place: &Place) -> color_eyre::Result<Vec<SessionSumma
     Ok(sessions)
 }
 
-/// Ends the host at `place` unless it has work, and returns once it saved its sessions.
-pub async fn stop_if_idle(place: &Place) -> color_eyre::Result<Ending> {
+/// Ends the host at `place` unless it has work, and returns once it saved its sessions, or why
+/// it stays.
+pub async fn stop_if_idle(place: &Place) -> color_eyre::Result<Option<Stays>> {
     let status = ask(place, STATUS, Wants::EndIfIdle).await?;
     is_ended(place, status).await
 }
 
 /// [`stop_if_idle`] for the very host behind `stream`, never one that took its place.
-async fn renew(place: &Place, stream: UnixStream) -> color_eyre::Result<Ending> {
+async fn renew(place: &Place, stream: UnixStream) -> color_eyre::Result<Option<Stays>> {
     let status = ask_on(stream, STATUS, Wants::EndIfIdle).await?;
     is_ended(place, status).await
 }
 
-async fn is_ended(place: &Place, status: Status) -> color_eyre::Result<Ending> {
+async fn is_ended(place: &Place, status: Status) -> color_eyre::Result<Option<Stays>> {
     let pid = status.pid;
-    let ending = status.ending();
-    if ending == Ending::Ends && !is_gone_within(place, pid, SHUTDOWN_GRACE).await {
+    let stays = status.stays();
+    if stays.is_none() && !is_gone_within(place, pid, SHUTDOWN_GRACE).await {
         bail!("the host does not end, see {}", place.log().display());
     }
-    Ok(ending)
+    Ok(stays)
 }
 
 /// Ends the host at `place` whatever it does, and returns once its process is gone. One

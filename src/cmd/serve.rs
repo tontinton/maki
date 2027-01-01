@@ -14,7 +14,7 @@ use maki_acp::router::quoted;
 use maki_agent::tools::ToolRegistry;
 use maki_config::{StorageConfig, TelemetryConfig, TrustConfig, UiConfig};
 use maki_lua::{InitFiles, Interaction, PluginHost};
-use maki_protocol::{Ending, plain_line};
+use maki_protocol::plain_line;
 use maki_storage::id::MakiId;
 use maki_storage::{StateDir, eprintln, paths, println};
 
@@ -170,15 +170,15 @@ pub async fn renew_under(state: &StateDir, root: &Path) {
     let ended = join_all(hosts.iter().map(|(place, _)| daemon::stop_if_idle(place))).await;
     for ((_, holder), ended) in hosts.iter().zip(ended) {
         let (why, price) = match ended {
-            Ok(Ending::Ends) => continue,
-            Ok(Ending::Unsaved(titles)) => (
+            Ok(None) => continue,
+            Ok(Some(stays)) if !stays.unsaved.is_empty() => (
                 format!(
                     "stays, as its disk refused these sessions: {}",
-                    listed(&titles)
+                    listed(&stays.unsaved)
                 ),
                 "loses them",
             ),
-            Ok(Ending::Works) | Err(_) => ("is at work".to_owned(), "cuts its run off"),
+            Ok(Some(_)) | Err(_) => ("is at work".to_owned(), "cuts its run off"),
         };
         let folder = holder.folder.display();
         eprintln!(

@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use maki_agent::{CancelToken, CancelTrigger};
 use maki_protocol::{
     ApiError, AskAnswer, AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey,
-    Ending, ExcludedTools, OpenSession, PermissionAnswer, Policy, PromptInput, QuestionMode,
-    SessionApi, SessionEvent, SessionId, StartConfig, Subscriber, SubscriptionId,
+    ExcludedTools, OpenSession, PermissionAnswer, Policy, PromptInput, QuestionMode, SessionApi,
+    SessionEvent, SessionId, StartConfig, Stays, Subscriber, SubscriptionId,
 };
 use maki_server::testing::sessions::{block, log_in};
 use maki_server::testing::{ScriptedProvider, Turn, Watch, guarded_call, local_host};
@@ -337,17 +337,10 @@ async fn a_host_is_renewed_unless_it_works(turn: Turn, ends: bool) {
     assert_eq!((said.sessions, said.is_busy), (1, !ends));
     assert_eq!(live_sessions(&place).await.unwrap()[0].id, session);
 
-    assert_eq!(stop_if_idle(&place).await.unwrap(), ending(ends));
+    assert_eq!(stop_if_idle(&place).await.unwrap().is_none(), ends);
 
     assert_eq!(place.holder().await.is_none(), ends);
     assert_eq!(connect(place.socket()).await.is_err(), ends);
-}
-
-fn ending(ends: bool) -> Ending {
-    match ends {
-        true => Ending::Ends,
-        false => Ending::Works,
-    }
 }
 
 /// Its disk is full, say. The next host would know nothing of the session.
@@ -363,12 +356,10 @@ async fn a_host_stays_for_a_session_its_disk_refused() {
     let failed = |event: &SessionEvent| matches!(event, SessionEvent::Notice { .. });
     watch.find(|told| failed(&told.event).then_some(())).await;
 
-    let Ok(Ending::Unsaved(titles)) = client.end_if_idle().await else {
-        panic!("{ENDED_EARLY}");
-    };
+    let stays = client.end_if_idle().await.unwrap().expect(ENDED_EARLY);
 
-    assert_eq!(titles.len(), 1);
-    assert_eq!(status(&rig.place()).await.unwrap().unsaved, titles);
+    assert_eq!(stays.unsaved.len(), 1);
+    assert_eq!(status(&rig.place()).await.unwrap().unsaved, stays.unsaved);
 }
 
 /// As a `/reload` in a TUI there asks it. That one then dials the next host.
@@ -386,7 +377,8 @@ async fn a_client_has_its_host_end_unless_it_works(turn: Turn, ends: bool) {
         watch.run_ended().await;
     }
 
-    assert_eq!(client.end_if_idle().await, Ok(ending(ends)));
+    let stays = (!ends).then(Stays::default);
+    assert_eq!(client.end_if_idle().await, Ok(stays));
 
     match ends {
         true => timeout(HANG_GUARD, served.ended)

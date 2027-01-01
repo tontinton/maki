@@ -223,7 +223,7 @@ impl Launcher {
                         // Once, or a host that stays would be asked for good.
                         renews = false;
                         match renew(place, stream).await {
-                            Ok(ending) => info!(?ending, "met a host of another wire"),
+                            Ok(stays) => info!(?stays, "met a host of another wire"),
                             Err(error) => warn!(%error, "could not end a host of another wire"),
                         }
                         continue;

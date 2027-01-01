@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maki_protocol::{
-    ApiError, Ending, ListFilter, LiveState, Mode, OpenSession, RejectCode, SessionApi, SessionId,
+    ApiError, ListFilter, LiveState, Mode, OpenSession, RejectCode, SessionApi, SessionId,
     SessionInfo, SessionSummary, StartConfig, TrustGrant,
 };
 use tokio::time::Instant;
@@ -70,16 +70,17 @@ pub(crate) async fn renew(
             TrustGrant::NothingToTrust => return Ok(Some(NOTHING_TO_TRUST_MSG.into())),
         });
     }
-    let stays = match host.end_if_idle().await? {
-        Ending::Ends => return Ok(said),
-        Ending::Unsaved(titles) => clean(&format!("{NOT_SAVED} {}", titles.join(", "))),
-        Ending::Works => {
-            let live = ListFilter {
-                live_only: true,
-                ..ListFilter::default()
-            };
-            at_work(&host.list(live).await?)
-        }
+    let Some(stays) = host.end_if_idle().await? else {
+        return Ok(said);
+    };
+    let stays = if stays.unsaved.is_empty() {
+        let live = ListFilter {
+            live_only: true,
+            ..ListFilter::default()
+        };
+        at_work(&host.list(live).await?)
+    } else {
+        clean(&format!("{NOT_SAVED} {}", stays.unsaved.join(", ")))
     };
     Ok(Some(match said {
         Some(said) => format!("{said}. {stays}"),
@@ -212,7 +213,7 @@ mod tests {
 
     use async_trait::async_trait;
     use maki_protocol::{
-        Command, CommandAck, CommandKey, Draft, HostInfo, SameProcess, SessionTotals,
+        Command, CommandAck, CommandKey, Draft, HostInfo, SameProcess, SessionTotals, Stays,
         SubscribeRequest, Subscription, SubscriptionId,
     };
     use maki_storage::id::MakiId;
@@ -234,8 +235,7 @@ mod tests {
     struct Stub {
         lasts: Duration,
         asked: AtomicU32,
-        /// `None` for one that ends.
-        stays: Option<Ending>,
+        stays: Option<Stays>,
         live: Vec<SessionSummary>,
         ended: AtomicU32,
     }
@@ -259,9 +259,9 @@ mod tests {
             Ok(TrustGrant::Granted { files })
         }
 
-        async fn end_if_idle(&self) -> Result<Ending, ApiError> {
+        async fn end_if_idle(&self) -> Result<Option<Stays>, ApiError> {
             self.ended.fetch_add(1, Ordering::Relaxed);
-            Ok(self.stays.clone().unwrap_or(Ending::Ends))
+            Ok(self.stays.clone())
         }
 
         async fn send(
@@ -327,8 +327,13 @@ mod tests {
         assert_eq!(asked.unwrap_or(times), times);
     }
 
-    fn unsaved() -> Ending {
-        Ending::Unsaved(vec![TITLE.into()])
+    fn works() -> Option<Stays> {
+        Some(Stays::default())
+    }
+
+    fn cannot_save() -> Option<Stays> {
+        let unsaved = vec![TITLE.into()];
+        Some(Stays { unsaved })
     }
 
     fn live(state: LiveState) -> Vec<SessionSummary> {
@@ -344,13 +349,13 @@ mod tests {
 
     /// Others may work there, so he hears on what.
     #[test_case(None, LiveState::Idle, None ; "nothing_works")]
-    #[test_case(Some(Ending::Works), LiveState::Running, Some(TITLE) ; "a_run")]
-    #[test_case(Some(Ending::Works), LiveState::RequiresAction, Some(TITLE) ; "a_question")]
-    #[test_case(Some(Ending::Works), LiveState::Idle, Some(IN_THE_BACKGROUND) ; "a_background_task")]
-    #[test_case(Some(unsaved()), LiveState::Idle, Some(TITLE) ; "a_disk_that_took_no_session")]
+    #[test_case(works(), LiveState::Running, Some(TITLE) ; "a_run")]
+    #[test_case(works(), LiveState::RequiresAction, Some(TITLE) ; "a_question")]
+    #[test_case(works(), LiveState::Idle, Some(IN_THE_BACKGROUND) ; "a_background_task")]
+    #[test_case(cannot_save(), LiveState::Idle, Some(TITLE) ; "a_disk_that_took_no_session")]
     #[tokio::test]
     async fn a_reload_there_says_what_holds_it_up(
-        stays: Option<Ending>,
+        stays: Option<Stays>,
         state: LiveState,
         names: Option<&str>,
     ) {

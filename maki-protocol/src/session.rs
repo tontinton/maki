@@ -87,9 +87,9 @@ pub trait SessionApi: Send + Sync {
             feature: feature::TERMINAL.into(),
         })
     }
-    /// Ends the process of the host, unless that ends somebody's work too. Its clients dial the
-    /// next one. Out of reach this fails at once, as it must not act late.
-    async fn end_if_idle(&self) -> Result<Ending, ApiError> {
+    /// Ends the process of the host, unless that ends somebody's work too, and says why it stays.
+    /// Its clients dial the next one. Out of reach this fails at once, as it must not act late.
+    async fn end_if_idle(&self) -> Result<Option<Stays>, ApiError> {
         Err(ApiError::Unsupported {
             feature: END_IF_IDLE.into(),
         })
@@ -373,14 +373,12 @@ pub struct Offer {
     pub stale: bool,
 }
 
-/// What [`SessionApi::end_if_idle`] came to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Ending {
-    Ends,
-    /// It stays for what works there.
-    Works,
-    /// It stays for the sessions of these titles, which its disk refused. They would be lost.
-    Unsaved(Vec<String>),
+/// Why a host does not end by [`SessionApi::end_if_idle`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stays {
+    /// The titles of the sessions that its disk refused, and that would be lost. Without any it
+    /// stays for what works there.
+    pub unsaved: Vec<String>,
 }
 
 /// What [`SessionApi::trust`] did.
