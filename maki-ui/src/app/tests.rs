@@ -1,3 +1,4 @@
+use super::attention::turn_response;
 use super::commands::{
     BTW_USAGE_MSG, FAST_OFF_MSG, FAST_ON_MSG, FAST_UNSUPPORTED_MSG, WORKFLOW_OFF_MSG,
     WORKFLOW_ON_MSG, YOLO_OFF_MSG, YOLO_ON_MSG,
@@ -954,7 +955,7 @@ fn submit_during_streaming_queues_message() {
     app.update(Msg::Key(key(KeyCode::Char('b'))));
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(actions.is_empty());
-    assert_eq!(app.queue.tab.len(&app.view), 1);
+    assert_eq!(app.queue.tab.panel_len(&app.view), 1);
 }
 
 #[test]
@@ -1077,9 +1078,12 @@ pub(super) fn stop_of(task: &str) -> Command {
     Command::TaskStop { call }
 }
 
-pub(super) fn cancel_of(subagent: &str) -> Command {
-    let call = ToolCallId(subagent.into());
-    let target = CancelTarget::Tool { call };
+/// What stops the subagent that `call` started, by the name the host gave it.
+pub(super) fn cancel_of(app: &App, call: &str) -> Command {
+    let call = ToolCallId(call.into());
+    let child = app.view.tasks_of(&call).next().expect(call.0.as_str());
+    let child = child.origin.child.clone();
+    let target = CancelTarget::Subagent { child };
     Command::Cancel { target }
 }
 
@@ -9518,6 +9522,31 @@ fn tab_composed_in_init_lua_accepts_a_completion_or_falls_back(
     assert_ne!(app.state.mode(), mode, "the built-in Tab toggled the mode");
 }
 
+const VIM_TOOK_IT: &str = "vim took it";
+
+/// The popup is up, but the keys of normal mode are of the plugin that has one.
+#[test_case("<Down>", key(KeyCode::Down) ; "down")]
+#[test_case("<CR>", key(KeyCode::Enter) ; "enter")]
+#[test_case("<Esc>", key(KeyCode::Esc) ; "esc")]
+#[test_case("<C-n>", KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL) ; "ctrl_n")]
+fn in_normal_mode_the_popup_leaves_its_keys_alone(bound: &str, pressed: KeyEvent) {
+    let bind = format!(
+        r#"maki.keymap.set("n", "{bound}", function() maki.ui.flash("{VIM_TOOK_IT}") end)"#
+    );
+    let (_host, mut app, mut ui) = plugin_app("vim", &bind);
+    type_keys(&mut app, "$re");
+    answer_popup(&mut app);
+    set_mode(&app.keymap_reader, InputMode::Normal);
+
+    app.update(Msg::Key(pressed));
+    assert_eq!(serve_handler(&mut app, &mut ui).0, [VIM_TOOK_IT]);
+    assert_eq!(app.input_box.buffer.value(), "$re");
+
+    set_mode(&app.keymap_reader, InputMode::Insert);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(app.input_box.buffer.value(), format!("{POPUP_ROW} "));
+}
+
 /// A vim plugin's `u`. In normal mode the key itself would never edit, so
 /// only the action can, and its answer travels back to the handler.
 const UNDO_PLUGIN: &str = r#"
@@ -10917,7 +10946,8 @@ fn double_esc_in_subagent_cancels_subagent() {
     let mut app = app_with_active_subagent();
     app.last_esc = Some(Instant::now());
     app.update(Msg::Key(key(KeyCode::Esc)));
-    assert_eq!(app.sent(), [cancel_of(TASK_ID)]);
+    let cancel = cancel_of(&app, TASK_ID);
+    assert_eq!(app.sent(), [cancel]);
     assert!(app.chats[1].is_finished());
     assert_eq!(app.chats[1].last_message_text(), CANCELLED_TEXT);
 }
@@ -10942,7 +10972,8 @@ fn esc_in_main_chat_with_active_subagent_no_cancel() {
     app.last_esc = Some(Instant::now());
     app.update(Msg::Key(key(KeyCode::Esc)));
     assert_eq!(app.cancels(), 1);
-    assert!(!app.sent().contains(&cancel_of(TASK_ID)));
+    let cancel = cancel_of(&app, TASK_ID);
+    assert!(!app.sent().contains(&cancel));
 }
 
 #[test]
@@ -10955,7 +10986,8 @@ fn multiple_subagents_cancel_one_other_unaffected() {
     app.last_esc = Some(Instant::now());
     app.update(Msg::Key(key(KeyCode::Esc)));
 
-    assert_eq!(app.sent(), [cancel_of("task2")]);
+    let cancel = cancel_of(&app, "task2");
+    assert_eq!(app.sent(), [cancel]);
     let task1_idx = *app.chat_index.get(TASK_ID).unwrap();
     assert!(!app.chats[task1_idx].is_finished());
     assert!(app.chats[app.active_chat].is_finished());

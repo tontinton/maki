@@ -92,6 +92,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::AppSession;
     use crate::agent::shared_queue::{Asked, open_run};
+    use crate::app::SessionStatus;
     use crate::app::tasks::TaskStatus;
     use crate::app::tests::{
         MOVED_ID, RESEARCH_NAME, SLOW_TOOL, WORK_BESIDE, cancel_app, drawn_chats, enter_runtime,
@@ -103,7 +104,6 @@ pub(crate) mod tests {
     use crate::components::keybindings::key as bound;
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{Action, DisplayRole, ExitRequest, Status, key};
-    use crate::event_loop::SessionStatus;
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     /// The agent counts its runs.
@@ -923,7 +923,7 @@ maki.api.register_tool({
             let ends = |event: &SessionEvent| matches!(event, SessionEvent::RunEnded { .. });
             in_run = is_told(&update, starts) || (in_run && !is_told(&update, ends));
             assert!(app.is_working(), "{READS_IDLE}");
-            let _ = take(app, vec![update]);
+            take(app, vec![update]);
             assert!(!in_run || app.status == Status::Streaming, "{READS_IDLE}");
         }
     }

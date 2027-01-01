@@ -134,7 +134,7 @@ A session never asks about trust once it runs, and neither does a reconnect. Whe
 
 `/tasks` (`Ctrl+X`) lists the main chat, the tasks that run and those that ended. `Enter` opens the tab of one, and `Ctrl+S` stops it. A call of a moved `batch` cannot stop alone, so Maki asks before it stops the whole batch.
 
-`@` at the start of a word and `Ctrl+S` search the files of the folder on the host, without those `.gitignore` leaves out. The host sends the 100 best matches for what you typed so far, so a large repository is no slower on a thin link. The todo list of the agent shows above the input until a turn finishes with nothing left to do on it, and `Ctrl+T` hides it. After the host restarted, it shows again once the agent writes the list anew.
+`@` at the start of a word opens the same [popup](/docs/context/#pointing-at-a-file-with) as in a local session, and `Ctrl+S` the file picker. Both search the files of the folder on the host, without those `.gitignore` leaves out. The host sends the 100 best matches for what you typed so far, so a large repository is no slower on a thin link. The todo list of the agent shows above the input until a turn finishes with nothing left to do on it, and `Ctrl+T` hides it. After the host restarted, it shows again once the agent writes the list anew.
 
 `/usage` shows the tokens and the cost of the session by model, and what is left of your plans. The host asks the providers for that with its own login. Providers go by the names that the `providers.toml` of the host [gives them](/docs/providers/).
 
@@ -178,7 +178,7 @@ Maki says so when you try something that does not work on a remote session yet:
 | Tiers in `/model`, `/context model` | Run `maki` in `/terminal`, then `/reload` |
 | Signing in to an MCP server | Run `maki mcp auth NAME` in `/terminal` |
 
-The host's plugins run there, and your TUI draws their windows, lists, keymaps, hint lines and commands. Plugins of this machine do not run in a remote session. `@` opens the file picker, without the sources of plugins.
+The host's plugins run there, and your TUI draws their windows, lists, keymaps, hint lines and commands. Plugins of this machine do not run in a remote session. The popup of `@` also shows what [completion sources](/docs/hooks/#completion-sources) on the host offer, and the `completion` settings of the host apply.
 
 When a host opens a stored session, its plugins draw a call again once its row comes into view, so it looks as it did before. In a very long session the oldest calls show their output as plain text. Notes that a plugin put beside a result, like the number of matches of a `grep`, are not stored and become a count of lines. The same goes for a session that a plain `maki -c` opens. The lines an edit added and removed, and the turns and calls of a subagent that ended in its turn, stay.
 

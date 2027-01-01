@@ -579,6 +579,18 @@ expression: catalog()
   "FileSearch": [
     {
       "cwd": "/work",
+      "mention": {
+        "client": "hello",
+        "nth": 1,
+        "session": "3n1JkqdKt4wRBXkNUyC5Ev",
+        "start": 4,
+        "trigger": "@"
+      },
+      "query": "hello"
+    },
+    {
+      "cwd": "/work",
+      "mention": null,
       "query": "hello"
     }
   ],
@@ -640,6 +652,25 @@ expression: catalog()
   "FoundFiles": [
     {
       "complete": true,
+      "offers": {
+        "complete": true,
+        "max_items": 10,
+        "rows": [
+          {
+            "above_files": true,
+            "label": "hello",
+            "stale": true,
+            "text": "hello"
+          }
+        ]
+      },
+      "paths": [
+        "/work/src/main.rs"
+      ]
+    },
+    {
+      "complete": true,
+      "offers": null,
       "paths": [
         "/work/src/main.rs"
       ]
@@ -860,6 +891,15 @@ expression: catalog()
       "type": "needs_auth"
     }
   ],
+  "Mention": [
+    {
+      "client": "hello",
+      "nth": 1,
+      "session": "3n1JkqdKt4wRBXkNUyC5Ev",
+      "start": 4,
+      "trigger": "@"
+    }
+  ],
   "MessageId": [
     "m-1"
   ],
@@ -955,6 +995,39 @@ expression: catalog()
     {
       "name": "<C-n>",
       "value": "hello"
+    }
+  ],
+  "Offer": [
+    {
+      "above_files": true,
+      "label": "hello",
+      "stale": true,
+      "text": "hello"
+    },
+    {
+      "above_files": true,
+      "label": null,
+      "stale": true,
+      "text": "hello"
+    }
+  ],
+  "Offers": [
+    {
+      "complete": true,
+      "max_items": 10,
+      "rows": [
+        {
+          "above_files": true,
+          "label": "hello",
+          "stale": true,
+          "text": "hello"
+        }
+      ]
+    },
+    {
+      "complete": true,
+      "max_items": 10,
+      "rows": []
     }
   ],
   "OpenPick": [

@@ -249,13 +249,13 @@ fn write_overrides(out: &mut String) {
          is disabled, it returns `nil` and the binding moves on.\n\n",
     );
     out.push_str(
-        "`completion.accept` writes file paths into the input, so calling it \
-         needs `fs_read`, `input` and `session_read` in \
+        "`completion.accept` writes file paths into the input that Enter then \
+         sends, so calling it needs these permissions in \
          `~/.config/maki/plugin.toml` (see \
          [plugin permissions](/docs/lua-api/#plugin-permissions)):\n\n",
     );
     out.push_str(
-        "```toml\n[permissions]\nfs_read = true\ninput = true\nsession_read = true\n```\n\n",
+        "```toml\n[permissions]\nfs_read = true\ninput = true\nsession_read = true\nagent = true\nsession_write = true\n```\n\n",
     );
     out.push_str(
         "Without them the action returns `nil`, `Tab` switches between plan and \

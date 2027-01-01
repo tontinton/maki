@@ -87,7 +87,6 @@ use crate::components::status_bar::StatusBar;
 use crate::components::theme_picker::ThemePicker;
 use crate::components::usage_modal::UsageModal;
 use crate::components::{Action, ExitRequest, Overlay, RetryInfo, Status, scrollbar};
-use crate::event_loop::RunNotificationState;
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::text_buffer::{RuleSet, Writers};
@@ -97,7 +96,7 @@ use maki_agent::Envelope;
 pub(crate) use crate::agent::QueuedMessage;
 #[cfg(test)]
 pub(crate) use answers::NotTaken;
-pub(crate) use attention::{Attention, Notification, normalize_preview, turn_response};
+pub(crate) use attention::{Attention, Notification, RunNotificationState, SessionStatus};
 pub use commands::ByUser;
 #[cfg(test)]
 pub(crate) use host::NOT_HERE_MSG;

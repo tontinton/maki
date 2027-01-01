@@ -3377,6 +3377,7 @@ mod bundled_manifests {
     const DISABLED_WAKE: &str = "false";
     const CREATE_AUTOCMD: &str = "maki.api.create_autocmd";
     const CTX_BACKGROUND: &str = "ctx:background";
+    const PRICE_OPTION: &str = "capability = {";
     const SET_SLOT_CALL: &str = "maki.api.set_slot(";
     /// Slots a bundled plugin declares with a capability, mirroring their
     /// `maki.api.declare_slot` call.
@@ -3559,6 +3560,12 @@ mod bundled_manifests {
             })
     }
 
+    /// What callers of its actions and layers on its slots have to hold.
+    fn prices(source: &str) -> impl Iterator<Item = &str> {
+        let lists = source.split(PRICE_OPTION).skip(1);
+        lists.filter_map(|rest| rest.split_inclusive('}').next())
+    }
+
     fn layered_slots(source: &str) -> impl Iterator<Item = &str> {
         source.match_indices(SET_SLOT_CALL).filter_map(|(at, _)| {
             let name = source[at + SET_SLOT_CALL.len()..]
@@ -3669,6 +3676,15 @@ mod bundled_manifests {
                     needed
                         .entry(Permission::Agent)
                         .or_insert_with(|| CTX_BACKGROUND.to_owned());
+                }
+                // A plugin can only ask a price that it could pay itself.
+                for price in prices(source) {
+                    let named = |it: &Permission| price.contains(&format!("\"{it}\""));
+                    for &permission in Permission::ALL.iter().filter(|it| named(it)) {
+                        needed
+                            .entry(permission)
+                            .or_insert_with(|| format!("{PRICE_OPTION}{price}"));
+                    }
                 }
                 // A plugin slot is priced by whoever declares it, at runtime.
                 for (slot, permission) in PRICED_PLUGIN_SLOTS {

@@ -1657,7 +1657,7 @@ mod tests {
                 FoundFiles { paths: vec![PATH.into()], complete: true, offers: Some(offers()) },
                 FoundFiles { paths: vec![PATH.into()], complete: true, offers: None },
             ],
-            Offers => [offers()],
+            Offers => [offers(), Offers { rows: Vec::new(), ..offers() }],
             Offer => [offer(), Offer { label: None, ..offer() }],
             OpenTerminal => [OpenTerminal {
                 program: TerminalProgram::Shell,

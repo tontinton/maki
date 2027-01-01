@@ -1314,7 +1314,8 @@ mod tests {
     fn stop_tool_task_routes_cancellation_without_changing_focus_or_siblings() {
         let mut app = app_with_two_subagents();
         app.stop_task(TASK_ID).unwrap();
-        assert_eq!(app.sent(), [cancel_of(TASK_ID)]);
+        let cancel = cancel_of(&app, TASK_ID);
+        assert_eq!(app.sent(), [cancel]);
         assert_eq!(app.active_task_id().as_ref(), MAIN_TASK_ID);
         assert_eq!(app.chats[1].task_status(), TaskStatus::Cancelled);
         assert_eq!(app.chats[1].last_message_text(), CANCELLED_TEXT);

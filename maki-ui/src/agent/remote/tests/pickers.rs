@@ -176,9 +176,11 @@ fn a_mention_becomes_a_path_of_the_host(open: fn(SessionView) -> There) {
     type_text(&mut there.app, "main");
     assert_eq!(there.input(), "read @main");
     there.until(|screen| screen.contains(MAIN) && !screen.contains(NOTES));
+    // The question for the files.
+    let _ = there.app.take_actions();
     assert!(there.press(key(KeyCode::Enter)).is_empty());
     assert_eq!(there.input(), format!("read {MAIN} "));
-    let _ = there.app.tick();
+    assert_eq!(there.prompts(), []);
     assert!(!there.screen().contains(FOOTER));
 }
 

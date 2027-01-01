@@ -36,11 +36,11 @@ use super::script::Script;
 use crate::agent::notes::{DROPPED, DROPPED_ON};
 use crate::agent::shared_queue::{Asked, mint_key};
 use crate::agent::{HostUpdate, Left, RemoteTab, TabQueue, tui_subscriber};
+use crate::app::SessionStatus;
 use crate::app::tests::open_pack_review;
 use crate::app::{App, Msg, QueuedMessage};
 use crate::components::rewind_picker::{RewindEntry, RewindPicker, RewindPickerAction};
 use crate::components::{Action, DisplayRole, Status, key};
-use crate::event_loop::SessionStatus;
 
 /// How the text of each prompt of the user starts, and of each of another client.
 pub(super) const OWN_PROMPT: char = 'p';

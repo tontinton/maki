@@ -35,9 +35,9 @@ use super::stored::{Wanted, boxed, check_alone, check_kept};
 use super::world::{CWD, Fired, Tab, World};
 use crate::agent::{Left, RemoteTab};
 use crate::app::App;
+use crate::app::SessionStatus;
 use crate::app::session::policy;
 use crate::app::tests::own_client;
-use crate::event_loop::SessionStatus;
 use crate::{AppSession, TabLeft};
 
 /// A host opens a session only on a model it can look up.

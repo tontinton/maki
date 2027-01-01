@@ -2272,10 +2272,12 @@ the data, since its loop does both. So it stays whole, and only what it shows cr
   `max_args` says how many words one takes, and a line with more is a prompt for the model.
 - **A host whose plugins have no UI** (ACP, the SDK, `-p`) refuses `Command::Ui` as unsupported. A
   window reads as closed at once there, so a plugin that opens one goes on.
-- **The popup of `@` stays with the client**, since it edits the input box. It asks the host for
-  paths (`maki/files`). The host ranks its folder for what was typed and sends the 100 best, as the
-  whole list would be megabytes for a large repository. The client narrows the last answer itself
-  until the next one is there, by the same ranking, so typing does not wait for the link.
+- **The popup of `@` is the client's**, for a host in its process and for any other, since it edits
+  the input box. It asks the host what goes in (`maki/files` with a `mention`). The host ranks its
+  folder for what was typed and sends the 100 best, as the whole list would be megabytes for a large
+  repository. It also asks the completion sources of its plugins and sends their rows (`offers`), or
+  says that nothing completes there. The client narrows the last answer itself until the next one is
+  there, by the same ranking, so typing does not wait for the link or for a plugin.
 - **Tools of plugins** work on any session. A call, its output, its live body (decision 34) and
   the asks it raises (decision 7) are session events.
 
