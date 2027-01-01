@@ -724,6 +724,7 @@ mod tests {
     use maki_protocol::{ToolCallId, ToolStatus};
     use maki_server::HostSettings;
     use maki_server::testing::{Turn, guarded_call, scripted_host};
+    use maki_storage::StateDir;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -893,7 +894,8 @@ mod tests {
             let cwd = TempDir::new().unwrap();
             let (host, state) = scripted_host(script, HostSettings::default());
             let cli = Cli::parse_from(WAKING_ARGS);
-            let session = HeadlessSession::open(host, &cli, cwd.path(), frontend(mode))
+            let storage = StateDir::from_path(state.path().to_path_buf());
+            let session = HeadlessSession::open(host, &cli, cwd.path(), frontend(mode), &storage)
                 .await
                 .expect(NOT_OPENED);
             let (lines, written) = unbounded_channel();

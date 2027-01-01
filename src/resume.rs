@@ -10,18 +10,15 @@ use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Report, eyre};
-use maki_agent::session::StoredSession;
 use maki_otel::emit::{START_CONTINUE, START_FRESH, START_RESUME};
 use maki_protocol::{
-    ApiError, HostInfo, HostLink, LinkState, ListFilter, OpenSession as HostOpen, Policy,
-    RejectCode, SessionApi, SessionId, SessionInfo, StartConfig, plain_line,
+    ApiError, HostLink, LinkState, ListFilter, OpenSession as HostOpen, Policy, RejectCode,
+    SessionApi, SessionId, SessionInfo, StartConfig, plain_line,
 };
-use maki_server::LocalHost;
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
-use maki_storage::sessions::SessionError;
-use maki_ui::{OpenedTab, TabLeft, tab_policy};
-use thiserror::Error;
+use maki_storage::sessions::{SessionClaim, SessionError};
+use maki_ui::{OpenedTab, TabLeft};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
@@ -101,20 +98,6 @@ impl Source {
     }
 }
 
-/// The host cannot open a session, and there is more than one sensible way out.
-#[derive(Debug, Error)]
-#[error("{text}")]
-struct Refused {
-    session: SessionId,
-    text: String,
-}
-
-/// `there` is the command that opens the session where it runs, if that is known.
-fn ways_out(error: &impl Display, there: Option<&str>) -> String {
-    let there = there.map(|command| format!("  {command}  {OPENS_THERE}\n"));
-    format!("{error}\n{}{BUSY_HINT}", there.unwrap_or_default())
-}
-
 /// A session opened on its host, and how it started.
 pub struct Opened {
     pub info: SessionInfo,
@@ -123,16 +106,17 @@ pub struct Opened {
     pub notice: Option<String>,
 }
 
-/// Opens what the flags name on `host`: `-c` resumes the session a person had open last in `cwd`, `-r` the one
-/// named, `--fork-session` or a `--session-id` naming another session forks
+/// Opens what the flags name on `host`: `-c` resumes the session a person had open last in
+/// `cwd`, `-r` the one named, `--fork-session` or a `--session-id` naming another session forks
 /// it, and anything else opens a new one. It works the same on a host in another
-/// process.
+/// process. One of this process has its sessions in `files`.
 pub async fn open(
     host: &dyn SessionApi,
     cli: &Cli,
     cwd: &Path,
     policy: Policy,
     config: StartConfig,
+    files: Option<&StateDir>,
 ) -> Result<Opened> {
     let source = match &cli.resume {
         Some(Some(raw)) => Some(Source::Named(parse_id(raw)?)),
@@ -153,15 +137,14 @@ pub async fn open(
             config: config.clone(),
             mcp_servers: Vec::new(),
         };
-        let info = host
-            .open(request)
-            .await
-            .map_err(|e| refused(e, &host.info(), target.as_ref(), cli.fork_session, None))?;
-        Ok(Opened {
-            info,
-            start_type: START_FRESH,
-            notice: None,
-        })
+        match host.open(request).await {
+            Ok(info) => Ok(Opened {
+                info,
+                start_type: START_FRESH,
+                notice: None,
+            }),
+            Err(e) => Err(refused(e, host, cli, cwd, files).await),
+        }
     };
     let Some(source) = source else {
         return open_new().await;
@@ -202,11 +185,7 @@ pub async fn open(
                 ..open_new().await?
             });
         }
-        Err(e) => {
-            let there = command_there(host, cli, cwd, &e).await;
-            let info = host.info();
-            return Err(refused(e, &info, target.as_ref(), cli.fork_session, there));
-        }
+        Err(e) => return Err(refused(e, host, cli, cwd, files).await),
     };
     Ok(Opened {
         info,
@@ -215,45 +194,71 @@ pub async fn open(
     })
 }
 
-/// [`open`] for the first tab on the host of this process.
-pub async fn open_here(
-    host: &LocalHost,
+/// Why `host` did not open what the flags name, and the ways out if there are any.
+async fn refused(
+    error: ApiError,
+    host: &dyn SessionApi,
     cli: &Cli,
     cwd: &Path,
-    config: StartConfig,
-    storage: &StateDir,
-) -> Result<Opened> {
-    match open(host, cli, cwd, tab_policy(), config).await {
-        Ok(opened) => Ok(opened),
-        Err(refused) => Err(why_here(refused, storage).await),
+    files: Option<&StateDir>,
+) -> Report {
+    let session = match &error {
+        // One without a message has no file yet, and another maki can have it all the same.
+        ApiError::AlreadyOpen { session } | ApiError::NotFound { session } => Some(&session.0),
+        ApiError::Rejected {
+            code: RejectCode::SessionExists,
+            ..
+        } => cli.session_id.as_ref(),
+        _ => None,
+    };
+    if let (Some(session), Some(files)) = (session, files)
+        && let Some(held) = held_here(session, files).await
+    {
+        return held;
+    }
+    match error {
+        ApiError::AlreadyOpen { ref session } => {
+            let there = command_there(host, cli, cwd, session).await;
+            ways_out(&plain_line(&error.to_string()), there)
+        }
+        ApiError::Rejected {
+            code: RejectCode::SessionExists,
+            message,
+        } => {
+            let id = cli.session_id.as_ref().unwrap_or(&message);
+            let hint = match cli.fork_session {
+                true => ID_IN_USE_FORK_HINT,
+                false => ID_IN_USE_HINT,
+            };
+            eyre!("{ID_IN_USE}: {id}\n{hint}")
+        }
+        // The message names the value, which the user passed.
+        ApiError::Rejected {
+            code: RejectCode::InvalidValue | RejectCode::UnknownModel,
+            message,
+        } => eyre!(message),
+        ApiError::Internal { message } if files.is_some() => eyre!(message),
+        ApiError::Unsupported { .. } => eyre!(error.describe(&host.info())),
+        error => Report::new(error),
     }
 }
 
-/// What a host of this process refused, as the files here say it. They know which process has
-/// a session open, and if that is a background host there is a command that reaches it.
-async fn why_here(refused: Report, storage: &StateDir) -> Report {
-    if let Some(ApiError::Internal { message }) = refused.downcast_ref() {
-        return eyre!(message.clone());
-    }
-    let session = match refused.downcast_ref() {
-        // One without a message has no file yet, and another maki can have it all the same.
-        Some(ApiError::NotFound { session }) => Some(session),
-        _ => {
-            let unopened = refused.downcast_ref::<Refused>();
-            unopened.map(|refused| &refused.session)
-        }
+/// `there` is the command that opens the session where it runs, if that is known.
+fn ways_out(error: &impl Display, there: Option<String>) -> Report {
+    let there = there.map(|command| format!("  {command}  {OPENS_THERE}\n"));
+    eyre!("{error}\n{}{BUSY_HINT}", there.unwrap_or_default())
+}
+
+/// The files know which process has a session open, and if that is a background host there is a
+/// command that reaches it.
+async fn held_here(session: &str, files: &StateDir) -> Option<Report> {
+    let id = session.parse::<MakiId>().ok()?;
+    let why = SessionClaim::acquire(id, files).err()?;
+    let SessionError::Busy { owner, .. } = why else {
+        return None;
     };
-    let Some(Ok(id)) = session.map(|session| session.0.parse::<MakiId>()) else {
-        return refused;
-    };
-    let Err(why) = StoredSession::claim_and_load(id, storage) else {
-        return refused;
-    };
-    let SessionError::Busy { owner, .. } = &why else {
-        return refused;
-    };
-    let folder = match *owner {
-        Some(owner) => folder_of_host(owner, storage).await,
+    let folder = match owner {
+        Some(owner) => folder_of_host(owner, files).await,
         None => None,
     };
     let here = Target {
@@ -261,7 +266,7 @@ async fn why_here(refused: Report, storage: &StateDir) -> Report {
         folder: None,
     };
     let there = folder.map(|folder| here.resume_command(&id.to_string(), &folder));
-    eyre!(ways_out(&why, there.as_deref()))
+    Some(ways_out(&why, there))
 }
 
 /// Opens a tab again that the last UI left to `host`, which `resume` asks for its session by
@@ -309,11 +314,9 @@ async fn command_there(
     host: &dyn SessionApi,
     cli: &Cli,
     cwd: &Path,
-    error: &ApiError,
+    session: &SessionId,
 ) -> Option<String> {
-    let (Some(Some(target)), ApiError::AlreadyOpen { session }) = (&cli.remote, error) else {
-        return None;
-    };
+    let target = cli.remote.as_ref()?.as_ref()?;
     let id: MakiId = session.0.parse().ok()?;
     let stored = host.list(ListFilter::default()).await.ok()?;
     let is_it = |other: &SessionId| other.0.parse::<MakiId>().is_ok_and(|other| other == id);
@@ -348,43 +351,6 @@ fn host_id(reference: SessionRef) -> SessionId {
     SessionId(reference.to_string())
 }
 
-fn refused(
-    error: ApiError,
-    host: &HostInfo,
-    target: Option<&SessionRef>,
-    forking: bool,
-    there: Option<String>,
-) -> Report {
-    match error {
-        ApiError::Rejected {
-            code: RejectCode::SessionExists,
-            message,
-        } => {
-            let id = target.map_or(message, ToString::to_string);
-            let hint = match forking {
-                true => ID_IN_USE_FORK_HINT,
-                false => ID_IN_USE_HINT,
-            };
-            let text = format!("{ID_IN_USE}: {id}\n{hint}");
-            let session = SessionId(id);
-            Report::new(Refused { session, text })
-        }
-        ApiError::AlreadyOpen { ref session } => {
-            let session = session.clone();
-            let said = plain_line(&error.to_string());
-            let text = ways_out(&said, there.as_deref());
-            Report::new(Refused { session, text })
-        }
-        // The message names the value, which the user passed.
-        ApiError::Rejected {
-            code: RejectCode::InvalidValue | RejectCode::UnknownModel,
-            message,
-        } => eyre!(message),
-        ApiError::Unsupported { .. } => eyre!(error.describe(host)),
-        error => Report::new(error),
-    }
-}
-
 pub(crate) fn parse_id<T: FromStr<Err: Display>>(raw: &str) -> Result<T> {
     raw.parse()
         .map_err(|e| eyre!("invalid session id {raw:?}: {e}"))
@@ -397,16 +363,16 @@ mod tests {
 
     use async_trait::async_trait;
     use clap::Parser;
+    use maki_agent::session::StoredSession;
     use maki_protocol::{
         BackgroundMode, Command, CommandAck, CommandKey, Draft, ExcludedTools, HostInfo,
         QuestionMode, SameProcess, SessionSummary, SessionTotals, SubscribeRequest, Subscription,
         SubscriptionId,
     };
     use maki_providers::{Message, TokenUsage};
-    use maki_server::HostParams;
     use maki_server::testing::sessions::log_in;
     use maki_server::testing::{ScriptedProvider, ScriptedStack};
-    use maki_storage::sessions::SessionClaim;
+    use maki_server::{HostParams, LocalHost};
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
@@ -526,7 +492,7 @@ mod tests {
     ) -> Result<Opened> {
         let config = StartConfig::default();
         let cli = cli(args, stored);
-        open_here(host, &cli, Path::new(cwd), config, storage).await
+        open(host, &cli, Path::new(cwd), policy(), config, Some(storage)).await
     }
 
     async fn refusal(args: &[&str], stored: MakiId, cwd: &str, storage: &StateDir) -> String {
@@ -932,6 +898,7 @@ mod tests {
             Path::new(RESUME_CWD),
             policy(),
             StartConfig::default(),
+            None,
         )
         .await
         .expect(OPENS);
@@ -969,6 +936,7 @@ mod tests {
             Path::new(RESUME_CWD),
             policy(),
             StartConfig::default(),
+            None,
         )
         .await;
 
@@ -993,6 +961,7 @@ mod tests {
             Path::new(RESUME_CWD),
             policy(),
             StartConfig::default(),
+            None,
         )
         .await;
 
@@ -1013,6 +982,7 @@ mod tests {
             Path::new(RESUME_CWD),
             policy(),
             StartConfig::default(),
+            None,
         )
         .await
         .expect(OPENS);

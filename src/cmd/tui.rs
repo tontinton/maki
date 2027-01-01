@@ -26,7 +26,9 @@ use maki_storage::id::MakiId;
 use maki_storage::sessions::SAVE_FAILED;
 use maki_storage::state_writer::StateWriter;
 use maki_storage::{StateDir, eprintln};
-use maki_ui::{EventLoopParams, Exit, LeftUi, OpenedTab, OwnHost, PluginEnds, TabLeft, TypedAhead};
+use maki_ui::{
+    EventLoopParams, Exit, LeftUi, OpenedTab, OwnHost, PluginEnds, TabLeft, TypedAhead, tab_policy,
+};
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::timeout;
 
@@ -80,7 +82,8 @@ async fn first_tab(
         model: names_model(cli, stack.model_error.is_some()).then(|| stack.model.spec()),
         ..StartConfig::default()
     };
-    let opened = resume::open_here(host, cli, &launch.cwd, config, &launch.storage).await?;
+    let files = Some(&launch.storage);
+    let opened = resume::open(host, cli, &launch.cwd, tab_policy(), config, files).await?;
     setup::report_session_start(opened.start_type, Some(&opened.info.id));
     let tab = opened_tab(host, opened.info.into(), cli.exit_on_done);
     Ok((tab, opened.notice))

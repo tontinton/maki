@@ -683,7 +683,7 @@ impl Rounds {
                     yolo: cli.yolo.then_some(true),
                     ..StartConfig::default()
                 };
-                let opened = resume::open(&*host, cli, &cwd, maki_ui::tab_policy(), config);
+                let opened = resume::open(&*host, cli, &cwd, maki_ui::tab_policy(), config, None);
                 let opened = opened.await.with_context(failed)?;
                 alerts.extend(opened.notice);
                 (vec![opened.info.into()], 0)

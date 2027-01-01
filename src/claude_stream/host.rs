@@ -17,11 +17,12 @@ use maki_protocol::{
 use maki_providers::Role;
 use maki_server::services::mcp::McpStartup;
 use maki_server::{HostParams, HostSettings, LocalHost, LuaHost, background_after_input};
+use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::output::UNWRITTEN;
 
 use super::{add, since};
-use crate::bootstrap::{Bootstrap, Stack, report_warnings};
+use crate::bootstrap::{Bootstrap, Launch, Stack, report_warnings};
 use crate::cli::Cli;
 use crate::resume::{self, Opened};
 use crate::setup;
@@ -61,23 +62,27 @@ impl HeadlessSession {
         frontend.config.model = Some(model.spec());
         frontend.config.fast = Some(config.session_defaults.fast);
         let host = local_host(boot, frontend.unattended_asks);
-        Self::open(host, &boot.launch.cli, &boot.launch.cwd, frontend).await
+        let Launch {
+            cli, cwd, storage, ..
+        } = &boot.launch;
+        Self::open(host, cli, cwd, frontend, storage).await
     }
 
-    /// Opens the session `cli` names on `host` and subscribes to it, caught
-    /// up.
+    /// Opens the session `cli` names on `host`, which has its files in `storage`, and
+    /// subscribes to it, caught up.
     pub async fn open(
         host: Arc<LocalHost>,
         cli: &Cli,
         cwd: &Path,
         frontend: Frontend,
+        storage: &StateDir,
     ) -> Result<Self> {
         let policy = Policy {
             background: background_after_input(cli.background_wait()),
             questions: QuestionMode::Excluded,
             tools: ExcludedTools::default(),
         };
-        let opened = resume::open(&*host, cli, cwd, policy, frontend.config);
+        let opened = resume::open(&*host, cli, cwd, policy, frontend.config, Some(storage));
         let Opened {
             info,
             start_type,
@@ -275,6 +280,7 @@ mod tests {
     };
     use maki_providers::Message;
     use maki_server::testing::{Turn, scripted_host};
+    use maki_storage::sessions::SessionClaim;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -297,6 +303,7 @@ mod tests {
     const UNKNOWN_TOOL: &str = "no_such_tool";
     const WHOLE_ANSWER: &str = "The bug is in auth.rs, line 7.";
     const NOT_OPENED: &str = "the session opens";
+    const HELD: &str = "another run holds the session";
     const NOT_SENT: &str = "the command is taken";
     const ENDED_EARLY: &str = "the stream ended before the run did";
     const NOT_DETACHED: &str = "the host lets the subscription go";
@@ -386,27 +393,46 @@ mod tests {
         }
     }
 
+    /// In the folder of its `state`.
+    async fn open(host: Arc<LocalHost>, state: &TempDir, args: &[&str]) -> Result<HeadlessSession> {
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let frontend = Frontend {
+            name: CLIENT,
+            kind: ClientKind::Print,
+            asks: AskKinds::default(),
+            config: StartConfig::default(),
+            unattended_asks: None,
+        };
+        let cli = Cli::parse_from(args);
+        HeadlessSession::open(host, &cli, state.path(), frontend, &storage).await
+    }
+
+    /// As at the start of a TUI.
+    #[tokio::test]
+    async fn a_session_of_another_maki_is_named_with_its_process() {
+        let (host, state) = scripted_host(Vec::new(), HostSettings::default());
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let held = SessionClaim::fresh(&storage);
+        let busy = SessionClaim::acquire(held.id(), &storage).expect_err(HELD);
+        let id = held.id().to_string();
+
+        let refused = open(host, &state, &["maki", "-p", "-r", &id]).await;
+
+        let said = format!("{:#}", refused.err().expect(HELD));
+        assert!(said.contains(&busy.to_string()), "{said}");
+    }
+
     /// The agent asks for the rest of a cut answer, and again after an empty
     /// turn, so its real prompts must not pass for something new to answer.
     #[test_case(vec![Turn::Cut("The bug is in "), Turn::Cut("auth.rs, "), Turn::Text("line 7.")] ; "cut_twice")]
     #[test_case(vec![Turn::Cut("The bug is in "), Turn::Text(""), Turn::Text("auth.rs, line 7.")] ; "nudged_before_the_rest")]
     #[tokio::test]
     async fn a_cut_answer_is_reported_whole(parts: Vec<Turn>) {
-        let cwd = TempDir::new().unwrap();
         let mut script = vec![Turn::Text(REPLY), Turn::tool(CALL, UNKNOWN_TOOL, json!({}))];
         script.extend(parts);
-        let (host, _state) = scripted_host(script, HostSettings::default());
-        let cli = Cli::parse_from(SDK_ARGS);
-        let frontend = Frontend {
-            name: CLIENT,
-            kind: ClientKind::Sdk,
-            asks: AskKinds::default(),
-            config: StartConfig::default(),
-            unattended_asks: None,
-        };
-        let mut session = HeadlessSession::open(host, &cli, cwd.path(), frontend)
-            .await
-            .expect(NOT_OPENED);
+        let (host, state) = scripted_host(script, HostSettings::default());
+        let opened = open(host, &state, &SDK_ARGS).await;
+        let mut session = opened.expect(NOT_OPENED);
         let mut stream = ClaudeStream::new(false, claude_tool_name);
 
         for expected in [REPLY, WHOLE_ANSWER] {
@@ -439,19 +465,9 @@ mod tests {
     #[test_case(false ; "ended_session_is_not_cut_off")]
     #[tokio::test]
     async fn a_stream_cut_off_before_the_end_names_its_session(cut: bool) {
-        let cwd = TempDir::new().unwrap();
-        let (host, _state) = scripted_host(Vec::new(), HostSettings::default());
-        let cli = Cli::parse_from(PRINT_ARGS);
-        let frontend = Frontend {
-            name: CLIENT,
-            kind: ClientKind::Print,
-            asks: AskKinds::default(),
-            config: StartConfig::default(),
-            unattended_asks: None,
-        };
-        let mut session = HeadlessSession::open(host.clone(), &cli, cwd.path(), frontend)
-            .await
-            .expect(NOT_OPENED);
+        let (host, state) = scripted_host(Vec::new(), HostSettings::default());
+        let opened = open(host.clone(), &state, &PRINT_ARGS).await;
+        let mut session = opened.expect(NOT_OPENED);
         match cut {
             true => host
                 .detach(&session.subscription)
