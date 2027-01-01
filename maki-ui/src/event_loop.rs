@@ -1475,8 +1475,7 @@ impl<'t> EventLoop<'t> {
                 self.stop = CancelToken::none();
                 // A terminal that goes away brings the session back by the report.
                 self.program_resume = None;
-                let actions = self.focused_app().quit_with(ExitRequest::Success);
-                self.dispatch(self.focused, actions);
+                self.focused_app().quit_with(ExitRequest::Success);
             }
         }
         Ok(())
@@ -1528,7 +1527,7 @@ impl<'t> EventLoop<'t> {
         // runs on the Lua thread, and the built-in outcome the row kept
         // follows only once that answers.
         for i in 0..self.sessions.len() {
-            let actions = std::mem::take(&mut self.sessions[i].app.pending_actions);
+            let actions = self.sessions[i].app.take_actions();
             self.dispatch(i, actions);
         }
         self.replay_typeahead();
@@ -2217,8 +2216,7 @@ impl<'t> EventLoop<'t> {
     /// package command reloads the whole Lua host, and only the focused session
     /// is read for an exit request or seen by whoever answers the review.
     fn finish_pack(&mut self, preparation: PackPreparation) {
-        let actions = self.focused_app().handle_pack_preparation(preparation);
-        self.dispatch(self.focused, actions);
+        self.focused_app().handle_pack_preparation(preparation);
     }
 
     /// Re-login reconnects every tab on the provider, not just the focused
@@ -2409,8 +2407,7 @@ impl EventLoop<'_> {
         if !is_alone {
             return app.flash(ONE_TAB_MSG.into());
         }
-        let actions = app.quit_with(ExitRequest::Redial(Some(folder)));
-        self.dispatch(idx, actions);
+        app.quit_with(ExitRequest::Redial(Some(folder)));
     }
 
     /// Until the picker that waits for the answer drops the question.

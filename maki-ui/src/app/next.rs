@@ -325,10 +325,10 @@ impl App {
             self.add_below(typed, Self::keep_draft);
         }
         self.input_box.buffer.move_to_end();
-        match submits {
-            true => self.update(Msg::Key(KeyCode::Enter.into())),
-            false => Vec::new(),
+        if submits {
+            self.receive(Msg::Key(KeyCode::Enter.into()));
         }
+        self.take_actions()
     }
 
     /// Keeps `key` from the session the user is about to leave. Only what sends has to

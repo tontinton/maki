@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::mem;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -271,7 +270,7 @@ impl Seat {
             let actions = self.app.take_in(update);
             self.dispatch(actions);
         }
-        let due = mem::take(&mut self.app.pending_actions);
+        let due = self.app.take_actions();
         self.dispatch(due);
         let _ = self.app.tick();
         self.app.sync_host();

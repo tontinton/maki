@@ -5200,7 +5200,7 @@ fn a_pending_wake_is_work_only_while_it_may_run(hold: fn(&mut App), holds: bool)
 fn a_woken_run_does_not_keep_the_user_from_leaving(exit: ExitRequest) {
     let mut app = test_app();
     app.exit_when_done(None);
-    let _ = app.quit_with(exit.clone());
+    app.quit_with(exit.clone());
 
     wake(&mut app);
 
@@ -6790,7 +6790,7 @@ fn plan_app() -> (TempDir, App) {
 /// Enter on a row of the form, and what the tab does once its host answered.
 fn enter_on_plan(app: &mut App) -> Vec<Action> {
     let mut actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    actions.append(&mut app.pending_actions);
+    actions.append(&mut app.actions);
     actions
 }
 
@@ -7685,7 +7685,7 @@ fn a_second_enter_behind_a_completion_sends_nothing() {
     let command = app.typeahead.command().unwrap();
     close_window(&mut app, popup);
     app.host_answered(&command, Ok(1));
-    let actions = mem::take(&mut app.pending_actions);
+    let actions = mem::take(&mut app.actions);
 
     assert_unsent(&mut app, &actions, COMPLETION);
 }
@@ -9419,7 +9419,7 @@ const POPUP_ROW: &str = "$review";
 /// What the host answers as the user types `$re`, for a source that offers one row.
 fn answer_popup(app: &mut App) {
     let _ = app.tick();
-    let Some(Action::ListFiles { search, reply }) = app.pending_actions.pop() else {
+    let Some(Action::ListFiles { search, reply }) = app.actions.pop() else {
         panic!("the tab asks its host");
     };
     assert_eq!(search.mention.unwrap().trigger, '$');
@@ -10027,7 +10027,8 @@ fn completed_package_preparation_reports_all_failures_without_exit() {
         ..PackReport::default()
     };
 
-    let actions = app.handle_pack_preparation(PackPreparation::Complete(report));
+    app.handle_pack_preparation(PackPreparation::Complete(report));
+    let actions = app.take_actions();
 
     assert!(app.is_still(&actions));
     assert_eq!(app.exit_request, ExitRequest::None);
@@ -11452,7 +11453,8 @@ fn a_fork_stops_ahead_of_the_open_call_and_leaves_the_draft() {
     app.refresh();
     app.input_box.set_input(UNSENT_DRAFT);
 
-    let actions = app.fork_session(None);
+    app.fork_session(None);
+    let actions = app.take_actions();
 
     let [Action::OpenElsewhere { request, draft }] = &actions[..] else {
         panic!("{ONE_FORK}");
@@ -11475,7 +11477,8 @@ fn fork_refuses_an_empty_copy(has_content: bool) {
         app.refresh();
     }
     let entry = has_content.then(|| entry_at(0));
-    assert!(app.fork_session(entry).is_empty());
+    app.fork_session(entry);
+    assert!(app.take_actions().is_empty());
     assert_eq!(app.status_bar.flash_text(), Some(FORK_EMPTY_MSG));
 }
 
@@ -11713,14 +11716,16 @@ fn trust_command_without_a_question_flashes_and_stays(state: TrustState, expecte
 #[test]
 fn run_builtin_file_picker_opens_modal() {
     let mut app = test_app();
-    assert!(app.run_builtin(BuiltinAction::FilePicker).is_empty());
+    app.run_builtin(BuiltinAction::FilePicker);
+    assert!(app.take_actions().is_empty());
     assert!(app.file_picker.is_open());
 }
 
 #[test]
 fn run_builtin_model_picker_opens_modal() {
     let mut app = test_app();
-    assert!(app.run_builtin(BuiltinAction::ModelPicker).is_empty());
+    app.run_builtin(BuiltinAction::ModelPicker);
+    assert!(app.take_actions().is_empty());
     assert!(app.model_picker.is_open());
 }
 

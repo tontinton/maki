@@ -34,10 +34,7 @@ impl App {
                 let message = in_full(&error);
                 self.hear_btw(id, BtwUpdate::Failed { message });
             }
-            (Asked::Plan(PlanAct::Take), Ok(_)) => {
-                let actions = self.plan_taken();
-                self.pending_actions.extend(actions);
-            }
+            (Asked::Plan(PlanAct::Take), Ok(_)) => self.plan_taken(),
             (Asked::Plan(PlanAct::Dismiss), _) => {}
             (Asked::Plan(_), Err(error)) => self.plan_refused(in_short(&error)),
             (Asked::Move(told), acked) => {

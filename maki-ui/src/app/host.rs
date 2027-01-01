@@ -279,7 +279,7 @@ impl App {
 
     /// `/cd`, `/reload` or `/trust` on a host of another process. It has one folder, and reads
     /// the config of that as it starts.
-    pub(super) fn run_there(&mut self, name: &str, cmd: &ParsedCommand) -> Vec<Action> {
+    pub(super) fn run_there(&mut self, name: &str, cmd: &ParsedCommand) {
         let is_cd = name == "/cd";
         let is_at_work = self.is_working() || self.attention().is_some();
         let refusal = match self.cannot_open() {
@@ -290,15 +290,14 @@ impl App {
             None => None,
         };
         if let Some(why) = refusal {
-            self.flash(why.into());
-            return vec![];
+            return self.flash(why.into());
         }
-        vec![match is_cd {
+        self.actions.push(match is_cd {
             true => Action::MoveThere(cmd.args.clone()),
             false => Action::RenewHost {
                 trusts: name == "/trust",
             },
-        }]
+        });
     }
 
     /// Why the session takes nothing any more.

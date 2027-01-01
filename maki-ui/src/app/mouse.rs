@@ -199,8 +199,7 @@ impl App {
         while let Some(selection) = take_ready(&mut self.reads.mouse_paste) {
             dirty = Dirty::YES;
             if let Some(text) = selection.filter(|text| !text.is_empty()) {
-                let actions = self.update(Msg::Paste(text));
-                self.pending_actions.extend(actions);
+                self.receive(Msg::Paste(text));
             }
         }
         dirty

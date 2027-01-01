@@ -10,8 +10,8 @@ use super::{
     IMPLEMENT_MSG_PREFIX, IMPLEMENT_PARALLEL_HINT, PLAN_ACTION_ANSWER_WAIT, PLAN_FORM_ANSWER_WAIT,
     QueuedMessage,
 };
+use crate::components::DisplayMessage;
 use crate::components::plan_form::{PlanFormAction, builtin_menu, builtin_rows};
-use crate::components::{Action, DisplayMessage};
 use crate::repaint::Dirty;
 
 /// A plan form row picked by the user, waiting on the plugin handler behind
@@ -343,9 +343,9 @@ impl App {
     /// The host left plan mode and let go of the plan, for this tab to have it carried out. The
     /// plan is drawn once more only if the user edited it since it was shown. A cleared session
     /// has lost the old copy, so it always gets one.
-    pub(crate) fn plan_taken(&mut self) -> Vec<Action> {
+    pub(crate) fn plan_taken(&mut self) {
         let Some(taking) = self.plan_answers.taking.take() else {
-            return vec![];
+            return;
         };
         let Taking {
             clear_context,
@@ -366,10 +366,7 @@ impl App {
         };
         match clear_context {
             true => self.start_over_with(implement),
-            false => {
-                self.carry_out(implement);
-                vec![]
-            }
+            false => self.carry_out(implement),
         }
     }
 

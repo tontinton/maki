@@ -12,7 +12,7 @@ use maki_providers::{FactSources, Model, ModelFamily, ModelPricing, ModelTier, T
 use maki_storage::sessions::THINKING_OFF;
 use ratatui::style::{Color, Modifier, Style};
 
-use super::{Action, App};
+use super::App;
 
 const SPEC_SEPARATOR: char = '/';
 
@@ -151,12 +151,11 @@ impl App {
         self.change(ConfigChange::Mode { mode });
     }
 
-    pub(super) fn toggle_mode(&mut self) -> Vec<Action> {
+    pub(super) fn toggle_mode(&mut self) {
         self.set_mode(match self.state.mode() {
             Mode::Build => Mode::Plan,
             Mode::Plan => Mode::Build,
         });
-        vec![]
     }
 
     /// The user set what `change` says. The host hears of it right away, ahead of a prompt

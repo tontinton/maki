@@ -1204,7 +1204,7 @@ fn a_popup_takes_the_keys_bound_for_its_text(on: On, took: u32, sends: bool) {
     assert_eq!(there.boxed(), PROMPT);
 
     there.answer(Ok(took));
-    assert!(there.app.pending_actions.is_empty());
+    assert!(there.app.actions.is_empty());
     assert_eq!(there.prompts().len(), usize::from(sends));
     assert!(there.screen().contains(LINE), "the popup stays");
 }
@@ -1242,7 +1242,7 @@ fn a_key_that_closes_a_popup_leaves_the_next_one_to_the_chat() {
     there.type_key(KeyCode::Enter);
     there.show(closed());
     there.answer(Ok(1));
-    assert!(there.app.pending_actions.is_empty());
+    assert!(there.app.actions.is_empty());
     assert_eq!(there.prompts().len(), 1);
 }
 
@@ -1293,7 +1293,7 @@ fn a_flash_for_nobody_in_particular_goes_where_the_user_looks(to: Option<&str>, 
         to: to.map(|to| SubscriptionId(to.into())),
         text: REASON.into(),
     });
-    let actions = &there.app.pending_actions;
+    let actions = &there.app.actions;
     let flashes = |action: &&Action| matches!(action, Action::Flash(text) if text == REASON);
     assert_eq!(actions.iter().filter(flashes).count(), elsewhere);
     assert_eq!(there.flash().is_empty(), elsewhere == 1);
@@ -1362,7 +1362,7 @@ fn a_plugin_sends_the_user_to_a_session_once(on: On) {
     let focus = true;
     let ask = UiAsk::OpenSession { session, focus };
     there.show(asks(ask.clone()));
-    let actions = std::mem::take(&mut there.app.pending_actions);
+    let actions = there.app.take_actions();
     assert!(matches!(
         &actions[..],
         [Action::OpenSession { session, focus: true, .. }] if session.0 == NEXT_WIN
@@ -1375,7 +1375,7 @@ fn a_plugin_sends_the_user_to_a_session_once(on: On) {
         ask,
     });
     there.resync(view);
-    assert!(there.app.pending_actions.is_empty());
+    assert!(there.app.actions.is_empty());
 }
 
 /// Or any host could have a file of this machine edited, and guess at what is in it.
@@ -1385,7 +1385,7 @@ fn only_the_host_in_this_process_names_a_file_here(on: On, is_refused: bool) {
     let mut there = on(told(Vec::new()));
     let path = ON_HOST.into();
     there.show(asks(UiAsk::Edit { path, text: None }));
-    let actions = std::mem::take(&mut there.app.pending_actions);
+    let actions = there.app.take_actions();
     let sent = there.sent();
     if is_refused {
         assert!(actions.is_empty());

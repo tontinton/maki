@@ -1051,7 +1051,7 @@ impl Desk {
     }
 
     pub(super) fn act_on_what_is_due(&mut self) {
-        let due = mem::take(&mut self.app.pending_actions);
+        let due = self.app.take_actions();
         self.dispatch(due);
     }
 

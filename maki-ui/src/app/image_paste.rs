@@ -122,8 +122,7 @@ impl App {
             match result {
                 Ok(PastedContent::Text(text)) => {
                     self.status_bar.clear_flash();
-                    let actions = self.update(Msg::Paste(text));
-                    self.pending_actions.extend(actions);
+                    self.receive(Msg::Paste(text));
                 }
                 Ok(PastedContent::Image(source)) => {
                     if !self.state.model.supports_vision() {

@@ -67,7 +67,7 @@ impl There {
         let gives_up = Instant::now() + PATIENCE;
         loop {
             let _ = self.app.tick();
-            if let Some(Action::ListFiles { search, reply }) = self.app.pending_actions.pop() {
+            if let Some(Action::ListFiles { search, reply }) = self.app.actions.pop() {
                 assert_eq!(search.cwd, self.app.state.cwd);
                 return (search, reply);
             }
@@ -202,10 +202,7 @@ fn a_mention_in_the_text_leaves_what_is_around_it() {
         there.press(key(KeyCode::Left));
     }
     let _ = there.app.tick();
-    assert!(
-        there.app.pending_actions.is_empty(),
-        "the caret opens nothing"
-    );
+    assert!(there.app.actions.is_empty(), "the caret opens nothing");
     type_text(&mut there.app, "t");
     there.offers(completed(&[NOTES], Vec::new()));
     there.press(key(KeyCode::Enter));
@@ -260,7 +257,7 @@ fn a_word_that_completes_nothing_is_asked_about_once() {
     there.offers(found(&[]));
     type_text(&mut there.app, "so");
     let _ = there.app.tick();
-    assert!(there.app.pending_actions.is_empty());
+    assert!(there.app.actions.is_empty());
     assert!(!there.screen().contains(FOOTER));
 }
 
@@ -271,7 +268,7 @@ fn an_at_that_names_no_file_stays_as_typed(typed: &str, left: &str) {
     let mut there = There::open(view_with(config()));
     type_text(&mut there.app, typed);
     let _ = there.app.tick();
-    assert!(there.app.pending_actions.is_empty());
+    assert!(there.app.actions.is_empty());
     assert_eq!(there.input(), left);
 }
 
@@ -284,7 +281,7 @@ fn esc_leaves_a_mention_as_typed_until_more_is() {
     assert!(!there.screen().contains(FOOTER));
     there.press(key(KeyCode::Left));
     let _ = there.app.tick();
-    assert!(there.app.pending_actions.is_empty());
+    assert!(there.app.actions.is_empty());
     assert_eq!(there.input(), "@ma");
 
     type_text(&mut there.app, "x");

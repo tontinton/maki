@@ -89,7 +89,7 @@ impl App {
                 text: text.clone(),
             },
         };
-        self.pending_actions.push(action);
+        self.actions.push(action);
     }
 
     /// The host waits for `call` no more. `failed` is why it did not write the file.

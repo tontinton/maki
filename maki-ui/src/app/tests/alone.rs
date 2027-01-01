@@ -508,8 +508,7 @@ impl App {
                 self.state.config.mode = Mode::Build;
                 let (path, shown) = (None, false);
                 self.tell_alone(SessionEvent::PlanFile { path, shown });
-                let actions = self.plan_taken();
-                self.pending_actions.extend(actions);
+                self.plan_taken();
             }
             (PlanAct::Offer | PlanAct::Take, None) => self.plan_refused(FLASH_NO_PLAN.into()),
         }

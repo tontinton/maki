@@ -440,7 +440,7 @@ impl App {
         let windows = &self.host_windows;
         let is_behind = windows.screen.is_some() && windows.focus.is_none();
         match flash {
-            Some((text, false)) if is_behind => self.pending_actions.push(Action::Flash(text)),
+            Some((text, false)) if is_behind => self.actions.push(Action::Flash(text)),
             Some((text, _)) => self.flash(text),
             None => {}
         }
@@ -497,8 +497,7 @@ impl App {
             self.hold_for_host(command, keys);
         }
         self.put_back(typing.waiting);
-        let actions = self.replay_typeahead();
-        self.pending_actions.extend(actions);
+        self.replay();
     }
 
     fn put_back(&mut self, keys: Vec<UiKey>) {
@@ -592,8 +591,7 @@ impl App {
         self.plugin_picker.answered(command);
         // Nobody binds the key any more, or its handler passed it on.
         if took == Ok(0) {
-            let actions = self.fall_back(&Holder::Command(command.clone()));
-            self.pending_actions.extend(actions);
+            self.fall_back(&Holder::Command(command.clone()));
         }
         let count = match &took {
             Ok(count) => *count as usize,
@@ -625,15 +623,13 @@ impl App {
                 // Its key opened something else, which is where the user types by now.
                 let left = mem::take(&mut window.typing.waiting);
                 self.put_back(left);
-                let actions = self.replay_typeahead();
-                self.pending_actions.extend(actions);
+                self.replay();
             }
         }
         if let Some(mut keys) = self.typeahead.answered(command) {
             keys.drain(..count.min(keys.len()));
             self.put_back(keys);
-            let actions = self.release_typeahead();
-            self.pending_actions.extend(actions);
+            self.release_typeahead();
         }
         let run = self.host_windows.run.take_if(|run| run == command);
         match took {

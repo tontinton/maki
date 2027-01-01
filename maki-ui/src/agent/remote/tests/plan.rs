@@ -138,7 +138,8 @@ fn a_plan_the_host_keeps_starts_nothing(meanwhile: fn(&mut There), asks: bool) {
     there.app.plan_refused(REASON.into());
     assert_eq!(there.flash(), REASON);
     assert_eq!(there.asks(), asks);
-    assert!(there.app.plan_taken().is_empty());
+    there.app.plan_taken();
+    assert!(there.app.take_actions().is_empty());
     assert_eq!(there.prompts(), []);
 }
 
@@ -152,7 +153,8 @@ fn the_plan_is_carried_out_in_the_chat(edited: Option<&str>, plans: usize) {
         there.tell_offer(offer(edited));
     }
     there.tell_taken();
-    assert!(there.app.plan_taken().is_empty());
+    there.app.plan_taken();
+    assert!(there.app.take_actions().is_empty());
     let [prompt] = &there.prompts()[..] else {
         panic!("one prompt starts it");
     };
@@ -170,7 +172,8 @@ fn a_cleared_session_starts_with_the_plan(told: fn(&mut There)) {
     let mut there = There::open(planned(offer(STEP)));
     there.pick_row(CLEAR);
     told(&mut there);
-    let actions = there.app.plan_taken();
+    there.app.plan_taken();
+    let actions = there.app.take_actions();
     let [Action::OpenElsewhere { request, .. }] = &actions[..] else {
         panic!("the host opens a session");
     };
@@ -194,7 +197,8 @@ fn a_session_that_does_not_open_leaves_the_prompt_in_the_box() {
     let mut there = There::open(planned(offer(STEP)));
     there.pick_row(CLEAR);
     there.tell_taken();
-    assert_eq!(there.app.plan_taken().len(), 1);
+    there.app.plan_taken();
+    assert_eq!(there.app.take_actions().len(), 1);
     there.app.input_box.set_input(PROMPT);
     there.app.awaits_next();
     there.app.no_next(REASON.into());

@@ -219,8 +219,7 @@ impl App {
         lists.again_at = None;
         lists.searched = Some(search.clone());
         let reply = lists.found.ask();
-        self.pending_actions
-            .push(Action::ListFiles { search, reply });
+        self.actions.push(Action::ListFiles { search, reply });
         dirty
     }
 }

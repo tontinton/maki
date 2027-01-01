@@ -1,7 +1,5 @@
 //! What a tab does about each word of its host.
 
-use std::mem;
-
 use maki_protocol::{BtwId, BtwUpdate};
 
 use super::App;
@@ -35,7 +33,7 @@ impl App {
             self.notifications.on_drain();
         }
         // What a plugin asked for acts ahead of the next word of the host.
-        mem::take(&mut self.pending_actions)
+        self.take_actions()
     }
 
     /// An answer of a `/btw`. Has the host stop once nobody reads it.

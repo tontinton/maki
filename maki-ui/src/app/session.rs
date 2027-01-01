@@ -188,39 +188,38 @@ impl App {
         }
     }
 
-    pub(super) fn new_session(&mut self) -> Vec<Action> {
+    /// `false` if the host cannot open one now, which the user hears.
+    pub(super) fn new_session(&mut self) -> bool {
         if let Some(why) = self.cannot_open() {
             self.flash(why.into());
-            return vec![];
+            return false;
         }
-        vec![self.open_next(|cwd, config| OpenSession::New {
+        self.open_next(None, |cwd, config| OpenSession::New {
             id: None,
             cwd,
             policy: policy(),
             config,
             mcp_servers: Vec::new(),
-        })]
+        });
+        true
     }
 
     /// `/new` for the user's answer to a plan, which goes ahead of all he types meanwhile.
-    pub(super) fn start_over_with(&mut self, first: Implement) -> Vec<Action> {
+    pub(super) fn start_over_with(&mut self, first: Implement) {
         // The host left plan mode, but its answer can be here ahead of its settings.
         self.state.config.mode = SessionMode::Build;
-        let actions = self.new_session();
-        if actions.is_empty() {
-            self.keep_draft(&first.prompt);
-        } else {
+        if self.new_session() {
             self.first = Some(first);
+        } else {
+            self.keep_draft(&first.prompt);
         }
-        actions
     }
 
     /// A copy of all that is on screen. With `entry` it stops right before that prompt and
     /// has it as its draft.
-    pub(crate) fn fork_session(&mut self, entry: Option<RewindEntry>) -> Vec<Action> {
+    pub(crate) fn fork_session(&mut self, entry: Option<RewindEntry>) {
         if let Some(why) = self.cannot_open() {
-            self.flash(why.into());
-            return vec![];
+            return self.flash(why.into());
         }
         let at = match &entry {
             // Another client may have cut the prompt while the picker was open.
@@ -229,11 +228,11 @@ impl App {
             None => self.cursor_behind_all(),
         };
         let Some(at) = at else {
-            self.flash(FORK_EMPTY_MSG.into());
-            return vec![];
+            return self.flash(FORK_EMPTY_MSG.into());
         };
         let source = SessionId(self.state.id.to_string());
-        let mut action = self.open_next(|_, config| OpenSession::Fork {
+        let draft = entry.map(|entry| entry.prompt_text);
+        self.open_next(draft, |_, config| OpenSession::Fork {
             source,
             id: None,
             cwd: None,
@@ -242,23 +241,23 @@ impl App {
             config,
             mcp_servers: Vec::new(),
         });
-        if let Action::OpenElsewhere { draft, .. } = &mut action {
-            *draft = entry.map(|entry| entry.prompt_text);
-        }
-        vec![action]
     }
 
     /// Another session of the same host, on the settings of this one.
-    fn open_next(&self, request: impl FnOnce(PathBuf, StartConfig) -> OpenSession) -> Action {
+    fn open_next(
+        &mut self,
+        draft: Option<String>,
+        request: impl FnOnce(PathBuf, StartConfig) -> OpenSession,
+    ) {
         let mut config = self.own_config();
         if let Some(SessionMode::Plan { path }) = &mut config.mode {
             // It gets a file of its own.
             *path = None;
         }
-        Action::OpenElsewhere {
+        self.actions.push(Action::OpenElsewhere {
             request: Box::new(request(self.state.cwd.clone(), config)),
-            draft: None,
-        }
+            draft,
+        });
     }
 
     /// The folder, which the tab shows at once.
@@ -597,7 +596,8 @@ mod tests {
     }
 
     fn new_sessions_yolo(app: &mut App) -> Option<bool> {
-        let actions = app.new_session();
+        app.new_session();
+        let actions = app.take_actions();
         let [Action::OpenElsewhere { request, .. }] = &actions[..] else {
             panic!("{NO_REQUEST}");
         };

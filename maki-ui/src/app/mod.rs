@@ -290,7 +290,7 @@ const PICKERS: [KeyboardOwner; 7] = [
 enum PaletteKey {
     Passthrough,
     Swallowed,
-    Handled(Vec<Action>),
+    Handled,
     /// Enter would run a command a sender may not, and left it in the input.
     Refused(String),
 }
@@ -721,9 +721,9 @@ pub struct App {
     /// The plan as this transcript shows it, by its file. Drawn once more the same text would
     /// only print it twice and wake plugins for nothing.
     shown_plan: Option<(PathBuf, String)>,
-    /// Actions produced outside key handling, drained by the event loop. A
-    /// plan row handler answers long after the key press that started it.
-    pub(super) pending_actions: Vec<Action>,
+    /// What the event loop has to do, see [`Self::take_actions`]. It also looks itself after each
+    /// tick, as the handler of a plan row answers long after the key that started it.
+    pub(super) actions: Vec<Action>,
     typeahead: Typeahead,
 }
 
@@ -834,7 +834,7 @@ impl App {
             input_rules_reader,
             plan_answers: PlanAnswers::default(),
             shown_plan: None,
-            pending_actions: Vec::new(),
+            actions: Vec::new(),
             typeahead: Typeahead::default(),
         }
     }
@@ -1119,7 +1119,7 @@ impl App {
         let sight = Sight::default();
         let caller = Some(&req.caller);
         match self.dispatch_command_palette(KeyEvent::from(KeyCode::Enter), sight, caller) {
-            PaletteKey::Handled(actions) => return Ok(actions),
+            PaletteKey::Handled => return Ok(self.take_actions()),
             PaletteKey::Swallowed => return Err(NO_COMMAND_MATCHED_ERR.to_string()),
             PaletteKey::Refused(refusal) => return Err(refusal),
             PaletteKey::Passthrough => {}
@@ -1128,7 +1128,14 @@ impl App {
         if matches!(sending, Sending::Nothing) {
             return Err(NOTHING_TO_SEND_ERR.to_string());
         }
-        self.send_input(sending, sight, caller)
+        self.send_input(sending, sight, caller)?;
+        Ok(self.take_actions())
+    }
+
+    /// What the event loop has to do about all that happened since the last time it asked.
+    /// Everything it calls for a key, a word of the host or a plugin ends with this.
+    pub(crate) fn take_actions(&mut self) -> Vec<Action> {
+        mem::take(&mut self.actions)
     }
 
     fn input_sending(&self) -> Sending {
@@ -1146,7 +1153,7 @@ impl App {
         sending: Sending,
         sight: Sight,
         caller: Option<&PluginReach>,
-    ) -> Result<Vec<Action>, String> {
+    ) -> Result<(), String> {
         if matches!(sending, Sending::Message | Sending::Shell(_)) && self.is_over() {
             return Err(self.why_over().to_owned());
         }
@@ -1163,7 +1170,8 @@ impl App {
         } else {
             self.input_box.submit().unwrap_or_default()
         };
-        Ok(self.handle_submit(sub))
+        self.submit(sub);
+        Ok(())
     }
 
     fn check_input_version(&self, version: u64) -> Result<(), String> {
@@ -1308,20 +1316,22 @@ impl App {
     /// input it would clear is not what the user typed yet, and the next one
     /// acts as usual.
     pub fn update(&mut self, msg: Msg) -> Vec<Action> {
+        self.receive(msg);
+        self.take_actions()
+    }
+
+    fn receive(&mut self, msg: Msg) {
         if let Msg::Key(key) = msg
             && key::QUIT.matches(key)
             && self.typeahead.abandon()
         {
             self.flash(HELD_KEYS_ABANDONED.to_owned());
-            return vec![];
-        }
-        match self.typeahead.defer(msg) {
-            Some((msg, sight, turn)) => self.handle_msg(msg, sight, &turn),
-            None => vec![],
+        } else if let Some((msg, sight, turn)) = self.typeahead.defer(msg) {
+            self.handle_msg(msg, sight, &turn);
         }
     }
 
-    fn handle_msg(&mut self, msg: Msg, sight: Sight, turn: &Turn) -> Vec<Action> {
+    fn handle_msg(&mut self, msg: Msg, sight: Sight, turn: &Turn) {
         match msg {
             Msg::Key(key) => self.handle_key(key, sight, turn),
             Msg::Paste(text) => {
@@ -1332,21 +1342,11 @@ impl App {
                 } else if !self.keeps_from_prompt(self.keyboard_owner(), sight) {
                     self.route_text_paste(&text, turn);
                 }
-                vec![]
             }
-            Msg::Mouse(event) => {
-                self.handle_mouse(event);
-                vec![]
-            }
-            Msg::Scroll { column, row, delta } => {
-                self.handle_scroll(column, row, delta);
-                vec![]
-            }
+            Msg::Mouse(event) => self.handle_mouse(event),
+            Msg::Scroll { column, row, delta } => self.handle_scroll(column, row, delta),
             #[cfg(test)]
-            Msg::Agent(envelope) => {
-                self.hear(*envelope);
-                vec![]
-            }
+            Msg::Agent(envelope) => self.hear(*envelope),
         }
     }
 
@@ -1420,9 +1420,9 @@ impl App {
         false
     }
 
-    fn handle_ctrl(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
+    fn handle_ctrl(&mut self, key: KeyEvent) -> bool {
         if !is_ctrl(&key) {
-            return None;
+            return false;
         }
         if key::QUIT.matches(key) {
             self.command_palette.close();
@@ -1436,58 +1436,39 @@ impl App {
             {
                 self.copy(&text);
                 self.quit_copied = true;
-                return Some(vec![]);
-            }
-            return Some(if !self.chat_accepts_input() || self.input_box.is_empty() {
-                if self.is_stoppable() {
-                    self.handle_cancel();
-                    return Some(vec![]);
-                }
-                self.quit()
-            } else {
+            } else if self.chat_accepts_input() && !self.input_box.is_empty() {
                 self.input_box.discard();
-                vec![]
-            });
-        }
-        if key::HELP.matches(key) {
-            return Some(self.run_builtin(BuiltinAction::Help));
-        }
-        if key::BACKGROUND.matches(key) {
-            return Some(self.run_builtin(BuiltinAction::Background));
-        }
-        if key::SCROLL_HALF_UP.matches(key) {
-            let half = self.chats[self.active_chat].half_page();
+            } else if self.is_stoppable() {
+                self.handle_cancel();
+            } else {
+                self.quit();
+            }
+        } else if key::HELP.matches(key) {
+            self.run_builtin(BuiltinAction::Help);
+        } else if key::BACKGROUND.matches(key) {
+            self.run_builtin(BuiltinAction::Background);
+        } else if key::SCROLL_HALF_UP.matches(key) {
+            let half = self.active_chat().half_page();
             self.active_chat().scroll(half);
-            return Some(vec![]);
-        }
-        if key::SCROLL_HALF_DOWN.matches(key) {
-            let half = self.chats[self.active_chat].half_page();
+        } else if key::SCROLL_HALF_DOWN.matches(key) {
+            let half = self.active_chat().half_page();
             self.active_chat().scroll(-half);
-            return Some(vec![]);
-        }
-        if key::SCROLL_TOP.matches(key) {
+        } else if key::SCROLL_TOP.matches(key) {
             self.active_chat().scroll_to_top();
-            return Some(vec![]);
+        } else {
+            return false;
         }
-        None
+        true
     }
 
     /// The first holder of the keyboard, in [`KeyboardOwner`] order, answers
     /// the key. The plan form passes `<Tab>` on to the next holder. The chat
     /// answers `<C-t>` in plan mode between turns, and the keys its command
     /// palette takes when no other owner holds the keyboard. For every other
-    /// key this returns `None`, leaving it to the rest of [`Self::handle_key`].
-    fn dispatch_overlay(
-        &mut self,
-        key: KeyEvent,
-        sight: Sight,
-        turn: &Turn,
-    ) -> Option<Vec<Action>> {
-        KeyboardOwner::iter().find_map(|owner| {
-            if !self.holds_keyboard(owner) {
-                return None;
-            }
-            self.dispatch_to_owner(owner, key, sight, turn)
+    /// key this returns `false`, leaving it to the rest of [`Self::handle_key`].
+    fn dispatch_overlay(&mut self, key: KeyEvent, sight: Sight, turn: &Turn) -> bool {
+        KeyboardOwner::iter().any(|owner| {
+            self.holds_keyboard(owner) && self.dispatch_to_owner(owner, key, sight, turn)
         })
     }
 
@@ -1508,194 +1489,76 @@ impl App {
         is_kept
     }
 
+    /// `false` if {owner} leaves the key to the next one.
     fn dispatch_to_owner(
         &mut self,
         owner: KeyboardOwner,
         key: KeyEvent,
         sight: Sight,
         turn: &Turn,
-    ) -> Option<Vec<Action>> {
+    ) -> bool {
         if self.keeps_from_prompt(owner, sight) {
-            return Some(vec![]);
+            return true;
         }
         match owner {
-            KeyboardOwner::Alert => {
-                self.alert_modal.handle_key(key);
-                Some(vec![])
-            }
+            KeyboardOwner::Alert => self.alert_modal.handle_key(key),
             // Ctrl+B passes it by, so the user hears why the parked call stays.
+            KeyboardOwner::Permission if key::BACKGROUND.matches(key) => {
+                self.run_builtin(BuiltinAction::Background);
+            }
             KeyboardOwner::Permission => {
-                if key::BACKGROUND.matches(key) {
-                    return Some(self.run_builtin(BuiltinAction::Background));
-                }
                 let answered = self.permission_prompt.handle_key(key);
                 if let Some(AnsweredRequest { ask, answer }) = answered {
                     self.answer(ask, AskAnswer::Permission { answer });
                 }
-                Some(vec![])
             }
             KeyboardOwner::HostForm => {
                 if let Some((ask, answer)) = self.host_forms.handle_key(key) {
                     self.answer(ask, answer);
                 }
-                Some(vec![])
             }
-            KeyboardOwner::PackReview => Some(match self.pack_review.handle_key(key) {
+            KeyboardOwner::PackReview => match self.pack_review.handle_key(key) {
                 Some(PackReviewAction::Accept(plan)) => self.quit_with(ExitRequest::Pack(plan)),
-                Some(PackReviewAction::Decline) => {
-                    self.flash(PACK_CHANGES_DECLINED.to_owned());
-                    Vec::new()
-                }
-                None => Vec::new(),
-            }),
+                Some(PackReviewAction::Decline) => self.flash(PACK_CHANGES_DECLINED.to_owned()),
+                None => {}
+            },
             KeyboardOwner::PlanForm => match self.plan_form.handle_key(key) {
-                PlanFormAction::Passthrough => None,
-                action => {
-                    self.handle_plan_form_action(action);
-                    Some(vec![])
-                }
+                PlanFormAction::Passthrough => return false,
+                action => self.handle_plan_form_action(action),
             },
             KeyboardOwner::Help => {
                 self.help_modal.handle_key(key);
-                Some(vec![])
             }
-            KeyboardOwner::Usage => {
-                if key::REFRESH.matches(key) {
-                    self.refresh_usage();
-                } else {
-                    self.usage_modal.handle_key(key);
-                }
-                Some(vec![])
-            }
-            KeyboardOwner::Btw => {
-                self.btw_modal.handle_key(key);
-                Some(vec![])
-            }
+            KeyboardOwner::Usage if key::REFRESH.matches(key) => self.refresh_usage(),
+            KeyboardOwner::Usage => self.usage_modal.handle_key(key),
+            KeyboardOwner::Btw => self.btw_modal.handle_key(key),
             KeyboardOwner::PluginPicker | KeyboardOwner::FocusedFloat
                 if key::QUIT.matches(key) && self.holds_keyboard(KeyboardOwner::Permission) =>
             {
-                self.dispatch_to_owner(KeyboardOwner::Permission, key, sight, turn)
+                return self.dispatch_to_owner(KeyboardOwner::Permission, key, sight, turn);
             }
-            KeyboardOwner::PluginPicker => {
-                self.plugin_picker_key(key);
-                Some(vec![])
-            }
+            KeyboardOwner::PluginPicker => self.plugin_picker_key(key),
             KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => {
                 self.dispatch_focused_window(&Pressed::Key(key, sight), turn);
-                Some(vec![])
             }
-            KeyboardOwner::Search => {
-                match self.search_modal.handle_key(key) {
-                    SearchAction::Consumed => self.refresh_search_matches(),
-                    SearchAction::Navigate => {
-                        sync_search_highlight(
-                            &self.search_modal,
-                            &mut self.chats[self.active_chat],
-                        );
-                    }
-                    SearchAction::Select(idx) => {
-                        let chat = &mut self.chats[self.active_chat];
-                        chat.scroll_to_segment(idx);
-                        chat.set_highlight_segment(None);
-                        self.search_modal.close();
-                    }
-                    SearchAction::Close(saved) => {
-                        let chat = &mut self.chats[self.active_chat];
-                        chat.set_highlight_segment(None);
-                        if let Some((pos, auto)) = saved {
-                            chat.restore_scroll(pos, auto);
-                        }
-                        self.search_modal.close();
-                    }
-                }
-                Some(vec![])
-            }
-            KeyboardOwner::FilePicker => Some(match self.file_picker.handle_key(key) {
-                FilePickerModalAction::Consumed => vec![],
-                FilePickerModalAction::Select(path) => {
-                    self.file_picker.close();
-                    if let InputAction::Changed = self.input_box.handle_paste_with_spaces(&path) {
-                        self.input_changed(InputWriter::Anyone);
-                    }
-                    vec![]
-                }
-                FilePickerModalAction::Close => {
-                    self.file_picker.close();
-                    vec![]
-                }
-            }),
-            KeyboardOwner::Queue => {
-                match key.code {
-                    KeyCode::Up => self.queue.move_focus_up(&self.view),
-                    KeyCode::Down => self.queue.move_focus_down(&self.view),
-                    KeyCode::Enter => {
-                        self.queue.remove_focused(&self.view);
-                    }
-                    KeyCode::Esc => self.queue.unfocus(),
-                    _ if key::QUIT.matches(key) => self.queue.unfocus(),
-                    _ if key::POP_QUEUE.matches(key) => {
-                        self.queue.remove_at(0, &self.view);
-                    }
-                    _ => {}
-                }
-                Some(vec![])
-            }
-            KeyboardOwner::RewindPicker => Some(match self.rewind_picker.handle_key(key) {
-                RewindPickerAction::Consumed => vec![],
-                RewindPickerAction::Select(entry) => {
-                    self.rewind_to(entry);
-                    vec![]
-                }
+            KeyboardOwner::Search => self.search_key(key),
+            KeyboardOwner::FilePicker => self.file_picker_key(key),
+            KeyboardOwner::Queue => self.queue_key(key),
+            KeyboardOwner::RewindPicker => match self.rewind_picker.handle_key(key) {
+                RewindPickerAction::Select(entry) => self.rewind_to(entry),
                 RewindPickerAction::Fork(entry) => self.fork_session(Some(entry)),
-            }),
-            KeyboardOwner::ThemePicker => {
-                self.theme_picker.handle_key(key);
-                Some(vec![])
-            }
-            KeyboardOwner::ModelPicker => Some(match self.model_picker.handle_key(key) {
-                ModelPickerAction::AssignTier(..)
-                | ModelPickerAction::UnassignTier(..)
-                | ModelPickerAction::Login(_)
-                    if !self.meets(Needs::OwnHost) =>
-                {
-                    vec![]
-                }
-                ModelPickerAction::Consumed => vec![],
-                ModelPickerAction::Select(spec) => {
-                    vec![Action::ChangeModel(spec)]
-                }
-                ModelPickerAction::AssignTier(spec, tier) => {
-                    vec![Action::AssignTier(spec, tier)]
-                }
-                ModelPickerAction::UnassignTier(spec, tier) => {
-                    vec![Action::UnassignTier(spec, tier)]
-                }
-                // Saved right here instead of going through an `Action`. A fold
-                // only changes how the picker looks, and the writer lives here. The
-                // providers of another host would take the place of those here.
-                ModelPickerAction::Folded => {
-                    if self.own_host.is_some() {
-                        let slugs = self.model_picker.expanded_providers();
-                        self.state_writer
-                            .persist(move |dir| persist_expanded_providers(dir, &slugs));
-                    }
-                    vec![]
-                }
-                ModelPickerAction::Login(slug) => {
-                    self.model_picker.close();
-                    let action = self.login_picker.open_for(self.storage.clone(), &slug);
-                    self.handle_login_picker_action(action)
-                }
-            }),
+                RewindPickerAction::Consumed => {}
+            },
+            KeyboardOwner::ThemePicker => self.theme_picker.handle_key(key),
+            KeyboardOwner::ModelPicker => self.model_picker_key(key),
             KeyboardOwner::LoginPicker => {
                 let action = self.login_picker.handle_key(key);
-                Some(self.handle_login_picker_action(action))
+                self.handle_login_picker_action(action);
             }
             KeyboardOwner::McpPicker => {
                 if let Some((server, enabled)) = self.mcp_picker.handle_key(key) {
                     self.queue.tab.toggle_mcp(server, enabled);
                 }
-                Some(vec![])
             }
             KeyboardOwner::Permissions => {
                 // The host takes it out for every session that goes by it, and tells the
@@ -1703,62 +1566,134 @@ impl App {
                 if let Some(rule) = self.permissions_picker.handle_key(key) {
                     self.queue.tab.remove_permission_rule(rule);
                 }
-                Some(vec![])
             }
-            KeyboardOwner::Chat
-                if sight.for_window && (key.code == KeyCode::Esc || key::QUIT.matches(key)) =>
-            {
-                Some(vec![])
-            }
-            KeyboardOwner::Chat => {
-                if self.host_forms.comes_back(key) || self.holds_for_next(key) {
-                    return Some(vec![]);
-                }
-                if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
-                    return Some(self.run_builtin(BuiltinAction::PlanToggle));
-                }
+            KeyboardOwner::Chat => return self.chat_takes_first(key, sight),
+        }
+        true
+    }
 
-                // The command palette is the host's overlay over the chat input, so it
-                // is answered here with the rest of them rather than below the claims:
-                // a plugin holding `<Tab>` or `<CR>` must not take them from the `/`
-                // command the user is typing into.
-                match self.dispatch_command_palette(key, sight, None) {
-                    PaletteKey::Passthrough => self.popup_key(key).then(Vec::new),
-                    PaletteKey::Swallowed => Some(vec![]),
-                    PaletteKey::Handled(actions) => Some(actions),
-                    PaletteKey::Refused(refusal) => {
-                        self.flash(refusal);
-                        Some(vec![])
-                    }
+    fn search_key(&mut self, key: KeyEvent) {
+        let action = self.search_modal.handle_key(key);
+        let chat = &mut self.chats[self.active_chat];
+        match action {
+            SearchAction::Consumed => self.refresh_search_matches(),
+            SearchAction::Navigate => sync_search_highlight(&self.search_modal, chat),
+            SearchAction::Select(idx) => {
+                chat.scroll_to_segment(idx);
+                chat.set_highlight_segment(None);
+                self.search_modal.close();
+            }
+            SearchAction::Close(saved) => {
+                chat.set_highlight_segment(None);
+                if let Some((pos, auto)) = saved {
+                    chat.restore_scroll(pos, auto);
                 }
+                self.search_modal.close();
             }
         }
     }
 
+    fn file_picker_key(&mut self, key: KeyEvent) {
+        match self.file_picker.handle_key(key) {
+            FilePickerModalAction::Consumed => {}
+            FilePickerModalAction::Select(path) => {
+                self.file_picker.close();
+                if let InputAction::Changed = self.input_box.handle_paste_with_spaces(&path) {
+                    self.input_changed(InputWriter::Anyone);
+                }
+            }
+            FilePickerModalAction::Close => self.file_picker.close(),
+        }
+    }
+
+    fn queue_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up => self.queue.move_focus_up(&self.view),
+            KeyCode::Down => self.queue.move_focus_down(&self.view),
+            KeyCode::Enter => self.queue.remove_focused(&self.view),
+            KeyCode::Esc => self.queue.unfocus(),
+            _ if key::QUIT.matches(key) => self.queue.unfocus(),
+            _ if key::POP_QUEUE.matches(key) => self.queue.remove_at(0, &self.view),
+            _ => {}
+        }
+    }
+
+    fn model_picker_key(&mut self, key: KeyEvent) {
+        match self.model_picker.handle_key(key) {
+            ModelPickerAction::AssignTier(..)
+            | ModelPickerAction::UnassignTier(..)
+            | ModelPickerAction::Login(_)
+                if !self.meets(Needs::OwnHost) => {}
+            ModelPickerAction::Consumed => {}
+            ModelPickerAction::Select(spec) => self.actions.push(Action::ChangeModel(spec)),
+            ModelPickerAction::AssignTier(spec, tier) => {
+                self.actions.push(Action::AssignTier(spec, tier));
+            }
+            ModelPickerAction::UnassignTier(spec, tier) => {
+                self.actions.push(Action::UnassignTier(spec, tier));
+            }
+            // Saved right here instead of going through an `Action`. A fold
+            // only changes how the picker looks, and the writer lives here. The
+            // providers of another host would take the place of those here.
+            ModelPickerAction::Folded => {
+                if self.own_host.is_some() {
+                    let slugs = self.model_picker.expanded_providers();
+                    self.state_writer
+                        .persist(move |dir| persist_expanded_providers(dir, &slugs));
+                }
+            }
+            ModelPickerAction::Login(slug) => {
+                self.model_picker.close();
+                let action = self.login_picker.open_for(self.storage.clone(), &slug);
+                self.handle_login_picker_action(action);
+            }
+        }
+    }
+
+    /// The keys of the chat that no binding gets, see [`Self::handle_key`].
+    fn chat_takes_first(&mut self, key: KeyEvent, sight: Sight) -> bool {
+        if sight.for_window && (key.code == KeyCode::Esc || key::QUIT.matches(key)) {
+            return true;
+        }
+        if self.host_forms.comes_back(key) || self.holds_for_next(key) {
+            return true;
+        }
+        if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
+            self.run_builtin(BuiltinAction::PlanToggle);
+            return true;
+        }
+        // The command palette is the host's overlay over the chat input, so it
+        // is answered here with the rest of them rather than below the claims:
+        // a plugin holding `<Tab>` or `<CR>` must not take them from the `/`
+        // command the user is typing into.
+        match self.dispatch_command_palette(key, sight, None) {
+            PaletteKey::Passthrough => return self.popup_key(key),
+            PaletteKey::Swallowed | PaletteKey::Handled => {}
+            PaletteKey::Refused(refusal) => self.flash(refusal),
+        }
+        true
+    }
+
     /// Both ways into the login picker — its own keys, and Enter on a model
     /// picker row — land here, so the keys page always leaves as an `Action`.
-    fn handle_login_picker_action(&mut self, action: LoginPickerAction) -> Vec<Action> {
+    fn handle_login_picker_action(&mut self, action: LoginPickerAction) {
         match action {
-            LoginPickerAction::Consumed => vec![],
-            LoginPickerAction::Close => vec![],
-            LoginPickerAction::OpenUrl(url) => vec![Action::OpenUrl(url)],
+            LoginPickerAction::Consumed | LoginPickerAction::Close => {}
+            LoginPickerAction::OpenUrl(url) => self.actions.push(Action::OpenUrl(url)),
             LoginPickerAction::Authenticated {
                 model_spec,
                 slug,
                 url_changed,
             } => {
-                let mut actions = if url_changed {
-                    vec![Action::RefreshProvider { slug }]
-                } else {
-                    vec![]
-                };
-                actions.push(Action::ChangeModel(model_spec));
+                if url_changed {
+                    self.actions.push(Action::RefreshProvider { slug });
+                }
+                self.actions.push(Action::ChangeModel(model_spec));
                 self.look_for_models();
-                actions
             }
             LoginPickerAction::Configured { slug } => {
+                self.actions.push(Action::RefreshProvider { slug });
                 self.look_for_models();
-                vec![Action::RefreshProvider { slug }]
             }
         }
     }
@@ -1808,16 +1743,17 @@ impl App {
                 let is_his = caller.is_none() && self.input_box.buffer.writers().is_empty();
                 self.input_box.discard();
                 self.set_active_chat(MAIN_CHAT);
-                PaletteKey::Handled(match is_his {
-                    true => self.execute_command(cmd),
+                match is_his {
+                    true => self.execute_typed(cmd),
                     false => self.execute_submitted(cmd),
-                })
+                }
+                PaletteKey::Handled
             }
             CommandAction::Complete(text) => {
                 self.input_box.rewrite_input(&text);
                 self.input_box.buffer.move_to_end();
                 self.input_changed(InputWriter::Anyone);
-                PaletteKey::Handled(vec![])
+                PaletteKey::Handled
             }
             CommandAction::Passthrough => PaletteKey::Passthrough,
         }
@@ -1829,9 +1765,9 @@ impl App {
         self.state.mode() == Mode::Plan && self.status != Status::Streaming
     }
 
-    /// [`Self::run_action`] for a default key, which has no one to answer.
-    pub(crate) fn run_builtin(&mut self, action: BuiltinAction) -> Vec<Action> {
-        self.run_action(action, None).1
+    /// For a default key, which has no one to answer.
+    pub(crate) fn run_builtin(&mut self, action: BuiltinAction) {
+        self.run_builtin_action(action);
     }
 
     /// Single implementation behind both the default keybindings and
@@ -1850,12 +1786,13 @@ impl App {
         action: BuiltinAction,
         caller: Option<&PluginReach>,
     ) -> (bool, Vec<Action>) {
-        match caller {
+        let handled = match caller {
             Some(caller) if action.changes_input() => {
                 self.write_for(caller, |app| app.run_builtin_action(action))
             }
             _ => self.run_builtin_action(action),
-        }
+        };
+        (handled, self.take_actions())
     }
 
     /// Runs {write} for {writer}, who joins the writers of the text when it
@@ -1867,8 +1804,8 @@ impl App {
         written
     }
 
-    fn run_builtin_action(&mut self, action: BuiltinAction) -> (bool, Vec<Action>) {
-        let handled = match action {
+    fn run_builtin_action(&mut self, action: BuiltinAction) -> bool {
+        match action {
             BuiltinAction::FilePicker => self.open_files(),
             BuiltinAction::CompletionAccept => self.accept_completion(),
             BuiltinAction::Search => {
@@ -1893,12 +1830,15 @@ impl App {
             BuiltinAction::PlanEditor => {
                 if self.view.plan_file.is_none() {
                     self.flash(FLASH_NO_PLAN.into());
-                    return (false, vec![]);
+                    return false;
                 }
                 self.act_on_plan(PlanAct::Edit);
                 true
             }
-            BuiltinAction::EditInput => return (true, vec![Action::EditInputInEditor]),
+            BuiltinAction::EditInput => {
+                self.actions.push(Action::EditInputInEditor);
+                true
+            }
             BuiltinAction::PopQueue => {
                 self.pop_active_queue();
                 true
@@ -1929,8 +1869,7 @@ impl App {
                 true
             }),
             BuiltinAction::Background => self.move_to_background(None),
-        };
-        (handled, vec![])
+        }
     }
 
     /// The input actions skip the mode check the keys make. The mode decides
@@ -1983,7 +1922,7 @@ impl App {
     /// UI that has moved on lands somewhere the user never aimed it. The one
     /// way back is `ev.fallback()`, which runs step 6, while the keys after it
     /// still wait.
-    fn handle_key(&mut self, key: KeyEvent, sight: Sight, turn: &Turn) -> Vec<Action> {
+    fn handle_key(&mut self, key: KeyEvent, sight: Sight, turn: &Turn) {
         let key = if ctrl_h_is_backspace() {
             self.backspace_unless_bound(key)
         } else {
@@ -1995,25 +1934,17 @@ impl App {
         }
 
         if key::SUSPEND.matches(key) && cfg!(unix) {
-            return vec![Action::Suspend];
+            return self.actions.push(Action::Suspend);
         }
 
-        if let Some(actions) = self.dispatch_overlay(key, sight, turn) {
-            return actions;
+        let is_taken = self.dispatch_overlay(key, sight, turn)
+            || self.dispatch_on_screen_windows(&Pressed::Key(key, sight))
+            || !self.reserved_by_host(key)
+                && (self.send_bound_key(key, sight)
+                    || self.dispatch_binding(&Pressed::Key(key, sight), turn));
+        if !is_taken {
+            self.handle_builtin_key(key, sight, self.sync_input_mode());
         }
-
-        if self.dispatch_on_screen_windows(&Pressed::Key(key, sight)) {
-            return vec![];
-        }
-
-        if !self.reserved_by_host(key)
-            && (self.send_bound_key(key, sight)
-                || self.dispatch_binding(&Pressed::Key(key, sight), turn))
-        {
-            return vec![];
-        }
-
-        self.handle_builtin_key(key, sight, self.sync_input_mode())
     }
 
     /// Asked at the key's turn, since a handler it waited for may have switched
@@ -2049,27 +1980,21 @@ impl App {
     }
 
     /// Step 6, also what `ev.fallback()` runs for a key.
-    fn handle_builtin_key(&mut self, key: KeyEvent, sight: Sight, mode: InputMode) -> Vec<Action> {
-        if let Some(actions) = self.handle_ctrl(key) {
-            return actions;
+    fn handle_builtin_key(&mut self, key: KeyEvent, sight: Sight, mode: InputMode) {
+        if self.handle_ctrl(key) {
+            return;
         }
-
         if key::SCROLL_PAGE_UP.matches(key) {
-            let page = self.chats[self.active_chat].page();
+            let page = self.active_chat().page();
             self.active_chat().scroll(page);
-            return vec![];
-        }
-        if key::SCROLL_PAGE_DOWN.matches(key) {
-            let page = self.chats[self.active_chat].page();
+        } else if key::SCROLL_PAGE_DOWN.matches(key) {
+            let page = self.active_chat().page();
             self.active_chat().scroll(-page);
-            return vec![];
-        }
-        if key::SCROLL_BOTTOM.matches(key) {
+        } else if key::SCROLL_BOTTOM.matches(key) {
             self.active_chat().enable_auto_scroll();
-            return vec![];
+        } else {
+            self.handle_chat_key(key, sight, mode);
         }
-
-        self.handle_chat_key(key, sight, mode)
     }
 
     /// Step 2. A focused window takes everything, so nothing is handed on, not even a
@@ -2165,15 +2090,16 @@ impl App {
     /// Everything the handler of {ticket} asked of the UI arrived before this,
     /// so the keys typed after it can go now.
     pub(crate) fn keybind_done(&mut self, ticket: u64) -> Vec<Action> {
-        if !self.typeahead.held_by(&Holder::Ticket(ticket)) {
-            return vec![];
+        if self.typeahead.held_by(&Holder::Ticket(ticket)) {
+            self.release_typeahead();
         }
-        self.release_typeahead()
+        self.take_actions()
     }
 
     /// `ev.fallback()` from the handler of {ticket}.
     pub(crate) fn keybind_fallback(&mut self, ticket: u64) -> Vec<Action> {
-        self.fall_back(&Holder::Ticket(ticket))
+        self.fall_back(&Holder::Ticket(ticket));
+        self.take_actions()
     }
 
     /// The handler that {holder} waits for passed its key on.
@@ -2182,7 +2108,7 @@ impl App {
     /// and neither the keyboard nor the caret has moved. Any later and the
     /// key would land behind those keys, or somewhere the user never aimed
     /// it, like a `!` put in front of the draft.
-    fn fall_back(&mut self, holder: &Holder) -> Vec<Action> {
+    fn fall_back(&mut self, holder: &Holder) {
         let focus = self.keyboard_focus();
         let input = self.input_at();
         let mode = self.sync_input_mode();
@@ -2190,7 +2116,7 @@ impl App {
             tracing::debug!(
                 "ev.fallback() dropped: its key no longer holds the keys after it, or the keyboard, the mode, the cursor or the selection moved"
             );
-            return vec![];
+            return;
         };
         // A fallback acts as if nothing bound the key, and an unbound Ctrl+H is
         // Backspace here.
@@ -2199,15 +2125,11 @@ impl App {
         {
             *key = ctrl_h_to_backspace(*key);
         }
-        let actions = match pressed {
+        match pressed {
             Pressed::Key(key, sight) => self.handle_builtin_key(key, sight, mode),
-            Pressed::Paste(text) => {
-                self.builtin_paste(&text);
-                vec![]
-            }
-        };
+            Pressed::Paste(text) => self.builtin_paste(&text),
+        }
         self.typeahead.fell_back(holder, &input, self.input_at());
-        actions
     }
 
     fn input_at(&self) -> InputAt {
@@ -2219,26 +2141,30 @@ impl App {
         }
     }
 
-    fn release_typeahead(&mut self) -> Vec<Action> {
+    fn release_typeahead(&mut self) {
         let input = self.input_at();
         if self.typeahead.release(&input, self.keyboard_focus()) {
             self.flash(HELD_KEYS_DROPPED.to_owned());
         }
-        self.replay_typeahead()
+        self.replay();
+    }
+
+    /// The event loop asks for the rest of [`Self::replay`].
+    pub(crate) fn replay_typeahead(&mut self) -> Vec<Action> {
+        self.replay();
+        self.take_actions()
     }
 
     /// Replays the held keys up to the first one that hands the event loop
-    /// actions, and returns those. An action can move the keyboard, like
-    /// `/fork` to the new tab, so the event loop runs them before it asks for
-    /// the rest, and the keys after them land where the user typed them.
-    pub(crate) fn replay_typeahead(&mut self) -> Vec<Action> {
-        while let Some((msg, sight, turn)) = self.typeahead.next() {
-            let actions = self.handle_msg(msg, sight, &turn);
-            if !actions.is_empty() {
-                return actions;
-            }
+    /// actions. An action can move the keyboard, like `/fork` to the new tab,
+    /// so the event loop runs them before it asks for the rest, and the keys
+    /// after them land where the user typed them.
+    fn replay(&mut self) {
+        while self.actions.is_empty()
+            && let Some((msg, sight, turn)) = self.typeahead.next()
+        {
+            self.handle_msg(msg, sight, &turn);
         }
-        vec![]
     }
 
     /// The keys held for a key handler, for the tab the keyboard moves to.
@@ -2268,8 +2194,7 @@ impl App {
             return Dirty::NO;
         }
         let is_lost = self.typeahead.holds_for_window();
-        let actions = self.release_typeahead();
-        self.pending_actions.extend(actions);
+        self.release_typeahead();
         // The window may have taken those on their way, so they cannot be typed again.
         if is_lost {
             self.flash(HELD_KEYS_ABANDONED.to_owned());
@@ -2291,14 +2216,13 @@ impl App {
     ///
     /// {mode} is the one the key was pressed in. A fallback must not type in
     /// insert mode a key a plugin matched in normal mode.
-    fn handle_chat_key(&mut self, key: KeyEvent, sight: Sight, mode: InputMode) -> Vec<Action> {
+    fn handle_chat_key(&mut self, key: KeyEvent, sight: Sight, mode: InputMode) {
         if !self.chat_accepts_input() {
-            return match key.code {
+            match key.code {
                 KeyCode::Tab if !self.is_bash_input() => self.toggle_mode(),
                 KeyCode::Esc => {
                     self.last_esc = None;
                     self.set_active_chat(MAIN_CHAT);
-                    vec![]
                 }
                 // A tab without an input box used to swallow typing, so the
                 // keys go to the main chat instead.
@@ -2312,10 +2236,11 @@ impl App {
                     self.last_esc = None;
                     self.set_active_chat(MAIN_CHAT);
                     let mode = self.sync_input_mode();
-                    self.handle_chat_key(key, sight, mode)
+                    self.handle_chat_key(key, sight, mode);
                 }
-                _ => vec![],
-            };
+                _ => {}
+            }
+            return;
         }
         if key::EDIT_INPUT.matches(key) {
             return self.run_builtin(BuiltinAction::EditInput);
@@ -2327,23 +2252,23 @@ impl App {
             if mode == InputMode::Insert && self.input_box.undo() {
                 self.input_changed(InputWriter::Anyone);
             }
-            return vec![];
+            return;
         }
         if is_ctrl(&key) {
             if key::POP_QUEUE.matches(key) {
-                return self.run_builtin(BuiltinAction::PopQueue);
+                self.run_builtin(BuiltinAction::PopQueue);
             } else if key::OPEN_EDITOR.matches(key) {
-                return self.run_builtin(BuiltinAction::PlanEditor);
+                self.run_builtin(BuiltinAction::PlanEditor);
             } else if key::SEARCH.matches(key) {
-                return self.run_builtin(BuiltinAction::Search);
+                self.run_builtin(BuiltinAction::Search);
             } else if key::FILE_PICKER.matches(key) {
-                return self.run_builtin(BuiltinAction::FilePicker);
+                self.run_builtin(BuiltinAction::FilePicker);
             } else if key::PASTE.matches(key) && self.reads.paste.is_empty() {
                 self.start_clipboard_paste();
             } else if let InputAction::Changed = self.input_box.handle_key(key, mode) {
                 self.input_changed(InputWriter::Anyone);
             }
-            return vec![];
+            return;
         }
 
         let working = self.active_chat_working();
@@ -2353,41 +2278,31 @@ impl App {
         }
         match self.input_box.handle_key(key, mode) {
             InputAction::Submit if self.connects_again() => {
-                self.quit_with(ExitRequest::Redial(None))
+                self.quit_with(ExitRequest::Redial(None));
             }
-            InputAction::Submit => self
-                .send_input(self.input_sending(), sight, None)
-                .unwrap_or_else(|refusal| {
+            InputAction::Submit => {
+                if let Err(refusal) = self.send_input(self.input_sending(), sight, None) {
                     self.flash(refusal);
-                    vec![]
-                }),
-            InputAction::Changed => {
-                self.input_changed(InputWriter::Anyone);
-                vec![]
+                }
             }
+            InputAction::Changed => self.input_changed(InputWriter::Anyone),
             InputAction::Passthrough(key) => {
                 if key.code != KeyCode::Esc {
                     self.last_esc = None;
                 }
                 match key.code {
-                    KeyCode::Up if working => {
-                        self.active_chat().scroll(1);
-                        vec![]
-                    }
-                    KeyCode::Down if working => {
-                        self.active_chat().scroll(-1);
-                        vec![]
-                    }
+                    KeyCode::Up if working => self.active_chat().scroll(1),
+                    KeyCode::Down if working => self.active_chat().scroll(-1),
                     KeyCode::Tab if !self.is_bash_input() => self.toggle_mode(),
                     KeyCode::Esc => self.handle_esc(working),
-                    _ => vec![],
+                    _ => {}
                 }
             }
-            InputAction::ContinueLine | InputAction::None => vec![],
+            InputAction::ContinueLine | InputAction::None => {}
         }
     }
 
-    fn handle_esc(&mut self, working: bool) -> Vec<Action> {
+    fn handle_esc(&mut self, working: bool) {
         let in_subagent = !self.is_main_chat();
         let armed = self
             .last_esc
@@ -2401,7 +2316,7 @@ impl App {
             } else {
                 self.open_rewind_picker();
             }
-            return vec![];
+            return;
         }
         self.last_esc = Some(Instant::now());
         let hint = if in_subagent || working {
@@ -2419,7 +2334,6 @@ impl App {
             format!("{hint} {still}")
         };
         self.status_bar.flash(flash);
-        vec![]
     }
 
     /// True while something goes on without the user. Once it turns false
@@ -2516,7 +2430,7 @@ impl App {
 
     /// With background tasks running, quitting takes a second press, the way
     /// Esc does.
-    fn quit(&mut self) -> Vec<Action> {
+    fn quit(&mut self) {
         let running = self.background_everywhere();
         let armed = self
             .last_quit
@@ -2524,49 +2438,45 @@ impl App {
             .is_some_and(|t| t.elapsed() < self.status_bar.flash_duration);
         if !armed && self.warn_if_running(running, QUIT_ONE_RUNNING, QUIT_MANY_RUNNING_SUFFIX) {
             self.last_quit = Some(Instant::now());
-            return vec![];
+            return;
         }
-        self.quit_with(ExitRequest::Success)
+        self.quit_with(ExitRequest::Success);
     }
 
     /// A press is easy to repeat, a typed command is not, so with background
     /// tasks running a reload takes the bang.
-    fn reload(&mut self, force: bool) -> Vec<Action> {
+    fn reload(&mut self, force: bool) {
         let running = self.background_everywhere();
-        if !force && self.warn_if_running(running, RELOAD_ONE_RUNNING, RELOAD_MANY_RUNNING_SUFFIX) {
-            return vec![];
+        if force || !self.warn_if_running(running, RELOAD_ONE_RUNNING, RELOAD_MANY_RUNNING_SUFFIX) {
+            self.quit_with(ExitRequest::Reload);
         }
-        self.quit_with(ExitRequest::Reload)
     }
 
     /// `maki trust` lives outside the TUI, so without this a "not now" or a
     /// `.maki/` created mid-session is unrecoverable without quitting.
-    fn trust_folder(&mut self, trust: &TrustState) -> Vec<Action> {
+    fn trust_folder(&mut self, trust: &TrustState) {
         let Some(question) = trust.grantable() else {
             let reason = match trust {
                 TrustState::Trusted => ALREADY_TRUSTED_MSG,
                 _ => NOTHING_TO_TRUST_MSG,
             };
-            self.flash(reason.into());
-            return Vec::new();
+            return self.flash(reason.into());
         };
         if let Err(error) = project::grant(&self.storage, question) {
-            self.flash(error);
-            return Vec::new();
+            return self.flash(error);
         }
         let covered: Vec<String> = question.present.iter().map(GatedFile::to_string).collect();
         self.flash(trusted_words(&covered));
-        self.quit_with(ExitRequest::Reload)
+        self.quit_with(ExitRequest::Reload);
     }
 
     /// An exit the user asks for goes now, never held by
     /// [`Self::awaits_background`].
-    pub(crate) fn quit_with(&mut self, req: ExitRequest) -> Vec<Action> {
+    pub(crate) fn quit_with(&mut self, req: ExitRequest) {
         self.save_input_history();
         self.exit_request = req;
         self.exit_on_done = None;
         self.notifications.on_manual_exit();
-        vec![]
     }
 
     /// `--exit-on-done` holds a successful exit while work a run moved to the
@@ -2604,11 +2514,17 @@ impl App {
         Sending::of(text, has_images)
     }
 
+    /// For a prompt that maki starts with.
     pub(crate) fn handle_submit(&mut self, sub: Submission) -> Vec<Action> {
+        self.submit(sub);
+        self.take_actions()
+    }
+
+    fn submit(&mut self, sub: Submission) {
         let sending = self.sending(&sub.text, !sub.images.is_empty());
         self.retry_auth();
         match sending {
-            Sending::Exit => return self.quit(),
+            Sending::Exit => self.quit(),
             // The prompt maki started with. An Enter sends none of the box.
             Sending::AuthRetry if !sub.text.is_empty() => {
                 self.keep_draft(&sub.text);
@@ -2622,7 +2538,6 @@ impl App {
             Sending::Message if self.is_main_chat() => self.submit_prompt(sub.into()),
             Sending::Message => self.queue_for_subagent(sub.into()),
         }
-        vec![]
     }
 
     fn run_shell_line(&mut self, prefix: ShellPrefix) {
@@ -2809,9 +2724,11 @@ impl App {
         let projected = self.tick_projection();
         #[cfg(not(test))]
         let projected = Dirty::NO;
+        // The held keys stop at an action, so they go ahead of the files, which ask for one.
         projected
             | self.float_mgr.tick()
             | self.tick_typeahead()
+            | self.tick_files()
             | self.tick_host_windows()
             | self.tick_edge_scroll()
             | self.tick_error_expiry()

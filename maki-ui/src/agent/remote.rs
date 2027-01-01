@@ -1240,7 +1240,8 @@ mod tests {
             prompt_preview: NEXT_PROMPT.into(),
             prompt_text: NEXT_PROMPT.into(),
         };
-        let actions = there.app.fork_session(Some(entry(1)));
+        there.app.fork_session(Some(entry(1)));
+        let actions = there.app.take_actions();
         let [Action::OpenElsewhere { request, draft }] = &actions[..] else {
             panic!("a fork asks for one session");
         };
@@ -1256,7 +1257,8 @@ mod tests {
         assert_eq!(draft.as_deref(), Some(NEXT_PROMPT));
         for keeps_nothing_or_is_gone in [0, 2] {
             let entry = entry(keeps_nothing_or_is_gone);
-            assert!(there.app.fork_session(Some(entry)).is_empty());
+            there.app.fork_session(Some(entry));
+            assert!(there.app.take_actions().is_empty());
         }
 
         // Another client may have said more by then, which this screen does not show.
