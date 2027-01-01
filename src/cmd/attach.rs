@@ -1086,8 +1086,7 @@ mod tests {
     use std::process::Command as StdCommand;
     use std::thread;
 
-    use maki_acp::LinkState;
-    use maki_protocol::HostInfo;
+    use maki_protocol::{HostInfo, LinkState};
     use maki_providers::test_support::isolated_home;
     use rustix::process::getsid;
     use rustix::stdio::dup2_stderr;

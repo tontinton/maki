@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 use futures::{FutureExt, StreamExt};
 use maki_protocol::{
     ApiError, Command, EventStream, Sequenced, SessionApi, SessionId, SubscribeRequest,
-    Subscription, SubscriptionId,
+    Subscription, SubscriptionId, is_for_a_plugin,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -29,7 +29,6 @@ use crate::connection::{
     Connection, Handler, METHOD_NOT_FOUND, Notification, Request, Responder, RpcError, lock,
 };
 use crate::front::{INITIALIZE, parse};
-use crate::outbox::is_for_a_plugin;
 use crate::pump::{encode, send_apart};
 use crate::remote_host::transport;
 

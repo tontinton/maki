@@ -27,10 +27,10 @@ use maki_protocol::testing::FakeHost;
 use maki_protocol::testing::fixtures::{Fixture, load};
 use maki_protocol::{
     ApiError, AskAnswer, AskKinds, CancelTarget, ClientInfo, ClientKind, Command, CommandAck,
-    CommandKey, HostInfo, ListFilter, LogEpoch, OpenSession, PermissionAnswer, PermissionRule,
-    PromptInput, RejectCode, RuleEffect, RuleLayer, Seq, Sequenced, SessionApi, SessionEvent,
-    SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId, ToolCallId, UiInput,
+    CommandKey, HostInfo, ListFilter, LogEpoch, OpenSession, Outbox, PermissionAnswer,
+    PermissionRule, PromptInput, RejectCode, RuleEffect, RuleLayer, Seq, Sequenced, SessionApi,
+    SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, SubscribeRequest, Subscriber,
+    Subscription, SubscriptionId, ToolCallId, UiInput,
 };
 use maki_server::testing::{Case, Turn, Watch, guarded_call, scripted_host};
 use maki_server::{HostSettings, every_case};
@@ -172,14 +172,22 @@ async fn serve_subscribe(host: &mut RawPeer, id: &SubscriptionId) {
 async fn subscribed_remote(
     first: &mut RawPeer,
     dialer: Arc<dyn Dialer>,
-) -> (RemoteHost, Subscription) {
+) -> (Arc<RemoteHost>, Subscription) {
     let connect = RemoteHost::connect_to_stay(dialer);
     let (remote, ()) = join(connect, greet(first)).await;
-    let remote = remote.expect(CONNECT_FAILED);
+    let remote = Arc::new(remote.expect(CONNECT_FAILED));
     let id = SubscriptionId(SUBSCRIPTION.into());
     let request = subscribe_request(&SessionId(SESSION.into()));
     let (subscription, ()) = join(remote.subscribe(request), serve_subscribe(first, &id)).await;
     (remote, subscription.expect(SUBSCRIBE_FAILED))
+}
+
+fn outbox_on(remote: &Arc<RemoteHost>, subscription: &Subscription) -> Outbox {
+    Outbox::new(
+        Arc::clone(remote) as _,
+        Arc::clone(remote) as _,
+        subscription,
+    )
 }
 
 fn replay_complete(seq: u64) -> Sequenced {

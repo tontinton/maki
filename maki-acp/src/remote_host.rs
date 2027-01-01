@@ -16,9 +16,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::Stream;
 use maki_protocol::{
-    ApiError, Command, CommandAck, CommandKey, FileSearch, FoundFiles, HostInfo, ListFilter,
-    OpenSession, RejectCode, Sequenced, SessionApi, SessionId, SessionInfo, SessionSummary,
-    SessionTotals, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
+    ApiError, Command, CommandAck, CommandKey, FileSearch, FoundFiles, HostInfo, HostLink,
+    LinkState, ListFilter, OpenSession, RejectCode, Sequenced, SessionApi, SessionId, SessionInfo,
+    SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
 };
 use maki_storage::id::MakiId;
 use serde::Serialize;
@@ -38,9 +38,9 @@ use crate::connection::{
 use crate::daemon::{STATUS, Status, Wants};
 use crate::front::INITIALIZE;
 use crate::native::{
-    self, CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, FILES, INFO, LIST, Listed,
-    OPEN, SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged,
-    api_error,
+    self, API_ERROR, CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, FILES, INFO,
+    LIST, Listed, OPEN, SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed,
+    Tagged, api_error,
 };
 
 pub(crate) const PEER: &str = "the maki host";
@@ -106,22 +106,6 @@ pub trait Dialer: Send + Sync + 'static {
 pub struct RemoteHost {
     pub(crate) shared: Arc<Shared>,
     _link: AbortOnDropHandle<()>,
-}
-
-/// Whether calls reach the host now.
-#[derive(Debug, Clone, PartialEq)]
-pub enum LinkState {
-    Up,
-    /// Dialing again. Calls wait.
-    Down {
-        /// When it was noticed. A link that went quiet shows only by a
-        /// [`Dialer::probe_interval`].
-        since: Instant,
-        /// What the last dial failed with. `None` until one did.
-        why: Option<String>,
-    },
-    /// Out of reach for good. Every call fails with this.
-    Gone(ApiError),
 }
 
 pub(crate) struct Shared {
@@ -242,13 +226,12 @@ impl Shared {
         });
     }
 
-    /// Resolves once the host is out of reach for good, with why.
-    pub(crate) async fn given_up(&self) -> ApiError {
-        let mut link = self.link.subscribe();
-        let gone = link.wait_for(|link| matches!(link, Link::Gone(_))).await;
-        match gone.as_deref() {
-            Ok(Link::Gone(error)) => error.clone(),
-            _ => transport(HOST_GONE),
+    /// The one that is up now. Never one that closed already: the redial is about to replace it.
+    fn up(&self) -> Result<Connection, ApiError> {
+        match &*self.link.borrow() {
+            Link::Up(conn) if !conn.is_closed() => Ok(conn.clone()),
+            Link::Gone(error) => Err(error.clone()),
+            Link::Up(_) | Link::Down => Err(transport(HOST_GONE)),
         }
     }
 
@@ -348,21 +331,6 @@ impl Shared {
         if lock(&self.feeds).open.remove(&tag).is_some() {
             self.tell(DROP, Tagged { stream: tag });
         }
-    }
-
-    /// Where a command of `subscription` goes out now, and the stream its
-    /// events come on. `None` while calls would wait, and once that stream
-    /// ended, which the caller answers with a new subscription.
-    pub(crate) fn live(&self, subscription: &SubscriptionId) -> Option<(Connection, StreamTag)> {
-        let conn = match &*self.link.borrow() {
-            Link::Up(conn) if !conn.is_closed() => conn.clone(),
-            _ => return None,
-        };
-        let feeds = lock(&self.feeds);
-        let read = feeds.open.iter();
-        let read = read.filter(|(_, feed)| feed.subscription.as_ref() == Some(subscription));
-        let stream = read.map(|(stream, _)| *stream).max()?;
-        Some((conn, stream))
     }
 
     /// Nothing to tell while dialing again: the lost connection dropped
@@ -505,7 +473,8 @@ impl RemoteHost {
     /// Like [`RemoteHost::connect`], for a client that goes on without its
     /// host: a lost one is dialed until this is dropped. The streams end all
     /// the same, and a call, like the next subscribe, waits until the host is
-    /// back. Only one that refuses this client is given up on.
+    /// back. Only a `send` does not, as what it belongs to is lost by then.
+    /// Only a host that refuses this client is given up on.
     pub async fn connect_to_stay(dialer: Arc<dyn Dialer>) -> Result<Self, ApiError> {
         Self::dial(dialer, true).await
     }
@@ -547,6 +516,20 @@ impl RemoteHost {
     ) -> Result<T, ApiError> {
         let conn = self.shared.connection().await?;
         call(&conn, method, params).await
+    }
+}
+
+impl HostLink for RemoteHost {
+    fn state(&self) -> watch::Receiver<LinkState> {
+        self.link()
+    }
+
+    fn stream(&self, subscription: &SubscriptionId) -> Option<StreamTag> {
+        self.shared.up().ok()?;
+        let feeds = lock(&self.shared.feeds);
+        let read = feeds.open.iter();
+        let read = read.filter(|(_, feed)| feed.subscription.as_ref() == Some(subscription));
+        read.map(|(stream, _)| *stream).max()
     }
 }
 
@@ -596,18 +579,28 @@ impl SessionApi for RemoteHost {
         Ok(sessions)
     }
 
+    /// On its way before this waits for anything, or never: one that waited for the next link
+    /// would act ahead of what its caller sends again there, or of what he said since.
     async fn send(
         &self,
         sub: &SubscriptionId,
         key: CommandKey,
         cmd: Command,
     ) -> Result<CommandAck, ApiError> {
+        let conn = self.shared.up()?;
         let sent = SendParams {
             subscription: sub.clone(),
             key,
             command: cmd,
         };
-        self.call(SEND, sent).await
+        let answer = request(&conn, SEND, sent)?.await;
+        let is_refusal = answer.as_ref().is_err_and(|error| error.code == API_ERROR);
+        let is_lost = is_refusal || conn.is_closed();
+        read(SEND, answer).map_err(|error| match error {
+            // The link is up and would only bring it again, so it is no lost answer.
+            ApiError::Transport { message } if !is_lost => ApiError::Internal { message },
+            error => error,
+        })
     }
 
     /// The stream is registered before the request goes out, so the events

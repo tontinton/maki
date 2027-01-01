@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::future::join;
 use futures::{StreamExt, poll};
+use maki_protocol::outbox::UNANSWERED;
 use maki_protocol::testing::FakeHost;
 use maki_protocol::{
     ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, OpenSession, QueueItemId,
@@ -23,14 +24,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     DRAFT, FIRST, KEPT_STREAM, OPEN_FAILED, REPLY, SECOND, SESSION, SUBSCRIBE_FAILED, guarded, key,
-    native_client, native_client_beside, new_session, prompt, remote_host, subscribe_request,
-    subscriber, to_value,
+    native_client, native_client_beside, new_session, outbox_on, prompt, remote_host,
+    subscribe_request, subscriber, to_value,
 };
 use crate::connection::{ERROR, ID, RESULT, RpcError};
 use crate::native::{
     API_ERROR, SEND, SUBSCRIBE, Seats, SendParams, Subscribe, Subscribed, api_error,
 };
-use crate::outbox::{Outbox, UNANSWERED};
 use crate::remote_host::{RemoteHost, transport};
 use crate::testing::{NO_LATENCY, Pipes, RawPeer, request};
 
@@ -198,12 +198,12 @@ async fn a_prompt_taken_back_on_the_next_link_never_runs() {
     let (local, _state) = scripted_host(vec![Turn::Text(REPLY)], HostSettings::default());
     let (host, opened) = gated(local.clone());
     let pipes = Pipes::new(host, NO_LATENCY);
-    let remote = remote_host(&pipes).await;
+    let remote = Arc::new(remote_host(&pipes).await);
     let info = remote.open(new_session(cwd.path())).await;
     let session = info.expect(OPEN_FAILED).id;
     let mut beside = Watch::attach(&*local, &session, subscriber()).await;
     let subscription = subscribe(&remote, &session).await;
-    let outbox = Outbox::new(&remote, &subscription);
+    let outbox = outbox_on(&remote, &subscription);
     let titled = outbox.post(key(FIRST), title());
     let prompted = outbox.post(key(SECOND), prompt());
     sleep(SETTLE).await;

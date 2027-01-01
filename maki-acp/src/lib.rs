@@ -11,7 +11,6 @@ pub mod methods;
 /// Only unix has hosts that serve it.
 #[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod native;
-mod outbox;
 pub mod permissions;
 mod pump;
 pub mod remote_host;
@@ -21,8 +20,7 @@ pub mod server;
 pub mod testing;
 pub mod translate;
 
-pub use outbox::{Outbox, is_for_a_plugin, is_unanswered};
-pub use remote_host::{Dialer, LinkState, RemoteHost};
+pub use remote_host::{Dialer, RemoteHost};
 pub use router::RELAYED_ENV;
 
 use std::ffi::OsString;

@@ -6,11 +6,15 @@
 //! cross as they are: `Message` and `ToolOutput`, which are on disk already,
 //! `SnapshotLine`, `FloatConfig` and `PickList`. The schema test has a sample of
 //! each kind of all but `Message`, which follows its own `LOG_FORMAT_VERSION` rule.
+//!
+//! Beside it is what each client that stays builds on it: the fold, [`SessionView`], and the
+//! list of what it sent, [`Outbox`].
 
 mod ask;
 mod command;
 mod event;
 mod ids;
+pub mod outbox;
 mod session;
 mod tasks;
 #[cfg(any(test, feature = "testing"))]
@@ -39,6 +43,7 @@ pub use ids::{
     AskId, BtwId, CommandKey, LogEpoch, MessageId, QueueItemId, RunId, Seq, SessionId, ShellId,
     SubscriptionId, ToolCallId, UiCallId, WinId,
 };
+pub use outbox::{HostLink, LinkState, Outbox, SameProcess, is_for_a_plugin, is_unanswered};
 pub use session::{
     ApiError, BackgroundMode, ClientInfo, ClientKind, CommandAck, EventStream, ExcludedTools,
     FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig,

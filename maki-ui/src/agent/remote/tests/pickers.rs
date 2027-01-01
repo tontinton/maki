@@ -5,9 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use maki_acp::LinkState;
 use maki_protocol::{
-    Command, FoundFiles, ModelInfo, ProviderQuota, QuotaLimit, QuotaState, SessionEvent,
+    Command, FoundFiles, LinkState, ModelInfo, ProviderQuota, QuotaLimit, QuotaState, SessionEvent,
     SessionView,
 };
 use test_case::test_case;

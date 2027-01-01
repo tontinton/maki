@@ -11,7 +11,7 @@ const NEW_NAME: &str = "only asks where the host is. Do without it, or list it f
 
 /// Our crates in `[dependencies]`, and how many product files name each.
 const CRATES: &[(&str, usize)] = &[
-    ("maki-acp", 6),
+    ("maki-acp", 2),
     ("maki-agent", 39),
     ("maki-config", 21),
     ("maki-highlight", 8),
@@ -29,10 +29,10 @@ const CRATES: &[(&str, usize)] = &[
 /// it would have to hold. Not seen are a flag copied into a local, and a bool from outside.
 /// `Reach::` alone may grow, by one for a command that comes with a merge of main.
 const WHERE_THE_HOST_IS: &[(&str, usize)] = &[
-    ("Here(", 18),
-    ("There(", 21),
+    ("Here(", 17),
+    ("There(", 20),
     ("Reach::", 32),
-    ("RemoteHost", 9),
+    ("RemoteHost", 2),
     ("RemoteTab", 11),
     (".elsewhere", 31),
     (".cannot_open(", 3),

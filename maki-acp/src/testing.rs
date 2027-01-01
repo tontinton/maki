@@ -179,10 +179,8 @@ mod stuck_moves {
     use maki_protocol::{
         ApiError, Command, CommandAck, CommandKey, HostInfo, ListFilter, OpenSession, SessionApi,
         SessionId, SessionInfo, SessionSummary, SessionTotals, SubscribeRequest, Subscription,
-        SubscriptionId,
+        SubscriptionId, is_for_a_plugin,
     };
-
-    use crate::outbox::is_for_a_plugin;
 
     /// The fake, whose plugins never answer a move and never end a command, and
     /// whose disk never says anything of the permission rules.

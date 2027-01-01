@@ -13,7 +13,6 @@ use std::sync::Arc;
 use futures::future::{Fuse, FusedFuture};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
-use maki_acp::is_unanswered;
 use maki_agent::command::{COMMAND_PREFIX, COMPACT_NAME};
 #[cfg(test)]
 use maki_agent::{AgentEvent, Envelope};
@@ -23,7 +22,7 @@ use maki_protocol::{
     ConfigChange, DropReason, Failure, FailureKind, LogEpoch, MessageId, Mode, Origin,
     PermissionAsk, PlanAct, QueueItemId, RejectCode, ResumePoint, RunEnd, RunOutcome, RunRecord,
     Seq, Sequenced, SessionConfig, SessionEvent, SessionId, SessionTotals, SessionView, ShellId,
-    Subscription, SubscriptionId, ToolBodyPatch, splice_lines,
+    Subscription, SubscriptionId, ToolBodyPatch, is_unanswered, splice_lines,
 };
 use maki_providers::Role;
 use maki_providers::provider::BoxFuture;

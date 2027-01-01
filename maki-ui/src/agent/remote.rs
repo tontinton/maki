@@ -1,5 +1,6 @@
-//! A tab on a session of another host. Its commands wait in an [`Outbox`] while the host
-//! is out of reach, and its stream comes back once the host does.
+//! A tab on a session it reaches by [`SessionApi`] alone, whichever process the host is. Its
+//! commands wait in an [`Outbox`] while the host is out of reach, and its stream comes back
+//! once the host does.
 //!
 //! Such a tab has nothing its host does not tell it: no file, no mailbox, and so no run
 //! of its own making. A prompt goes out as it was typed, and the host expands a command
@@ -13,13 +14,13 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::iter;
-use maki_acp::{LinkState, Outbox, RemoteHost, is_for_a_plugin};
 use maki_agent::channel::try_recv;
 use maki_agent::{CancelToken, CancelTrigger};
 use maki_protocol::{
-    ApiError, Command, CommandKey, DraftWriters, EndReason, EventStream, OpenSession, ResumePoint,
-    Sequenced, SessionApi, SessionConfig, SessionEvent, SessionId, SessionView, StartConfig,
-    SubscribeRequest, Subscription, SubscriptionId, UiInput,
+    ApiError, Command, CommandKey, DraftWriters, EndReason, EventStream, HostLink, LinkState,
+    OpenSession, Outbox, ResumePoint, Sequenced, SessionApi, SessionConfig, SessionEvent,
+    SessionId, SessionView, StartConfig, SubscribeRequest, Subscription, SubscriptionId, UiInput,
+    is_for_a_plugin,
 };
 use maki_providers::Role;
 use maki_providers::provider::BoxFuture;
@@ -61,7 +62,8 @@ pub(super) const NOT_REOPENED: &str = "the host could not open it again";
 
 /// A session of `host`, for as long as a tab is on it.
 struct RemotePort {
-    host: Arc<RemoteHost>,
+    host: Arc<dyn SessionApi>,
+    link: Arc<dyn HostLink>,
     session: SessionId,
     subscription: Mutex<SubscriptionId>,
     outbox: Arc<Outbox>,
@@ -173,7 +175,7 @@ pub(crate) struct Left {
     pub(crate) is_told: bool,
 }
 
-/// A tab's end of a session on another host.
+/// A tab's end of a session that a request opened.
 pub(crate) struct RemoteTab {
     session: MakiId,
     pub(crate) queue: TabQueue,
@@ -187,16 +189,17 @@ pub(crate) struct RemoteTab {
 
 impl RemoteTab {
     /// A tab on `session`, which its host serves already in `cwd`, and the session as the
-    /// host has it.
+    /// host has it. `link` leads to `host`.
     pub(crate) async fn open(
-        host: Arc<RemoteHost>,
+        host: Arc<dyn SessionApi>,
+        link: Arc<dyn HostLink>,
         session: SessionId,
         cwd: PathBuf,
     ) -> Result<(Self, SessionView), ApiError> {
         let id = session.0.parse().map_err(|_| ApiError::Internal {
             message: format!("{BAD_ID}: {session}"),
         })?;
-        let (subscription, view) = attach(&host, &session).await?;
+        let (subscription, view) = attach(&*host, &session).await?;
         let Some(config) = view.config.clone() else {
             let message = NO_CONFIG.into();
             return Err(ApiError::Internal { message });
@@ -204,8 +207,13 @@ impl RemoteTab {
         let unanswered = Arc::<Unanswered>::default();
         let over = Arc::<OnceLock<_>>::default();
         let port = Arc::new(RemotePort {
-            outbox: Arc::new(Outbox::new(&host, &subscription)),
+            outbox: Arc::new(Outbox::new(
+                Arc::clone(&host),
+                Arc::clone(&link),
+                &subscription,
+            )),
             host,
+            link,
             session,
             subscription: Mutex::new(subscription.id.clone()),
             said_last: Mutex::new(SaidLast {
@@ -315,7 +323,7 @@ async fn serve(mut tab: TabHost, port: Arc<RemotePort>, subscription: Subscripti
 
 /// Subscribes and reads the catch-up, which the subscription then tells once more.
 async fn attach(
-    host: &RemoteHost,
+    host: &dyn SessionApi,
     session: &SessionId,
 ) -> Result<(Subscription, SessionView), ApiError> {
     let mut rebind = None;
@@ -434,7 +442,7 @@ impl RemotePort {
         };
         has_lost
             || matches!(
-                *self.host.link().borrow(),
+                *self.link.state().borrow(),
                 LinkState::Gone(ApiError::Incompatible { .. })
             )
     }
@@ -532,7 +540,7 @@ impl RemotePort {
     /// Whether the host takes no call of this client any more.
     fn is_refused(&self, error: &ApiError) -> bool {
         matches!(error, ApiError::Incompatible { .. })
-            || matches!(*self.host.link().borrow(), LinkState::Gone(_))
+            || matches!(*self.link.state().borrow(), LinkState::Gone(_))
     }
 
     /// Resolves once the tab left and all it posted is answered, or it waited for long

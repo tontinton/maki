@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::future::join;
-use maki_protocol::{ApiError, SessionApi, SessionEvent, SessionView, Subscription};
+use maki_protocol::{ApiError, LinkState, SessionApi, SessionEvent, SessionView, Subscription};
 use maki_server::HostSettings;
 use maki_server::testing::{Turn, Watch, scripted_host};
 use tempfile::TempDir;
@@ -21,7 +21,7 @@ use super::{
     scripted, subscribe_request, subscriber,
 };
 use crate::front::INITIALIZE;
-use crate::remote_host::{Dialer, LinkState, PEER, RemoteHost};
+use crate::remote_host::{Dialer, PEER, RemoteHost};
 use crate::testing::{NO_LATENCY, Pipes};
 
 const HOUR: Duration = Duration::from_secs(60 * 60);

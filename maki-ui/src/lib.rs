@@ -280,8 +280,8 @@ pub async fn run_remote(
     initial_prompt: Option<String>,
 ) -> Result<LeftRemote> {
     let host = Arc::clone(&params.host);
-    let opening =
-        agent::RemoteTab::open(host, params.session.id.clone(), params.session.cwd.clone());
+    let SessionInfo { id, cwd, .. } = params.session.clone();
+    let opening = agent::RemoteTab::open(Arc::clone(&host) as _, host, id, cwd);
     let Ok(opened) = params.stop.race(opening).await else {
         return Ok(LeftRemote {
             sessions: Vec::new(),

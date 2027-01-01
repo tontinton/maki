@@ -24,7 +24,6 @@ use crossterm::event::{
     Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
 };
 use futures::future::{LocalBoxFuture, join_all, select_all};
-use maki_acp::{LinkState, RemoteHost};
 use maki_agent::{CancelToken, SessionMailbox, UiWaker};
 use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, UiConfig};
@@ -33,8 +32,9 @@ use maki_lua::{
     PackCommand, PackPreparation, SessionEndReason, UiAction, UiReply,
 };
 use maki_protocol::{
-    ApiError, CompactionStage, ConfigChange, OpenSession as HostedSession, RunCause, RunOutcome,
-    SessionApi, SessionEvent, SessionId, SessionInfo, SessionView, StartConfig, UiAnswer, UiCallId,
+    ApiError, CompactionStage, ConfigChange, HostLink, LinkState, OpenSession as HostedSession,
+    RunCause, RunOutcome, SessionApi, SessionEvent, SessionId, SessionInfo, SessionView,
+    StartConfig, UiAnswer, UiCallId,
 };
 use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
@@ -710,7 +710,7 @@ enum Backend {
 
 /// Another host, over the one connection all tabs share.
 struct There {
-    host: Arc<RemoteHost>,
+    way: Arc<dyn HostLink>,
     name: Arc<str>,
     link: watch::Receiver<LinkState>,
     /// The user was told that it is out of reach.
@@ -994,9 +994,13 @@ async fn link_changed(backend: &mut Backend) {
 }
 
 /// Opens what `request` says on `host`, and a tab on it.
-async fn open_there(host: Arc<RemoteHost>, request: HostedSession) -> OpenedThere {
+async fn open_there(
+    host: Arc<dyn SessionApi>,
+    way: Arc<dyn HostLink>,
+    request: HostedSession,
+) -> OpenedThere {
     let info = host.open(request).await?;
-    let (tab, view) = RemoteTab::open(host, info.id.clone(), info.cwd.clone()).await?;
+    let (tab, view) = RemoteTab::open(host, way, info.id.clone(), info.cwd.clone()).await?;
     Ok((tab, view, info))
 }
 
@@ -1303,7 +1307,7 @@ impl<'t> EventLoop<'t> {
         let writer = StorageWriter::with_pen(Pen::default(), storage.clone(), warn_tx.clone());
         let there = There {
             link: host.link(),
-            host: Arc::clone(&host),
+            way: Arc::clone(&host) as _,
             name: name.into(),
             is_away: false,
         };
@@ -2671,7 +2675,8 @@ impl EventLoop<'_> {
             return;
         };
         let is_fork = matches!(request, HostedSession::Fork { .. });
-        let opening = tokio::spawn(open_there(Arc::clone(&there.host), request));
+        let (api, way) = (Arc::clone(&self.ctx.api), Arc::clone(&there.way));
+        let opening = tokio::spawn(open_there(api, way, request));
         let app = &mut self.sessions[idx].app;
         app.awaits_next();
         app.flash(OPENING_MSG.into());
@@ -2697,7 +2702,7 @@ impl EventLoop<'_> {
                 .ctx
                 .tab_there(tab, view, &info.cwd)
                 .map_err(|error| error.to_string()),
-            Some(Err(error)) => Err(self.describe(&error)),
+            Some(Err(error)) => Err(error.describe(&self.ctx.api.info())),
             None => Err(NO_NEXT.to_owned()),
         };
         let is_wanted = self.sessions[from].app.is_awaiting_next();
@@ -2728,13 +2733,6 @@ impl EventLoop<'_> {
         };
         self.set_focused(at);
         self.dispatch(at, actions);
-    }
-
-    fn describe(&self, error: &ApiError) -> String {
-        match &self.ctx.backend {
-            Backend::There(there) => error.describe(&there.host.info()),
-            Backend::Here(_) => error.to_string(),
-        }
     }
 
     /// The user goes on, and hears once the host does what never got there.

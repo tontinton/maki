@@ -13,11 +13,12 @@ use async_trait::async_trait;
 use futures::future::{BoxFuture, join};
 use futures::{FutureExt, StreamExt};
 use maki_agent::pick::PickDid;
+use maki_protocol::outbox::{CLOSED, OFFLINE, RESTARTED, TAKEN_BACK, UNANSWERED};
 use maki_protocol::{
     ApiError, CancelTarget, Command, CommandAck, CommandKey, ConfigChange, Cursor, CursorSide,
-    LogEpoch, MessageId, OpenSession, PromptInput, QueueItemId, RunId, Seq, Sequenced, SessionApi,
-    SessionEvent, SessionId, SessionView, StartConfig, Subscription, SubscriptionId, UiInput,
-    UiKey, WinId,
+    LogEpoch, MessageId, OpenSession, Outbox, PromptInput, QueueItemId, RunId, Seq, Sequenced,
+    SessionApi, SessionEvent, SessionId, SessionView, StartConfig, Subscription, SubscriptionId,
+    UiInput, UiKey, WinId,
 };
 use maki_providers::Role;
 use maki_server::testing::{Turn, Watch, body_runner, scripted_host};
@@ -37,15 +38,14 @@ use tokio_util::task::AbortOnDropHandle;
 use super::{
     CONNECT_FAILED, FIRST, OPEN_FAILED, PROMPT, REPLY, RESUME_DIVERGED, SECOND, SEND_FAILED,
     SESSION, SUBSCRIBE_FAILED, SUBSCRIPTION, acp, expect, front, greet, guarded, key, new_session,
-    prompt, refuse, scripted, serve_subscribe, subscribe_request, subscribed_remote, subscriber,
-    to_value,
+    outbox_on, prompt, refuse, scripted, serve_subscribe, subscribe_request, subscribed_remote,
+    subscriber, to_value,
 };
 use crate::connection::{
     ERROR, ID, INVALID_REQUEST, JSONRPC, JSONRPC_VERSION, PARAMS, RpcError, lock,
 };
 use crate::native::{END, SEND, SendParams, Tagged, rpc_error};
-use crate::outbox::{CLOSED, OFFLINE, Outbox, RESTARTED, TAKEN_BACK, UNANSWERED};
-use crate::remote_host::{DialedReader, DialedWriter, Dialer, HOST_GONE, RemoteHost, transport};
+use crate::remote_host::{DialedReader, DialedWriter, Dialer, RemoteHost, transport};
 use crate::testing::{NO_LATENCY, Pipes, REMOTE_LATENCY, RawPeer, notification};
 
 const THIRD: &str = "k-3";
@@ -326,9 +326,8 @@ impl Rig {
         let (host, state) = scripted_host(script, HostSettings::default());
         let pipes = Pipes::new(host.clone(), latency);
         let leaky = Leaky::new(Arc::clone(&pipes));
-        let remote = RemoteHost::connect_to_stay(leaky.clone())
-            .await
-            .expect(CONNECT_FAILED);
+        let remote = RemoteHost::connect_to_stay(leaky.clone()).await;
+        let remote = Arc::new(remote.expect(CONNECT_FAILED));
         let session = remote
             .open(new_session(cwd.path()))
             .await
@@ -338,11 +337,11 @@ impl Rig {
             .subscribe(subscribe_request(&session))
             .await
             .expect(SUBSCRIBE_FAILED);
-        let outbox = Arc::new(Outbox::new(&remote, &subscription));
+        let outbox = Arc::new(outbox_on(&remote, &subscription));
         let posts = Posts::default();
         let (sender, followed) = watch::channel(Followed::new(subscription.epoch.clone()));
         let following = follow(
-            Arc::new(remote),
+            remote,
             Arc::clone(&outbox),
             Arc::clone(&posts),
             session.clone(),
@@ -911,7 +910,7 @@ async fn a_prompt_taken_back_offline_never_goes_out(take_back: fn(QueueItemId) -
 async fn a_dropped_outbox_answers_what_waits() {
     let (dialer, [mut first]) = scripted::<1>();
     let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
+    let outbox = outbox_on(&remote, &subscription);
     let ack = outbox.post(key(FIRST), prompt());
     take_send(&mut first).await;
     drop(outbox);
@@ -924,7 +923,7 @@ async fn a_dropped_outbox_answers_what_waits() {
 async fn a_host_that_is_gone_refuses_everything() {
     let (dialer, [mut first, mut second]) = scripted::<2>();
     let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
+    let outbox = outbox_on(&remote, &subscription);
     drop(first);
     let waiting = outbox.post(key(FIRST), prompt());
     let (refused, ()) = guarded(join(waiting, refuse(&mut second, acp(1)))).await;
@@ -983,7 +982,7 @@ async fn a_rewind_on_its_way_as_the_link_drops_cuts_once(is_up: bool) {
 async fn a_prompt_taken_back_after_a_lost_ack_is_not_sent_again() {
     let (dialer, [mut first, mut second]) = scripted::<2>();
     let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
+    let outbox = outbox_on(&remote, &subscription);
     let mut prompted = outbox.post(key(FIRST), prompt());
     take_send(&mut first).await;
     drop(first);
@@ -1009,7 +1008,7 @@ async fn a_prompt_taken_back_is_not_over_ahead_of_its_removal(
 ) {
     let (dialer, [mut host]) = scripted::<1>();
     let (remote, subscription) = subscribed_remote(&mut host, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
+    let outbox = outbox_on(&remote, &subscription);
     let mut prompted = outbox.post(key(FIRST), prompt());
     let _removed = outbox.post(key(SECOND), take_back(QueueItemId(FIRST.into())));
     for _ in 0..2 {
@@ -1036,7 +1035,7 @@ async fn a_prompt_taken_back_is_not_over_ahead_of_its_removal(
 async fn a_prompt_taken_back_on_its_way_is_not_sent_again(take_back: fn(QueueItemId) -> Command) {
     let (dialer, [mut first, mut second]) = scripted::<2>();
     let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
+    let outbox = outbox_on(&remote, &subscription);
     let prompted = outbox.post(key(FIRST), prompt());
     take_send(&mut first).await;
     let removal = take_back(QueueItemId(FIRST.into()));
@@ -1058,7 +1057,7 @@ async fn a_prompt_taken_back_on_its_way_is_not_sent_again(take_back: fn(QueueIte
 async fn a_shell_line_on_its_way_as_the_link_drops_is_not_sent_again() {
     let (dialer, [mut first, mut second]) = scripted::<2>();
     let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
+    let outbox = outbox_on(&remote, &subscription);
     let line = Command::Shell {
         command: PROMPT.into(),
         hide_from_model: false,
@@ -1116,7 +1115,7 @@ fn picked() -> UiInput {
 async fn nobody_who_leaves_waits_for_a_plugin(input: UiInput) {
     let (dialer, [mut host]) = scripted::<1>();
     let (remote, subscription) = subscribed_remote(&mut host, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
+    let outbox = outbox_on(&remote, &subscription);
     let mut ran = outbox.post(key(FIRST), Command::Ui(input));
     let _prompted = outbox.post(key(SECOND), prompt());
     take_send(&mut host).await;
@@ -1134,7 +1133,7 @@ async fn nobody_who_leaves_waits_for_a_plugin(input: UiInput) {
 async fn a_draft_the_host_may_still_act_on_goes_out_before_the_newest() {
     let (dialer, [mut first, mut second]) = scripted::<2>();
     let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
+    let outbox = outbox_on(&remote, &subscription);
     let _older = outbox.post(nth_key(0), draft(0));
     take_send(&mut first).await;
     drop(first);
@@ -1180,7 +1179,7 @@ async fn end_first_stream(host: &mut RawPeer, subscription: Subscription) {
 async fn a_command_a_leaving_host_did_not_take_goes_to_the_next(error: ApiError) {
     let (dialer, [mut host]) = scripted::<1>();
     let (remote, subscription) = subscribed_remote(&mut host, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
+    let outbox = outbox_on(&remote, &subscription);
     let acks = [FIRST, SECOND].map(|name| outbox.post(key(name), prompt()));
     for _ in 0..2 {
         let (asked, _) = take_send(&mut host).await;
@@ -1209,7 +1208,7 @@ async fn a_command_a_leaving_host_did_not_take_goes_to_the_next(error: ApiError)
 async fn a_late_answer_from_before_a_restart_does_not_count() {
     let (dialer, [mut host]) = scripted::<1>();
     let (remote, subscription) = subscribed_remote(&mut host, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
+    let outbox = outbox_on(&remote, &subscription);
     let _lost = outbox.post(key(FIRST), prompt());
     let (before, _) = take_send(&mut host).await;
     end_first_stream(&mut host, subscription).await;
@@ -1234,7 +1233,7 @@ async fn a_late_answer_from_before_a_restart_does_not_count() {
 async fn what_a_restarted_host_lost_goes_out_ahead_of_what_never_did() {
     let (dialer, [mut first, mut second]) = scripted::<2>();
     let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
+    let outbox = outbox_on(&remote, &subscription);
     let sent = [prompt(), prompt(), title(2), compact()];
     let posts = sent.into_iter().enumerate();
     let mut posted: Vec<_> = posts
@@ -1288,12 +1287,11 @@ enum LetsGo {
 async fn a_host_that_knows_no_subscription_ends_its_stream(how: LetsGo) {
     for latency in [NO_LATENCY, REMOTE_LATENCY] {
         let rig = Rig::new(1, latency).await;
-        let remote = RemoteHost::connect_to_stay(rig.leaky.clone())
-            .await
-            .expect(CONNECT_FAILED);
+        let remote = RemoteHost::connect_to_stay(rig.leaky.clone()).await;
+        let remote = Arc::new(remote.expect(CONNECT_FAILED));
         let request = subscribe_request(&rig.session);
         let subscription = remote.subscribe(request).await.expect(SUBSCRIBE_FAILED);
-        let outbox = Outbox::new(&remote, &subscription);
+        let outbox = outbox_on(&remote, &subscription);
         match how {
             LetsGo::Closes => drop(rig.host.close(rig.session.clone()).await),
             LetsGo::Deletes => rig.host.delete(rig.session.clone()).await.unwrap(),
@@ -1319,27 +1317,14 @@ async fn a_host_that_knows_no_subscription_ends_its_stream(how: LetsGo) {
 async fn a_command_the_wire_cannot_carry_is_refused() {
     let (dialer, [mut host]) = scripted::<1>();
     let (remote, subscription) = subscribed_remote(&mut host, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
+    let outbox = outbox_on(&remote, &subscription);
     let ack = outbox.post(key(FIRST), prompt());
     let next = outbox.post(key(SECOND), prompt());
     let (asked, _) = take_send(&mut host).await;
     fail(&mut host, &asked, RpcError::new(INVALID_REQUEST, PROMPT)).await;
     let (asked, _) = take_send(&mut host).await;
     accept(&mut host, &asked).await;
-    assert_eq!(guarded(ack).await, Err(transport(PROMPT)));
+    let message = PROMPT.into();
+    assert_eq!(guarded(ack).await, Err(ApiError::Internal { message }));
     assert_eq!(guarded(next).await, Ok(CommandAck::Accepted));
-}
-
-/// The client went away first, and the peer never ends its side.
-#[tokio::test(start_paused = true)]
-async fn a_dropped_client_answers_what_waits() {
-    let (dialer, [mut first]) = scripted::<1>();
-    let (remote, subscription) = subscribed_remote(&mut first, dialer).await;
-    let outbox = Outbox::new(&remote, &subscription);
-    let ack = outbox.post(key(FIRST), prompt());
-    take_send(&mut first).await;
-    drop(remote);
-    assert_eq!(guarded(ack).await, Err(transport(HOST_GONE)));
-    let after = outbox.post(key(SECOND), prompt());
-    assert_eq!(guarded(after).await, Err(transport(HOST_GONE)));
 }

@@ -14,13 +14,12 @@ use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent};
-use maki_acp::LinkState;
 use maki_agent::permissions::PermissionManager;
 use maki_config::project::ProjectConfig;
 use maki_config::{PermissionsConfig, UiConfig};
 use maki_lua::{EventHandle, InputRulesReader, KeymapReader, LuaCommandReader};
 use maki_protocol::{
-    BackgroundMode, CommittedMessage, ConfigChange, DraftWriters, ExcludedTools,
+    BackgroundMode, CommittedMessage, ConfigChange, DraftWriters, ExcludedTools, LinkState,
     Mode as SessionMode, OpenSession, Policy, QuestionMode, Sequenced, SessionConfig, SessionEvent,
     SessionId, SessionTotals, SessionView, StartConfig,
 };

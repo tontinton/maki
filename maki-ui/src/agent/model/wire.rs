@@ -50,8 +50,8 @@ use maki_agent::channel::try_recv;
 use maki_agent::tools::{ToolRegistry, ToolSource};
 use maki_config::{DEFAULT_INPUT_HISTORY_SIZE, UiConfig};
 use maki_protocol::{
-    CancelTarget, Command, ConfigChange, Cursor, CursorSide, DoneReason, ListFilter, Mode,
-    OpenSession, Policy, PromptInput, QuestionMode, QueueItemId, RunCause, RunId, RunOutcome,
+    CancelTarget, Command, ConfigChange, Cursor, CursorSide, DoneReason, LinkState, ListFilter,
+    Mode, OpenSession, Policy, PromptInput, QuestionMode, QueueItemId, RunCause, RunId, RunOutcome,
     RunRecord, SessionApi, SessionEvent, SessionId, SessionView, StartConfig,
 };
 use maki_providers::{AgentError, Role, TaskEnd};
@@ -69,6 +69,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 use tokio::runtime::Builder;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::watch;
 use tokio::task::yield_now;
 use tokio::time::{Instant, sleep, sleep_until};
 
@@ -1311,10 +1312,10 @@ impl Laptop {
         }
     }
 
-    pub(super) fn client(&self, remote: &RemoteHost) -> Client {
+    pub(super) fn client(&self, link: watch::Receiver<LinkState>) -> Client {
         Client {
             host: HOST.into(),
-            link: remote.link(),
+            link,
             storage: self.storage.clone(),
             storage_writer: Arc::clone(&self.writer),
             ui_config: UiConfig::default(),
@@ -1339,9 +1340,14 @@ pub(super) async fn open_tab(
 ) -> (App, RemoteTab, Arc<RemoteHost>) {
     let remote = RemoteHost::connect_to_stay(dialer).await;
     let remote = Arc::new(remote.expect(NOT_CONNECTED));
-    let opened = RemoteTab::open(Arc::clone(&remote), session.clone(), cwd.to_path_buf()).await;
-    let (tab, view) = opened.expect(NOT_CONNECTED);
-    let app = tab.app(cwd, view, laptop.client(&remote));
+    let opened = RemoteTab::open(
+        Arc::clone(&remote) as _,
+        Arc::clone(&remote) as _,
+        session.clone(),
+        cwd.to_path_buf(),
+    );
+    let (tab, view) = opened.await.expect(NOT_CONNECTED);
+    let app = tab.app(cwd, view, laptop.client(remote.link()));
     (app, tab, remote)
 }
 

@@ -13,13 +13,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use crossterm::event::KeyCode;
 use maki_acp::testing::{Pipes, REMOTE_LATENCY};
-use maki_acp::{LinkState, RemoteHost};
 use maki_agent::channel::try_recv;
 use maki_agent::tools::MAIN_TASK_ID;
 use maki_protocol::{
-    ApiError, Command, CommandAck, CommandKey, ConfigChange, HostInfo, ListFilter, OpenSession,
-    SessionApi, SessionId, SessionInfo, SessionSummary, SessionTotals, StartConfig,
-    SubscribeRequest, Subscription, SubscriptionId,
+    ApiError, Command, CommandAck, CommandKey, ConfigChange, HostInfo, HostLink, LinkState,
+    ListFilter, OpenSession, SameProcess, SessionApi, SessionId, SessionInfo, SessionSummary,
+    SessionTotals, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
 };
 use maki_providers::Message;
 use maki_server::testing::sessions::Kind::{Batch, Held, Moved, MovedTask, Quick, Session, Task};
@@ -201,7 +200,8 @@ impl SessionApi for Served {
 struct Seat {
     app: App,
     tab: RemoteTab,
-    remote: Arc<RemoteHost>,
+    api: Arc<dyn SessionApi>,
+    link: Arc<dyn HostLink>,
     notifications: RunNotificationState,
     laptop: Laptop,
     /// What the event loop would open, see [`Action::OpenElsewhere`].
@@ -222,7 +222,35 @@ impl Seat {
         Self {
             app,
             tab,
-            remote,
+            api: Arc::clone(&remote) as _,
+            link: remote,
+            notifications: RunNotificationState::default(),
+            laptop,
+            opens: Vec::new(),
+        }
+    }
+
+    /// On `session` of `host` in this process, without a wire.
+    async fn here(host: Arc<LocalHost>, session: &SessionId, cwd: &Path) -> Self {
+        Self::on(host, Arc::new(SameProcess), session.clone(), cwd).await
+    }
+
+    async fn on(
+        api: Arc<dyn SessionApi>,
+        link: Arc<dyn HostLink>,
+        session: SessionId,
+        cwd: &Path,
+    ) -> Self {
+        let (host, way) = (Arc::clone(&api), Arc::clone(&link));
+        let opened = RemoteTab::open(host, way, session, cwd.to_path_buf()).await;
+        let (tab, view) = opened.expect(NOT_OPENED);
+        let laptop = Laptop::new();
+        let app = tab.app(cwd, view, laptop.client(link.state()));
+        Self {
+            app,
+            tab,
+            api,
+            link,
             notifications: RunNotificationState::default(),
             laptop,
             opens: Vec::new(),
@@ -298,19 +326,9 @@ impl Seat {
     /// What the event loop does about the last request.
     async fn follow_request(&mut self) -> (Self, Option<String>) {
         let (request, draft) = self.opens.pop().expect(NOTHING_ASKED);
-        let info = self.remote.open(request).await.expect(NOT_OPENED);
-        let opened = RemoteTab::open(Arc::clone(&self.remote), info.id, info.cwd.clone()).await;
-        let (tab, view) = opened.expect(NOT_OPENED);
-        let laptop = Laptop::new();
-        let app = tab.app(&info.cwd, view, laptop.client(&self.remote));
-        let mut there = Self {
-            app,
-            tab,
-            remote: Arc::clone(&self.remote),
-            notifications: RunNotificationState::default(),
-            laptop,
-            opens: Vec::new(),
-        };
+        let info = self.api.open(request).await.expect(NOT_OPENED);
+        let (api, link) = (Arc::clone(&self.api), Arc::clone(&self.link));
+        let mut there = Self::on(api, link, info.id, &info.cwd).await;
         there.catch_up().await;
         (there, draft)
     }
@@ -621,12 +639,56 @@ async fn a_permission_is_asked_and_answered_far_away(answer: char, runs: bool) {
     }
 }
 
-/// Each asks its host for the other session and goes on where it is.
+/// [`seated`], in the process of the host.
+async fn seated_here(script: Vec<Turn>, model: Option<&str>) -> (Arc<LocalHost>, Seat, TempDir) {
+    let (host, state) = scripted_host(script, HostSettings::default());
+    let session = host
+        .open(new_session(state.path(), model))
+        .await
+        .expect(NOT_OPENED);
+    let seat = Seat::here(host.clone(), &session.id, state.path()).await;
+    (host, seat, state)
+}
+
+/// Said in one go, so neither has an answer as the next one goes out. The list of what was
+/// sent is empty again with the answers, as such a host leaves none out.
 #[tokio::test(start_paused = true)]
-async fn a_new_session_and_a_fork_run_on_the_same_host() {
+async fn a_tab_of_this_process_opens_by_a_request() {
+    let replies = [REPLY, NEXT_REPLY, LAST_REPLY].map(Turn::Text);
+    let (host, mut here, _state) = seated_here(replies.into(), None).await;
+    for line in [FIRST, SECOND] {
+        for typed in line.chars() {
+            here.press(KeyCode::Char(typed));
+        }
+        here.press(KeyCode::Enter);
+    }
+    here.catch_up().await;
+    here.catch_up().await;
+
+    let chat = here.chat();
+    let (first, second) = (chat.find(FIRST), chat.find(SECOND));
+    assert!(first.is_some() && first < second, "{chat}");
+    assert!(chat.contains(REPLY), "{chat}");
+    assert!(here.waiting().is_empty());
+    here.check(&host).await;
+    let left = here.tab.leave().await;
+    assert!(left.is_told && left.notes.is_empty());
+}
+
+/// Each asks its host for the other session and goes on where it is.
+#[test_case(false ; "on_another_host")]
+#[test_case(true ; "in_this_process")]
+#[tokio::test(start_paused = true)]
+async fn a_new_session_and_a_fork_run_on_the_same_host(is_here: bool) {
     let replies = [REPLY, NEXT_REPLY, LAST_REPLY, LAST_REPLY];
-    let (host, _pipes, mut there, _state) =
-        seated(replies.map(Turn::Text).into(), Some(KNOWN_MODEL)).await;
+    let script = replies.map(Turn::Text).into();
+    let (host, mut there, _kept) = if is_here {
+        let (host, seat, state) = seated_here(script, Some(KNOWN_MODEL)).await;
+        (host, seat, (state, None))
+    } else {
+        let (host, pipes, seat, state) = seated(script, Some(KNOWN_MODEL)).await;
+        (host, seat, (state, Some(pipes)))
+    };
     there.type_line(FIRST).await;
     there.type_line(SECOND).await;
     there.type_line("/yolo").await;
@@ -850,7 +912,7 @@ async fn a_link_that_breaks_for_a_moment_moves_nothing_on_screen(script: Vec<Tur
     assert!(status.contains(SCROLLED), "{status}");
 
     pipes.cut();
-    let mut link = there.remote.link();
+    let mut link = there.link.state();
     let is_back = Instant::now() + A_REST;
     while Instant::now() < is_back {
         there.catch_up_for(A_FRAME).await;
@@ -892,14 +954,15 @@ async fn a_run_goes_on_as_the_user_quits() {
     let Seat {
         mut app,
         tab,
-        remote,
+        api,
+        link,
         ..
     } = there;
     app.input_box.set_input(SECOND);
     app.leave();
     let left = tab.leave().await;
     assert!(left.is_told && left.notes.is_empty());
-    drop(remote);
+    drop((api, link));
     let mut watch = Watch::attach(&*host, &session, tui_subscriber()).await;
     watch.ready();
     assert_eq!(watch.view.clients.len(), 1);
