@@ -12,7 +12,6 @@ use maki_providers::{FactSources, Model, ModelFamily, ModelPricing, ModelTier, T
 use maki_storage::sessions::THINKING_OFF;
 use ratatui::style::{Color, Modifier, Style};
 
-use super::session_state::Asked;
 use super::{Action, App};
 
 const SPEC_SEPARATOR: char = '/';
@@ -148,48 +147,28 @@ impl App {
     pub(crate) fn set_mode(&mut self, mode: Mode) {
         #[cfg(test)]
         self.name_plan_alone(mode);
-        self.state.mode = mode;
-        let mode = self.session_config().mode;
+        let mode = match mode {
+            Mode::Build => SessionMode::Build,
+            Mode::Plan => SessionMode::Plan {
+                path: self.plan_path().map(Path::to_path_buf),
+            },
+        };
         self.change(ConfigChange::Mode { mode });
     }
 
     pub(super) fn toggle_mode(&mut self) -> Vec<Action> {
-        self.set_mode(match self.state.mode {
+        self.set_mode(match self.state.mode() {
             Mode::Build => Mode::Plan,
             Mode::Plan => Mode::Build,
         });
         vec![]
     }
 
-    /// The settings the host runs the tab's session with, as the tab shows them.
-    pub(crate) fn session_config(&self) -> SessionConfig {
-        let Asked {
-            model,
-            thinking,
-            fast,
-        } = self.state.asked.clone();
-        SessionConfig {
-            model,
-            mode: match self.state.mode {
-                Mode::Build => SessionMode::Build,
-                Mode::Plan => SessionMode::Plan {
-                    path: self.plan_path().map(Path::to_path_buf),
-                },
-            },
-            thinking,
-            thinking_picked: self.state.thinking_explicit,
-            fast,
-            yolo: self.permissions.is_yolo(),
-            workflow: self.state.workflow,
-            context_window: self.state.context_window,
-        }
-    }
-
     /// The user set what `change` says. The host hears of it right away, ahead of a prompt
     /// that is meant to run under it, and the tab shows it until the host says otherwise.
     /// A tab that has no host yet starts its session on it.
     pub(crate) fn change(&mut self, change: ConfigChange) {
-        let mut config = self.session_config();
+        let mut config = self.state.config.clone();
         apply_change(&mut config, &change);
         if let Some(queue) = self.attached_queue() {
             queue.change(change);
@@ -200,29 +179,20 @@ impl App {
     /// Shows `config`, which are the settings of the host under what the tab changed since.
     pub(crate) fn show_config(&mut self, config: &SessionConfig) {
         let state = &mut self.state;
-        let is_switch = config.model != state.asked.model;
-        state.thinking_explicit = config.thinking_picked;
-        if is_switch || config.context_window != state.context_window {
-            state.context_window = config.context_window;
-            let model = match is_switch {
-                true => model_of(&config.model),
-                false => state.catalog_model().clone(),
-            };
-            state.update_model(&as_told(model, &self.view));
+        let is_switch = config.model != state.config.model;
+        let is_capped_anew = config.context_window != state.config.context_window;
+        if config.yolo != state.config.yolo {
+            state.own_yolo = Some(config.yolo);
         }
-        state.ask(Asked {
-            model: config.model.clone(),
-            thinking: config.thinking.clone(),
-            fast: config.fast,
-        });
-        state.workflow = config.workflow;
-        state.mode = match config.mode {
-            SessionMode::Build => Mode::Build,
-            SessionMode::Plan { .. } => Mode::Plan,
+        state.config.clone_from(config);
+        if !is_switch && !is_capped_anew {
+            return state.settle();
+        }
+        let model = match is_switch {
+            true => model_of(&config.model),
+            false => state.catalog_model().clone(),
         };
-        if config.yolo != self.permissions.is_yolo() {
-            self.permissions.set_session_yolo(Some(config.yolo));
-        }
+        state.update_model(&as_told(model, &self.view));
     }
 
     /// The window the host measures against, which goes by its catalog and its settings. Those of
@@ -240,7 +210,7 @@ impl App {
         let label: Cow<'static, str> = if self.is_bash_input() {
             "[BASH]".into()
         } else {
-            match self.state.mode {
+            match self.state.mode() {
                 Mode::Build => "[BUILD]".into(),
                 Mode::Plan => "[PLAN]".into(),
             }
@@ -259,7 +229,7 @@ impl App {
         if self.is_bash_input() {
             theme::current().mode_bash
         } else {
-            self.state.mode.color()
+            self.state.mode().color()
         }
     }
 

@@ -509,7 +509,7 @@ impl Wire {
         ensure(self.tab.is_known_draft(&view.draft), || {
             format!("{OTHER_DRAFT}: {:?}, not {draft:?}", view.draft)
         })?;
-        let config = Some(app.session_config());
+        let config = Some(app.state.config.clone());
         ensure(config == view.config, || {
             format!("{OTHER_CONFIG}: {:?}, not {config:?}", view.config)
         })?;

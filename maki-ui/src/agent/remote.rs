@@ -986,16 +986,16 @@ mod tests {
         set(&mut told);
         let mut opened = There::open(view_with(told.clone()));
         assert_eq!(opened.posts(), [], "{SAYS_NOTHING}");
-        assert_eq!(opened.app.session_config(), told);
+        assert_eq!(opened.app.state.config, told);
         assert_eq!(opened.files(), 0);
 
         let mut changed = There::open(view_with(config()));
         changed.announce(told.clone());
         assert_eq!(changed.posts(), [], "{SAYS_NOTHING}");
-        assert_eq!(changed.app.session_config(), told);
+        assert_eq!(changed.app.state.config, told);
         changed.announce(config());
         assert_eq!(changed.posts(), [], "{SAYS_NOTHING}");
-        assert_eq!(changed.app.session_config(), config());
+        assert_eq!(changed.app.state.config, config());
     }
 
     /// The spec and the window are the host's, whatever this machine would make of them.
@@ -1188,7 +1188,7 @@ mod tests {
         there.announce(told.clone());
         there.feed.settled(&key);
         assert_eq!(there.posts(), []);
-        assert_eq!(there.app.session_config(), told);
+        assert_eq!(there.app.state.config, told);
         assert_eq!(there.app.plan_path(), Some(Path::new(PLAN)));
         assert_eq!(there.files(), 0);
     }

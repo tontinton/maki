@@ -21,8 +21,8 @@ use maki_protocol::{
 };
 use maki_providers::Message;
 use maki_server::last_cut;
-use maki_server::persist::{Draft, rules_from_stored};
-use maki_storage::sessions::{DEFAULT_TITLE, SessionMeta, StoredTokenUsage, StoredWriters};
+use maki_server::persist::Draft;
+use maki_storage::sessions::{DEFAULT_TITLE, StoredTokenUsage, StoredWriters};
 
 use crate::TabLeft;
 
@@ -132,7 +132,7 @@ impl App {
             && self.main_draft().0.is_empty()
             && self.queue.text_messages().is_empty()
             && self.recoverable_queue.is_empty()
-            && self.state.mode == Mode::Build
+            && self.state.mode() == Mode::Build
             && self.has_idle_shells()
     }
 
@@ -181,10 +181,9 @@ impl App {
         let told = self.view.permission_rules.as_ref();
         let may_deny = told.is_none_or(|told| told.rules.iter().any(is_own_deny));
         // One that only `--yolo` or the config gave is no setting of this session.
-        let yolo = self.permissions.yolo_without_rules();
         StartConfig {
-            yolo: yolo.filter(|on| !(*on && may_deny)),
-            ..start_config(self.session_config())
+            yolo: self.state.own_yolo.filter(|on| !(*on && may_deny)),
+            ..start_config(self.state.config.clone())
         }
     }
 
@@ -306,18 +305,6 @@ impl App {
         if !text.is_empty() {
             self.restore_input(&text, writers);
         }
-    }
-
-    /// The one funnel from a session's meta to the manager that enforces it,
-    /// `App::new` included. The manager is a fork of the one of the session before,
-    /// or for a new tab of the prototype the process started with, so whoever takes
-    /// a session has to state its answer in full, rules and yolo both, or it runs on
-    /// what the last one was granted. A session that stored no yolo falls back to
-    /// `--yolo` and `always_yolo`.
-    pub(super) fn apply_stored_permissions(&self, meta: &SessionMeta) {
-        self.permissions
-            .load_session_rules(rules_from_stored(&meta.session_rules));
-        self.permissions.set_session_yolo(meta.yolo);
     }
 
     fn tasks_a_rewind_may_stop(&self) -> Vec<RunningTask> {
@@ -521,14 +508,13 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use crate::app::tests::{test_app, test_permissions};
+    use crate::app::tests::test_app;
     use crate::app::{App, FAST_OFF_MSG, FAST_PENDING_MSG, Mode};
     use crate::components::Action;
     use crate::components::command::ParsedCommand;
-    use maki_config::{Effect, PermissionRule, ToolKey};
     use maki_protocol::{
-        ConfigChange, Mode as SessionMode, OpenSession, PermissionRule as ToldRule,
-        PermissionRules, RuleEffect, RuleLayer,
+        ConfigChange, Mode as SessionMode, OpenSession, PermissionRule, PermissionRules,
+        RuleEffect, RuleLayer,
     };
     use maki_providers::model::FastSupport;
     use test_case::test_case;
@@ -540,7 +526,7 @@ mod tests {
     const NOT_ITS_OWN: &str = "a yolo of this run of maki is no setting of the session";
 
     /// Its host told `rules`.
-    fn hear_rules(app: &mut App, rules: Vec<ToldRule>) {
+    fn hear_rules(app: &mut App, rules: Vec<PermissionRule>) {
         app.view.permission_rules = Some(PermissionRules {
             rules,
             project_read_only: false,
@@ -570,7 +556,7 @@ mod tests {
         picky.change(ConfigChange::Thinking { thinking: level });
         picky.change(ConfigChange::ContextWindow { tokens: Some(CAP) });
         picky.set_mode(Mode::Plan);
-        plain.permissions = test_permissions(true);
+        plain.state.config.yolo = true;
         for app in [&mut picky, &mut plain] {
             hear_rules(app, Vec::new());
         }
@@ -591,34 +577,19 @@ mod tests {
     }
 
     /// Its rules stay behind. A `/new` and a `/reload` of a blank tab must not allow what the
-    /// user denied. The tab has the rules itself, or its host told them.
-    #[test_case(Effect::Deny, false, None ; "a_deny_of_its_own")]
-    #[test_case(Effect::Deny, true, None ; "a_deny_its_host_told")]
-    #[test_case(Effect::Allow, false, Some(true) ; "an_allow_of_its_own")]
-    #[test_case(Effect::Allow, true, Some(true) ; "an_allow_its_host_told")]
-    fn a_deny_takes_the_yolo_with_it(effect: Effect, is_told: bool, left: Option<bool>) {
+    /// user denied.
+    #[test_case(RuleEffect::Deny, None ; "a_deny")]
+    #[test_case(RuleEffect::Allow, Some(true) ; "an_allow")]
+    fn a_deny_takes_the_yolo_with_it(effect: RuleEffect, left: Option<bool>) {
         let mut app = test_app();
         app.change(ConfigChange::Yolo { on: true });
-        if is_told {
-            let effect = match effect {
-                Effect::Allow => RuleEffect::Allow,
-                Effect::Deny => RuleEffect::Deny,
-            };
-            let rule = ToldRule {
-                layer: RuleLayer::Session,
-                tool: TOOL.to_owned(),
-                scope: None,
-                effect,
-            };
-            hear_rules(&mut app, vec![rule]);
-        } else {
-            hear_rules(&mut app, Vec::new());
-            app.permissions.add_session_rule(PermissionRule {
-                tool: ToolKey::native(TOOL),
-                scope: None,
-                effect,
-            });
-        }
+        let rule = PermissionRule {
+            layer: RuleLayer::Session,
+            tool: TOOL.to_owned(),
+            scope: None,
+            effect,
+        };
+        hear_rules(&mut app, vec![rule]);
 
         assert_eq!(app.tab_left().config.yolo, left);
         assert_eq!(new_sessions_yolo(&mut app), left);
@@ -659,7 +630,7 @@ mod tests {
         }
         assert!(!app.state.fast);
         assert_eq!(app.state.pending_fast(), !cancel);
-        assert_eq!(app.session_config().fast, !cancel);
+        assert_eq!(app.state.config.fast, !cancel);
         assert_eq!(app.own_config().fast, Some(!cancel));
 
         let mut model = app.state.model.clone();
@@ -667,7 +638,7 @@ mod tests {
         app.state.update_model(&model);
         assert_eq!(app.state.fast, !cancel);
         assert!(!app.state.pending_fast());
-        assert_eq!(app.session_config().fast, !cancel);
+        assert_eq!(app.state.config.fast, !cancel);
     }
 
     #[test]

@@ -1393,7 +1393,7 @@ mod tests {
         from_run(&mut app, FIRST_RUN, turn());
 
         assert_eq!(app.spent(), TURN.billed(Some(TURN_COST)));
-        assert_eq!(app.state.session.usage_by_spec()[MODEL].input, TURN.input);
+        assert_eq!(app.session().usage_by_spec()[MODEL].input, TURN.input);
         assert_eq!(app.state.context_size, 0);
     }
 
@@ -1403,7 +1403,7 @@ mod tests {
     fn a_resumed_session_goes_on_from_what_it_spent() {
         let mut app = streaming_app();
         let stored = STORED.billed(Some(STORED_COST));
-        let session = app.state.session_mut();
+        let session = app.session_mut();
         session.add_model_usage(MODEL, "", stored);
         app.refresh();
         app.open_alone();
@@ -1604,7 +1604,7 @@ mod tests {
 
         feed(&mut app, &envelopes.map(of_run), ahead);
 
-        let stored = &app.state.session.tool_outputs()[MOVED_ID];
+        let stored = &app.session().tool_outputs()[MOVED_ID];
         assert_eq!(stored.as_text(), MOVE_RECEIPT);
         let tab = app.tab_of_call(None, MOVED_ID).unwrap();
         assert_eq!(shown_in(&app, tab, MOVED_ID).unwrap(), FINAL_OUTPUT);
@@ -1641,7 +1641,7 @@ mod tests {
             rewind_taken: None,
         });
 
-        let stored = &app.state.session.tool_outputs()[MOVED_ID];
+        let stored = &app.session().tool_outputs()[MOVED_ID];
         assert_eq!(stored.as_text(), MOVE_RECEIPT);
         let tab = app.tab_of_call(None, MOVED_ID).unwrap();
         for chat in [MAIN_CHAT, tab] {
@@ -2159,7 +2159,7 @@ mod tests {
 
         feed(&mut app, &envelopes, ahead);
 
-        let session = &app.state.session;
+        let session = app.session();
         assert!(session.subagent_messages().contains_key(NESTED_ID));
         assert!(session.tool_outputs().contains_key(MOVED_ID));
     }
@@ -2382,7 +2382,7 @@ mod tests {
         let mut app = build_rewind_app();
         app.rewind_to(rewind_to_second_turn());
         let mut view = Box::<SessionView>::default();
-        let kept = app.state.session.messages()[..2].iter();
+        let kept = app.session().messages()[..2].iter();
         let messages = kept.enumerate().map(|(index, message)| CommittedMessage {
             id: MessageId(index.to_string()),
             message: message.clone().into(),

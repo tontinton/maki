@@ -1,22 +1,12 @@
-use std::path::PathBuf;
-#[cfg(test)]
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 
+use maki_protocol::{Mode as SessionMode, SessionConfig};
 use maki_providers::{Model, RequestOptions, ThinkingConfig};
 use maki_storage::id::MakiId;
-use maki_storage::sessions::{StoredMode, StoredThinking};
+use maki_storage::sessions::StoredThinking;
 
-use crate::AppSession;
-
-use super::mode::Mode;
-
-/// What the session asks for, spelled as its host does, whether the model can do it or not.
-#[derive(Clone)]
-pub(crate) struct Asked {
-    pub(crate) model: String,
-    pub(crate) thinking: Option<String>,
-    pub(crate) fast: bool,
-}
+use super::host::OwnHost;
+use super::mode::{Mode, unknown_model};
 
 /// What the tab knows of its session beside [`App::view`](super::App::view), which has all
 /// that the host told.
@@ -24,113 +14,62 @@ pub(crate) struct SessionState {
     pub id: MakiId,
     /// The folder it runs in. The fold names one only once the session moved.
     pub cwd: PathBuf,
-    /// What the host stores, for tests to read back, see [`App::refresh`](super::App::refresh).
-    #[cfg(test)]
-    pub session: Arc<AppSession>,
+    /// The settings of the host under what the tab changed since, whether the model can do
+    /// them or not.
+    pub(crate) config: SessionConfig,
+    /// What somebody set for this session. `None` while it only follows `--yolo` and the
+    /// config.
+    pub(super) own_yolo: Option<bool>,
     pub model: Model,
     pub context_size: u32,
-    /// This session's context window cap. `None` means the model's own
-    /// window applies.
-    pub context_window: Option<u32>,
     /// The model as the catalog has it, under any cap, which the host
     /// connects and caps itself.
     catalog_model: Model,
-    pub mode: Mode,
-    /// The word of the host, under what the tab changed since.
-    pub(crate) asked: Asked,
-    /// What the model makes of the level in `asked`.
+    /// What the model makes of the level in `config`.
     pub thinking: ThinkingConfig,
-    /// Somebody picked the level, so in a session that starts from this one it follows no
-    /// config either.
-    pub thinking_explicit: bool,
     /// What we actually bill and send.
     pub fast: bool,
-    pub workflow: bool,
-    #[cfg(test)]
-    is_touched: bool,
-}
-
-impl Asked {
-    /// A level this build cannot read is none.
-    fn level(&self) -> ThinkingConfig {
-        let setting = self.thinking.as_deref();
-        let level = setting.and_then(|setting| StoredThinking::parse_setting(setting).ok());
-        level.into()
-    }
-
-    fn on(&self, model: &Model) -> RequestOptions {
-        let options = RequestOptions {
-            thinking: self.level(),
-            fast: self.fast,
-            ..Default::default()
-        };
-        options.clamped(model)
-    }
 }
 
 impl SessionState {
-    /// The caller already resolved this model against the policy and the
-    /// provider. Deciding again here is exactly how the app and the agent used
-    /// to drift apart, so this adopts what it is handed, and the host is told the
-    /// same.
-    pub fn from_session(session: &AppSession, model: &Model) -> Self {
-        let catalog_model = model.clone();
-        let context_window = session.meta.context_window;
-        let model = model
-            .capped_context(context_window)
-            .unwrap_or_else(|| model.clone());
-
-        let mode = match session.meta.mode {
-            Some(StoredMode::Plan) => Mode::Plan,
-            _ => Mode::Build,
-        };
-
-        // Saved model may differ from the live one (updated, removed, etc), so
-        // reconcile before anyone reads the toggles.
-        let asked = Asked {
-            model: model.spec(),
-            thinking: session.meta.thinking.map(|level| level.to_string()),
-            fast: session.meta.fast && model.may_have_fast(),
-        };
-        let RequestOptions { thinking, fast, .. } = asked.on(&model);
-        let context_size = session.meta.context_size;
-
+    /// Blank until the host told its settings.
+    pub(super) fn blank(id: MakiId, cwd: &Path, own_host: Option<&OwnHost>) -> Self {
+        let model = unknown_model("");
         Self {
-            id: session.id,
-            cwd: PathBuf::from(&session.cwd),
-            asked,
-            thinking,
-            thinking_explicit: session.meta.thinking_explicit,
-            fast,
-            workflow: session.meta.workflow,
-            #[cfg(test)]
-            session: Arc::new(session.clone()),
+            id,
+            cwd: cwd.to_path_buf(),
+            config: SessionConfig {
+                model: String::new(),
+                mode: SessionMode::Build,
+                thinking: None,
+                thinking_picked: false,
+                fast: false,
+                yolo: own_host.is_some_and(|own| own.yolo),
+                workflow: false,
+                context_window: None,
+            },
+            // Nobody here knows the flags of another host, and the next session would go by
+            // those if this one did not say that its yolo is off.
+            own_yolo: own_host.is_none().then_some(false),
+            catalog_model: model.clone(),
             model,
-            context_window,
-            catalog_model,
-            context_size,
-            mode,
-            #[cfg(test)]
-            is_touched: false,
+            context_size: 0,
+            thinking: ThinkingConfig::default(),
+            fast: false,
         }
     }
 
-    /// For a test that has no host.
-    #[cfg(test)]
-    pub fn session_mut(&mut self) -> &mut AppSession {
-        self.is_touched = true;
-        Arc::make_mut(&mut self.session)
-    }
-
-    #[cfg(test)]
-    pub(super) fn take_touched(&mut self) -> bool {
-        std::mem::take(&mut self.is_touched)
+    pub(crate) fn mode(&self) -> Mode {
+        match self.config.mode {
+            SessionMode::Build => Mode::Build,
+            SessionMode::Plan { .. } => Mode::Plan,
+        }
     }
 
     /// The user asked for fast mode, and the model list that says whether the model has it
     /// is still loading.
     pub fn pending_fast(&self) -> bool {
-        self.asked.fast && self.model.fast_pending()
+        self.config.fast && self.model.fast_pending()
     }
 
     /// What a session that starts from this one gets, whether or not the model can honour
@@ -148,27 +87,27 @@ impl SessionState {
         &self.catalog_model
     }
 
-    pub(crate) fn ask(&mut self, asked: Asked) {
-        self.asked = asked;
-        self.settle();
-    }
-
     /// The badge, the cost line and the request all read the same gate, so none of
     /// them can advertise a mode this model lacks, or miss one it demands.
-    fn settle(&mut self) {
-        let RequestOptions { thinking, fast, .. } = self.asked.on(&self.model);
+    pub(super) fn settle(&mut self) {
+        let setting = self.config.thinking.as_deref();
+        // A level this build cannot read is none.
+        let level = setting.and_then(|setting| StoredThinking::parse_setting(setting).ok());
+        let options = RequestOptions {
+            thinking: level.into(),
+            fast: self.config.fast,
+            ..Default::default()
+        };
+        let RequestOptions { thinking, fast, .. } = options.clamped(&self.model);
         self.thinking = thinking;
         self.fast = fast;
     }
 
     /// Also for the model the session has, once more is known of it.
     pub fn update_model(&mut self, model: &Model) {
-        if model.spec() != self.model.spec() {
-            self.asked.model = model.spec();
-        }
         self.catalog_model = model.clone();
         self.model = model
-            .capped_context(self.context_window)
+            .capped_context(self.config.context_window)
             .unwrap_or_else(|| model.clone());
         self.settle();
     }
@@ -177,17 +116,8 @@ impl SessionState {
     /// the model's own.
     pub fn take_window(&mut self, window: u32) {
         self.model.context_window = window;
-        if self.context_window.is_none_or(|cap| window < cap) {
+        if self.config.context_window.is_none_or(|cap| window < cap) {
             self.catalog_model.context_window = window;
-        }
-    }
-}
-
-impl From<Mode> for StoredMode {
-    fn from(mode: Mode) -> Self {
-        match mode {
-            Mode::Build => StoredMode::Build,
-            Mode::Plan => StoredMode::Plan,
         }
     }
 }
@@ -203,26 +133,35 @@ mod tests {
 
     const FAST_INPUT_RATE: f64 = 6.0;
     const UNRESOLVABLE_MODEL: &str = "a-model-no-table-has-ever-heard-of";
+    const CWD: &str = "/tmp";
     const THINKING_NOT_LIFTED: &str =
         "a model that requires thinking must not show, or send, thinking off";
 
-    fn resumed(session: AppSession, model: &Model) -> SessionState {
-        SessionState::from_session(&session, model)
+    fn blank() -> SessionState {
+        SessionState::blank(MakiId::generate(), Path::new(CWD), None)
+    }
+
+    /// Its host told `config`, and the session runs on `model`.
+    fn told(config: SessionConfig, model: &Model) -> SessionState {
+        let mut state = blank();
+        state.config = config;
+        state.update_model(model);
+        state
     }
 
     #[test_case(FastSupport::Pending, false, true ; "pending_preserves_saved_intent")]
     #[test_case(FastSupport::Supported, true, false ; "supported_restores_fast")]
     #[test_case(FastSupport::Unsupported, false, false ; "unsupported_clears_saved_intent")]
     fn resume_fast_support(support: FastSupport, fast: bool, pending: bool) {
-        let mut session = AppSession::new("test-model", "/tmp");
-        session.meta.fast = true;
+        let mut config = blank().config;
+        config.fast = true;
         let mut model = test_model();
         model.supports_fast_override = Some(support);
         model.pricing.fast = Some(FastPricing {
             input: FAST_INPUT_RATE,
             output: test_pricing().output,
         });
-        let state = resumed(session, &model);
+        let state = told(config, &model);
         assert_eq!((state.fast, state.pending_fast()), (fast, pending));
     }
 
@@ -231,11 +170,11 @@ mod tests {
     #[test_case(FastSupport::Pending, false, false, true ; "still_pending_keeps_intent")]
     #[test_case(FastSupport::Supported, true, true, false ; "switch_keeps_pending_intent")]
     fn pending_fast_model_update(support: FastSupport, switch: bool, fast: bool, pending: bool) {
-        let mut session = AppSession::new("test-model", "/tmp");
-        session.meta.fast = true;
+        let mut config = blank().config;
+        config.fast = true;
         let mut model = test_model();
         model.supports_fast_override = Some(FastSupport::Pending);
-        let mut state = resumed(session, &model);
+        let mut state = told(config, &model);
         assert_eq!((state.fast, state.pending_fast()), (false, true));
         if switch {
             model.id = UNRESOLVABLE_MODEL.into();
@@ -245,23 +184,12 @@ mod tests {
         assert_eq!((state.fast, state.pending_fast()), (fast, pending));
     }
 
-    #[test]
-    fn from_session_adopts_the_model_it_is_given() {
-        let resolved = test_model();
-        let mut session = AppSession::new("test-model", "/tmp");
-        session.model = "openai/gpt-5".into();
-
-        let state = resumed(session, &resolved);
-
-        assert_eq!(state.model.spec(), resolved.spec());
-    }
-
     /// The level `clamped` picks is its own business. All this layer promises
     /// is that it asks, instead of keeping its own rule that only knew how to
     /// turn thinking off.
     #[test]
     fn update_model_lifts_thinking_for_a_model_that_requires_it() {
-        let mut state = resumed(AppSession::new("test-model", "/tmp"), &test_model());
+        let mut state = told(blank().config, &test_model());
         state.thinking = ThinkingConfig::Off;
 
         let mut required = test_model();
@@ -278,9 +206,9 @@ mod tests {
     /// a smaller model's window, and lifting it brings the model's own back.
     #[test]
     fn context_window_cap_follows_the_session_across_models() {
-        let mut session = AppSession::new("test-model", "/tmp");
-        session.meta.context_window = Some(CAP);
-        let mut state = resumed(session, &test_model());
+        let mut config = blank().config;
+        config.context_window = Some(CAP);
+        let mut state = told(config, &test_model());
         assert_eq!(state.model.context_window, CAP);
         assert_eq!(state.catalog_context_window(), TEST_CONTEXT_WINDOW);
 
@@ -292,10 +220,9 @@ mod tests {
         state.update_model(&test_model());
         assert_eq!(state.model.context_window, CAP);
 
-        state.context_window = None;
+        state.config.context_window = None;
         state.update_model(&test_model());
         assert_eq!(state.model.context_window, TEST_CONTEXT_WINDOW);
-        assert_eq!(state.context_window, None);
     }
 
     /// Resume no longer re-derives the model, so the stored toggle now meets
@@ -311,14 +238,14 @@ mod tests {
         stored: StoredThinking,
         support: ThinkingSupport,
     ) -> ThinkingConfig {
-        let mut session = AppSession::new("test-model", "/tmp");
-        session.meta.thinking = Some(stored);
+        let mut config = blank().config;
+        config.thinking = Some(stored.to_string());
         let model = Model {
             thinking_override: Some(support),
             ..test_model()
         };
 
-        resumed(session, &model).thinking
+        told(config, &model).thinking
     }
 
     #[test_case(StoredThinking::Off)]
@@ -326,18 +253,14 @@ mod tests {
     #[test_case(StoredThinking::Effort { level: Effort::High })]
     #[test_case(StoredThinking::Budget { tokens: 8192 })]
     fn discovery_restores_thinking_after_startup_clamps_it(stored: StoredThinking) {
-        let mut session = AppSession::new("test-model", "/tmp");
-        session.meta.thinking = Some(stored);
+        let mut config = blank().config;
+        config.thinking = Some(stored.to_string());
         let mut model = test_model();
         model.thinking_override = Some(ThinkingSupport::No);
-        let mut state = resumed(session, &model);
+        let mut state = told(config, &model);
         assert_eq!(state.thinking, ThinkingConfig::Off);
 
-        let slow = Asked {
-            fast: false,
-            ..state.asked.clone()
-        };
-        state.ask(slow);
+        state.settle();
         model.thinking_override = Some(ThinkingSupport::Yes);
         state.update_model(&model);
 

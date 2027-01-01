@@ -2,12 +2,13 @@ use std::path::Path;
 use std::time::Instant;
 
 use maki_lua::{BuiltinAction, PlanActionOutcome, PlanMenu, PlanRowAction};
+use maki_protocol::Mode as SessionMode;
 use tokio::sync::oneshot::Receiver;
 use tokio::sync::oneshot::error::TryRecvError;
 
 use super::{
     App, FLASH_NO_PLAN, FLASH_PLAN_ACTION_FAILED, FLASH_PLAN_ACTION_LOST, FLASH_PLAN_FORM_SLOW,
-    IMPLEMENT_MSG_PREFIX, IMPLEMENT_PARALLEL_HINT, Mode, PLAN_ACTION_ANSWER_WAIT,
+    IMPLEMENT_MSG_PREFIX, IMPLEMENT_PARALLEL_HINT, PLAN_ACTION_ANSWER_WAIT,
     PLAN_FORM_ANSWER_WAIT, QueuedMessage,
 };
 use crate::components::plan_form::{PlanFormAction, builtin_menu, builtin_rows};
@@ -356,7 +357,7 @@ impl App {
             is_shown,
         } = taking;
         self.plan_form.reset();
-        self.state.mode = Mode::Build;
+        self.state.config.mode = SessionMode::Build;
         let mut prompt = format!("{IMPLEMENT_MSG_PREFIX} at `{path}`.");
         if parallel {
             prompt = format!("{prompt} {IMPLEMENT_PARALLEL_HINT}");

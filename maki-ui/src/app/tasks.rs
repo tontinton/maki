@@ -999,7 +999,7 @@ mod tests {
             Some(outcome)
         );
         assert_eq!(
-            app.state.session.tool_outputs()[MOVED_ID].as_text(),
+            app.session().tool_outputs()[MOVED_ID].as_text(),
             MOVE_RECEIPT,
             "history keeps the receipt the model got"
         );
@@ -1253,8 +1253,8 @@ mod tests {
         app.checkpoint();
 
         assert!(
-            app.state
-                .session
+            app
+                .session()
                 .subagents()
                 .iter()
                 .all(|sub| sub.tool_use_id != part)
@@ -1502,7 +1502,7 @@ mod tests {
     fn removing_a_finished_task_drops_it_everywhere() {
         let mut app = app_with_two_subagents();
         close_subagent_transcript(&mut app, TASK_ID);
-        assert!(app.state.session.subagent_messages().contains_key(TASK_ID));
+        assert!(app.session().subagent_messages().contains_key(TASK_ID));
 
         app.host_forgets(TASK_ID);
         finish_subagent(&mut app, TASK_ID, false);
@@ -1511,14 +1511,13 @@ mod tests {
         let listed: Vec<_> = app.task_states().map(|task| task.id.to_string()).collect();
         assert_eq!(listed, [OTHER_ID]);
         let recorded: Vec<_> = app
-            .state
-            .session
+            .session()
             .subagents()
             .iter()
             .map(|sa| sa.tool_use_id.as_str())
             .collect();
         assert_eq!(recorded, [OTHER_ID], "and stays deleted");
-        assert!(!app.state.session.subagent_messages().contains_key(TASK_ID));
+        assert!(!app.session().subagent_messages().contains_key(TASK_ID));
     }
 
     /// Cancel is the one way to delete a task whose agent is still running.
@@ -1535,8 +1534,8 @@ mod tests {
         finish_subagent(&mut app, TASK_ID, true);
 
         assert_eq!(app.chats.len(), 1);
-        assert!(app.state.session.subagents().is_empty());
-        assert!(!app.state.session.subagent_messages().contains_key(TASK_ID));
+        assert!(app.session().subagents().is_empty());
+        assert!(!app.session().subagent_messages().contains_key(TASK_ID));
     }
 
     /// `chat_index` routes by position, so the chats after the deleted one

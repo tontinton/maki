@@ -117,7 +117,7 @@ impl App {
                 (_, Some(own)) => self.trust_folder(&own.trust),
             },
             "/yolo" => {
-                let on = !self.permissions.is_yolo();
+                let on = !self.state.config.yolo;
                 self.change(ConfigChange::Yolo { on });
                 let msg = if on { YOLO_ON_MSG } else { YOLO_OFF_MSG };
                 self.flash(msg.into());
@@ -142,10 +142,10 @@ impl App {
             }
             "/context" => self.cmd_context(&cmd.args),
             "/workflow" => {
-                let on = !self.state.workflow;
+                let on = !self.state.config.workflow;
                 self.change(ConfigChange::Workflow { on });
                 self.flash(
-                    if self.state.workflow {
+                    if self.state.config.workflow {
                         WORKFLOW_ON_MSG
                     } else {
                         WORKFLOW_OFF_MSG
@@ -338,7 +338,7 @@ impl App {
         let effective = self.state.model.context_window;
         let spec = self.state.model.spec();
         let catalog = self.state.catalog_context_window();
-        match self.state.context_window {
+        match self.state.config.context_window {
             Some(_cap) if effective < catalog => {
                 format!("context window: {effective} tokens for this session ({spec} is {catalog})")
             }

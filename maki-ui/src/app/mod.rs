@@ -34,7 +34,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::AppSession;
 use crate::agent::shared_queue::{is_of_a_plugin, mint_key};
 use crate::app::tasks::{BackgroundMoves, TaskOutcome, TaskStatus, count_phrase};
 use crate::chat::Chat;
@@ -71,7 +70,6 @@ use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::terminal::ctrl_h_is_backspace;
 use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
-use maki_agent::permissions::PermissionManager;
 #[cfg(test)]
 use maki_agent::{AgentEvent, Envelope};
 use maki_config::UiConfig;
@@ -79,15 +77,15 @@ use maki_config::project::{self, GatedFile, TrustState};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
     BuiltinAction, ChatItem, EventHandle, InputDecorate, InputEdit, InputMarks, InputMode,
-    InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key, KeymapReader, LuaCommandReader,
-    PASTE, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission, PluginReach, WinView,
+    InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key, KeymapReader, PASTE,
+    PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission, PluginReach, WinView,
     is_reserved,
 };
 use maki_protocol::{
     AskAnswer, AskId, BtwId, CommandKey, ConfigChange, Cursor, PlanAct, QueueItemId, SessionId,
     SessionView, ShellId, ToolCallId,
 };
-use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model};
+use maki_providers::{ContentBlock, EMPTY_RESPONSE_MARKER, Message};
 use maki_storage::StateDir;
 use maki_storage::input_history::InputHistory;
 use maki_storage::model::persist_expanded_providers;
@@ -100,7 +98,7 @@ use tokio::sync::oneshot;
 pub(crate) use crate::agent::QueuedMessage;
 #[cfg(test)]
 use agent_events::TabProjection;
-use host::Link;
+use host::{Link, PluginEnds};
 #[cfg(test)]
 pub(crate) use host::NOT_HERE_MSG;
 pub(crate) use host::{Client, OwnHost};
@@ -692,9 +690,6 @@ pub struct App {
     storage_writer: Arc<StorageWriter>,
     sent_lines: Vec<SentLine>,
     pub(crate) ui_config: UiConfig,
-    /// What the config asks a new session to run with, which a tab keeps so a
-    /// loaded session resolves its level the same way.
-    pub(crate) permissions: Arc<PermissionManager>,
     pub(crate) lua_event_handle: EventHandle,
     /// The input Lua was last told about. A fast typist would otherwise wake
     /// every handler once per keystroke. A caret or a selection that moved on
@@ -722,23 +717,22 @@ pub struct App {
 }
 
 impl App {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        model: &Model,
-        session: &mut AppSession,
+    pub(crate) fn new(
+        state: SessionState,
         storage: StateDir,
         picker_memory: Arc<PickerMemory>,
-        lua_command_reader: LuaCommandReader,
-        keymap_reader: KeymapReader,
-        input_rules_reader: InputRulesReader,
+        plugins: PluginEnds,
         storage_writer: Arc<StorageWriter>,
         ui_config: UiConfig,
         history: InputHistory,
-        permissions: Arc<PermissionManager>,
-        lua_event_handle: EventHandle,
     ) -> Self {
+        let PluginEnds {
+            commands,
+            keymaps: keymap_reader,
+            input_rules: input_rules_reader,
+            events: lua_event_handle,
+        } = plugins;
         scrollbar::set_enabled(ui_config.scrollbar);
-        let state = SessionState::from_session(session, model);
         let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
         let mut input_box = InputBox::new(history, ui_config.max_input_lines);
@@ -746,13 +740,13 @@ impl App {
         input_box
             .buffer
             .set_rules(RuleSet::with_plugins(&input_rules));
-        let app = Self {
+        Self {
             chats: vec![Chat::new(None, "Main".into(), ui_config.clone())],
             active_chat: 0,
             chat_index: HashMap::new(),
             deleted_tasks: HashSet::new(),
             input_box,
-            command_palette: CommandPalette::new(lua_command_reader),
+            command_palette: CommandPalette::new(commands),
             theme_picker: ThemePicker::new(),
             model_picker: ModelPicker::new().sharing(picker_memory),
             login_picker: LoginPicker::new(),
@@ -814,7 +808,6 @@ impl App {
             storage_writer,
             sent_lines: Vec::new(),
             ui_config,
-            permissions,
             lua_event_handle,
             announced_input: InputAt::default(),
             input_writer: InputWriter::Untouched,
@@ -826,12 +819,7 @@ impl App {
             shown_plan: None,
             pending_actions: Vec::new(),
             typeahead: Typeahead::default(),
-        };
-        // The manager arrives forked from the prototype the process was
-        // started with, so a tab that resumes or spawns blank runs on
-        // `--yolo` until its own meta is read back here.
-        app.apply_stored_permissions(&session.meta);
-        app
+        }
     }
 
     pub(crate) fn main_chat(&mut self) -> &mut Chat {
@@ -1813,7 +1801,7 @@ impl App {
     /// While a turn runs the plan can still change under the form, and the
     /// form would take the keys the user is typing for the agent.
     fn plan_toggle_ready(&self) -> bool {
-        self.state.mode == Mode::Plan && self.status != Status::Streaming
+        self.state.mode() == Mode::Plan && self.status != Status::Streaming
     }
 
     /// [`Self::run_action`] for a default key, which has no one to answer.

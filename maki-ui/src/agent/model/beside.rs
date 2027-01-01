@@ -350,13 +350,13 @@ impl Seat {
 
     /// The tab has all a client that comes now is told, and left nothing on its machine.
     async fn check(&self, host: &LocalHost) {
-        let session = SessionId(self.app.state.session.id.to_string());
+        let session = SessionId(self.app.state.id.to_string());
         let mut fresh = Watch::attach(host, &session, tui_subscriber()).await;
         fresh.ready();
         let mut told = fresh.view;
         told.clients.clone_from(&self.app.told().clients);
         assert_eq!(*self.app.told(), told);
-        assert_eq!(Some(self.app.session_config()), told.config);
+        assert_eq!(Some(self.app.state.config.clone()), told.config);
         assert!(!self.notifications.waiting_for_drain());
         assert_eq!(self.laptop.check().await, Ok(()));
     }
@@ -527,7 +527,7 @@ fn a_plan_of_the_host_opens_the_form(is_far: bool) {
         }
         for app in [&mut world.tab.desk.app, &mut there.app] {
             assert_eq!(app.attention(), None);
-            assert_eq!(app.state.mode, Mode::Build);
+            assert_eq!(app.state.mode(), Mode::Build);
             assert!(!drawn(app, SCREEN).join("\n").contains(PLAN_FORM));
             let transcript = app.told().root.transcript.iter();
             let said = transcript.filter_map(|told| told.message.user_text());
@@ -622,7 +622,7 @@ async fn a_permission_is_asked_and_answered_far_away(answer: char, runs: bool) {
     there.type_line(FIRST).await;
     assert!(there.app.awaiting_input());
     // One that comes now is asked as well.
-    let session = SessionId(there.app.state.session.id.to_string());
+    let session = SessionId(there.app.state.id.to_string());
     let pipes = Pipes::new(host.clone(), REMOTE_LATENCY);
     let mut late = Seat::at(pipes, &session, CWD.as_ref()).await;
     late.catch_up().await;
@@ -670,11 +670,11 @@ async fn a_new_session_and_a_fork_run_on_the_same_host(is_here: bool) {
     there.type_line(FIRST).await;
     there.type_line(SECOND).await;
     there.type_line("/yolo").await;
-    let config = there.app.session_config();
+    let config = there.app.state.config.clone();
 
     there.type_line("/new").await;
     let (mut new, _) = there.follow_request().await;
-    assert_eq!(new.app.session_config(), config);
+    assert_eq!(new.app.state.config, config);
     assert!(new.app.told().root.transcript.is_empty());
     new.type_line(FIRST).await;
     assert!(new.chat().contains(LAST_REPLY), "{}", new.chat());
@@ -683,7 +683,7 @@ async fn a_new_session_and_a_fork_run_on_the_same_host(is_here: bool) {
     there.type_line("/fork").await;
     let (mut fork, _) = there.follow_request().await;
     assert_eq!(fork.chat(), there.chat());
-    assert_eq!(fork.app.session_config(), config);
+    assert_eq!(fork.app.state.config, config);
 
     // The second prompt, in the picker two times Esc opens.
     there.press(KeyCode::Esc);
@@ -710,7 +710,7 @@ async fn an_old_session_goes_on_over_a_link_that_breaks() {
     let (host, _pipes, mut there, state) = seated(script, None).await;
     there.type_line("/yolo").await;
     there.type_line(FIRST).await;
-    let id = SessionId(there.app.state.session.id.to_string());
+    let id = SessionId(there.app.state.id.to_string());
     host.close(id.clone()).await.expect(NOT_OPENED);
     drop((there, host));
 
@@ -797,7 +797,7 @@ fn questions() -> Turn {
 async fn a_question_is_answered_in_one_of_two_terminals(dismisses: bool) {
     let script = vec![questions(), Turn::Text(REPLY)];
     let (host, pipes, mut there, state) = seated(script, None).await;
-    let session = SessionId(there.app.state.session.id.to_string());
+    let session = SessionId(there.app.state.id.to_string());
     let mut other = Seat::at(pipes, &session, state.path()).await;
     there.type_line(FIRST).await;
     other.catch_up().await;
@@ -838,7 +838,7 @@ async fn a_question_is_answered_in_one_of_two_terminals(dismisses: bool) {
 async fn a_prompt_that_waits_shows_in_both_terminals() {
     let script = vec![Turn::tool(CALL, HOLD_TOOL, json!({}))];
     let (_host, pipes, mut there, state) = seated(script, None).await;
-    let session = SessionId(there.app.state.session.id.to_string());
+    let session = SessionId(there.app.state.id.to_string());
     let mut other = Seat::at(pipes, &session, state.path()).await;
     there.type_line(FIRST).await;
     there.type_line(SECOND).await;
@@ -928,7 +928,7 @@ async fn a_run_goes_on_as_the_user_quits() {
     let (host, pipes, mut there, state) = seated(script, None).await;
     there.type_line(FIRST).await;
     assert!(there.app.awaiting_input());
-    let session = SessionId(there.app.state.session.id.to_string());
+    let session = SessionId(there.app.state.id.to_string());
     let Seat {
         mut app,
         tab,
@@ -984,7 +984,7 @@ async fn a_tab_goes_on_after_its_host_restarted(is_away: bool) {
     }
     there.catch_up().await;
     there.catch_up().await;
-    let before = there.app.session_config();
+    let before = there.app.state.config.clone();
     assert!(before.yolo);
 
     if is_away {
@@ -1001,7 +1001,7 @@ async fn a_tab_goes_on_after_its_host_restarted(is_away: bool) {
         yolo: false,
         ..before
     };
-    assert_eq!(there.app.session_config(), without_yolo);
+    assert_eq!(there.app.state.config, without_yolo);
     there.press(KeyCode::Enter);
     there.catch_up().await;
     assert!(there.chat().contains(NEXT_REPLY), "{}", there.chat());
@@ -1034,7 +1034,7 @@ async fn a_blank_session_outlives_its_host() {
     there.start_over().await.expect(NOT_OPENED);
 
     assert_eq!(there.app.state.id.to_string(), session.0);
-    assert!(there.app.session_config().workflow);
+    assert!(there.app.state.config.workflow);
     assert!(there.app.told().root.runs.is_empty());
     let boxed = there.app.input_box.buffer.value();
     assert_eq!(boxed, [FIRST, SECOND].join(TEXT_GAP));
@@ -1087,7 +1087,7 @@ async fn a_session_without_its_file_is_given_up_on_after_ten_tries() {
 async fn a_session_another_client_deleted_says_so() {
     let state = TempDir::new().unwrap();
     let (served, _pipes, mut there) = restartable(&state).await;
-    let session = SessionId(there.app.state.session.id.to_string());
+    let session = SessionId(there.app.state.id.to_string());
     served.delete(session).await.unwrap();
     there.catch_up().await;
     there.catch_up().await;

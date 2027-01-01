@@ -23,7 +23,7 @@ impl TabQueue {
     /// not shown yet, and the host announced new ones or refused a change.
     pub(crate) fn follow_config(&self, app: &mut App) {
         if let Some(shown) = self.shown_config()
-            && shown != app.session_config()
+            && shown != app.state.config
         {
             app.show_config(&shown);
         }

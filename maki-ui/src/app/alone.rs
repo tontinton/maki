@@ -4,27 +4,32 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::mem;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use maki_agent::permissions::PermissionManager;
 use maki_agent::{
     AgentEvent, AgentInput, AgentMode, Delivery, Envelope, HistorySnapshot, InputSource,
     SessionControl, SessionDefaults, SessionMailbox, SessionSpend, SharedMessages, SubagentInfo,
 };
+use maki_config::PermissionsConfig;
+use maki_config::project::ProjectConfig;
 use maki_protocol::{
     CommittedMessage, ConfigChange, DraftWriters, MessageId, Mode, PlanAct, PlanFile, PlanOffer,
-    PromptInput, QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionEvent, SessionView,
-    SpentOn, ToolCallId,
+    PromptInput, QueueItem, QueueItemId, QueuedWork, Seq, Sequenced, SessionConfig, SessionEvent,
+    SessionView, SpentOn, ToolCallId,
 };
-use maki_providers::{Message, ThinkingConfig};
+use maki_providers::{Message, Model, ThinkingConfig};
 use maki_server::persist::{Recorder, Recording};
 use maki_server::projection::{Projected, changed_inboxes, spent_by_model};
 use maki_server::stored_message_id;
 use maki_server::testing::stored_view;
 use maki_storage::id::MakiId;
 use maki_storage::plans::new_plan_path;
-use maki_storage::sessions::{SessionClaim, StoredThinking, StoredWriters};
+use maki_storage::sessions::{SessionClaim, StoredMode, StoredThinking, StoredWriters};
 
+use super::session_state::SessionState;
 use super::{App, FLASH_NO_PLAN, MAIN_CHAT, Mode as TabMode};
 use crate::AppSession;
 use crate::agent::Resync;
@@ -32,10 +37,18 @@ use crate::chat::Chat;
 use crate::components::Action;
 use crate::components::host_forms::HostForms;
 
+const NOT_ALONE: &str = "a real host has the session of this tab";
+
 /// What stands in for the host.
 #[derive(Default)]
 pub(crate) struct Alone {
+    /// What the host stores, for tests to read back, see [`App::refresh`].
+    session: Option<Arc<AppSession>>,
+    /// A test changed it behind the back of the host.
+    is_touched: bool,
     saved: Recorder,
+    /// What the host stores the yolo of the session from.
+    rights: Option<Arc<PermissionManager>>,
     /// Of the session that is saved, which the writer may still hold as the next recorder opens.
     claim: Option<SessionClaim>,
     /// What the agent publishes, if the test has one.
@@ -67,12 +80,52 @@ impl Alone {
     }
 }
 
+impl SessionState {
+    /// What the host tells of `session` as it opens that on `model`.
+    pub(super) fn from_session(session: &AppSession, model: &Model) -> Self {
+        let meta = &session.meta;
+        let mut state = Self::blank(session.id, Path::new(&session.cwd), None);
+        state.config = SessionConfig {
+            model: model.spec(),
+            mode: match meta.mode {
+                Some(StoredMode::Plan) => Mode::Plan { path: None },
+                _ => Mode::Build,
+            },
+            thinking: meta.thinking.map(|level| level.to_string()),
+            thinking_picked: meta.thinking_explicit,
+            fast: meta.fast && model.may_have_fast(),
+            yolo: meta.yolo.unwrap_or_default(),
+            workflow: meta.workflow,
+            context_window: meta.context_window,
+        };
+        state.own_yolo = meta.yolo;
+        state.context_size = meta.context_size;
+        state.update_model(model);
+        state
+    }
+}
+
 impl App {
+    /// The tab goes to `session`, which runs on `model`.
+    pub(super) fn load_alone(&mut self, session: AppSession, model: &Model) {
+        self.state = SessionState::from_session(&session, model);
+        self.alone.session = Some(Arc::new(session));
+    }
+
+    pub(crate) fn session(&self) -> &Arc<AppSession> {
+        self.alone.session.as_ref().expect(NOT_ALONE)
+    }
+
+    pub(crate) fn session_mut(&mut self) -> &mut AppSession {
+        self.alone.is_touched = true;
+        Arc::make_mut(self.alone.session.as_mut().expect(NOT_ALONE))
+    }
+
     /// Reads back what the host stored, into the session tests look at.
     pub(crate) fn refresh(&mut self) {
         self.keep_alone();
         if let Some(session) = self.alone.saved.session() {
-            self.state.session = session;
+            self.alone.session = Some(session);
         }
     }
 
@@ -80,7 +133,7 @@ impl App {
     /// the session behind its back. No event tells of messages a test puts into the session
     /// or into the history of the agent, so the fold gets them here.
     fn keep_alone(&mut self) {
-        let is_touched = self.state.take_touched();
+        let is_touched = mem::take(&mut self.alone.is_touched);
         if self.alone.is_hosted {
             return;
         }
@@ -88,7 +141,7 @@ impl App {
             self.record_alone();
         }
         if is_touched {
-            self.view.root.transcript = committed(&self.state.session);
+            self.view.root.transcript = committed(self.session());
         }
         let published = self.alone.published.as_ref().map(|it| it.load_full());
         let news = published.filter(|it| !Arc::ptr_eq(it, &self.alone.transcript.load()));
@@ -105,8 +158,8 @@ impl App {
         }
         let mailbox = SessionMailbox::open(self.state.id).ok();
         let queued_end = |call: &str| mailbox.as_ref()?.queued_end(call);
-        let mut view = stored_view(&self.state.session, queued_end);
-        let meta = &self.state.session.meta;
+        let mut view = stored_view(self.session(), queued_end);
+        let meta = &self.session().meta;
         view.draft = meta.input_draft.clone().unwrap_or_default();
         view.draft_writers = meta.input_draft_writers.map(told_writers);
         view.plan_file.clone_from(&self.view.plan_file);
@@ -125,30 +178,38 @@ impl App {
     }
 
     fn record_alone(&mut self) {
-        let session = &mut self.state.session;
-        let id = session.id;
+        let id = self.state.id;
+        let session = self.alone.session.as_mut().expect(NOT_ALONE);
         name_messages(session);
+        let (stored, cwd) = (Arc::clone(session), session.cwd.clone().into());
         let had = self.alone.claim.take().filter(|had| had.id() == id);
         let Some(claim) = had.or_else(|| SessionClaim::acquire(id, &self.storage).ok()) else {
             return;
         };
         self.alone.claim = Some(claim.clone());
         self.alone.transcript.store(Arc::new(HistorySnapshot {
-            messages: Arc::clone(session.shared_messages()),
-            frame: session.frame().cloned(),
+            messages: Arc::clone(stored.shared_messages()),
+            frame: stored.frame().cloned(),
             ..HistorySnapshot::default()
         }));
+        let rights = Arc::new(PermissionManager::new(
+            PermissionsConfig::default(),
+            PathBuf::new(),
+            ProjectConfig::discover(Path::new("")),
+            Arc::default(),
+        ));
+        self.alone.rights = Some(Arc::clone(&rights));
         let (saved, _) = Recorder::open(Recording {
             is_lasting: true,
             restores_rights: true,
             claim,
-            stored: Some(Arc::clone(session)),
+            stored: Some(stored),
             is_on_disk: false,
-            cwd: session.cwd.clone().into(),
+            cwd,
             model: self.state.model.clone(),
             transcript: Arc::clone(&self.alone.transcript),
             mailbox: SessionMailbox::register(id),
-            permissions: Arc::clone(&self.permissions),
+            permissions: rights,
             spend: SessionSpend::default(),
             writer: Arc::clone(&self.storage_writer),
         });
@@ -186,6 +247,9 @@ impl App {
 
     /// What the host's fold would be.
     fn told_alone(&self) -> SessionView {
+        if let Some(rights) = &self.alone.rights {
+            rights.set_session_yolo(self.state.own_yolo);
+        }
         let draft = self.draft();
         let queued = match self.recoverable_queue.is_empty() {
             true => self.queue.text_messages(),
@@ -195,7 +259,7 @@ impl App {
             }
         };
         let mut view = self.view.clone();
-        view.config = Some(self.session_config());
+        view.config = Some(self.state.config.clone());
         view.draft = draft.text;
         view.draft_writers = draft.writers.map(told_writers);
         view.queue = queued.into_iter().enumerate().map(queued_as).collect();
@@ -221,7 +285,7 @@ impl App {
 
     fn spend_saved(&self) -> Vec<SpentOn> {
         let saved = self.alone.saved.session();
-        spent_by_model(saved.as_ref().unwrap_or(&self.state.session))
+        spent_by_model(saved.as_ref().unwrap_or(self.session()))
     }
 
     /// What the host tells once it stored a turn.
@@ -311,7 +375,7 @@ impl App {
         let is_known = shown.is_some_and(|(path, shown)| {
             self.plan_path() == Some(path.as_path()) && *shown == text
         });
-        if self.state.mode == TabMode::Plan && !is_known {
+        if self.state.mode() == TabMode::Plan && !is_known {
             self.offer_alone(text);
         }
     }
@@ -332,7 +396,7 @@ impl App {
                     let offer = PlanOffer::Open { text };
                     self.tell_alone(SessionEvent::PlanOffer { offer });
                 }
-                self.state.mode = TabMode::Build;
+                self.state.config.mode = Mode::Build;
                 let (path, shown) = (None, false);
                 self.tell_alone(SessionEvent::PlanFile { path, shown });
                 return self.plan_taken();
@@ -381,11 +445,11 @@ impl App {
             .as_ref()
             .expect("the tab asks for a cut");
         let at = asked.cursor.message.0.clone();
-        if name_messages(&mut self.state.session) {
-            self.state.session_mut();
+        if name_messages(self.alone.session.as_mut().expect(NOT_ALONE)) {
+            self.session_mut();
         }
         self.keep_alone();
-        let session = Arc::clone(&self.state.session);
+        let session = Arc::clone(self.session());
         let committed = committed(&session);
         let names = committed.iter().map(|committed| &committed.id.0);
         let keep = names.take_while(|name| **name != at).count();

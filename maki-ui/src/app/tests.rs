@@ -34,7 +34,7 @@ use crate::text_buffer::{Decoration, EDIT_CONFLICT_ERR, INPUT_REPLACED_ERR, Mark
 use arc_swap::ArcSwap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use maki_agent::SessionMailbox;
-use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, PermissionManager};
+use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer};
 use maki_agent::pick::PickList;
 use maki_agent::session::tool_use_ids;
 use maki_agent::tools::ToolRegistry;
@@ -44,10 +44,9 @@ use maki_agent::{
     SpanStyle, SteerKind, SubagentInfo, TaskEnd, TaskLabel, ToolDoneEvent, ToolOutput,
     ToolStartEvent, TurnCompleteEvent, result_notice,
 };
-use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
+use maki_config::project::{TrustQuestion, TrustState};
 use maki_config::{
-    AgentConfig, DEFAULT_INPUT_HISTORY_SIZE, PermissionsConfig, PluginsConfig, ThinkingDisplay,
-    ToolKey, UiConfig,
+    AgentConfig, DEFAULT_INPUT_HISTORY_SIZE, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
 };
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
@@ -55,9 +54,9 @@ use maki_lua::test_support::{
 };
 use maki_lua::{
     Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, InputRequest,
-    InputRulesReader, InputSubmit, KeybindTicket, KeymapReader, LuaCommandInfo, LuaCommandReader,
-    Missing, PASTE, PackCommand, PackPlan, PackPreparation, PackReport, Permission,
-    PlanActionOutcome, PluginHost, PluginPermissions, Split, TextEdit, UiAction, WinCommand,
+    InputSubmit, KeybindTicket, LuaCommandInfo, LuaCommandReader, Missing, PASTE, PackCommand,
+    PackPlan, PackPreparation, PackReport, Permission, PlanActionOutcome, PluginHost,
+    PluginPermissions, Split, TextEdit, UiAction, WinCommand,
 };
 use maki_protocol::{
     Ask, AskAnswer, AskId, AskResolver, BackgroundTask, CommandInfo, CommandKey, CommittedMessage,
@@ -141,6 +140,7 @@ const INPUT_CHANGED_EVENT: &str = "InputChanged";
 const MODE_CHANGED_EVENT: &str = "ModeChanged";
 const NORMAL_MODE_TEXT: &str = "ab\\";
 const PASTED: &str = "pasted ";
+const PLANNING: SessionMode = SessionMode::Plan { path: None };
 const PLAN_DRAFT_PATH: &str = "/tmp/plan.md";
 const PLAN_FILE_NAME: &str = "plan.md";
 const PLAN_V1: &str = "# Plan\n\n- step one";
@@ -159,7 +159,6 @@ const OVERLAY_TAKES_THE_CURSOR: &str = "an overlay unfocuses the input box, so n
 const MEASURED_CONTEXT: u32 = 100_000;
 const TEST_MODEL_SPEC: &str = "test-model";
 const TEST_CWD: &str = "/tmp/test";
-const PERMISSIONS_CWD: &str = "/tmp";
 /// The rewind fixture holds a few dozen bytes of chat, far below this, so it
 /// doubles as the window the gauge is allowed to land in.
 const SMALL_HISTORY: u32 = 1_000;
@@ -200,26 +199,13 @@ fn build_app_with_lua(
     lua_commands: LuaCommandReader,
 ) -> App {
     let session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
-    build_app_with_session(dir, writer, lua_commands, session, test_permissions(false))
-}
-
-pub(crate) fn test_permissions(yolo: bool) -> Arc<PermissionManager> {
-    Arc::new(PermissionManager::new(
-        PermissionsConfig {
-            yolo,
-            ..Default::default()
-        },
-        PathBuf::from(PERMISSIONS_CWD),
-        project::resolve_noninteractive(Path::new(PERMISSIONS_CWD), TrustMode::Session)
-            .project_config,
-        Arc::default(),
-    ))
+    build_app_with_session(dir, writer, lua_commands, session)
 }
 
 /// What a tab has if its host is in this process.
-fn own_host(permissions: Arc<PermissionManager>, events: EventHandle) -> Arc<OwnHost> {
+fn own_host(events: EventHandle) -> Arc<OwnHost> {
     Arc::new(OwnHost {
-        permissions,
+        yolo: false,
         model_policy: Arc::default(),
         config: AgentConfig::default(),
         trust: TrustState::Inert,
@@ -244,7 +230,7 @@ pub(crate) fn own_client(
         picker_memory: Arc::default(),
         host: None,
         link: SameProcess.state(),
-        own_host: Some(own_host(test_permissions(false), events)),
+        own_host: Some(own_host(events)),
     }
 }
 
@@ -252,27 +238,27 @@ fn build_app_with_session(
     dir: StateDir,
     writer: Arc<StorageWriter>,
     lua_commands: LuaCommandReader,
-    mut session: AppSession,
-    permissions: Arc<PermissionManager>,
+    session: AppSession,
 ) -> App {
     // Mirrors the event loop, where the session's own spec decides and the
     // startup model catches one that will not resolve.
     let model = Model::from_spec(&session.model).unwrap_or_else(|_| test_model());
+    let events = EventHandle::disconnected_for_test();
     let mut app = App::new(
-        &model,
-        &mut session,
+        SessionState::from_session(&session, &model),
         dir,
         Arc::default(),
-        lua_commands,
-        KeymapReader::empty(),
-        InputRulesReader::empty(),
+        PluginEnds {
+            commands: lua_commands,
+            events: events.clone(),
+            ..PluginEnds::none()
+        },
         writer,
         UiConfig::default(),
         InputHistory::default(),
-        Arc::clone(&permissions),
-        EventHandle::disconnected_for_test(),
     );
-    app.own_host = Some(own_host(permissions, app.lua_event_handle.clone()));
+    app.own_host = Some(own_host(events));
+    app.load_alone(session, &model);
     app.refresh();
     app
 }
@@ -289,18 +275,15 @@ pub(crate) fn enter_runtime() -> EnterGuard<'static> {
 }
 
 pub(crate) fn test_app() -> App {
-    let session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
-    spawned_app(session, test_permissions(false))
+    spawned_app(AppSession::new(TEST_MODEL_SPEC, TEST_CWD))
 }
 
-/// A tab the way `Ctrl-N` and a resume build one. `App::new` takes the session
-/// plus a fork of the prototype manager, and everything the permissions do has
-/// to come back out of that meta.
-fn spawned_app(session: AppSession, permissions: Arc<PermissionManager>) -> App {
+/// A tab on `session`, the way a resume opens one.
+fn spawned_app(session: AppSession) -> App {
     let dir = tmp_state();
     let writer = Arc::new(test_writer(dir.clone()));
     let commands = LuaCommandReader::empty();
-    let mut app = build_app_with_session(dir, writer, commands, session, permissions);
+    let mut app = build_app_with_session(dir, writer, commands, session);
     let (shared_queue, _feed, _posted) = shared_queue::queue(None);
     app.queue.set_shared(shared_queue);
     app
@@ -759,31 +742,31 @@ fn toggle_mode_state_machine() {
     let tab = |app: &mut App| app.update(Msg::Key(key(KeyCode::Tab)));
 
     let mut app = test_app();
-    assert_eq!(app.state.mode, Mode::Build);
+    assert_eq!(app.state.mode(), Mode::Build);
 
     tab(&mut app);
-    assert_eq!(app.state.mode, Mode::Plan);
+    assert_eq!(app.state.mode(), Mode::Plan);
     let first_path = app.plan_path().unwrap().to_path_buf();
     assert!(first_path.to_str().unwrap().contains("plans"));
 
     tab(&mut app);
-    assert_eq!(app.state.mode, Mode::Build);
+    assert_eq!(app.state.mode(), Mode::Build);
     assert!(!is_plan_shown(&app));
 
     tab(&mut app);
-    assert_eq!(app.state.mode, Mode::Plan);
+    assert_eq!(app.state.mode(), Mode::Plan);
     assert_eq!(app.plan_path().unwrap(), first_path);
 
     see_plan(&mut app, PLAN_V1);
     tab(&mut app);
-    assert_eq!(app.state.mode, Mode::Build);
+    assert_eq!(app.state.mode(), Mode::Build);
     assert!(is_plan_shown(&app));
     assert_eq!(app.plan_path().unwrap(), first_path);
 
-    app.state.mode = Mode::Build;
+    app.state.config.mode = SessionMode::Build;
     app.status = Status::Streaming;
     tab(&mut app);
-    assert_eq!(app.state.mode, Mode::Plan);
+    assert_eq!(app.state.mode(), Mode::Plan);
     assert_eq!(app.plan_path().unwrap(), first_path);
 }
 
@@ -1292,7 +1275,7 @@ fn a_plugin_row_handler_that_agrees_runs_the_builtin_action() {
     tx.send(PlanActionOutcome::Proceed).unwrap();
     assert_eq!(app.tick(), Dirty::YES);
 
-    assert_eq!(app.state.mode, Mode::Build, "implementing is build mode");
+    assert_eq!(app.state.mode(), Mode::Build, "implementing is build mode");
     assert!(
         !app.pending_actions.is_empty(),
         "the implement prompt has to reach the event loop"
@@ -1305,14 +1288,14 @@ fn a_plugin_row_handler_that_agrees_runs_the_builtin_action() {
 #[test]
 fn a_plugin_row_handler_that_declines_drops_the_builtin_action() {
     let mut app = test_app();
-    app.state.mode = Mode::Plan;
+    app.state.config.mode = PLANNING;
     app.view.plan_file = restored_plan(PLAN_DRAFT_PATH);
     let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
 
     tx.send(PlanActionOutcome::Vetoed).unwrap();
     assert_eq!(app.tick(), Dirty::YES);
 
-    assert_eq!(app.state.mode, Mode::Plan);
+    assert_eq!(app.state.mode(), Mode::Plan);
     assert!(app.pending_actions.is_empty());
     assert_eq!(
         app.status_bar.flash_text(),
@@ -1326,14 +1309,14 @@ fn a_plugin_row_handler_that_declines_drops_the_builtin_action() {
 #[test]
 fn a_plugin_row_handler_that_failed_is_flashed() {
     let mut app = test_app();
-    app.state.mode = Mode::Plan;
+    app.state.config.mode = PLANNING;
     app.view.plan_file = restored_plan(PLAN_DRAFT_PATH);
     let tx = awaiting_plan_action(&mut app, Some(maki_lua::PlanRowAction::Implement));
 
     tx.send(PlanActionOutcome::Failed).unwrap();
     assert_eq!(app.tick(), Dirty::YES);
 
-    assert_eq!(app.state.mode, Mode::Plan);
+    assert_eq!(app.state.mode(), Mode::Plan);
     assert_eq!(
         app.status_bar.flash_text(),
         Some(FLASH_PLAN_ACTION_FAILED),
@@ -1454,7 +1437,7 @@ fn a_new_run_drops_the_picked_row_outcome_but_not_the_menu() {
     let _ = app.tick();
     app.status = Status::Idle;
 
-    assert_eq!(app.state.mode, Mode::Plan, "implemented a second time");
+    assert_eq!(app.state.mode(), Mode::Plan, "implemented a second time");
     assert!(app.plan_form_active());
     assert_eq!(app.status_bar.flash_text(), None);
 }
@@ -1550,7 +1533,7 @@ fn a_new_draft_flashes_the_pick_it_retires() {
         app.pending_actions.is_empty(),
         "the answer of a retired pick implements nothing"
     );
-    assert_eq!(app.state.mode, Mode::Plan, "and the session keeps planning");
+    assert_eq!(app.state.mode(), Mode::Plan, "and the session keeps planning");
 }
 
 /// The mode a row handler sets is the one the next prompt runs in. Without
@@ -1559,7 +1542,7 @@ fn a_new_draft_flashes_the_pick_it_retires() {
 #[test_case(None, true               ; "only_prompted")]
 fn prompt_after_a_plan_runs_in_the_mode_that_was_set(set: Option<Mode>, plans: bool) {
     let mut app = test_app();
-    app.state.mode = Mode::Plan;
+    app.state.config.mode = PLANNING;
     app.view.plan_file = restored_plan(PLAN_DRAFT_PATH);
 
     if let Some(mode) = set {
@@ -1571,7 +1554,7 @@ fn prompt_after_a_plan_runs_in_the_mode_that_was_set(set: Option<Mode>, plans: b
         images: vec![],
     });
     assert!(matches!(actions.first(), Some(Action::SendMessage(_))));
-    let mode = app.session_config().mode;
+    let mode = app.state.config.mode.clone();
     assert_eq!(matches!(mode, SessionMode::Plan { .. }), plans);
 }
 
@@ -1733,8 +1716,7 @@ fn session_cost_sums_what_each_model_recorded() {
     let expected = MAIN_COST.unwrap() + SUB_COST.unwrap();
     assert_eq!(app.spent().cost, Some(expected));
     let stored: f64 = app
-        .state
-        .session
+        .session()
         .usage_by_spec()
         .values()
         .filter_map(|u| u.cost)
@@ -1782,7 +1764,7 @@ fn resumed_session_keeps_adding_to_the_restored_bill() {
         RESTORED_TOKENS.billed(Some(RESTORED_COST)),
     );
 
-    let mut app = spawned_app(stored, test_permissions(false));
+    let mut app = spawned_app(stored);
     app.open_alone();
     assert_eq!(app.spent().cost, Some(RESTORED_COST));
     assert_eq!(app.chats[0].cost, Some(RESTORED_COST));
@@ -1807,7 +1789,7 @@ fn a_restored_main_chat_shows_only_what_it_spent_itself() {
     };
     stored.set_subagents(vec![task]);
     stored.set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
-    let mut app = spawned_app(stored, test_permissions(false));
+    let mut app = spawned_app(stored);
     app.open_alone();
 
     let own = Some(RESTORED_COST - RESTORED_TASK_COST);
@@ -1927,7 +1909,7 @@ fn turn_complete_accumulates_usage_by_spec() {
         None,
     ));
 
-    let by_model = app.state.session.usage_by_spec();
+    let by_model = app.session().usage_by_spec();
     assert_eq!(by_model.len(), 2);
     let main = &by_model["main-model"];
     assert_eq!(main.input, 100);
@@ -2116,7 +2098,7 @@ fn plugin_task_stores_its_transcript_per_prompt_and_finishes_on_close() {
     let mut app = app_with_plugin_task();
     plugin_event(&mut app, monitor_history(vec![Message::user("ok".into())]));
     assert_eq!(app.chats[1].task_status(), TaskStatus::Working);
-    assert_eq!(app.state.session.subagent_messages()[MONITOR_ID].len(), 1);
+    assert_eq!(app.session().subagent_messages()[MONITOR_ID].len(), 1);
 
     plugin_event(&mut app, AgentEvent::StreamClosed);
     assert_eq!(app.chats[1].task_status(), TaskStatus::Done);
@@ -2211,13 +2193,13 @@ fn rewind_leaves_a_live_plugin_task_alone() {
     assert_eq!(chat.task_status(), TaskStatus::Idle);
     assert_eq!(chat.cost, MONITOR_TURN.cost);
     assert!(
-        app.state
-            .session
+        app
+            .session()
             .subagent_messages()
             .contains_key(MONITOR_ID)
     );
     app.checkpoint();
-    assert_eq!(app.state.session.subagents()[0].cost, MONITOR_TURN.cost);
+    assert_eq!(app.session().subagents()[0].cost, MONITOR_TURN.cost);
     plugin_event(&mut app, next_prompt());
     assert_eq!(app.chats.len(), 2);
     assert_eq!(app.chats[1].task_status(), TaskStatus::Working);
@@ -2782,9 +2764,7 @@ fn double_esc_idle_opens_rewind_picker() {
     let mut app = test_app();
     type_and_submit(&mut app, "hello");
     app.status = Status::Idle;
-    app.state
-        .session_mut()
-        .push_message(Message::user("hello".into()));
+    app.session_mut().push_message(Message::user("hello".into()));
     app.refresh();
 
     app.last_esc = Some(Instant::now());
@@ -3653,7 +3633,7 @@ fn input_snapshot_carries_nothing_a_slice_would_give() {
     assert_eq!(
         app.input_snapshot(),
         serde_json::json!({
-            "session_id": app.state.session.id.to_string(),
+            "session_id": app.session().id.to_string(),
             "text": DRAFT,
             "cursor": DRAFT.len(),
             "anchor": null,
@@ -4320,7 +4300,7 @@ fn a_stored_task_row_names_the_model(draw: fn(&mut App)) {
         model: Some(TEST_MODEL_SPEC.into()),
         ..stored_task(TASK_ID, None, None)
     };
-    let session = app.state.session_mut();
+    let session = app.session_mut();
     session.replace_messages(messages);
     session.set_subagents(vec![task]);
     session.set_subagent_messages(TASK_ID.into(), Vec::new(), |_: &Message| Vec::new());
@@ -4378,17 +4358,17 @@ fn a_tab_stays_blank_until_the_user_touches_it() {
 
     app.update(Msg::Key(key(KeyCode::Backspace)));
     app.checkpoint();
-    assert!(app.state.session.meta.input_draft.is_none());
+    assert!(app.session().meta.input_draft.is_none());
     assert!(app.is_blank());
 
     app.update(Msg::Key(key(KeyCode::Tab)));
     app.checkpoint();
-    assert_eq!(app.state.session.meta.mode, Some(StoredMode::Plan));
+    assert_eq!(app.session().meta.mode, Some(StoredMode::Plan));
     assert!(!app.is_blank());
 
     let mut queued = app_with_queued_message();
     queued.checkpoint();
-    let session = &queued.state.session;
+    let session = queued.session();
     assert!(session.messages().is_empty());
     assert!(session.meta.input_draft.is_none());
     assert_eq!(session.meta.mode, Some(StoredMode::Build));
@@ -4397,7 +4377,6 @@ fn a_tab_stays_blank_until_the_user_touches_it() {
 
     let mut chatted = test_app();
     chatted
-        .state
         .session_mut()
         .push_message(Message::user("hello".into()));
     chatted.refresh();
@@ -4443,7 +4422,7 @@ fn end_shell(app: &mut App) {
 #[test]
 fn checkpoint_persists_observations_without_using_them_as_title() {
     let mut app = test_app();
-    let initial_title = app.state.session.title.clone();
+    let initial_title = app.session().title.clone();
     let _history = attach_live_history(
         &mut app,
         vec![
@@ -4460,9 +4439,9 @@ fn checkpoint_persists_observations_without_using_them_as_title() {
 
     app.checkpoint();
 
-    assert_eq!(app.state.session.messages().len(), 2);
-    assert!(app.state.session.messages()[0].is_observation());
-    assert_eq!(app.state.session.title, initial_title);
+    assert_eq!(app.session().messages().len(), 2);
+    assert!(app.session().messages()[0].is_observation());
+    assert_eq!(app.session().title, initial_title);
 }
 
 fn drain_writer(app: App, writer: Arc<StorageWriter>) {
@@ -4478,14 +4457,12 @@ fn drain_writer(app: App, writer: Arc<StorageWriter>) {
 #[test]
 fn reload_persists_session_with_content_to_disk() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
-    app.state
-        .session_mut()
-        .push_message(Message::user("hello".into()));
+    app.session_mut().push_message(Message::user("hello".into()));
     let actions = app.execute_command(cmd("/reload"));
     assert_eq!(app.exit_request, ExitRequest::Reload);
     assert!(matches!(actions.as_slice(), [Action::ManualExit]));
     app.checkpoint();
-    let id = app.state.session.id;
+    let id = app.session().id;
     drain_writer(app, writer);
 
     assert_eq!(AppSession::load(id, &dir).unwrap().messages().len(), 1);
@@ -4513,7 +4490,7 @@ fn a_process_start_holds_queued_prompts(draft: Option<&str>, queued: &[&str], ex
     session.meta.queued_messages = queued.iter().map(ToString::to_string).collect();
 
     hold_queued_prompts(&mut session.meta);
-    let mut app = spawned_app(session, test_permissions(false));
+    let mut app = spawned_app(session);
     app.open_alone();
 
     assert!(app.queue.is_empty());
@@ -4573,7 +4550,7 @@ fn run_nested_task(app: &mut App, finished: bool) {
     };
     app.status = Status::Streaming;
     app.update(nested(tool_start(NESTED_TOOL, "read")));
-    app.state.session_mut().insert_tool_output(
+    app.session_mut().insert_tool_output(
         NESTED_TOOL.into(),
         Arc::new(ToolOutput::Plain("out".into())),
     );
@@ -4612,7 +4589,7 @@ fn compaction_keeps_nested_task_state_only_while_owned(
     compacted.extend(keeps_batch.then(|| tool_use_msg(BATCH_CALL)));
     adopt_history(&mut app, compacted);
 
-    let session = &app.state.session;
+    let session = app.session();
     assert_eq!(session.tool_outputs().contains_key(NESTED_TOOL), kept);
     assert_eq!(
         session.subagent_messages().contains_key(NESTED_TASK),
@@ -4634,7 +4611,7 @@ fn a_reloaded_nested_task_still_knows_its_batch() {
     app.open_alone();
     app.checkpoint();
 
-    let row = &app.state.session.subagents()[0];
+    let row = &app.session().subagents()[0];
     assert_eq!(row.tool_use_id, NESTED_TASK);
     assert_eq!(row.parent_call.as_deref(), Some(BATCH_CALL));
 }
@@ -4654,7 +4631,7 @@ fn rewind_takes_a_nested_task_only_with_its_batch(turn_index: usize, kept: bool)
 
     rewind_confirmed(&mut app, entry_at(turn_index));
 
-    let session = &app.state.session;
+    let session = app.session();
     assert_eq!(session.subagent_messages().contains_key(NESTED_TASK), kept);
     assert_eq!(session.tool_outputs().contains_key(NESTED_TOOL), kept);
     assert_eq!(app.chat_of_task(NESTED_TASK).is_ok(), kept);
@@ -4666,13 +4643,13 @@ fn rewind_takes_a_nested_task_only_with_its_batch(turn_index: usize, kept: bool)
 fn rewind_forgets_a_moved_subagent_with_its_receipt() {
     let mut app = build_rewind_app();
     move_receipt_turn_call(&mut app, true);
-    app.state
+    app
         .session_mut()
         .set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
 
     rewind_confirmed(&mut app, entry_at(0));
 
-    assert!(app.state.session.subagent_messages().is_empty());
+    assert!(app.session().subagent_messages().is_empty());
     assert!(app.chat_of_task(RECEIPT_TURN_ID).is_err());
 }
 
@@ -4704,7 +4681,7 @@ fn a_rewind_takes_a_summarized_call_only_with_its_summary(turn_index: usize, kep
     assert_eq!(unsettled.pop().as_deref(), Some(CUT_TURN_ID));
     assert_eq!(unsettled.is_empty(), !kept);
     app.checkpoint();
-    let mut stored = app.state.session.subagents().iter();
+    let mut stored = app.session().subagents().iter();
     let is_stored = stored.any(|task| task.tool_use_id == RECEIPT_TURN_ID);
     assert_eq!(is_stored, kept);
 }
@@ -4753,7 +4730,7 @@ fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
     };
     let prompt = |id: &str| named(id, Message::user(id.into()));
     let kept = [FIRST_PROMPT_ID, SECOND_PROMPT_ID].map(prompt);
-    let session = app.state.session_mut();
+    let session = app.session_mut();
     let stored = kept.iter().map(|told| Message::clone(&told.message));
     session.replace_messages(stored.collect());
     let tell = |app: &mut App, event| app.follow(told_alone(event), |_| {});
@@ -4801,7 +4778,7 @@ fn a_rewind_takes_a_call_made_since_it_was_asked_for(cut: CutHeard) {
 fn a_lost_rewind_takes_no_later_one_with_it() {
     let mut app = test_app();
     let messages = [FIRST_PROMPT_ID, SECOND_PROMPT_ID].map(|id| Message::user(id.into()));
-    app.state.session_mut().replace_messages(messages.into());
+    app.session_mut().replace_messages(messages.into());
     app.refresh();
     app.rewind_to(entry_at(1));
     app.pending_rewind.as_mut().unwrap().key = Some(CommandKey(REWIND_KEY.into()));
@@ -4887,7 +4864,7 @@ fn entry_at(turn_index: usize) -> RewindEntry {
 fn a_rewind_spares_a_moved_subagent_at_work() {
     let mut app = build_rewind_app();
     move_receipt_turn_call(&mut app, true);
-    app.state.session_mut().insert_tool_output(
+    app.session_mut().insert_tool_output(
         NESTED_TOOL.into(),
         Arc::new(ToolOutput::Plain("out".into())),
     );
@@ -4899,7 +4876,7 @@ fn a_rewind_spares_a_moved_subagent_at_work() {
 
     rewind_confirmed(&mut app, rewind_to_second_turn());
 
-    assert!(app.state.session.tool_outputs().contains_key(NESTED_TOOL));
+    assert!(app.session().tool_outputs().contains_key(NESTED_TOOL));
 }
 
 /// A compaction takes the calls of a moved task out of the chat while it runs,
@@ -4911,10 +4888,10 @@ fn a_compaction_spares_a_moved_call_at_work(subagent: bool) {
     move_receipt_turn_call(&mut app, subagent);
     let output = || Arc::new(ToolOutput::Plain("out".into()));
     let outputs = |app: &App| {
-        let outputs = app.state.session.tool_outputs();
+        let outputs = app.session().tool_outputs();
         [RECEIPT_TURN_ID, NESTED_TOOL].map(|id| outputs.contains_key(id))
     };
-    let session = app.state.session_mut();
+    let session = app.session_mut();
     session.insert_tool_output(RECEIPT_TURN_ID.into(), output());
     if subagent {
         session.insert_tool_output(NESTED_TOOL.into(), output());
@@ -5001,12 +4978,12 @@ fn a_compaction_spares_what_ran_as_the_agent_wrote_it(asked: Asked) {
         }
     }
     adopt_history(&mut app, summary("summary"));
-    let session = &app.state.session;
+    let session = app.session();
     assert_eq!(session.messages().len(), 1);
     assert_eq!(whole_tasks(session), [RECEIPT_TURN_ID]);
 
     adopt_history(&mut app, summary("summary again"));
-    assert!(app.state.session.subagent_messages().is_empty());
+    assert!(app.session().subagent_messages().is_empty());
 }
 
 /// A task goes with the receipt a rewind drops, whatever a summary spared
@@ -5025,7 +5002,7 @@ fn a_rewind_takes_a_task_a_compaction_would_spare() {
     app.rewound(0);
     adopt_history(&mut app, vec![Message::user("summary".into())]);
 
-    let session = &app.state.session;
+    let session = app.session();
     assert!(session.subagent_messages().is_empty());
     assert!(session.tool_outputs().is_empty());
 }
@@ -5093,7 +5070,7 @@ pub(crate) const WORK_BESIDE: [&str; 2] = [MONITOR_TASK, OWNERLESS_TASK];
 #[test_case(2, false ; "over_the_batch")]
 fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(turn_index: usize, kept: bool) {
     let mut app = test_app();
-    let session = app.state.session_mut();
+    let session = app.session_mut();
     session.replace_messages(vec![
         Message::user("first prompt".into()),
         Message {
@@ -5113,7 +5090,7 @@ fn a_cut_takes_a_task_two_levels_deep_only_with_its_batch(turn_index: usize, kep
     app.open_alone();
 
     rewind_confirmed(&mut app, entry_at(turn_index));
-    let cut = AppSession::clone(&app.state.session);
+    let cut = AppSession::clone(app.session());
 
     let mut whole = whole_tasks(&cut);
     whole.sort_unstable();
@@ -5241,36 +5218,36 @@ fn the_meta_keeps_lost_notices_until_drained() {
     let mut app = test_app();
     let mailbox = SessionMailbox::register(app.state.id);
     let lost = vec![LOST_ID.to_owned()];
-    app.state.session_mut().meta.pending_background = lost.clone();
+    app.session_mut().meta.pending_background = lost.clone();
 
     // As the host does while it attaches the session.
     mailbox.restore_lost(&lost, &[]);
     mailbox.restore_lost(&lost, &[]);
     app.open_alone();
     app.checkpoint();
-    assert_eq!(app.state.session.meta.pending_background, [LOST_ID]);
+    assert_eq!(app.session().meta.pending_background, [LOST_ID]);
 
     let Ok([notice]) = <[Message; 1]>::try_from(mailbox.drain()) else {
         panic!("one notice for one receipt");
     };
     app.checkpoint();
-    assert_eq!(app.state.session.meta.pending_background, [LOST_ID]);
+    assert_eq!(app.session().meta.pending_background, [LOST_ID]);
     app.update(agent_msg(AgentEvent::HistoryAppended {
         message: Box::new(notice),
     }));
     app.checkpoint();
-    assert!(app.state.session.meta.pending_background.is_empty());
+    assert!(app.session().meta.pending_background.is_empty());
 }
 
 #[test]
 fn yolo_toggle() {
     let mut app = test_app();
-    assert!(!app.permissions.is_yolo());
+    assert!(!app.state.config.yolo);
     app.execute_command(cmd("/yolo"));
-    assert!(app.permissions.is_yolo());
+    assert!(app.state.config.yolo);
     assert_eq!(app.status_bar.flash_text().unwrap(), YOLO_ON_MSG);
     app.execute_command(cmd("/yolo"));
-    assert!(!app.permissions.is_yolo());
+    assert!(!app.state.config.yolo);
     assert_eq!(app.status_bar.flash_text().unwrap(), YOLO_OFF_MSG);
 }
 
@@ -5280,39 +5257,15 @@ fn yolo_toggle() {
 fn checkpoint_mirrors_the_yolo_toggle_into_meta() {
     let mut app = test_app();
     app.checkpoint();
-    assert_eq!(app.state.session.meta.yolo, None);
+    assert_eq!(app.session().meta.yolo, None);
 
     app.execute_command(cmd("/yolo"));
     app.checkpoint();
-    assert_eq!(app.state.session.meta.yolo, Some(true));
+    assert_eq!(app.session().meta.yolo, Some(true));
 
     app.execute_command(cmd("/yolo"));
     app.checkpoint();
-    assert_eq!(app.state.session.meta.yolo, Some(false));
-}
-
-fn session_with_yolo(stored: Option<bool>) -> AppSession {
-    let mut session = AppSession::new(TEST_MODEL_SPEC, TEST_CWD);
-    session.meta.yolo = stored;
-    session.push_message(Message::user(RESUMED_PROMPT.into()));
-    session
-}
-
-/// The restored permissions, then what the next checkpoint writes back. Both
-/// matter: `--yolo` and `always_yolo` are properties of the invocation, so a
-/// resume under the flag must neither mark an untouched session nor erase the
-/// intent a marked one already carries.
-#[test_case(false, None        => (false, None)        ; "no_flag_and_nothing_stored_stays_off")]
-#[test_case(true,  None        => (true,  None)        ; "the_flag_applies_without_marking_the_session")]
-#[test_case(false, Some(true)  => (true,  Some(true))  ; "stored_on_comes_back_without_the_flag")]
-#[test_case(true,  Some(true)  => (true,  Some(true))  ; "the_flag_does_not_wipe_stored_on")]
-#[test_case(true,  Some(false) => (false, Some(false)) ; "stored_off_overrides_the_flag")]
-fn resume_applies_stored_yolo(seed: bool, stored: Option<bool>) -> (bool, Option<bool>) {
-    let mut app = spawned_app(session_with_yolo(stored), test_permissions(seed));
-
-    app.open_alone();
-    app.checkpoint();
-    (app.permissions.is_yolo(), app.state.session.meta.yolo)
+    assert_eq!(app.session().meta.yolo, Some(false));
 }
 
 #[test]
@@ -5524,7 +5477,7 @@ fn run_cmdline_leaves_user_only_commands_to_the_user(cmdline: &str) {
         app.run_cmdline(cmdline, 1, &trusted()).err(),
         Some(format!("{cmdline}{USER_ONLY_SUFFIX}"))
     );
-    assert!(!app.permissions.is_yolo());
+    assert!(!app.state.config.yolo);
     assert_eq!(app.exit_request, ExitRequest::None);
 }
 
@@ -5565,7 +5518,7 @@ fn slash_noncommand_sends_as_prompt() {
 
 pub(super) fn build_rewind_app() -> App {
     let mut app = test_app();
-    seed_rewind_session(app.state.session_mut());
+    seed_rewind_session(app.session_mut());
     app.refresh();
     app
 }
@@ -5623,7 +5576,7 @@ fn rewind_cursor(actions: &[Action]) -> &Cursor {
 /// The host's name for the message at `index` of a session stored before
 /// ids were kept, as the seeded sessions here are.
 fn cursor_before(app: &App, index: usize) -> Cursor {
-    let session = &app.state.session;
+    let session = app.session();
     let id = stored_message_id(session.messages(), session.id, index);
     Cursor {
         message: MessageId(id.expect(REWIND_EXPECTED)),
@@ -5664,7 +5617,7 @@ fn rewind_to_middle_truncates_and_populates_input() {
     let actions = app.rewind_to(rewind_to_second_turn());
     assert_eq!(*rewind_cursor(&actions), expected);
     assert_eq!(
-        app.state.session.messages().len(),
+        app.session().messages().len(),
         5,
         "{CUT_BEFORE_THE_HOST}"
     );
@@ -5673,8 +5626,8 @@ fn rewind_to_middle_truncates_and_populates_input() {
     app.host_cuts(SMALL_HISTORY);
     app.rewound(SMALL_HISTORY);
 
-    assert_eq!(app.state.session.messages().len(), 2);
-    assert!(app.state.session.tool_outputs().contains_key("tool-1"));
+    assert_eq!(app.session().messages().len(), 2);
+    assert!(app.session().tool_outputs().contains_key("tool-1"));
     assert_eq!(app.input_box.buffer.value(), "second prompt");
     assert!(app.root_cut, "{RUN_LEFT_SHOWING}");
     assert_eq!(app.state.context_size, SMALL_HISTORY);
@@ -5784,7 +5737,7 @@ fn a_skipped_rewind_leaves_the_tab_as_it_was() {
     app.rewind_skipped(SKIPPED_REWIND.into());
     assert!(app.rewound(SMALL_HISTORY).is_empty());
 
-    assert_eq!(app.state.session.messages().len(), 5, "{LATE_CUT_APPLIED}");
+    assert_eq!(app.session().messages().len(), 5, "{LATE_CUT_APPLIED}");
     assert!(
         app.input_box.buffer.value().is_empty(),
         "{LATE_CUT_APPLIED}"
@@ -5832,10 +5785,10 @@ fn compaction_feedback_stays_out_of_history_and_updates_context(automatic: bool)
 
     assert_eq!(app.state.context_size, AFTER);
     assert_eq!(app.chats[0].context_size, AFTER);
-    assert_eq!(app.state.session.meta.context_size, AFTER);
+    assert_eq!(app.session().meta.context_size, AFTER);
     assert_eq!(app.chats[0].message_count(), 2);
     assert_eq!(app.chats[0].last_message_role(), Some(&DisplayRole::Notice));
-    assert_eq!(app.state.session.messages(), history.as_slice());
+    assert_eq!(app.session().messages(), history.as_slice());
 }
 
 #[test]
@@ -5847,7 +5800,7 @@ fn rewind_to_first_turn_clears_everything() {
         cost: Some(STORED_COST),
         ..StoredTokenUsage::default()
     };
-    let session = app.state.session_mut();
+    let session = app.session_mut();
     session.add_model_usage(TEST_MODEL_SPEC, "", spent);
     let entry = RewindEntry {
         turn_index: 0,
@@ -5857,8 +5810,8 @@ fn rewind_to_first_turn_clears_everything() {
     let expected = cursor_before(&app, 0);
     let actions = rewind_confirmed(&mut app, entry);
 
-    assert!(app.state.session.messages().is_empty());
-    assert!(!app.state.session.tool_outputs().contains_key("tool-1"));
+    assert!(app.session().messages().is_empty());
+    assert!(!app.session().tool_outputs().contains_key("tool-1"));
     assert_eq!(app.spent(), spent);
     assert_eq!(*rewind_cursor(&actions), expected);
 }
@@ -6271,7 +6224,7 @@ fn mcp_command_opens_picker() {
 }
 
 #[test_case(
-    |app: &mut App| { app.state.mode = Mode::Plan; app.plan_form.on_plan_ready(); },
+    |app: &mut App| { app.state.config.mode = PLANNING; app.plan_form.on_plan_ready(); },
     ""
     ; "consumed_by_plan_form"
 )]
@@ -6407,11 +6360,11 @@ fn streaming_app_with_history() -> App {
 fn checkpoint_after_cancel_persists_the_cancelled_turn(event: AgentEvent) {
     let mut app = streaming_app_with_history();
     cancel_app(&mut app);
-    assert!(app.state.session.messages().is_empty());
+    assert!(app.session().messages().is_empty());
 
     app.update(agent_msg(event));
     app.checkpoint();
-    assert_eq!(app.state.session.messages().len(), 2);
+    assert_eq!(app.session().messages().len(), 2);
 }
 
 #[test]
@@ -6444,9 +6397,9 @@ fn parent_done_reconciles_unresolved_children_and_tools() {
             .contains(MISSING_TOOL_COMPLETION)
     );
     app.checkpoint();
-    assert_eq!(app.state.session.subagents().len(), 1);
-    assert_eq!(app.state.session.messages().len(), 2);
-    assert!(app.state.session.tool_outputs().is_empty());
+    assert_eq!(app.session().subagents().len(), 1);
+    assert_eq!(app.session().messages().len(), 2);
+    assert!(app.session().tool_outputs().is_empty());
     assert_eq!(app.cadence(), Cadence::IDLE);
 }
 
@@ -6480,8 +6433,7 @@ fn parent_error_refreshes_picker_and_persists_every_child() {
 
     app.checkpoint();
     let saved: Vec<_> = app
-        .state
-        .session
+        .session()
         .subagents()
         .iter()
         .map(|subagent| {
@@ -6657,15 +6609,15 @@ fn an_error_saves_the_session_and_what_waits() {
     app.update(agent_msg(agent_error(AGENT_ERROR_MSG)));
     app.checkpoint();
 
-    assert_eq!(app.state.session.messages().len(), 2);
-    assert_eq!(app.state.session.meta.queued_messages, ["next"]);
+    assert_eq!(app.session().messages().len(), 2);
+    assert_eq!(app.session().meta.queued_messages, ["next"]);
     assert!(app.queue.is_empty());
 
-    assert_eq!(app.state.session.meta.queued_messages, ["next"]);
+    assert_eq!(app.session().meta.queued_messages, ["next"]);
 
     type_and_submit(&mut app, "replacement");
     app.checkpoint();
-    assert!(app.state.session.meta.queued_messages.is_empty());
+    assert!(app.session().meta.queued_messages.is_empty());
 }
 
 // --- Plan form integration tests ---
@@ -6685,7 +6637,7 @@ pub(crate) fn draft_plan(app: &mut App, content: &str) -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(PLAN_FILE_NAME);
     fs::write(&path, content).unwrap();
-    app.state.mode = Mode::Plan;
+    app.state.config.mode = PLANNING;
     app.view.plan_file = drafted_plan(path);
     dir
 }
@@ -6762,7 +6714,7 @@ fn plan_form_menu_options(
     }
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(!app.plan_form.is_visible());
-    assert_eq!(app.state.mode, expected_mode);
+    assert_eq!(app.state.mode(), expected_mode);
     assert_eq!(app.view.plan_file, None);
     assert_eq!(
         actions
@@ -6865,7 +6817,7 @@ fn implementing_shows_the_plan_it_builds(edit: Option<&str>, cards: &[&str]) {
     }
     app.update(Msg::Key(key(KeyCode::Enter)));
 
-    assert_eq!(app.state.mode, Mode::Build);
+    assert_eq!(app.state.mode(), Mode::Build);
     assert_eq!(plan_cards(&app), cards);
 }
 
@@ -6902,7 +6854,7 @@ fn a_plugin_row_pick_keeps_the_offered_revision(then: maki_lua::PlanRowAction) {
 #[test_case(2 ; "implement")]
 fn implementing_a_vanished_plan_changes_nothing(downs: usize) {
     let (_dir, mut app) = plan_app();
-    let session = app.state.session.id;
+    let session = app.session().id;
     fs::remove_file(app.plan_path().unwrap()).unwrap();
 
     for _ in 0..downs {
@@ -6912,9 +6864,9 @@ fn implementing_a_vanished_plan_changes_nothing(downs: usize) {
 
     assert!(actions.is_empty());
     assert_eq!(app.status_bar.flash_text(), Some(FLASH_NO_PLAN));
-    assert_eq!(app.state.mode, Mode::Plan);
+    assert_eq!(app.state.mode(), Mode::Plan);
     assert!(is_plan_shown(&app));
-    assert_eq!(app.state.session.id, session);
+    assert_eq!(app.session().id, session);
 }
 
 const TAB_TOOK_THE_OWNER_BELOW: &str =
@@ -6936,7 +6888,7 @@ fn tab_passes_through_the_plan_form_to_the_chat() {
 
     press(&mut app, KeyCode::Tab);
 
-    assert_eq!(app.state.mode, Mode::Build, "{TAB_TOOK_THE_OWNER_BELOW}");
+    assert_eq!(app.state.mode(), Mode::Build, "{TAB_TOOK_THE_OWNER_BELOW}");
     assert_eq!(
         app.input_box.buffer.value(),
         PALETTE_QUERY,
@@ -6977,7 +6929,7 @@ fn tab_passes_through_the_plan_form_to_a_focused_window() {
     press(&mut app, KeyCode::Tab);
 
     assert!(took_a_key(&mut app, &win), "{TAB_TOOK_THE_OWNER_BELOW}");
-    assert_eq!(app.state.mode, Mode::Plan, "{TAB_LEFT_THE_MODE_ALONE}");
+    assert_eq!(app.state.mode(), Mode::Plan, "{TAB_LEFT_THE_MODE_ALONE}");
 }
 
 fn probe_events(app: &mut App) -> RequestProbe {
@@ -7281,7 +7233,7 @@ pub(crate) fn open_question_float(app: &mut App) {
 }
 
 fn open_plan_form(app: &mut App) {
-    app.state.mode = Mode::Plan;
+    app.state.config.mode = PLANNING;
     app.plan_form.on_plan_ready();
 }
 
@@ -7591,7 +7543,7 @@ fn owner(probe: &RequestProbe) -> Option<String> {
 #[test_case(false => Some(GLOBAL_PLUGIN.into()) ; "global_binding_beats_the_built_in_key")]
 fn a_key_goes_to_the_first_that_takes_it(is_claimed: bool) -> Option<String> {
     let mut app = test_app();
-    let mode = app.state.mode;
+    let mode = app.state.mode();
     let probe = install_binding(
         &mut app,
         EVERY_MODE,
@@ -7603,7 +7555,7 @@ fn a_key_goes_to_the_first_that_takes_it(is_claimed: bool) -> Option<String> {
 
     app.update(Msg::Key(key(KeyCode::Tab)));
 
-    assert_eq!(app.state.mode, mode, "the built-in key comes last");
+    assert_eq!(app.state.mode(), mode, "the built-in key comes last");
     owner(&probe)
 }
 
@@ -7889,7 +7841,7 @@ fn permission_answers_before_the_plan_form_once_the_float_closes() {
     assert!(!app.permission_prompt.is_open());
     assert_allowed(&actions, PROMPTED_ASK);
     assert!(app.plan_form.is_visible());
-    assert_eq!(app.state.mode, Mode::Plan);
+    assert_eq!(app.state.mode(), Mode::Plan);
 }
 
 /// A focused side split sits beside the prompt rather than over it, and a
@@ -8006,9 +7958,7 @@ fn an_owner_without_a_field_drops_a_paste(open: fn(&mut App)) {
 }
 
 fn open_rewind(app: &mut App) {
-    app.state
-        .session_mut()
-        .push_message(Message::user("test".into()));
+    app.session_mut().push_message(Message::user("test".into()));
     app.refresh();
     app.open_rewind_picker();
 }
@@ -8287,7 +8237,7 @@ fn an_enter_held_while_a_handler_changed_the_input_sends_nothing(
 
     assert_eq!(app.input_box.buffer.value(), left);
     assert_eq!(app.status_bar.flash_text(), flash);
-    assert!(!app.permissions.is_yolo());
+    assert!(!app.state.config.yolo);
 }
 
 /// The first send uses the version it read, which its own edit just made
@@ -8359,7 +8309,7 @@ fn a_submit_is_refused_where_enter_would_not_send(setup: fn(&mut App), text: &st
     assert_eq!(app.submit_input(req, TEST_AREA).err().as_deref(), Some(err));
     assert_eq!(app.input_box.buffer.value(), text);
     assert_eq!(app.queue.len(), 1);
-    assert!(!app.permissions.is_yolo());
+    assert!(!app.state.config.yolo);
 }
 
 #[test]
@@ -8680,7 +8630,7 @@ fn a_command_a_plugin_wrote_runs_once_the_user_retypes_it() {
     backspaces(&mut app, YOLO.len());
     type_keys(&mut app, YOLO);
     press_enter(&mut app).unwrap();
-    assert!(app.permissions.is_yolo());
+    assert!(app.state.config.yolo);
 }
 
 /// A login retry sends none of the text, so the input stays as it was and
@@ -8712,7 +8662,7 @@ fn enter_after_esc_keeps_in_history(text: &str, by_plugin: bool) -> bool {
     app.update(Msg::Key(key(KeyCode::Esc)));
 
     press_enter(&mut app).unwrap();
-    assert!(!app.permissions.is_yolo());
+    assert!(!app.state.config.yolo);
     !app.input_box.history().is_empty()
 }
 
@@ -8724,7 +8674,7 @@ fn a_blank_text_a_plugin_left_is_no_ones() {
     write_as(&mut app, " ", named(only(Permission::Input)));
     type_keys(&mut app, YOLO);
     press_enter(&mut app).unwrap();
-    assert!(app.permissions.is_yolo());
+    assert!(app.state.config.yolo);
 }
 
 /// Switching chats changes no text, so it needs no `input`. The draft that
@@ -8886,7 +8836,7 @@ fn a_draft_a_plugin_wrote_goes_to_disk(writer: PluginReach) -> Option<StoredWrit
     let (_tmp, _dir, _writer, mut app) = tempdir_app();
     write_as(&mut app, SHELL_LINE, named(writer));
     app.checkpoint();
-    app.state.session.meta.input_draft_writers
+    app.session().meta.input_draft_writers
 }
 
 /// A draft read back from disk comes back as written by a plugin with no
@@ -8899,7 +8849,7 @@ fn a_draft_a_plugin_wrote_goes_to_disk(writer: PluginReach) -> Option<StoredWrit
 #[test_case(StoredWriters::Agent,   PLAIN_LINE   => Ok(())                                                                          ; "a_turn_writer_sends_a_message")]
 fn enter_on_a_restored_draft(writers: StoredWriters, text: &str) -> Result<(), String> {
     let (_tmp, _dir, _writer, mut app) = tempdir_app();
-    let meta = &mut app.state.session_mut().meta;
+    let meta = &mut app.session_mut().meta;
     meta.input_draft = Some(text.into());
     meta.input_draft_writers = Some(writers);
     app.open_alone();
@@ -8955,7 +8905,7 @@ fn enter_on_a_rewound_turn(text: &str) -> Result<(), String> {
     with_mcp_prompt(&mut app);
     rewind_confirmed(&mut app, rewind_to_prompt(&format!("\n\n{text}")));
     let entered = press_enter(&mut app);
-    assert!(!app.permissions.is_yolo());
+    assert!(!app.state.config.yolo);
     entered
 }
 
@@ -9434,7 +9384,7 @@ fn tab_composed_in_init_lua_accepts_a_completion_or_falls_back(
     type_keys(&mut app, "$re");
     let _ = app.tick();
     let _popup = serve_until_popup(&mut ui);
-    let mode = app.state.mode;
+    let mode = app.state.mode();
     app.update(Msg::Key(key(KeyCode::Tab)));
     let asked = serve_handler(&mut app, &mut ui).0;
 
@@ -9452,7 +9402,7 @@ fn tab_composed_in_init_lua_accepts_a_completion_or_falls_back(
             assert_eq!(app.input_box.buffer.value(), "$re");
         }
     }
-    assert_ne!(app.state.mode, mode, "the built-in Tab toggled the mode");
+    assert_ne!(app.state.mode(), mode, "the built-in Tab toggled the mode");
 }
 
 /// A vim plugin's `u`. In normal mode the key itself would never edit, so
@@ -9546,7 +9496,7 @@ fn override_does_not_shadow_quit() {
 #[test]
 fn override_shadows_tab_mode_toggle() {
     let mut app = test_app();
-    let initial_mode = app.state.mode;
+    let initial_mode = app.state.mode();
     let probe = install_override(&mut app, KeyCode::Tab, KeyModifiers::NONE);
 
     let actions = app.update(Msg::Key(key(KeyCode::Tab)));
@@ -9554,7 +9504,7 @@ fn override_shadows_tab_mode_toggle() {
     assert!(actions.is_empty());
     assert!(probe.try_recv_keybind().is_some(), "{OVERRIDE_DISPATCHED}");
     assert_eq!(
-        app.state.mode, initial_mode,
+        app.state.mode(), initial_mode,
         "override must consume Tab before the built-in mode toggle runs"
     );
 }
@@ -9657,14 +9607,14 @@ fn a_key_no_notation_names_never_reaches_the_chat_behind_a_focused_float(code: K
     let mut app = test_app();
     app.input_box.set_input(HIDDEN_DRAFT);
     app.input_box.buffer.move_to_end();
-    let mode = app.state.mode;
+    let mode = app.state.mode();
     let win = open_window(&mut app, true);
 
     let actions = app.update(Msg::Key(KeyEvent::new(code, KeyModifiers::SUPER)));
 
     assert!(actions.is_empty(), "the float spends the key");
     assert_eq!(app.input_box.buffer.value(), HIDDEN_DRAFT);
-    assert_eq!(app.state.mode, mode);
+    assert_eq!(app.state.mode(), mode);
     assert!(
         !took_a_key(&mut app, &win),
         "a key no notation names has no event to send"
@@ -9800,18 +9750,18 @@ fn the_command_palette_outranks_the_keys_a_popup_claimed() {
 #[test]
 fn a_popup_that_closed_gives_its_keys_back() {
     let mut app = test_app();
-    let mode = app.state.mode;
+    let mode = app.state.mode();
     let win = open_claiming_popup(&mut app, KeyCode::Tab, KeyModifiers::NONE);
 
     app.update(Msg::Key(key(KeyCode::Tab)));
-    assert_eq!(app.state.mode, mode, "the popup had the key");
+    assert_eq!(app.state.mode(), mode, "the popup had the key");
     assert!(took_a_key(&mut app, &win), "{CLAIM_DELIVERED}");
 
     close_window(&mut app, win);
     app.update(Msg::Key(key(KeyCode::Tab)));
 
     assert_ne!(
-        app.state.mode, mode,
+        app.state.mode(), mode,
         "the built-in binding has the key back"
     );
 }
@@ -9942,7 +9892,7 @@ fn bash_prefix_overrides_mode() {
 
     app.update(Msg::Key(key(KeyCode::Tab)));
     assert_eq!(
-        app.state.mode,
+        app.state.mode(),
         Mode::Build,
         "tab must not toggle while bash prefix present"
     );
@@ -10041,14 +9991,14 @@ fn fast_toggle_on_off_on_opus() {
 #[test]
 fn workflow_toggle_flows_into_the_settings_of_the_session() {
     let mut app = test_app();
-    assert!(!app.session_config().workflow);
+    assert!(!app.state.config.workflow);
 
     app.execute_command(cmd("/workflow"));
-    assert!(app.session_config().workflow);
+    assert!(app.state.config.workflow);
     assert_eq!(app.status_bar.flash_text(), Some(WORKFLOW_ON_MSG));
 
     app.execute_command(cmd("/workflow"));
-    assert!(!app.session_config().workflow);
+    assert!(!app.state.config.workflow);
     assert_eq!(app.status_bar.flash_text(), Some(WORKFLOW_OFF_MSG));
 }
 
@@ -10167,7 +10117,7 @@ fn explicit_thinking_choice_replaces_pending_level(input: &str, expected: Thinki
     app.checkpoint();
 
     assert_eq!(app.state.thinking, expected);
-    assert_eq!(app.state.session.meta.thinking, Some(expected.into()));
+    assert_eq!(app.session().meta.thinking, Some(expected.into()));
     drain_writer(app, writer);
 }
 
@@ -10188,14 +10138,13 @@ fn checkpoint_preserves_thinking_until_discovery_finishes(stored: StoredThinking
         Arc::clone(&writer),
         LuaCommandReader::empty(),
         session,
-        test_permissions(false),
     );
     app.state.update_model(&model);
     assert_eq!(app.state.thinking, ThinkingConfig::Off);
 
     app.checkpoint();
-    assert_eq!(app.state.session.meta.thinking, Some(stored));
-    let id = app.state.session.id;
+    assert_eq!(app.session().meta.thinking, Some(stored));
+    let id = app.session().id;
     drain_writer(app, writer);
 
     let session = AppSession::load(id, &dir).unwrap();
@@ -10229,7 +10178,7 @@ fn input_change_fires_once_per_tick() {
     );
     assert_eq!(
         data["session_id"],
-        serde_json::json!(app.state.session.id.to_string())
+        serde_json::json!(app.session().id.to_string())
     );
     assert_eq!(probe.try_recv_autocmd(), None);
 }
@@ -11112,7 +11061,7 @@ fn the_session_keeps_the_main_draft_while_a_subagent_chat_is_in_front() {
 
     app.checkpoint();
     assert_eq!(
-        app.state.session.meta.input_draft.as_deref(),
+        app.session().meta.input_draft.as_deref(),
         Some(MAIN_DRAFT)
     );
 
@@ -11213,7 +11162,7 @@ fn notification_message_and_urgency(
 fn attention_prioritizes_permission_and_normalizes_tool() {
     let mut app = test_app();
     login_lapses(&mut app, None);
-    app.state.mode = Mode::Plan;
+    app.state.config.mode = PLANNING;
     app.view.plan_file = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     open_permission_prompt(&mut app);
@@ -11242,7 +11191,7 @@ fn attention_classifies_auth_and_ready_plan() {
     assert_eq!(app.attention(), Some(Attention::Authentication));
 
     login_settles(&mut app, &ask);
-    app.state.mode = Mode::Plan;
+    app.state.config.mode = PLANNING;
     app.view.plan_file = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     app.status = Status::Streaming;
@@ -11253,7 +11202,7 @@ fn attention_classifies_auth_and_ready_plan() {
     app.plan_form.hide();
     assert_eq!(app.attention(), None);
     app.plan_form.on_plan_ready();
-    app.state.mode = Mode::Build;
+    app.state.config.mode = SessionMode::Build;
     assert_eq!(app.attention(), None);
 }
 
@@ -11267,7 +11216,7 @@ fn plan_form_on_a_subtask_leaves_keys_alone_but_still_wants_attention() {
         Some("research"),
     ));
     app.status = Status::Idle;
-    app.state.mode = Mode::Plan;
+    app.state.config.mode = PLANNING;
     app.view.plan_file = restored_plan("plan.md");
     app.plan_form.on_plan_ready();
     app.run_builtin(BuiltinAction::NextChat);
@@ -11323,7 +11272,7 @@ fn mid_batch_checkpoint_does_not_shadow_the_real_tool_results() {
     history.push(tool_result_msg("t1", MID_BATCH_RESULT));
     app.checkpoint();
 
-    let id = app.state.session.id;
+    let id = app.session().id;
     drain_writer(app, writer);
 
     let loaded = AppSession::load(id, &dir).unwrap();
@@ -11362,7 +11311,7 @@ fn the_hosts_cut_reaches_disk_through_the_mirror() {
     assert!(live.rewind(Some(FIRST_PROMPT_ID), &mut ContextGauge::default()));
     app.checkpoint();
     assert_eq!(
-        app.state.session.messages().len(),
+        app.session().messages().len(),
         2,
         "{CUT_BEFORE_THE_HOST}"
     );
@@ -11370,14 +11319,14 @@ fn the_hosts_cut_reaches_disk_through_the_mirror() {
     app.rewound(app.state.context_size);
     app.checkpoint();
 
-    let id = app.state.session.id;
+    let id = app.session().id;
     drain_writer(app, writer);
     assert_eq!(AppSession::load(id, &dir).unwrap().messages().len(), 1);
 }
 
 const ONE_FORK: &str = "a fork must ask the host for exactly one copy";
 fn with_a_stored_queue(app: &mut App, queue: &[&str], draft: Option<&str>) {
-    let session = app.state.session_mut();
+    let session = app.session_mut();
     session.push_message(Message::user("hello".into()));
     session.meta.input_draft = draft.map(str::to_owned);
     app.refresh();
@@ -11403,7 +11352,7 @@ fn a_restored_mcp_prompt_goes_to_the_host_again_or_is_given_back(
     if is_up {
         with_mcp_prompt(&mut app);
     }
-    let id = app.state.session.id;
+    let id = app.session().id;
     let (shared, _feed, _posted) = shared_queue::queue(None);
     app.queue.set_shared(shared);
     assert_eq!(app.restored_prompt(MCP_PROMPT_TURN).is_some(), is_up);
@@ -11457,7 +11406,7 @@ fn a_fork_stops_ahead_of_the_open_call_and_leaves_the_draft() {
 fn fork_refuses_an_empty_copy(has_content: bool) {
     let mut app = test_app();
     if has_content {
-        seed_rewind_session(app.state.session_mut());
+        seed_rewind_session(app.session_mut());
         app.refresh();
     }
     let entry = has_content.then(|| entry_at(0));
@@ -11489,7 +11438,7 @@ fn live_conversation(app: &mut App) -> maki_agent::History {
 fn a_rewind_asks_the_host_to_cut_the_session_it_serves() {
     let (_tmp, _dir, _writer, mut app) = tempdir_app();
     let _live = live_conversation(&mut app);
-    let before = app.state.session.messages().len();
+    let before = app.session().messages().len();
 
     let actions = app.rewind_to(RewindEntry {
         turn_index: 1,
@@ -11500,7 +11449,7 @@ fn a_rewind_asks_the_host_to_cut_the_session_it_serves() {
     assert!(app.alone.published.is_some(), "{MIRROR_DROPPED}");
     assert_eq!(*rewind_cursor(&actions), cursor_before(&app, 1));
     assert_eq!(
-        app.state.session.messages().len(),
+        app.session().messages().len(),
         before,
         "{CUT_BEFORE_THE_HOST}"
     );
@@ -11511,17 +11460,15 @@ const STORED_COST: f64 = 1.5;
 #[test]
 fn idle_checkpoint_changes_nothing() {
     let mut app = test_app();
-    app.state
-        .session_mut()
-        .push_message(Message::user("hello".into()));
+    app.session_mut().push_message(Message::user("hello".into()));
     app.checkpoint();
-    let (revision, updated_at) = (app.state.session.revision(), app.state.session.updated_at);
+    let (revision, updated_at) = (app.session().revision(), app.session().updated_at);
 
     app.checkpoint();
     app.checkpoint();
 
-    assert_eq!(app.state.session.revision(), revision);
-    assert_eq!(app.state.session.updated_at, updated_at);
+    assert_eq!(app.session().revision(), revision);
+    assert_eq!(app.session().updated_at, updated_at);
 }
 
 #[test]
@@ -11544,7 +11491,7 @@ fn rewinding_to_the_first_prompt_takes_the_session_off_disk() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
     let mut live = attach_live_history(&mut app, vec![Message::user(LIVE_AGENT_TEXT.into())]);
     app.checkpoint();
-    let id = app.state.session.id;
+    let id = app.session().id;
 
     app.rewind_to(RewindEntry {
         turn_index: 0,
@@ -11564,7 +11511,7 @@ fn rewinding_to_the_first_prompt_takes_the_session_off_disk() {
 #[test]
 fn two_tool_results_checkpointed_separately_both_reach_disk() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
-    app.state
+    app
         .session_mut()
         .push_message(Message::user("prompt".into()));
     app.status = Status::Streaming;
@@ -11583,7 +11530,7 @@ fn two_tool_results_checkpointed_separately_both_reach_disk() {
         app.checkpoint();
     }
 
-    let id = app.state.session.id;
+    let id = app.session().id;
     drain_writer(app, writer);
     let loaded = AppSession::load(id, &dir).unwrap();
     for tool_id in TOOL_IDS {
@@ -11614,7 +11561,7 @@ fn turn_end_keeps_every_subagent_tab_in_the_meta() {
     }
     finish_subagent(&mut app, FINISHED_TASK_ID, false);
     app.checkpoint();
-    assert_eq!(app.state.session.subagents().len(), 2);
+    assert_eq!(app.session().subagents().len(), 2);
 
     app.update(done_event());
     assert!(app.chat_index.is_empty());
@@ -11622,8 +11569,7 @@ fn turn_end_keeps_every_subagent_tab_in_the_meta() {
     app.checkpoint();
 
     let ids: Vec<_> = app
-        .state
-        .session
+        .session()
         .subagents()
         .iter()
         .map(|sa| sa.tool_use_id.as_str())
@@ -11947,7 +11893,7 @@ fn ending_running_background_tasks_by_command_needs_the_bang(
 ) {
     let (mut app, _buf) = app_with_moved_call();
     end_turn(&mut app);
-    let session = app.state.session.id;
+    let session = app.session().id;
 
     let actions = app.execute_command(ParsedCommand {
         bang,
@@ -11958,7 +11904,7 @@ fn ending_running_background_tasks_by_command_needs_the_bang(
     assert_eq!(app.status_bar.flash_text(), (!bang).then_some(refusal));
     if !bang {
         assert_eq!(app.exit_request, ExitRequest::None);
-        assert_eq!(app.state.session.id, session);
+        assert_eq!(app.session().id, session);
     }
 }
 
@@ -12142,7 +12088,7 @@ fn rewind_keeps_a_stopped_task_whose_receipt_stays(subagent: bool) {
 #[test]
 fn a_restored_receipt_nobody_answered_reads_lost() {
     let mut app = build_rewind_app();
-    let session = app.state.session_mut();
+    let session = app.session_mut();
     session.meta.pending_background = vec![RECEIPT_TURN_ID.into()];
     session.set_subagents(vec![stored_task(RECEIPT_TURN_ID, Some(SLOW_TOOL), None)]);
     session.set_subagent_messages(RECEIPT_TURN_ID.into(), vec![], |_: &Message| Vec::new());
@@ -12214,7 +12160,7 @@ fn a_restored_moved_row_tells_how_its_task_ended(
     expected: Option<BackgroundOutcome>,
 ) {
     let mut app = test_app();
-    let session = app.state.session_mut();
+    let session = app.session_mut();
     session.replace_messages(moved_call_history(receipt, notice));
     if pending {
         session.meta.pending_background = vec![MOVED_ID.into()];
@@ -12256,7 +12202,7 @@ fn a_stored_session_draws_as_it_did_live(
     end_moved_call(&mut live, MOVED_ID, end, output);
 
     let mut opened = test_app();
-    let session = opened.state.session_mut();
+    let session = opened.session_mut();
     session.replace_messages(moved_call_history(true, notice));
     if pending {
         session.meta.pending_background = vec![MOVED_ID.into()];
@@ -12296,7 +12242,7 @@ fn a_reloaded_moved_row_tells_the_ending_its_queued_result_gives(
         };
         mailbox.settle(MOVED_ID, Some(notice));
     }
-    let session = app.state.session_mut();
+    let session = app.session_mut();
     session.replace_messages(moved_call_history(true, None));
     session.meta.pending_background = mailbox.unsettled();
 

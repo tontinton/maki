@@ -1,26 +1,25 @@
 //! A bench links this crate from outside, so the few private items it needs
 //! to build an `App` and drive its input get a public door here.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use maki_agent::permissions::PermissionManager;
 use maki_agent::{SnapshotSpan, SpanStyle};
-use maki_config::{PermissionsConfig, ProjectConfig, UiConfig};
+use maki_config::{DEFAULT_INPUT_HISTORY_SIZE, UiConfig};
 use maki_lua::{
-    EventHandle, InputEdit, InputRule, InputRulesReader, KeymapReader, LuaCommandReader,
-    PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule, TextEdit,
+    InputEdit, InputRule, PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule,
+    TextEdit,
 };
+use maki_protocol::{HostLink, SameProcess};
 use maki_providers::{Model, ModelTier};
 use maki_storage::StateDir;
-use maki_storage::input_history::InputHistory;
+use maki_storage::id::MakiId;
 use ratatui::layout::Rect;
 use tokio::sync::mpsc::unbounded_channel;
 
-use crate::AppSession;
-use crate::app::App;
+use crate::app::{App, Client};
 use crate::components::streaming_content::StreamingContent;
 use crate::components::tool_display::{RoleStyle, assistant_style, thinking_style};
 use crate::storage_writer::StorageWriter;
@@ -57,28 +56,19 @@ const INSTANT_REVEAL: u64 = 0;
 /// building after the catalogue drops a model. No host stores the session.
 pub fn app(storage: StateDir) -> App {
     let model = Model::from_tier(PROVIDER, ModelTier::Medium).expect("provider has a default");
-    let mut session = AppSession::new(&model.spec(), CWD);
-    let writer = Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0));
-    let permissions = Arc::new(PermissionManager::new(
-        PermissionsConfig::default(),
-        PathBuf::from(CWD),
-        ProjectConfig::discover(Path::new(CWD)),
-        Arc::default(),
-    ));
-    App::new(
-        &model,
-        &mut session,
+    let client = Client {
+        storage_writer: Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0)),
         storage,
-        Arc::default(),
-        LuaCommandReader::empty(),
-        KeymapReader::empty(),
-        InputRulesReader::empty(),
-        writer,
-        UiConfig::default(),
-        InputHistory::default(),
-        permissions,
-        EventHandle::disconnected_for_test(),
-    )
+        ui_config: UiConfig::default(),
+        input_history_size: DEFAULT_INPUT_HISTORY_SIZE,
+        picker_memory: Arc::default(),
+        host: None,
+        link: SameProcess.state(),
+        own_host: None,
+    };
+    let mut app = App::on(MakiId::generate(), Path::new(CWD), client, Arc::default());
+    app.state.update_model(&model);
+    app
 }
 
 pub fn input_value(app: &App) -> &str {

@@ -195,12 +195,12 @@ fn a_print_session_resumes_with_all_it_did() {
     let id = Runtime::new().unwrap().block_on(print(&dir));
 
     let stored = AppSession::load(id, &dir).unwrap();
-    app.state = SessionState::from_session(&stored, &ScriptedProvider::model());
-    app.state.session_mut();
+    app.load_alone(stored, &ScriptedProvider::model());
+    app.session_mut();
     app.refresh();
     app.open_alone();
 
-    let session = &app.state.session;
+    let session = app.session();
     let kept = &session.tool_outputs()[TASK_ID];
     assert_eq!(kept.as_text(), OUTPUT);
     assert_eq!(kept.state(), output().state());

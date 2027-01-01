@@ -3402,8 +3402,8 @@ mod tests {
 
             assert_eq!((place, draft), (Place::New, None));
             assert_ne!(next.id(), first.id());
-            assert_eq!(next.app.session_config(), first.app.session_config());
-            assert_eq!(next.app.state.context_window, Some(CAP));
+            assert_eq!(next.app.state.config, first.app.state.config);
+            assert_eq!(next.app.state.config.context_window, Some(CAP));
             rig.prompt(&mut next, USER_TEXT).await;
             assert_eq!(next.app.told().root.transcript.len(), A_TURN);
         });
@@ -3425,7 +3425,7 @@ mod tests {
 
             assert!(!place.takes(&from.app));
             assert_eq!(fork.app.told().root.transcript.len(), A_TURN);
-            assert_eq!(fork.app.session_config(), from.app.session_config());
+            assert_eq!(fork.app.state.config, from.app.state.config);
             rig.prompt(&mut fork, USER_TEXT).await;
             assert_eq!(fork.app.told().root.transcript.len(), 2 * A_TURN);
             assert_eq!(from.app.told().root.transcript.len(), A_TURN);

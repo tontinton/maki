@@ -480,12 +480,12 @@ impl App {
             chat_name,
             thinking_label: opts.thinking.status_label(),
             fast: opts.fast,
-            workflow: self.state.workflow,
+            workflow: self.state.config.workflow,
             restricted: self
                 .own_host
                 .as_ref()
                 .is_some_and(|own| own.trust.question().is_some()),
-            yolo: self.permissions.is_yolo(),
+            yolo: self.state.config.yolo,
             plugin_segments: clean_hints(&self.view.ui_lists.segments),
         };
         self.status_bar.view(frame, status_area, &ctx);

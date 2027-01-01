@@ -362,7 +362,7 @@ fn commands_that_run_each_other_stop_at_the_cap() {
         }
     };
     assert_eq!((hops, &*why), (MAX_COMMAND_DEPTH + 1, COMMAND_DEPTH_MSG));
-    assert_eq!(session, Some(there.app.state.session.id));
+    assert_eq!(session, Some(there.app.state.id));
     assert_eq!(client.as_deref(), Some(OWN));
     assert_eq!(there.sent(), []);
 }

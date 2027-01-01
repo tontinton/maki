@@ -155,7 +155,7 @@ fn the_plan_is_carried_out_in_the_chat(edited: Option<&str>, plans: usize) {
         panic!("one prompt starts it");
     };
     assert!(prompt.text.contains(PLAN));
-    assert_eq!(there.app.state.mode, AppMode::Build);
+    assert_eq!(there.app.state.mode(), AppMode::Build);
     assert!(!there.asks());
     // And the prompt.
     assert_eq!(there.app.main_chat().message_count(), plans + 1);

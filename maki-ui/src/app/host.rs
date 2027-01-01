@@ -11,9 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maki_agent::AgentConfig;
-use maki_agent::permissions::PermissionManager;
-use maki_config::project::{ProjectConfig, TrustState};
-use maki_config::{ModelPolicy, PermissionsConfig, UiConfig};
+use maki_config::project::TrustState;
+use maki_config::{ModelPolicy, UiConfig};
 use maki_lua::{EventHandle, InputRulesReader, KeymapReader, LuaCommandReader};
 use maki_protocol::{HostLink, LinkState, SameProcess, SessionView};
 use maki_storage::StateDir;
@@ -22,9 +21,8 @@ use maki_storage::input_history::InputHistory;
 use maki_storage::paths::project_root;
 use tokio::sync::watch;
 
-use super::mode::unknown_model;
+use super::session_state::SessionState;
 use super::{AUTH_EXPIRED_MSG, App, Sending, Status};
-use crate::AppSession;
 use crate::agent::{Resync, Unanswered};
 use crate::chat::ChatEventResult;
 use crate::components::command::ParsedCommand;
@@ -54,8 +52,8 @@ pub(crate) const YOLO_NOT_TAKEN_MSG: &str =
 
 /// What a UI shares with a host in its own process.
 pub struct OwnHost {
-    /// What every session starts with. Each tab goes by a fork.
-    pub permissions: Arc<PermissionManager>,
+    /// Every session starts with one, by `--yolo` or the config.
+    pub yolo: bool,
     pub model_policy: Arc<ModelPolicy>,
     pub config: AgentConfig,
     /// The folder trust state this run was started with. Frozen at startup on
@@ -98,15 +96,6 @@ pub(crate) struct Client {
     pub(crate) link: watch::Receiver<LinkState>,
     /// Everything that only a host in this process allows hangs on this.
     pub(crate) own_host: Option<Arc<OwnHost>>,
-}
-
-fn no_rules() -> PermissionManager {
-    PermissionManager::new(
-        PermissionsConfig::default(),
-        PathBuf::new(),
-        ProjectConfig::discover(Path::new("")),
-        Arc::default(),
-    )
 }
 
 /// The tab hears no more of its session.
@@ -192,35 +181,21 @@ impl App {
             None => project_root(cwd).to_path_buf(),
         };
         let history = InputHistory::load(&storage, &project, input_history_size);
-        let mut blank = AppSession::new("", &cwd.to_string_lossy());
-        blank.id = session;
         let own = own_host.as_deref();
-        let permissions = own.map_or_else(no_rules, |own| own.permissions.fork());
-        let plugins = own.map_or_else(PluginEnds::none, |own| own.plugins.clone());
         let mut app = Self::new(
-            &unknown_model(""),
-            &mut blank,
+            SessionState::blank(session, cwd, own),
             storage,
             picker_memory,
-            plugins.commands,
-            plugins.keymaps,
-            plugins.input_rules,
+            own.map_or_else(PluginEnds::none, |own| own.plugins.clone()),
             storage_writer,
             ui_config,
             history,
-            Arc::new(permissions),
-            plugins.events,
         );
         if let Some(host) = &host {
             app.permission_prompt.name_host(host);
             app.host_windows.name_host(host);
             app.status_bar.name_host(host);
             app.mcp_picker.name_host(host);
-        }
-        if own.is_none() {
-            // Nobody here knows the flags of the host, and the next session would go by those
-            // if this one did not say that its yolo is off.
-            app.permissions.set_session_yolo(Some(false));
         }
         app.link = Link::new(host, link, unanswered);
         app.own_host = own_host;
@@ -393,7 +368,7 @@ impl App {
     /// The user passed `--yolo`, and a host goes on with a session that is open as it is.
     /// Unsaid, he would believe that nothing asks him.
     pub(crate) fn check_yolo_taken(&mut self) {
-        if !self.permissions.is_yolo() {
+        if !self.state.config.yolo {
             self.show_notice(YOLO_NOT_TAKEN_MSG.into());
         }
     }

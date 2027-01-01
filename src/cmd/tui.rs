@@ -282,7 +282,7 @@ async fn run_rounds(
             Ok((tabs, notices)) => {
                 let plugins = &stack.plugin_host;
                 let own_host = OwnHost {
-                    permissions: Arc::clone(&permissions),
+                    yolo: permissions.is_yolo(),
                     model_policy,
                     config: stack.config.agent.clone(),
                     trust: trust.state.clone(),

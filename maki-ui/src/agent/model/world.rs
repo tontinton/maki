@@ -24,6 +24,7 @@ use maki_server::testing::sessions::{
     work_as_plugins_do, work_ignores_stops,
 };
 use maki_storage::paths::canonicalize_clean;
+use maki_storage::sessions::StoredMode;
 use serde_json::Value;
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::{sleep, timeout};
@@ -225,7 +226,11 @@ impl Tab {
     fn set_mode(&mut self, mode: Mode) {
         self.has_planned |= mode == Mode::Plan;
         self.desk.app.set_mode(mode);
-        self.want(|wanted| wanted.mode = mode.into());
+        let stored = match mode {
+            Mode::Build => StoredMode::Build,
+            Mode::Plan => StoredMode::Plan,
+        };
+        self.want(|wanted| wanted.mode = stored);
     }
 
     /// The user has a plan in the file offered, and goes back to build mode. The host names
