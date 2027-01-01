@@ -168,25 +168,6 @@ struct Dispatch {
     by: Option<SubscriptionId>,
 }
 
-/// What the root run, handed over or open, takes of the queue at a turn
-/// boundary.
-enum Joining {
-    /// Nothing: no run is open, it compacts, or a cut ends it.
-    Closed,
-    /// Steers, and the prompts that share its key. A run that resolves an
-    /// MCP prompt has no key, so only steers join it.
-    Open(Option<JoinKey>),
-}
-
-impl Joining {
-    fn takes(&self, queued: &QueueItem, key: &JoinKey) -> bool {
-        match self {
-            Self::Closed => false,
-            Self::Open(run_key) => queued.steer || run_key.as_ref() == Some(key),
-        }
-    }
-}
-
 impl Dispatch {
     /// Whether the root agent's `event` starts this work's run, or ends the
     /// work before its run could start: an error while no root run is open.
@@ -278,7 +259,10 @@ pub(super) struct Driver {
     /// Where the run in flight takes queued prompts from. The queue stays
     /// the fold's: this only holds what the run took until it lands.
     steering: Arc<Steering>,
-    joining: Joining,
+    /// What a prompt must share with the root run, handed over or open, to join it at a turn
+    /// boundary. `None` if nothing joins: no run is open, it compacts or resolves an MCP
+    /// prompt, or a cut ends it.
+    joining: Option<JoinKey>,
     input_ended: bool,
     /// See [`HostSettings::ends_left`].
     ends_left: bool,
@@ -701,8 +685,8 @@ impl Driver {
         self.log.publish(None, by, steered);
     }
 
-    /// Offers the run in flight the prompts at the front of the queue it
-    /// takes, to take at its next turn boundary, in place of the last offer. The
+    /// Offers the run in flight the prompts at the front of the queue that may
+    /// join it, to take at its next turn boundary, in place of the last offer. The
     /// first of them brings what the model has yet to hear of the user's
     /// commands. The run takes nothing while that is worked out, or it could read
     /// a result twice.
@@ -727,15 +711,15 @@ impl Driver {
     /// message is told.
     fn steering_offer(&self, queue: &[QueueItem]) -> Vec<(QueueItemId, AgentInput)> {
         let free = queue.iter().filter(|queued| !self.holds(&queued.id));
-        self.prompts_while(free, |queued, key| self.joining.takes(queued, key))
+        self.prompts_like(self.joining.as_ref(), free)
     }
 
-    /// The prompts at the front of `queued` that may share a run and that
-    /// `joins` takes, each as the agent runs it, up to the first that cannot.
-    fn prompts_while<'a>(
+    /// The prompts at the front of `queued` that may share the run of `like`,
+    /// each as the agent runs it, up to the first that cannot.
+    fn prompts_like<'a>(
         &self,
+        like: Option<&JoinKey>,
         queued: impl IntoIterator<Item = &'a QueueItem>,
-        joins: impl Fn(&QueueItem, &JoinKey) -> bool,
     ) -> Vec<(QueueItemId, AgentInput)> {
         queued
             .into_iter()
@@ -746,7 +730,7 @@ impl Driver {
                     return None;
                 };
                 let key = (queued.by.clone(), batch_key(&input)?);
-                joins(queued, &key).then(|| (queued.id.clone(), input))
+                (like == Some(&key)).then(|| (queued.id.clone(), input))
             })
             .collect()
     }
@@ -763,7 +747,7 @@ impl Driver {
     /// run takes nothing more off the queue.
     fn cut_run(&mut self) {
         self.end_wake();
-        self.joining = Joining::Closed;
+        self.joining = None;
         self.steering.withdraw();
         self.canceller.cancel();
     }
@@ -808,7 +792,7 @@ impl Driver {
                     // Work already handed over keeps what may join its run.
                     if root && self.dispatched.is_none() {
                         self.end_wake();
-                        self.joining = Joining::Closed;
+                        self.joining = None;
                     }
                     if root {
                         self.tell_wakes();
@@ -1061,10 +1045,7 @@ impl Driver {
             let (input, cause, joining) = match input {
                 SessionInput::Prompt(first) => {
                     let key = batch_key(&first).map(|key| (by.clone(), key));
-                    let joined = match &key {
-                        Some(first_key) => self.prompts_while(&items, |_, key| key == first_key),
-                        None => Vec::new(),
-                    };
+                    let joined = self.prompts_like(key.as_ref(), &items);
                     items.drain(..joined.len());
                     let mut first = (id, first);
                     self.give_results(&mut first);
@@ -1076,9 +1057,9 @@ impl Driver {
                     let Some(batch) = Batch::of(prompts.into_iter().map(batched).collect()) else {
                         return;
                     };
-                    (SessionInput::Batch(batch), cause, Joining::Open(key))
+                    (SessionInput::Batch(batch), cause, key)
                 }
-                compaction => (compaction, RunCause::Compact { item: id }, Joining::Closed),
+                compaction => (compaction, RunCause::Compact { item: id }, None),
             };
             self.joining = joining;
             let offer = self.steering_offer(&items);
@@ -1086,7 +1067,7 @@ impl Driver {
                 .runtime()
                 .map(|runtime| self.steering.hand_over(offer, || runtime.send(input)));
             let Some(Ok(sent)) = sent else {
-                self.joining = Joining::Closed;
+                self.joining = None;
                 return;
             };
             self.dispatched = Some(Dispatch {
@@ -1480,15 +1461,11 @@ impl Driver {
         match command {
             Command::Prompt { input } => {
                 let work = self.prompt_work(input)?;
-                self.enqueue(by, key, work, false)
-            }
-            Command::Steer { input } => {
-                let work = self.prompt_work(input)?;
-                self.enqueue(by, key, work, true)
+                self.enqueue(by, key, work)
             }
             Command::Compact { instructions } => {
                 let work = QueuedWork::Compact { instructions };
-                self.enqueue(by, key, work, false)
+                self.enqueue(by, key, work)
             }
             Command::QueueRemove { item } => {
                 match self.inboxes.take_back(&item.0) {
@@ -1592,15 +1569,12 @@ impl Driver {
 
     /// The item is the command's key (decision 15). A key the session
     /// already queued, runs or committed a prompt under is a resend, even
-    /// one the ack cache lost, like after a reopen, so it acts once. A steer
-    /// queues behind what the agent holds and the steers before it, ahead of the
-    /// rest, and the run in flight takes it whatever its mode. It never cuts a run.
+    /// one the ack cache lost, like after a reopen, so it acts once.
     fn enqueue(
         &mut self,
         by: &SubscriptionId,
         key: &CommandKey,
         work: QueuedWork,
-        steer: bool,
     ) -> Result<CommandAck, ApiError> {
         let id = QueueItemId(key.0.clone());
         if self.knows_item(&id) {
@@ -1610,19 +1584,12 @@ impl Driver {
             id: id.clone(),
             by: Some(by.clone()),
             work,
-            steer,
         };
         if self.input_ended || self.runtime().is_none() {
             return Err(ended(&self.session));
         }
         let mut items = self.log.view.queue.clone();
-        let at = if steer {
-            let is_ahead = |queued: &&QueueItem| queued.steer || self.holds(&queued.id);
-            items.iter().take_while(is_ahead).count()
-        } else {
-            items.len()
-        };
-        items.insert(at, item);
+        items.push(item);
         self.log
             .publish(None, Some(by.clone()), SessionEvent::Queue { items });
         self.dispatch();
@@ -2414,7 +2381,7 @@ fn background_task(call: &ToolCall) -> Option<BackgroundTask> {
 
 #[cfg(test)]
 mod tests {
-    use maki_agent::{AgentMode, RunOrigin};
+    use maki_agent::RunOrigin;
     use maki_protocol::{AskKinds, ClientInfo, Seq, Sequenced, Subscriber, ToolPart};
     use test_case::test_case;
 
@@ -2424,8 +2391,6 @@ mod tests {
     const INPUT: InputId = 3;
     const ITEM: &str = "k-1";
     const SENDER: &str = "s-1";
-    const OTHER_SENDER: &str = "s-2";
-    const PLAN: &str = "plan.md";
     const CALL: &str = "toolu_batch";
     const PART: &str = "1";
     const DONE_PART: &str = "2";
@@ -2539,40 +2504,5 @@ mod tests {
         let (view, call) = (batch(ends), ToolCallId(CALL.into()));
         let asked = (view.runs_task(&call, part), has_task(&view, &call, part));
         assert_eq!(asked, expected);
-    }
-
-    fn join_key(by: &str, mode: AgentMode, source: InputSource) -> JoinKey {
-        (Some(SubscriptionId(by.into())), (mode, false, source))
-    }
-
-    fn built_by(by: &str) -> JoinKey {
-        join_key(by, AgentMode::Build, InputSource::Tui)
-    }
-
-    fn planned() -> JoinKey {
-        join_key(SENDER, AgentMode::Plan(PLAN.into()), InputSource::Tui)
-    }
-
-    #[test_case(Joining::Open(None), true, built_by(SENDER), true ; "an_mcp_prompt_run_takes_a_steer")]
-    #[test_case(Joining::Open(None), false, built_by(SENDER), false ; "an_mcp_prompt_run_takes_no_other_prompt")]
-    #[test_case(Joining::Open(Some(built_by(SENDER))), false, built_by(SENDER), true ; "a_prompt_like_the_run_joins_it")]
-    #[test_case(Joining::Open(Some(built_by(SENDER))), false, built_by(OTHER_SENDER), false ; "another_senders_prompt_waits")]
-    #[test_case(Joining::Open(Some(built_by(SENDER))), false, join_key(SENDER, AgentMode::Build, InputSource::Acp), false ; "another_sources_prompt_waits")]
-    #[test_case(Joining::Open(Some(built_by(SENDER))), false, planned(), false ; "another_modes_prompt_waits")]
-    #[test_case(Joining::Open(Some(built_by(SENDER))), true, planned(), true ; "a_steer_joins_under_another_mode")]
-    #[test_case(Joining::Closed, true, built_by(SENDER), false ; "a_closed_run_takes_no_steer")]
-    fn the_open_run_takes_steers_and_prompts_like_its_own(
-        joining: Joining,
-        steer: bool,
-        key: JoinKey,
-        takes: bool,
-    ) {
-        let queued = QueueItem {
-            id: QueueItemId(ITEM.into()),
-            by: key.0.clone(),
-            work: QueuedWork::Compact { instructions: None },
-            steer,
-        };
-        assert_eq!(joining.takes(&queued, &key), takes);
     }
 }

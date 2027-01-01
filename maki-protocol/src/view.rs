@@ -1632,7 +1632,6 @@ mod tests {
             id: QueueItemId(id.into()),
             by: None,
             work: QueuedWork::Compact { instructions: None },
-            steer: false,
         }
     }
 

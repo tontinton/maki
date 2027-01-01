@@ -29,7 +29,7 @@ use tokio::time::sleep;
 use super::Step::{
     self, Call, Cancel, Censors, Draft, EndWork, Fail, Finish, Form, Overload, PhoneCancelAll,
     PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhonePrompt, PhoneRemove,
-    PhoneRewind, PhoneSteer, Remove, Rewind, Run, RunAll, Say, Type, TypeCompact,
+    PhoneRewind, Remove, Rewind, Run, RunAll, Say, Type, TypeCompact,
 };
 use super::outline;
 use super::script::Script;
@@ -692,15 +692,12 @@ impl Desk {
             Draft => self.press(KeyCode::Char(DRAFT_KEY)),
             Form if self.app.any_overlay_open() => self.app.close_all_overlays(),
             Form => open_pack_review(&mut self.app),
-            PhonePrompt | PhoneSteer => {
+            PhonePrompt => {
                 let input = PromptInput {
                     text: self.next_prompt(false),
                     images: Vec::new(),
                 };
-                let item = self.phone.send(match step {
-                    PhoneSteer => Command::Steer { input },
-                    _ => Command::Prompt { input },
-                });
+                let item = self.phone.send(Command::Prompt { input });
                 if let Some(sent) = self.prompts.last_mut() {
                     sent.items.push(item);
                 }

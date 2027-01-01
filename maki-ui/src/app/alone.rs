@@ -465,6 +465,5 @@ fn queued_as((index, text): (usize, String)) -> QueueItem {
             workflow: false,
             command: None,
         },
-        steer: false,
     }
 }

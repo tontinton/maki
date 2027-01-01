@@ -1865,7 +1865,6 @@ mod tests {
             id: QueueItemId(PROMPT.into()),
             by: None,
             work: QueuedWork::Compact { instructions: None },
-            steer: false,
         };
         let mut there = There::open(SessionView {
             wakes: true,
@@ -2161,7 +2160,6 @@ mod tests {
             id: item.clone(),
             by: None,
             work: QueuedWork::Compact { instructions: None },
-            steer: false,
         };
         let mut next = There::open(SessionView {
             queue: vec![queued],

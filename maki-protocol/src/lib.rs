@@ -817,7 +817,6 @@ mod tests {
                 workflow: false,
                 command: None,
             },
-            steer: true,
         }
     }
 
@@ -1080,7 +1079,6 @@ mod tests {
             Command as "command" => [
                 Command::Prompt { input: input() },
                 Command::QueueRemove { item: item() },
-                Command::Steer { input: input() },
                 Command::EndInput,
                 Command::Cancel { target: CancelTarget::All },
                 Command::Answer { ask: ask_id(), answer: AskAnswer::Dismissed },
@@ -1508,7 +1506,7 @@ mod tests {
             GrepLine => [grep_line(), GrepLine { cut: false, ..grep_line() }],
             ToolPart => [tool_part()],
             BackgroundTask => [background_task()],
-            QueueItem => [queue_item(), QueueItem { by: None, steer: false, ..queue_item() }],
+            QueueItem => [queue_item(), QueueItem { by: None, ..queue_item() }],
             Unread => [unread()],
             TodoItem => [todo_item(), TodoItem { priority: TodoPriority::default(), ..todo_item() }],
             SessionConfig => [

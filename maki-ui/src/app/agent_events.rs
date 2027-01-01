@@ -85,7 +85,6 @@ fn read_from_queue(item: QueueItemId, input: PromptInput) -> [SessionEvent; 2] {
             workflow: false,
             command: None,
         },
-        steer: false,
     };
     let steered = SessionEvent::Steered {
         kind: SteerKind::Interrupted,

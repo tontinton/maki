@@ -17,7 +17,7 @@ use maki_protocol::{
 use maki_storage::sessions::SessionClaim;
 use tokio::sync::mpsc::unbounded_channel;
 
-use super::{Btws, Carried, Driver, Joining, Lifecycle, Plan, Pricing, offered, tell_spend};
+use super::{Btws, Carried, Driver, Lifecycle, Plan, Pricing, offered, tell_spend};
 use crate::asks::{AskRouter, question_tool};
 use crate::host::acks::Acks;
 use crate::host::inboxes::Inboxes;
@@ -337,7 +337,7 @@ impl LocalHost {
             rewinds: VecDeque::new(),
             inboxes: Inboxes::default(),
             wakes,
-            joining: Joining::Closed,
+            joining: None,
             input_ended: false,
             ends_left: settings.ends_left,
             is_left: false,

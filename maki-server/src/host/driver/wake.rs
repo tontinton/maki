@@ -9,8 +9,9 @@ use maki_agent::{AgentInput, CompactTrigger, InputId, SessionMailbox};
 use maki_protocol::{Ask, QueueItemId, RunCause, SessionEvent};
 use tracing::info;
 
-use super::{Dispatch, Driver, Joining};
+use super::{Dispatch, Driver};
 use crate::host::{agent_mode, mint};
+use crate::runtime::JoinKey;
 
 impl Driver {
     /// Where a wake may come from now. `None` while the session starts no run by
@@ -74,7 +75,7 @@ impl Driver {
         });
         if let Some(input) = compaction {
             let item = QueueItemId(mint());
-            self.started_alone(input, RunCause::Compact { item }, Joining::Closed);
+            self.started_alone(input, RunCause::Compact { item }, None);
             return;
         }
         // The host never keeps a mode it cannot run. If it did, this must not
@@ -96,7 +97,7 @@ impl Driver {
             .hand_from_mailbox(|mailbox| mailbox.claim_wake().then(|| SessionInput::Woken(input)));
         if let Some(input) = woken {
             info!(session = %self.session, "a background result starts a run");
-            self.started_alone(input, RunCause::Wake, Joining::Open(key));
+            self.started_alone(input, RunCause::Wake, key);
         }
     }
 
@@ -139,7 +140,7 @@ impl Driver {
         self.steering.hand_over(Vec::new(), send).ok()
     }
 
-    fn started_alone(&mut self, input: InputId, cause: RunCause, joining: Joining) {
+    fn started_alone(&mut self, input: InputId, cause: RunCause, joining: Option<JoinKey>) {
         self.joining = joining;
         self.dispatched = Some(Dispatch {
             input,

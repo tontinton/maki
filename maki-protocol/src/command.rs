@@ -37,14 +37,6 @@ pub enum Command {
     QueueRemove {
         item: QueueItemId,
     },
-    /// Like `Prompt`, and it reaches the model now: the item queues behind
-    /// earlier steers and ahead of the rest (`QueueItem::steer`), and joins
-    /// the run in flight at its next turn boundary (`Steered`), even under
-    /// another mode, workflow or sender. With no run in flight it runs next.
-    /// It never cancels a run.
-    Steer {
-        input: PromptInput,
-    },
     /// No more prompts are coming. The session ends once idle and the
     /// background policy lets it.
     EndInput,

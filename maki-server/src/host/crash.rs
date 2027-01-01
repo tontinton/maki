@@ -99,8 +99,8 @@ use tokio::time::{Instant, sleep};
 
 use self::Step::{
     Answer, AskCompact, BlockDisk, Cancel, Cd, Censors, Compact, Crash, Draft, EndWork, Forget,
-    HandOver, Hold, Look, Plan, PlanFile, Prompt, Remove, Restart, Rewind, Save, Steer, Stop,
-    Switch, Title, Turns, UnblockDisk, Wait,
+    HandOver, Hold, Look, Plan, PlanFile, Prompt, Remove, Restart, Rewind, Save, Stop, Switch,
+    Title, Turns, UnblockDisk, Wait,
 };
 use super::{
     HostParams, LocalHost, Request, SessionFactory, SetupRequest, mint, request, session_ref,
@@ -167,7 +167,6 @@ enum Reply {
 #[derive(Clone, Debug, PartialEq)]
 enum Step {
     Prompt,
-    Steer,
     Compact,
     Cancel,
     Remove(u8),
@@ -1010,17 +1009,13 @@ impl World {
         ack
     }
 
-    async fn prompt(&mut self, steer: bool, text: String) {
+    async fn prompt(&mut self, text: String) {
         self.prompts.push(text.clone());
         let input = PromptInput {
             text,
             images: Vec::new(),
         };
-        let command = match steer {
-            true => Command::Steer { input },
-            false => Command::Prompt { input },
-        };
-        self.send(command, None).await;
+        self.send(Command::Prompt { input }, None).await;
     }
 
     async fn configure(&mut self, change: ConfigChange, model: Option<Model>) {
@@ -1029,8 +1024,7 @@ impl World {
 
     async fn take(&mut self, step: &Step) -> Checked {
         match step {
-            Prompt => self.prompt(false, format!("p{}", next_name())).await,
-            Steer => self.prompt(true, format!("p{}", next_name())).await,
+            Prompt => self.prompt(format!("p{}", next_name())).await,
             Compact => {
                 self.send(Command::Compact { instructions: None }, None)
                     .await;
@@ -1973,8 +1967,7 @@ fn any_reply() -> impl Strategy<Value = Reply> {
 
 fn any_step() -> impl Strategy<Value = Step> {
     prop_oneof![
-        8 => Just(Prompt),
-        2 => Just(Steer),
+        10 => Just(Prompt),
         2 => Just(Compact),
         2 => Just(Cancel),
         1 => PICKS.prop_map(Remove),
@@ -2055,11 +2048,11 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Whose::Tui, &[Prompt, Wait(4), Restart, Prompt, Prompt, Turns(3), Rewind(1), Hold(false), Draft(true), AskCompact, Save, Look] ; "a_prompt_behind_a_compaction_as_it_closes")]
 #[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, Compact, Answer(Reply::Text), Turns(30), Save, Crash(None)] ; "a_summary_of_a_summary_over_the_same_turns")]
 #[test_case(Whose::Tui, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Quick])), Turns(30), Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, EndWork(0), Turns(30), Answer(Reply::Text), Turns(30), Rewind(5), Turns(30), Crash(None)] ; "a_receipt_among_the_turns_a_compaction_kept")]
-#[test_case(Whose::Tui, &[Answer(Reply::Calls(vec![Kind::Batch, Kind::Batch, Kind::Batch])), Steer, Turns(30), Prompt, Answer(Reply::Text), Answer(Reply::Text), Draft(true), Turns(1), AskCompact, Compact, Prompt, Answer(Reply::Calls(vec![Kind::Session, Kind::Moved])), EndWork(0), HandOver, Rewind(0), Prompt, Turns(29), Crash(None)] ; "a_rewind_to_nothing_takes_the_tasks_of_an_earlier_process")]
+#[test_case(Whose::Tui, &[Answer(Reply::Calls(vec![Kind::Batch, Kind::Batch, Kind::Batch])), Prompt, Turns(30), Prompt, Answer(Reply::Text), Answer(Reply::Text), Draft(true), Turns(1), AskCompact, Compact, Prompt, Answer(Reply::Calls(vec![Kind::Session, Kind::Moved])), EndWork(0), HandOver, Rewind(0), Prompt, Turns(29), Crash(None)] ; "a_rewind_to_nothing_takes_the_tasks_of_an_earlier_process")]
 #[test_case(Whose::Tui, &[Prompt, Remove(0), Answer(Reply::Text)] ; "a_remove_of_a_prompt_the_agent_has")]
 #[test_case(Whose::Tui, &[Prompt, Cancel] ; "a_cancel_of_a_prompt_the_agent_has")]
-#[test_case(Whose::Tui, &[Prompt, Steer, Answer(Reply::Text), Answer(Reply::Text)] ; "a_steer_behind_a_prompt_the_agent_has")]
-#[test_case(Whose::Tui, &[Prompt, Wait(1), Censors, Steer, Answer(Reply::Calls(vec![Kind::Quick])), Wait(1), Save, Crash(None)] ; "a_steer_a_plugin_dropped_whose_run_goes_on")]
+#[test_case(Whose::Tui, &[Prompt, Prompt, Answer(Reply::Text), Answer(Reply::Text)] ; "a_prompt_behind_one_the_agent_has")]
+#[test_case(Whose::Tui, &[Prompt, Wait(1), Censors, Prompt, Answer(Reply::Calls(vec![Kind::Quick])), Wait(1), Save, Crash(None)] ; "one_steered_in_that_a_plugin_dropped_whose_run_goes_on")]
 #[test_case(Whose::Script, &[Prompt, Wait(1), Censors, Prompt, Prompt, Answer(Reply::Text), Wait(1), Save, Crash(None)] ; "one_of_two_prompts_a_plugin_dropped")]
 #[test_case(Whose::Script, &[Prompt, Restart, Plan(true)] ; "plan_mode_after_a_restart")]
 #[test_case(Whose::Tui, &[Prompt, Restart, Plan(true), HandOver] ; "plan_mode_after_a_restart_and_a_reload")]

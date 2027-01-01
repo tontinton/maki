@@ -1560,7 +1560,6 @@ mod tests {
                 workflow: false,
                 command: None,
             },
-            steer: false,
         });
         SessionEvent::Queue {
             items: items.collect(),

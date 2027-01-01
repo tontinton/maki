@@ -305,8 +305,7 @@ Mutable host state kept beside the log drifts from what clients see.
   history as it now is. A fork or replace sends what it needs. The fold drops the settled
   calls it leaves without a name (decision 31).
 - Host-side queue, pending asks, background list, config and title derive from the same
-  fold. Whether a queued item is a steer changes where it queues and what joins a run,
-  so it is fold state too (`QueueItem::steer`).
+  fold.
 - The one exception is a hand-over between two facts: the items the host handed the agent
   whose run has not started yet, those a run took and has not landed yet, and which of
   the latter a request named. The host keeps them beside the fold. A client sees only the
@@ -495,7 +494,7 @@ later run, which the agent's input-id watermark does today.
 - Mode is a permission boundary and workflow picks the tool catalog, so items only share
   a run when both match, as `shared_queue` batches them today. They must also share a
   sender and an `InputSource`, since the run goes by the name of its sender and plugins
-  read the source. Only an explicit steer crosses these lines.
+  read the source.
 - Every queued item ends with exactly one terminal fact: the `RunEnded` of the run that
   names it, or `ItemDropped { item, reason }` when it leaves the queue without running
   (`DropReason`: cancelled, removed, session ended, failed). Frontends resolve their
@@ -508,7 +507,7 @@ later run, which the agent's input-id watermark does today.
   compaction has no message, nor has a prompt a plugin dropped, so the end of their run
   takes them out.
 - The queue is the host's alone, and the run in flight steers on it: the host offers the
-  prompts at its front that would share the run, and the steers, to a buffer the agent
+  prompts at its front that would share the run to a buffer the agent
   polls at each turn boundary. One it takes is announced as
   `Steered { kind: Interrupted, item }` once it lands, which the fold adds to the open
   run's `RunCause::Prompt::items`, so that run's `RunEnded` ends it. A run a result woke
@@ -530,19 +529,15 @@ later run, which the agent's input-id watermark does today.
   (decision 11).
 - What the first client that shows permissions types under the session's own mode and workflow
   steers a run a result woke, as if that client had sent the run. Another client's prompt waits
-  for the end of the run, and any client's steer joins. The host picks the client as the run
-  starts, so one that attaches later has to steer too, like a phone that comes back.
+  for the end of the run. The host picks the client as the run starts, so a prompt of one that
+  attaches later waits too, like that of a phone that comes back.
 - Compactions never steer. Prompts that queue up behind a run without steering it go
   out together as one run, as the TUI batched them.
 - Every prompt commits its user message under its item, the one that drives a run and
   each that rides with it or joins it, so a client finds its prompt by the key it sent.
-- `Command::Steer` queues its item behind earlier steers and what the agent has already,
-  ahead of the rest, marked `QueueItem::steer` so every client and the host's offer read
-  it from the fold. The
-  run in flight is offered it even under another mode, workflow or sender, a run that
-  resolves an MCP prompt too, since the user asked for that run to read it now. It joins
-  at the next turn boundary like any steered prompt. With no run in flight it runs next.
-  It never cancels a run, that takes a `Cancel`.
+- No command sends a prompt ahead of the queue or into a run that is not like it, such as one of
+  another client, in another mode, or one that resolves an MCP prompt. A `Command::Steer` for that
+  was there and no client sent it, so it went. It can come back with the client that needs it.
 - Slash commands are the host's. It publishes `Commands` (full replace) at open and when
   its MCP prompts arrive. The commands of plugins are marked
   `plugin` and run by `UiInput::Run` (decision 45), so a client that shows no windows leaves

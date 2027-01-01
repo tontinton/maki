@@ -1859,32 +1859,6 @@ maki.api.register_tool({
         host.close(session).await.unwrap();
     }
 
-    /// The agent has the first one by then, so a steer waits behind it.
-    #[tokio::test]
-    async fn a_steer_queues_behind_the_prompt_that_runs() {
-        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-        let host = scripted_host(vec![Turn::Text(REPLY), Turn::Text(REPLY)], &state);
-        let (session, mut subscription) = subscribed(&host, &cwd).await;
-        let input = PromptInput {
-            text: REPLY.into(),
-            images: Vec::new(),
-        };
-        let commands = [(FIRST, prompt()), (SECOND, Command::Steer { input })];
-        send_at_once(&host, &subscription, commands).await;
-
-        let queue = loop {
-            let told = subscription.events.next().await.expect(NOT_SEEN);
-            if let SessionEvent::Queue { items } = told.event
-                && items.len() > 1
-            {
-                break items;
-            }
-        };
-        let queue: Vec<_> = queue.into_iter().map(|item| item.id.0).collect();
-        assert_eq!(queue, [FIRST, SECOND]);
-        host.close(session).await.unwrap();
-    }
-
     /// The second prompt comes with a new offer while the queue still lists the first.
     #[tokio::test]
     async fn a_run_is_not_offered_the_prompt_it_has() {

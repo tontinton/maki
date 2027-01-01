@@ -599,10 +599,6 @@ pub struct QueueItem {
     /// The subscription that queued it, `None` when the host did.
     pub by: Option<SubscriptionId>,
     pub work: QueuedWork,
-    /// Sent as `Command::Steer`: it queues ahead of every other prompt and
-    /// joins the run in flight whatever its mode.
-    #[serde(default, skip_serializing_if = "Not::not")]
-    pub steer: bool,
 }
 
 /// A message that waits for a subagent.

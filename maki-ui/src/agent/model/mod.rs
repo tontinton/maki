@@ -133,9 +133,8 @@ use self::Step::{
     Allow, Behind, BlockDisk, Call, Cancel, Cd, Censors, Crash, Deafen, Draft, EndWork, Fail,
     Finish, ForgetTask, Form, Goads, Hear, HearAll, HungReload, Load, New, Overload, Pass,
     PhoneCancelAll, PhoneCancelItem, PhoneCancelRun, PhoneCompact, PhoneDraft, PhonePrompt,
-    PhoneRemove, PhoneRewind, PhoneSteer, PickThinking, Ponders, Reload, Remove, Rename, Rest,
-    Rewind, Run, RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode, UnblockDisk, Wait,
-    Yolo,
+    PhoneRemove, PhoneRewind, PickThinking, Ponders, Reload, Remove, Rename, Rest, Rewind, Run,
+    RunAll, Say, ShowPlan, Tap, Type, TypeCompact, TypeInPlanMode, UnblockDisk, Wait, Yolo,
 };
 pub(super) use self::desk::phone_request;
 use self::desk::{DRAFT_KEY, NEVER_WOKEN, PHONE_DRAFT, WOKEN_UNDER_A_HOLD, open_run, words_of};
@@ -212,7 +211,6 @@ enum Step {
     Yolo,
     TogglePlan,
     PhonePrompt,
-    PhoneSteer,
     PhoneCompact,
     PhoneDraft,
     PhoneCancelRun,
@@ -284,7 +282,6 @@ impl Step {
                 | Reload
                 | Crash(_)
                 | PhonePrompt
-                | PhoneSteer
                 | PhoneCompact
                 | PhoneDraft
                 | PhoneCancelRun
@@ -457,8 +454,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         2 => PICKS.prop_map(Allow),
         1 => Just(Yolo),
         1 => Just(PhoneDraft),
-        3 => Just(PhonePrompt),
-        2 => Just(PhoneSteer),
+        5 => Just(PhonePrompt),
         1 => Just(PhoneCompact),
         1 => Just(PhoneCancelRun),
         1 => PICKS.prop_map(PhoneCancelItem),
@@ -592,7 +588,7 @@ fn a_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[PhonePrompt, Run(7), Run(8), Finish, PhonePrompt, HearAll, Ponders, Run(4), Cancel, Run(10)] ; "esc_as_a_plugin_thinks_over_another_clients_prompt")]
 #[test_case(Feed::Kept, &[Type, PhoneRemove(0), HearAll, Wait] ; "a_prompt_the_agent_has_is_not_removed")]
 #[test_case(Feed::Kept, &[PhonePrompt, PhoneCancelAll, HearAll, Wait] ; "a_prompt_the_agent_has_is_cut")]
-#[test_case(Feed::Kept, &[Type, PhoneSteer, HearAll, Wait] ; "a_steer_behind_a_prompt_the_agent_has")]
+#[test_case(Feed::Kept, &[Type, Type, HearAll, Wait] ; "a_prompt_behind_one_the_agent_has")]
 fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
     replay(feed, steps);
 }
@@ -658,7 +654,7 @@ fn a_tab_stays_in_step(feed: Feed, steps: &[Step]) {
 #[test_case(Feed::Kept, &[Type, Draft, Reload, Draft, Reload] ; "a_prompt_and_a_draft_no_file_has")]
 #[test_case(Feed::Kept, &[PhonePrompt, PhoneDraft, Rest, Crash(None), New] ; "a_command_typed_over_the_stored_draft")]
 #[test_case(Feed::Kept, &[Type, Wait, TypeInPlanMode, Crash(None), New] ; "a_new_plan_file_is_no_reason_to_write")]
-#[test_case(Feed::Kept, &[PhoneSteer, Wait, RunAll, ShowPlan, BlockDisk, Say, Reload, Run(11), ShowPlan, New] ; "a_plan_shown_again_is_no_reason_to_write")]
+#[test_case(Feed::Kept, &[PhonePrompt, Wait, RunAll, ShowPlan, BlockDisk, Say, Reload, Run(11), ShowPlan, New] ; "a_plan_shown_again_is_no_reason_to_write")]
 #[test_case(Feed::Kept, &[PhonePrompt, Rest, Call(Task), Crash(None)] ; "a_task_a_crash_cut_off")]
 #[test_case(Feed::Kept, &[PhonePrompt, Rest, Call(Task), Type, Crash(None), Crash(None)] ; "a_crash_before_a_restored_prompt_ran")]
 #[test_case(Feed::Kept, &[PhonePrompt, Wait, Wait, Call(Held), Crash(None), Crash(None)] ; "a_crash_right_after_a_crash")]
@@ -785,7 +781,7 @@ fn a_session_left_and_loaded_goes_on(steps: &[Step]) {
 #[test_case(&[Type, Rest, Censors, Type, Call(Quick), RunAll, New, Load(0)] ; "one_steered_in_between_two_turns")]
 #[test_case(&[Type, Rest, Censors, Type, Type, Call(Quick), RunAll, Crash(None)] ; "one_of_two_before_a_crash")]
 #[test_case(&[Type, Rest, Censors, Type, Rewind(0), Type, Rest] ; "one_of_two_whose_run_goes_on")]
-#[test_case(&[Type, Rest, Censors, PhoneSteer, Call(MovedTask), Rest] ; "a_steer_of_another_client_whose_run_goes_on")]
+#[test_case(&[Type, Rest, Censors, Type, Call(MovedTask), Rest] ; "one_steered_in_whose_run_goes_on")]
 #[test_case(&[Type, Rest, Censors, Type, Finish, Run(6), Reload] ; "one_as_the_process_ends")]
 #[test_case(&[Type, Type, Rest, Finish, Wait, Censors, Call(Quick), Rewind(0)] ; "one_that_goes_out_again_behind_a_rewind")]
 #[test_case(&[Censors, Type, Type, Wait, RunAll, New, Crash(None)] ; "one_of_two_in_a_session_left_before_a_crash")]

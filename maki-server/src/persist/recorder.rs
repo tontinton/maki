@@ -3139,7 +3139,6 @@ mod tests {
                 text: id.into(),
                 images: Vec::new(),
             }),
-            steer: false,
         }
     }
 

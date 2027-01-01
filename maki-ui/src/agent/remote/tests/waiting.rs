@@ -35,7 +35,6 @@ fn queued(id: &str, text: &str) -> QueueItem {
             workflow: false,
             command: None,
         },
-        steer: false,
     }
 }
 

@@ -208,11 +208,9 @@ impl SessionApi for FakeHost {
             };
         }
         let ack = match &cmd {
-            Command::Prompt { .. } | Command::Steer { .. } | Command::Compact { .. } => {
-                CommandAck::Queued {
-                    item: QueueItemId(key.0.clone()),
-                }
-            }
+            Command::Prompt { .. } | Command::Compact { .. } => CommandAck::Queued {
+                item: QueueItemId(key.0.clone()),
+            },
             _ => CommandAck::Accepted,
         };
         state.acks.insert(key, (cmd.clone(), ack.clone()));

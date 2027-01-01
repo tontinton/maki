@@ -56,9 +56,8 @@ use tokio::time::sleep;
 use super::Step::{
     self, Away, Call, Cancel, Censors, Cut, Draft, EndWork, Fail, Finish, Form, Hear, HearAll,
     Overload, Pass, PhoneCancelAll, PhoneCancelRun, PhoneDraft, PhonePlan, PhonePrompt,
-    PhoneRemove, PhoneReopens, PhoneRewind, PhoneSteer, PhoneThinking, PickThinking, PlugIn,
-    Remove, Rest, Restart, Rewind, Run, RunAll, Say, Tick, TogglePlan, Type, TypeCompact, Unplug,
-    Wait,
+    PhoneRemove, PhoneReopens, PhoneRewind, PhoneThinking, PickThinking, PlugIn, Remove, Rest,
+    Restart, Rewind, Run, RunAll, Say, Tick, TogglePlan, Type, TypeCompact, Unplug, Wait,
 };
 use super::desk::{
     A_TICK, A_WHILE, Desk, Fate, HOST_STILL_RUNS, MAX_ROUNDS, MAY_HAVE_RUN, NEVER_WOKEN,
@@ -128,8 +127,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         1 => PICKS.prop_map(PickThinking),
         2 => Just(TogglePlan),
         2 => Just(Form),
-        3 => Just(PhonePrompt),
-        1 => Just(PhoneSteer),
+        4 => Just(PhonePrompt),
         1 => Just(PhoneDraft),
         1 => Just(PhoneCancelRun),
         1 => Just(PhoneCancelAll),
@@ -725,7 +723,7 @@ fn a_remote_tab_stays_in_step_in_any_order() {
 #[test_case(Feed::Kept, &[Type, Type, Type, Tick, Tick, Tick, PhoneRemove(0), Finish, PhoneReopens] ; "a_restart_behind_a_dropped_prompt_whose_answer_the_link_took")]
 #[test_case(Feed::Forgets, &[Type, Type, Type, Rest, Unplug, PhoneRemove(0), Finish, RunAll, PlugIn, Rest, Call(Quick), Rest, PhoneReopens] ; "a_restart_long_after_a_prompt_the_phone_dropped")]
 #[test_case(Feed::Kept, &[Type, Rest, Censors, Type, Rewind(0), Type, Rest] ; "a_prompt_a_plugin_dropped_ahead_of_one_that_runs")]
-#[test_case(Feed::Kept, &[Type, Rest, Censors, PhoneSteer, Call(MovedTask), Rest] ; "a_steer_a_plugin_dropped")]
+#[test_case(Feed::Kept, &[Type, Rest, Censors, Type, Call(MovedTask), Rest] ; "a_prompt_a_plugin_dropped_whose_run_goes_on")]
 #[test_case(Feed::Kept, &[Type, Rest, Censors, Type, Call(Quick), Rest, Restart] ; "a_restart_behind_a_prompt_a_plugin_dropped")]
 fn a_remote_tab_stays_in_step(feed: Feed, steps: &[Step]) {
     for latency in [NO_LATENCY, REMOTE_LATENCY] {
