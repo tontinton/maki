@@ -164,8 +164,9 @@ async fn the_exit_code_comes_behind_the_last_words() {
     assert_eq!(end(&mut terminal).await, Some(Ok(7)));
 }
 
-/// Nobody reads the terminal, and the session goes on beside it. Nor does the client hoard what
-/// comes, which shows once the link is gone.
+/// Nobody reads the terminal, and the session goes on beside it. The shell waits meanwhile, and
+/// goes on once somebody reads. Nor does the client hoard what comes, which shows once the link
+/// is gone.
 #[tokio::test]
 async fn a_flood_holds_up_no_event() {
     let mut rig = Rig::new(FLOODS).await;
@@ -178,6 +179,7 @@ async fn a_flood_holds_up_no_event() {
 
     let (outcome, _) = ended.expect(HUNG);
     assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
+    read(&mut terminal, 2 * HELD_MAX).await;
     rig.pipes.cut();
     let hoarded = async {
         let mut len = 0;
