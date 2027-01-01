@@ -163,8 +163,6 @@ pub struct SessionTrack {
     header: SessionHeader,
     /// `header` as readers see it, published whenever a turn starts or ends.
     published: SharedHeader,
-    /// The last turn's, which a compaction's frame keeps.
-    workflow: bool,
     /// Every turn's ledger is a child of its runs' one, so a round lands here
     /// once, when it is paid, even from work that moved off a turn that ended
     /// long ago.
@@ -195,9 +193,9 @@ impl SessionTrack {
             .reporting_to(events);
         // The model is a turn's to name, and a new session has the title its
         // first turn gives it.
-        let (header, workflow) = match resumed.session {
-            Some(session) => (SessionHeader::of(&session), session.meta.workflow),
-            None => (SessionHeader::of(&StoredSession::new("", cwd)), false),
+        let header = match resumed.session {
+            Some(session) => SessionHeader::of(&session),
+            None => SessionHeader::of(&StoredSession::new("", cwd)),
         };
         let published = Arc::new(ArcSwap::from_pointee(header.clone()));
         publish_live_session(resumed.id.id(), &transcript, &published);
@@ -208,7 +206,6 @@ impl SessionTrack {
             opened_usage: header.usage,
             header,
             published,
-            workflow,
             spend,
             reported: RunTotals::default(),
         }
@@ -247,7 +244,6 @@ impl SessionTrack {
         });
         self.header.thinking = Some(input.thinking.into());
         self.header.fast = input.fast;
-        self.workflow = input.workflow;
         self.turn_as_before(model_spec)
     }
 
@@ -311,12 +307,6 @@ impl SessionTurn<'_> {
     /// so the agent must be built with this one.
     pub fn ledger(&self) -> Arc<RunLedger> {
         Arc::clone(&self.ledger)
-    }
-
-    /// The tool catalog the last prompt ran with, stored ones included, so a
-    /// turn with no input of its own keeps the frame that prompt had.
-    pub fn workflow(&self) -> bool {
-        self.track.workflow
     }
 
     pub fn run_params(
