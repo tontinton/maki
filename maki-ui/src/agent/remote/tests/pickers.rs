@@ -12,8 +12,8 @@ use maki_protocol::{
 use test_case::test_case;
 
 use super::{
-    CWD, DRAFT, KNOWN_MODEL, LINE, PROMPT, REASON, There, ago, config, list_of, model_named,
-    type_text, view_with,
+    DRAFT, KNOWN_MODEL, LINE, PROMPT, REASON, There, ago, config, list_of, model_named, type_text,
+    view_with,
 };
 use crate::app::Msg;
 use crate::app::host_lists::NOTHING_TO_PICK_MSG;

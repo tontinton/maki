@@ -144,6 +144,7 @@ impl Stack {
             storage: launch.storage.clone(),
             trust_mode: launch.trust_mode,
             trust_policy: Arc::new(self.config.trust.clone()),
+            fixed: None,
             mcp: SharedMcp::new(mcp),
             stop,
         }

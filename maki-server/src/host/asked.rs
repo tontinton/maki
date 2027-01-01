@@ -396,7 +396,11 @@ impl LocalHost {
             ModelRequest::Available => {
                 let models = self.look(&asker, |session| session.view().models.clone());
                 let models = models.await?;
-                return Ok(models.iter().map(|model| json!(model.spec)).collect());
+                return Ok(models
+                    .models
+                    .iter()
+                    .map(|model| json!(model.spec))
+                    .collect());
             }
             ModelRequest::Set {
                 spec,

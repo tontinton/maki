@@ -1,15 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use futures::future::join_all;
 use maki_agent::mcp::config::{McpConfig, RawHttpFields, RawStdioFields, RawTransport};
+use maki_agent::mcp::oauth::{self, Interaction};
 use maki_agent::mcp::{self, McpCommand, McpHandle, McpSnapshot, McpSnapshotReader};
 use maki_agent::{McpServerInfo, McpServerStatus};
 use maki_config::{MAX_SERVER_NAME_LEN, ProjectConfig};
 use maki_protocol::{ApiError, McpServer, McpServerConfig, McpStatus, NameValue, RejectCode};
-use maki_storage::eprintln;
-use tracing::warn;
+use maki_storage::{StateDir, eprintln};
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
 
 const MCP_CONFIG_ERROR: &str = "MCP config error";
 const UNSPOKEN_TRANSPORT: &str = "maki speaks only stdio and http to MCP server";
@@ -35,6 +38,7 @@ pub enum McpStartup {
 /// other servers. The first session of a set starts it, and the last one to end stops it.
 pub struct SharedMcp {
     startup: McpStartup,
+    signs_in: bool,
     running: Mutex<Vec<Running>>,
 }
 
@@ -45,6 +49,22 @@ struct Running {
     ///
     /// [`SessionSetup::mcp_handle`]: maki_agent::headless::SessionSetup::mcp_handle
     handle: Weak<McpHandle>,
+    _login: Option<Login>,
+}
+
+/// Signs in to the servers that ask for it, once they are up. Dropping it stops the wait.
+pub(crate) struct Login(JoinHandle<()>);
+
+impl Login {
+    pub(crate) fn start(mcp: McpHandle) -> Self {
+        Self(tokio::spawn(authenticate(mcp)))
+    }
+}
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Running {
@@ -74,8 +94,40 @@ impl SharedMcp {
     pub fn new(startup: McpStartup) -> Self {
         Self {
             startup,
+            signs_in: false,
             running: Mutex::default(),
         }
+    }
+
+    /// Opens the browser for a server that asks for a login, as it starts. For a process
+    /// whose user sits in front of it.
+    pub fn signing_in(self) -> Self {
+        Self {
+            signs_in: true,
+            ..self
+        }
+    }
+
+    /// Kills the process groups of all servers at once, so a quit never waits on one that
+    /// hangs. [`Self::shutdown`] then reaps them.
+    pub fn kill(&self) {
+        for running in self.lock().iter() {
+            mcp::kill_process_groups(&running.snapshot.load().pids);
+        }
+    }
+
+    /// Stops the servers that a session still holds, as one that hangs does.
+    pub async fn shutdown(&self) {
+        let handles: Vec<_> = {
+            let running = self.lock();
+            let held = running.iter().filter_map(|it| it.handle.upgrade());
+            held.collect()
+        };
+        join_all(handles.iter().map(|handle| handle.shutdown())).await;
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Running>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The servers for a session in `cwd`, whose client may bring some of its own, named as
@@ -104,7 +156,7 @@ impl SharedMcp {
     /// Starts them if no session runs on them. Two sessions that open at once find each
     /// other, since nothing here waits.
     fn running_from(&self, config: McpConfig) -> Option<Arc<McpHandle>> {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut running = self.lock();
         running.retain(|it| it.handle.strong_count() > 0);
         let same = running.iter().find(|it| it.is_from(&config));
         if let Some(handle) = same.and_then(|same| same.handle.upgrade()) {
@@ -116,8 +168,58 @@ impl SharedMcp {
             started_from: config,
             snapshot: handle.reader(),
             handle: Arc::downgrade(&handle),
+            _login: self
+                .signs_in
+                .then(|| Login::start(McpHandle::clone(&handle))),
         });
         Some(handle)
+    }
+}
+
+/// Logs in to the servers that need it once MCP is up, in the background.
+async fn authenticate(mcp: McpHandle) {
+    mcp.ready().await;
+    let snapshot = mcp.reader().load().clone();
+    for info in snapshot.infos.iter() {
+        let McpServerStatus::NeedsAuth { ref url } = info.status else {
+            continue;
+        };
+        let Some(ref server_url) = info.url else {
+            continue;
+        };
+        let handle = mcp.clone();
+        let server_name = info.name.clone();
+        let server_url = server_url.clone();
+        let www_auth = url.clone();
+        let oauth_config = info.oauth.clone();
+        let ca_file = info.ca_file.clone();
+        tokio::spawn(async move {
+            let storage = match StateDir::resolve() {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!(server = %server_name, error = %e, "cannot resolve storage for OAuth");
+                    return;
+                }
+            };
+            if let Err(e) = oauth::authenticate(
+                &server_name,
+                &server_url,
+                www_auth.as_deref(),
+                &storage,
+                Interaction::Background,
+                oauth_config,
+                ca_file.as_deref(),
+            )
+            .await
+            {
+                warn!(server = %server_name, error = %e, "background OAuth failed");
+                return;
+            }
+            handle.send(McpCommand::Reconnect {
+                server: server_name.clone(),
+            });
+            info!(server = %server_name, "MCP server authenticated via OAuth");
+        });
     }
 }
 
@@ -240,10 +342,12 @@ fn server_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::Duration;
 
     use maki_config::project::{TrustMode, resolve_noninteractive};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -265,6 +369,8 @@ enabled = false
 command = ["/nonexistent/mcp-server"]
 "#;
 
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+    const STILL_UP: &str = "a server outlived the quit";
     const NAME: &str = "local";
     const COMMAND: &str = "/usr/bin/server";
     const ARG: &str = "--stdio";
@@ -384,6 +490,26 @@ command = ["/nonexistent/mcp-server"]
         assert!(left.upgrade().is_none());
         let next = join(&shared, &cwd, &[]).await;
         assert!(!left.ptr_eq(&Arc::downgrade(&next)));
+    }
+
+    /// At the quit one session may hang, and nobody waits for it.
+    #[tokio::test]
+    async fn a_shutdown_stops_the_servers_of_every_project() {
+        let shared = SharedMcp::new(McpStartup::Background);
+        let (here, there) = (project(SERVERS), project(SERVERS));
+        let held = [
+            join(&shared, &here, &[]).await,
+            join(&shared, &there, &[]).await,
+        ];
+
+        shared.kill();
+        shared.shutdown().await;
+
+        for handle in held {
+            let mut changes = handle.changes();
+            let stopped = async { while changes.changed().await.is_ok() {} };
+            timeout(HANG_GUARD, stopped).await.expect(STILL_UP);
+        }
     }
 
     #[test_case("kan.dev/mcp", "kan-dev-mcp" ; "punctuation_becomes_dashes")]

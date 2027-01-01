@@ -48,13 +48,21 @@ const HEADERS_WAIT: Duration = Duration::from_millis(500);
 /// each subagent ahead of its chat. `history` is the transcript as the clients get it,
 /// which goes to them first, the tools of `registry` name their calls, and `queued_end`
 /// knows how a moved call ended whose result still waits for a run.
+///
+/// Without a budget all of them, for clients in this process. They share the outputs, and
+/// the plugins are asked about a row once that is on screen, or see [`Rows::ask_moved`].
+///
+/// [`Rows::ask_moved`]: super::rows::Rows::ask_moved
 pub(super) async fn told(
     stored: &StoredSession,
     history: &[Message],
     registry: &ToolRegistry,
     queued_end: impl Fn(&str) -> Option<TaskEnd>,
-    budget: usize,
+    budget: Option<usize>,
 ) -> Vec<Projected> {
+    let Some(budget) = budget else {
+        return tell(stored, history, registry, queued_end, None);
+    };
     if budget == 0 {
         return Vec::new();
     }
@@ -74,10 +82,7 @@ pub(super) async fn told(
     told
 }
 
-/// [`told`] for a tab of this process, which gets all of it at once: it shares the outputs,
-/// and asks the plugins about a row once that is on screen, or see [`Rows::ask_moved`].
-///
-/// [`Rows::ask_moved`]: super::rows::Rows::ask_moved
+/// [`told`] without a budget, for a tab that its frontend attached.
 pub(super) fn told_whole(
     stored: &StoredSession,
     history: &[Message],
@@ -611,7 +616,7 @@ mod tests {
     use tokio::time::Instant;
 
     use super::*;
-    use crate::host::{HostParams, HostSettings, LocalHost, session_ref};
+    use crate::host::{DEFAULT_EARLIER_BYTES, HostParams, HostSettings, LocalHost, session_ref};
     use crate::lua::LuaHost;
     use crate::testing::{ScriptedProvider, ScriptedStack, Turn, scripted_host};
 
@@ -846,7 +851,7 @@ maki.api.register_tool({
         async fn open(stored: StoredSession, earlier_bytes: Option<usize>) -> Self {
             let mut settings = HostSettings::default();
             if let Some(bytes) = earlier_bytes {
-                settings.earlier_bytes = bytes;
+                settings.earlier_bytes = Some(bytes);
             }
             let (host, state) = scripted_host(vec![Turn::Text(REPLY)], settings);
             Self::on(host, state, stored).await
@@ -1259,6 +1264,22 @@ maki.api.register_tool({
         assert_eq!(view.root.transcript.len(), 1 + 2 * MANY);
     }
 
+    /// The large one alone has more than any budget.
+    #[tokio::test]
+    async fn a_host_without_a_budget_tells_them_all() {
+        let settings = HostSettings {
+            earlier_bytes: None,
+            ..HostSettings::default()
+        };
+        let (host, state) = scripted_host(Vec::new(), settings);
+        let stored = many(MANY, Some(0), DEFAULT_EARLIER_BYTES);
+        let rig = Rig::on(host, state, stored).await;
+
+        let (_, view) = rig.attach().await;
+
+        assert_eq!(view.root.calls.len(), MANY);
+    }
+
     /// Of a subagent without its chat nothing is told.
     #[tokio::test]
     async fn a_chat_that_does_not_fit_leaves_its_subagent_out() {
@@ -1402,7 +1423,7 @@ maki.api.register_tool({
         let stored = many(NAMED_CALLS + 1, None, 0);
         let before = Instant::now();
 
-        let told = told(&stored, stored.messages(), &registry, |_| None, usize::MAX).await;
+        let told = told(&stored, stored.messages(), &registry, |_| None, None).await;
 
         assert!(before.elapsed() <= 2 * HEADERS_WAIT);
         let names = told.iter().map(|told| match &told.event {

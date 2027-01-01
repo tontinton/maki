@@ -20,7 +20,7 @@ use maki_lua::{EventHandle, InputRulesReader, KeymapReader, LuaCommandReader};
 use maki_protocol::{
     BackgroundMode, CommittedMessage, ConfigChange, DraftWriters, ExcludedTools, LinkState,
     Mode as SessionMode, OpenSession, Policy, QuestionMode, Sequenced, SessionConfig, SessionEvent,
-    SessionId, SessionTotals, SessionView, StartConfig,
+    SessionId, SessionView, StartConfig,
 };
 use maki_providers::model::FastSupport;
 use maki_providers::{

@@ -402,6 +402,9 @@ expression: catalog()
       "type": "read_quota"
     },
     {
+      "type": "read_models"
+    },
+    {
       "type": "read_permission_rules"
     },
     {
@@ -780,10 +783,12 @@ expression: catalog()
   "ListFilter": [
     {
       "cwd": "/work",
+      "last_only": true,
       "live_only": true
     },
     {
       "cwd": null,
+      "last_only": false,
       "live_only": false
     }
   ],
@@ -902,6 +907,61 @@ expression: catalog()
       "spec": "anthropic/claude-sonnet-4-5"
     }
   ],
+  "ModelList": [
+    {
+      "is_loading": true,
+      "models": [
+        {
+          "context_window": 200000,
+          "fast": true,
+          "images": false,
+          "levels": [
+            "hello"
+          ],
+          "provider_name": "hello",
+          "spec": "anthropic/claude-sonnet-4-5"
+        }
+      ],
+      "providers": [
+        {
+          "provider": "openai",
+          "provider_name": "hello",
+          "state": {
+            "type": "no_key"
+          }
+        }
+      ]
+    },
+    {
+      "models": [
+        {
+          "context_window": 200000,
+          "fast": true,
+          "images": false,
+          "levels": [
+            "hello"
+          ],
+          "provider_name": "hello",
+          "spec": "anthropic/claude-sonnet-4-5"
+        }
+      ]
+    }
+  ],
+  "ModelProvider": [
+    {
+      "provider": "openai",
+      "provider_name": "hello",
+      "state": {
+        "type": "no_key"
+      }
+    },
+    {
+      "provider": "openai",
+      "state": {
+        "type": "no_key"
+      }
+    }
+  ],
   "ModelSpend": [
     {
       "input_tokens": 100,
@@ -926,6 +986,7 @@ expression: catalog()
         },
         "model": "anthropic/claude-sonnet-4-5",
         "thinking": "high",
+        "workflow": true,
         "yolo": false
       },
       "cwd": "/work",
@@ -981,6 +1042,7 @@ expression: catalog()
         },
         "model": "anthropic/claude-sonnet-4-5",
         "thinking": "high",
+        "workflow": true,
         "yolo": false
       },
       "cwd": "/work",
@@ -1434,6 +1496,18 @@ expression: catalog()
       }
     }
   ],
+  "ProviderState": [
+    {
+      "type": "live"
+    },
+    {
+      "type": "no_key"
+    },
+    {
+      "reason": "hello",
+      "type": "offline"
+    }
+  ],
   "Question": [
     {
       "header": "hello",
@@ -1725,6 +1799,7 @@ expression: catalog()
       },
       "model": "anthropic/claude-sonnet-4-5",
       "thinking": "high",
+      "thinking_picked": true,
       "workflow": true,
       "yolo": true
     },
@@ -1737,6 +1812,7 @@ expression: catalog()
       },
       "model": "anthropic/claude-sonnet-4-5",
       "thinking": null,
+      "thinking_picked": true,
       "workflow": true,
       "yolo": true
     }
@@ -1992,6 +2068,15 @@ expression: catalog()
       "type": "item_dropped"
     },
     {
+      "messages": [
+        {
+          "id": "q-1",
+          "text": "hello"
+        }
+      ],
+      "type": "inbox"
+    },
+    {
       "context_size": 1000,
       "context_window": 200000,
       "message": "m-1",
@@ -2020,6 +2105,24 @@ expression: catalog()
       "type": "usage"
     },
     {
+      "models": [
+        {
+          "model": "anthropic/claude-sonnet-4-5",
+          "spent": {
+            "cost": 0.25,
+            "list_cost": 0.5,
+            "usage": {
+              "cache_creation": 5,
+              "cache_read": 50,
+              "input": 100,
+              "output": 20
+            }
+          }
+        }
+      ],
+      "type": "spend"
+    },
+    {
       "text": "hello",
       "type": "notice"
     },
@@ -2045,6 +2148,7 @@ expression: catalog()
         },
         "model": "anthropic/claude-sonnet-4-5",
         "thinking": "high",
+        "thinking_picked": true,
         "workflow": true,
         "yolo": true
       },
@@ -2196,6 +2300,7 @@ expression: catalog()
       "type": "clients"
     },
     {
+      "is_loading": true,
       "models": [
         {
           "context_window": 200000,
@@ -2206,6 +2311,15 @@ expression: catalog()
           ],
           "provider_name": "hello",
           "spec": "anthropic/claude-sonnet-4-5"
+        }
+      ],
+      "providers": [
+        {
+          "provider": "openai",
+          "provider_name": "hello",
+          "state": {
+            "type": "no_key"
+          }
         }
       ],
       "type": "models"
@@ -2222,6 +2336,7 @@ expression: catalog()
       "context_tokens": 1000,
       "ended": {
         "ended_at": 1700000060000,
+        "error": "hello",
         "status": "done",
         "summary": "hello"
       },
@@ -2455,6 +2570,21 @@ expression: catalog()
       }
     }
   ],
+  "SpentOn": [
+    {
+      "model": "anthropic/claude-sonnet-4-5",
+      "spent": {
+        "cost": 0.25,
+        "list_cost": 0.5,
+        "usage": {
+          "cache_creation": 5,
+          "cache_read": 50,
+          "input": 100,
+          "output": 20
+        }
+      }
+    }
+  ],
   "Split": [
     "None",
     "Above",
@@ -2471,6 +2601,7 @@ expression: catalog()
       },
       "model": "anthropic/claude-sonnet-4-5",
       "thinking": "high",
+      "workflow": true,
       "yolo": false
     },
     {}
@@ -2492,6 +2623,7 @@ expression: catalog()
   "SubagentEnd": [
     {
       "ended_at": 1700000060000,
+      "error": "hello",
       "status": "done",
       "summary": "hello"
     },
@@ -3452,6 +3584,12 @@ expression: catalog()
           "keyword"
         ]
       ]
+    }
+  ],
+  "Unread": [
+    {
+      "id": "q-1",
+      "text": "hello"
     }
   ],
   "WinId": [

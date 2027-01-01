@@ -21,4 +21,4 @@ pub use host::{
 };
 pub use lua::{LuaHost, PluginFeed};
 pub use runtime::background_after_input;
-pub use stack::StackFactory;
+pub use stack::{Fixed, StackFactory};

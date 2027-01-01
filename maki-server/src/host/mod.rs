@@ -365,8 +365,8 @@ pub struct HostSettings {
     pub retained_bytes: usize,
     /// What a session told of the calls and subagents of its earlier turns may take as
     /// it opens, the newest first (decision 39). A host whose clients show none of them
-    /// sets 0.
-    pub earlier_bytes: usize,
+    /// sets 0, and `None` is for one whose clients are in its process.
+    pub earlier_bytes: Option<usize>,
     /// `false` (`--no-commands`) offers only `/compact` and MCP prompts, no
     /// custom commands from disk.
     pub custom_commands: bool,
@@ -400,7 +400,7 @@ impl Default for HostSettings {
             feed_capacity: DEFAULT_FEED_CAPACITY,
             retained_events: DEFAULT_RETAINED_EVENTS,
             retained_bytes: DEFAULT_RETAINED_BYTES,
-            earlier_bytes: DEFAULT_EARLIER_BYTES,
+            earlier_bytes: Some(DEFAULT_EARLIER_BYTES),
         }
     }
 }
@@ -1068,7 +1068,9 @@ impl LocalHost {
             notices.extend(trust.open_notice());
         }
         let (raise, raised) = unbounded_channel();
-        if matches!(policy.questions, QuestionMode::Ask) {
+        // With the plugin off no session has the tool, whoever calls it.
+        let has_question = setup.registry.has(QUESTION_TOOL_NAME);
+        if has_question && matches!(policy.questions, QuestionMode::Ask) {
             let tool = question_tool(raise, self.params.lua.clone());
             setup.local_tools = with_tool(&setup.local_tools, QUESTION_TOOL_NAME, tool);
         }
@@ -1871,7 +1873,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::{FutureExt, StreamExt};
-    use maki_agent::tools::ToolRegistry;
+    use maki_agent::tools::test_support::mock_tool;
+    use maki_agent::tools::{ToolAudience, ToolRegistry, ToolSource};
     use maki_agent::{Cutter, TaskEnd, ToolOutput};
     use maki_config::{ModelDefaults, install_model_settings};
     use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
@@ -2138,6 +2141,59 @@ maki.api.register_tool({
             let host = tabs_host(case.script(), case.settings(), &state);
             case.run(&host, cwd.path()).await;
         }
+    }
+
+    /// Also if the model calls it by its name all the same.
+    #[test_case(true, 1 ; "on")]
+    #[test_case(false, 0 ; "off")]
+    #[tokio::test]
+    async fn a_question_is_asked_only_if_its_plugin_is_on(is_on: bool, asked: usize) {
+        let registry = ToolRegistry::new();
+        if is_on {
+            let plugin = QUESTION_TOOL_NAME.into();
+            let tool = mock_tool(QUESTION_TOOL_NAME, ToolAudience::MAIN);
+            registry.register(tool, ToolSource { plugin }).unwrap();
+        }
+        let input = json!({ "questions": [{ "question": DRAFT }] });
+        let call = Turn::tool(CALLING, QUESTION_TOOL_NAME, input);
+        let provider = ScriptedProvider::new(vec![call, Turn::Text(REPLY)]);
+        let stack = ScriptedStack::with_registry(provider, Arc::new(registry));
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let host = LocalHost::new(HostParams::new(Arc::new(stack), storage));
+        let open = OpenSession::New {
+            id: None,
+            cwd: cwd.path().to_path_buf(),
+            policy: Policy {
+                questions: QuestionMode::Ask,
+                ..policy()
+            },
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        let session = host.open(open).await.unwrap().id;
+        let shows = AskKinds {
+            question: true,
+            ..AskKinds::default()
+        };
+        let mut subscription = attach(&host, &session, subscriber(shows)).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+
+        let mut asks = 0;
+        loop {
+            let told = subscription.events.next().await.expect(NOT_SEEN);
+            match told.event {
+                SessionEvent::Ask { id: ask, .. } => {
+                    asks += 1;
+                    let answer = AskAnswer::Dismissed;
+                    let answer = Command::Answer { ask, answer };
+                    send(&host, &subscription, SECOND, answer).await;
+                }
+                SessionEvent::RunEnded { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(asks, asked);
     }
 
     /// Any subscriber may set them, and they are the session's from then on.

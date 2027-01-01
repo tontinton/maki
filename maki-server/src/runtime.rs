@@ -789,6 +789,7 @@ maki.api.register_tool({
                     ..AgentConfig::default()
                 },
                 tool_output_lines: ToolOutputLines::default(),
+                permissions: None,
                 permissions_config: PermissionsConfig::default(),
                 timeouts: Timeouts::default(),
                 mcp_handle: None,

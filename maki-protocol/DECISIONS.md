@@ -115,6 +115,7 @@ for a script and a person in one session, which `--remote` no longer allows (dec
 - A rebind applies its `Subscriber`, and the pending asks follow at once.
 - A run's end withdraws the asks of its own calls only. A question from a call that moved to the
   background waits until it is answered or that call ends.
+- With the `question` plugin off no session has the tool, whoever calls it.
 - A session a plugin opened by itself (decision 30) never asks. It has no answer channel, so the
   agent denies what would need one.
 
@@ -236,6 +237,9 @@ and `!` of the session until somebody answered, and an editor could not even sho
 - **A host with an open question** runs restricted, and each session it opens says so once to
   the first client with a user, as a `Notice` with the files it left out and `maki trust add`
   (`TrustState::open_notice`). An editor shows it in the chat. A `Never` is not repeated.
+- **A TUI answers for all its sessions at its start** (`StackFactory::fixed`). One in another folder
+  after a `/cd` keeps the trust, the rules and the MCP servers of the folder the TUI started in. A
+  "not now" is stored nowhere, so nobody could look it up.
 - The question over ssh is in decision 28.
 
 ## 11. Session state is a fold of the log
@@ -2068,6 +2072,8 @@ session is the wrong machine.
 - **Sessions share MCP servers** when their configs name the same ones, so a toggle counts for all
   of them, as for the tabs of a TUI. The last session to end shuts them down. One that joins has the
   servers that are down started again.
+- **Signing in as the servers start** (`SharedMcp::signing_in`) is for the own host of a TUI, whose
+  user sits at the browser. Any other host says `NeedsAuth` and opens nothing.
 
 ## 39. A stored session tells what its earlier turns did
 
@@ -2075,7 +2081,8 @@ session is the wrong machine.
 of a live one: a `ToolCall` with its output for each call of the transcript, and for each subagent
 its `Subagent`, its chat as a `HistoryReset`, its calls and a `Usage` with what it cost. They come
 behind the transcript and ahead of the first client, the newest first, up to
-`HostSettings::earlier_bytes` on the wire (2 MiB).
+`HostSettings::earlier_bytes` on the wire (2 MiB). A host whose clients are all in its process
+sets no limit. They share the outputs, and no plugin is asked for a name before a row is on screen.
 
 This extends decisions 11, 21 and 31. Nothing on the wire is new.
 

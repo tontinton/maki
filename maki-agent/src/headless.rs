@@ -629,6 +629,9 @@ pub struct SessionSetup {
     pub registry: Arc<ToolRegistry>,
     pub config: AgentConfig,
     pub tool_output_lines: ToolOutputLines,
+    /// The session's own, in place of one made of the config below for
+    /// [`Self::initial_wd`].
+    pub permissions: Option<Arc<PermissionManager>>,
     pub permissions_config: PermissionsConfig,
     pub timeouts: Timeouts,
     /// Sessions on the same servers share this, and the last one to end shuts them down.
@@ -1026,14 +1029,19 @@ async fn spawn_with_vars(
     let mailbox = open_mailbox(&params.resumed);
 
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
-    let mut permissions_config = params.permissions_config;
-    permissions_config.yolo |= params.yolo;
-    let permissions = Arc::new(PermissionManager::new(
-        permissions_config,
-        params.initial_wd,
-        params.project_config,
-        Arc::clone(&params.plugin_rules),
-    ));
+    let permissions = match params.permissions {
+        Some(permissions) => permissions,
+        None => {
+            let mut permissions_config = params.permissions_config;
+            permissions_config.yolo |= params.yolo;
+            Arc::new(PermissionManager::new(
+                permissions_config,
+                params.initial_wd,
+                params.project_config,
+                Arc::clone(&params.plugin_rules),
+            ))
+        }
+    };
 
     let session_ref_clone = session_ref.clone();
     let task_permissions = Arc::clone(&permissions);
@@ -2525,6 +2533,7 @@ mod tests {
                     ..AgentConfig::default()
                 },
                 tool_output_lines: ToolOutputLines::default(),
+                permissions: None,
                 permissions_config: PermissionsConfig::default(),
                 timeouts: Timeouts::default(),
                 mcp_handle: None,

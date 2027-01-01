@@ -14,14 +14,12 @@ use maki_agent::Envelope;
 use maki_agent::command::CustomCommand;
 use maki_agent::headless::{AttachedParams, Connector};
 use maki_agent::mcp;
-use maki_agent::mcp::oauth::{self, Interaction};
 use maki_agent::permissions::PermissionManager;
 use maki_agent::session::StoredSession;
 use maki_agent::tools::{LocalTools, QUESTION_TOOL_NAME, ToolRegistry};
 use maki_agent::{
-    AgentConfig, AgentMode, CallIds, CancelToken, History, HostPrompt, McpCommand, McpHandle,
-    McpServerStatus, McpSnapshotReader, SessionDefaults, SessionMailbox, SharedMessages,
-    ToolOutputLines,
+    AgentConfig, AgentMode, CallIds, CancelToken, History, HostPrompt, McpHandle,
+    McpSnapshotReader, SessionDefaults, SessionMailbox, SharedMessages, ToolOutputLines,
 };
 use maki_config::ModelPolicy;
 use maki_config::project::TrustState;
@@ -34,8 +32,6 @@ use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, StoredThinking};
 use tokio::sync::mpsc::unbounded_channel;
-use tokio::task::JoinHandle;
-use tracing::{info, warn};
 
 use super::driver::{Driver, Opening};
 use super::earlier;
@@ -55,6 +51,7 @@ use crate::lua::{LuaHost, LuaSession, PluginFeed};
 use crate::persist::{Recorder, Recording, StorageWriter, WeakRecorder};
 use crate::runtime::SessionRuntime;
 use crate::services::commands::SessionCommands;
+use crate::services::mcp::Login;
 use crate::services::quota::{self, Quotas};
 use crate::services::trust;
 
@@ -136,25 +133,13 @@ pub struct AttachingHost {
     /// See [`Self::overhear`].
     #[cfg(any(test, feature = "testing"))]
     observer: Mutex<Option<Observer>>,
-    /// Signs in to the MCP servers that ask for it, once they are up.
-    _mcp_logins: Option<AbortOnDrop>,
-}
-
-struct AbortOnDrop(JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
+    _mcp_login: Option<Login>,
 }
 
 impl AttachingHost {
     /// Spawns the host's tasks, so it needs a runtime.
     pub fn new(params: HostParams, stack: AttachedStack) -> Self {
-        let mcp_logins = stack
-            .mcp
-            .clone()
-            .map(|mcp| AbortOnDrop(tokio::spawn(authenticate_mcp(mcp))));
+        let mcp_login = stack.mcp.clone().map(Login::start);
         let host = Arc::new(LocalHost::new(params));
         // So they hear of a removal also while no tab is open.
         host.registry.rules.enter(&stack.permissions);
@@ -164,7 +149,7 @@ impl AttachingHost {
             recorders: Mutex::default(),
             #[cfg(any(test, feature = "testing"))]
             observer: Mutex::default(),
-            _mcp_logins: mcp_logins,
+            _mcp_login: mcp_login,
         }
     }
 
@@ -471,53 +456,6 @@ fn start_mode(mode: Mode, storage: &StateDir) -> (Mode, AgentMode) {
         .map_or((Mode::Build, AgentMode::Build), |(agent, mode)| {
             (mode, agent)
         })
-}
-
-/// Logs in to the servers that need it once MCP is up, in the background.
-async fn authenticate_mcp(mcp: McpHandle) {
-    mcp.ready().await;
-    let snapshot = mcp.reader().load().clone();
-    for info in snapshot.infos.iter() {
-        let McpServerStatus::NeedsAuth { ref url } = info.status else {
-            continue;
-        };
-        let Some(ref server_url) = info.url else {
-            continue;
-        };
-        let handle = mcp.clone();
-        let server_name = info.name.clone();
-        let server_url = server_url.clone();
-        let www_auth = url.clone();
-        let oauth_config = info.oauth.clone();
-        let ca_file = info.ca_file.clone();
-        tokio::spawn(async move {
-            let storage = match StateDir::resolve() {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(server = %server_name, error = %e, "cannot resolve storage for OAuth");
-                    return;
-                }
-            };
-            if let Err(e) = oauth::authenticate(
-                &server_name,
-                &server_url,
-                www_auth.as_deref(),
-                &storage,
-                Interaction::Background,
-                oauth_config,
-                ca_file.as_deref(),
-            )
-            .await
-            {
-                warn!(server = %server_name, error = %e, "background OAuth failed");
-                return;
-            }
-            handle.send(McpCommand::Reconnect {
-                server: server_name.clone(),
-            });
-            info!(server = %server_name, "MCP server authenticated via OAuth");
-        });
-    }
 }
 
 #[cfg(test)]

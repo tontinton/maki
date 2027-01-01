@@ -60,10 +60,10 @@ mod tests {
 
     use futures::future::join;
     use maki_protocol::{
-        Ask, AskId, AskKinds, BackgroundMode, BackgroundTask, ClientInfo, ClientKind, Command,
-        CommandKey, Cursor, CursorSide, ExcludedTools, ListFilter, OpenSession, PendingAsk, Policy,
-        PromptInput, QuestionMode, SessionApi, SessionEvent, SessionId, SessionSummary,
-        StartConfig, Subscriber, ToolCallId, ToolStatus,
+        Ask, AskId, AskKinds, BackgroundMode, BackgroundTask, CancelTarget, ClientInfo, ClientKind,
+        Command, CommandKey, Cursor, CursorSide, ExcludedTools, ListFilter, OpenSession,
+        PendingAsk, Policy, PromptInput, QuestionMode, SessionApi, SessionEvent, SessionId,
+        SessionSummary, StartConfig, Subscriber, ToolCallId, ToolStatus,
     };
     use tempfile::TempDir;
     use test_case::test_case;

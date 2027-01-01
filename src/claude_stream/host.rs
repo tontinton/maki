@@ -183,7 +183,7 @@ fn local_host(boot: &Bootstrap, unattended_asks: Option<UnattendedAsks>) -> Arc<
             unattended_asks: unattended_asks.unwrap_or(stack.config.unattended_asks),
             custom_commands: !launch.cli.no_commands,
             // It prints what happens from here on.
-            earlier_bytes: 0,
+            earlier_bytes: Some(0),
             // Its caller waits for a result or an error, and cannot switch.
             ends_without_model: true,
             ..HostSettings::default()

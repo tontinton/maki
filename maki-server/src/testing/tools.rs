@@ -4,7 +4,8 @@
 //! one that streams to a live buffer while the run is otherwise quiet, like a
 //! chatty `bash`, one that moves to the background and ends there, one whose
 //! stand-in subagent outlives its run, one that asks a question from the
-//! background, and one that messages the work of the last two.
+//! background, and one that messages the work of the last two. And `question`,
+//! which a host answers only where a plugin brings it.
 
 use std::borrow::Cow;
 use std::future::{Future, ready};
@@ -13,10 +14,11 @@ use std::time::Duration;
 
 use maki_agent::cancel::CancelSlot;
 use maki_agent::permissions::TaggedAnswer;
+use maki_agent::tools::test_support::mock_tool;
 use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
-    PermissionScopes, QUESTION_TOOL_NAME, Tool, ToolContext, ToolExecResult, ToolInvocation,
-    ToolRegistry, ToolSource,
+    PermissionScopes, QUESTION_TOOL_NAME, Tool, ToolAudience, ToolContext, ToolExecResult,
+    ToolInvocation, ToolRegistry, ToolSource,
 };
 use maki_agent::{
     AgentEvent, AgentInput, AgentMode, BackgroundNotice, Delivery, Envelope, EventSender,
@@ -104,7 +106,7 @@ pub(super) fn registry() -> Arc<ToolRegistry> {
         plugin: Arc::from(PLUGIN),
     };
     let waiting = Waiting::default();
-    let tools: [Arc<dyn Tool>; 8] = [
+    let tools: [Arc<dyn Tool>; 9] = [
         Arc::new(Guarded),
         Arc::new(Delegate),
         Arc::new(Hold),
@@ -113,6 +115,7 @@ pub(super) fn registry() -> Arc<ToolRegistry> {
         Arc::new(Outlive(waiting.clone())),
         Arc::new(Inquire(waiting.clone())),
         Arc::new(Message(waiting)),
+        mock_tool(QUESTION_TOOL_NAME, ToolAudience::MAIN),
     ];
     for tool in tools {
         registry
