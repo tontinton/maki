@@ -445,6 +445,7 @@ expression: catalog()
     {
       "description": "hello",
       "hint": "hello",
+      "max_args": 1,
       "name": "notify",
       "plugin": true
     },
@@ -2159,6 +2160,7 @@ expression: catalog()
         {
           "description": "hello",
           "hint": "hello",
+          "max_args": 1,
           "name": "notify",
           "plugin": true
         },

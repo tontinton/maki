@@ -669,9 +669,6 @@ impl Driver {
                     if let Some(ui) = &mut self.ui {
                         ui.take_in(&mut self.log, &mut self.draft_acks);
                     }
-                    if matches!(self.lifecycle, Lifecycle::Running(_)) {
-                        self.publish_commands();
-                    }
                     // A window can need the user.
                     self.tell_plugins();
                     continue;

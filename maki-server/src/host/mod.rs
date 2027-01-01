@@ -1858,6 +1858,7 @@ fn unsupported(feature: &str) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::collections::BTreeMap;
     #[cfg(target_os = "linux")]
     use std::ffi::OsStr;
@@ -1874,7 +1875,10 @@ mod tests {
 
     use futures::{FutureExt, StreamExt};
     use maki_agent::tools::test_support::mock_tool;
-    use maki_agent::tools::{ToolAudience, ToolRegistry, ToolSource};
+    use maki_agent::tools::{
+        DescriptionContext, ParseError, Tool, ToolAudience, ToolInvocation, ToolRegistry,
+        ToolSource,
+    };
     use maki_agent::{Cutter, TaskEnd, ToolOutput};
     use maki_config::{ModelDefaults, install_model_settings};
     use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
@@ -1972,6 +1976,8 @@ mod tests {
     const DELEGATED_CALL: &str = "toolu_delegated";
     const TASK_PROMPT: &str = "find the cookie";
     const HELPER_TOOL: &str = "helper";
+    const IN_WORKFLOW: &str = "opens subagents by a script";
+    const NO_WORKFLOW: &str = "opens one subagent";
     const STOPPED_BY_USER: &str = "stopped by user";
     /// Both of the task plugin's resume hints say it.
     const RESUME_CALL: &str = "call task with ";
@@ -2196,6 +2202,66 @@ maki.api.register_tool({
         assert_eq!(asks, asked);
     }
 
+    /// A tool that reads another way in a workflow, like the one that opens subagents.
+    struct ByWorkflow;
+
+    impl Tool for ByWorkflow {
+        fn name(&self) -> &str {
+            HELPER_TOOL
+        }
+
+        fn description(&self, ctx: &DescriptionContext) -> Cow<'_, str> {
+            let described = if ctx.workflow {
+                IN_WORKFLOW
+            } else {
+                NO_WORKFLOW
+            };
+            described.into()
+        }
+
+        fn schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+
+        fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+            unreachable!("the script calls no tool")
+        }
+    }
+
+    /// Or the next run finds other tools than its own and loses the prompt cache, which
+    /// the user is told.
+    #[tokio::test]
+    async fn a_compaction_keeps_the_tools_of_the_workflow() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let registry = ToolRegistry::new();
+        let plugin = HELPER_TOOL.into();
+        let source = ToolSource { plugin };
+        registry.register(Arc::new(ByWorkflow), source).unwrap();
+        let turns = vec![Turn::Text(REPLY), Turn::Text(REPLY), Turn::Text(REPLY)];
+        let provider = ScriptedProvider::new(turns);
+        let stack = ScriptedStack::with_registry(provider.clone(), Arc::new(registry));
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let host = LocalHost::new(HostParams::new(Arc::new(stack), storage));
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        let change = ConfigChange::Workflow { on: true };
+        send(&host, &subscription, DRAFT, Command::Config { change }).await;
+
+        let compact = Command::Compact { instructions: None };
+        let mut told = Vec::new();
+        for (key, work) in [(FIRST, prompt()), (SECOND, compact), (THIRD, prompt())] {
+            send(&host, &subscription, key, work).await;
+            told.extend(events_until(&mut subscription, root_run_ended).await);
+        }
+
+        assert_eq!(provider.requests(), 3);
+        let notices = told.iter().filter_map(|told| match &told.event {
+            SessionEvent::Notice { text, .. } => Some(text),
+            _ => None,
+        });
+        assert_eq!(notices.collect::<Vec<_>>(), Vec::<&String>::new());
+        host.close(session).await.unwrap();
+    }
+
     /// Any subscriber may set them, and they are the session's from then on.
     #[tokio::test]
     async fn a_tabs_draft_and_plan_are_there_at_the_next_open() {
@@ -2207,6 +2273,7 @@ maki.api.register_tool({
         send(&host, &subscription, FIRST, prompt()).await;
         next_run_end(&mut subscription).await;
         let plan = new_plan_path(&host.params.storage).unwrap();
+        fs::write(&plan, REPLY).unwrap();
         let set_plan = Command::SetPlanFile {
             path: Some(plan.clone()),
             shown: true,
@@ -2960,10 +3027,10 @@ maki.api.register_tool({{
         });
         let (session, mut subscription) = detached(&host, &cwd).await;
         send(&host, &subscription, FIRST, prompt()).await;
-        let mut heard = events_until(&mut subscription, |event| {
-            event.origin.is_some() && matches!(event.event, SessionEvent::RunStarted { .. })
-        })
-        .await;
+        let is_asked = |event: &Sequenced| {
+            event.origin.is_some() && matches!(event.event, SessionEvent::MessageCommitted(_))
+        };
+        let mut heard = events_until(&mut subscription, is_asked).await;
         let child = heard.pop().and_then(|event| event.origin).unwrap().child;
 
         let input = PromptInput {

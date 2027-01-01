@@ -49,8 +49,7 @@ use maki_config::{
 };
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
-    RequestProbe, TestBinding, keymap_reader_from, move_probed_event_handle, probed_event_handle,
-    runtime, set_mode,
+    RequestProbe, TestBinding, keymap_reader_from, probed_event_handle, runtime, set_mode,
 };
 use maki_lua::{
     Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, InputRequest,
@@ -2133,7 +2132,10 @@ fn a_restored_main_chat_shows_only_what_it_spent_itself() {
         ..stored_task(RECEIPT_TURN_ID, None, None)
     };
     stored.set_subagents(vec![task]);
-    app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model());
+    let open = app.apply_loaded_session(OpenSession::claimed(stored, &app.storage), &test_model());
+    // Its host has the right to write it ahead of the first look.
+    drop(open);
+    app.open_alone();
 
     let own = Some(RESTORED_COST - RESTORED_TASK_COST);
     assert_eq!(app.spent().cost, Some(RESTORED_COST));
@@ -12717,23 +12719,6 @@ fn background_key_asks_the_main_chats_running_calls_from_any_tab() {
         app.status_bar.flash_text(),
         Some(tasks::NOTHING_TO_MOVE_MSG),
         "a host that went away moved nothing"
-    );
-}
-
-/// One plugin host serves every tab, and another tab can run a call of the
-/// same id.
-#[test]
-fn background_key_names_its_own_session() {
-    let mut app = streaming_app();
-    let (handle, mut probe) = move_probed_event_handle();
-    app.lua_event_handle = handle;
-    app.update(agent_msg(tool_start(TASK_ID, SLOW_TOOL)));
-
-    press_background(&mut app);
-
-    assert_eq!(
-        probe.try_recv(),
-        Some((app.state.session.id, TASK_ID.to_owned()))
     );
 }
 

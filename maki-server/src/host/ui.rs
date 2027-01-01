@@ -391,8 +391,13 @@ impl Windows {
         self.lua.fire(self.chat, event);
     }
 
-    /// The keys and hints plugins have by now, if the clients know others.
+    /// The commands, keys and hints plugins have by now, if the clients know others.
     pub(super) fn tell_lists(&self, log: &mut EventLog) {
+        let known = log.view.commands.iter();
+        let commands = self.beside(known.filter(|known| !known.plugin).cloned().collect());
+        if commands != log.view.commands {
+            log.publish(None, None, SessionEvent::Commands { commands });
+        }
         let is_told = |bound: &KeymapEntry| bound.is_global() && !bound.key.edits_text();
         let keys = bound_keys(&self.readers.keys, is_told);
         let published = self.readers.hints.load_full();

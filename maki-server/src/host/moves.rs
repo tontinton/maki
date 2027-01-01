@@ -173,6 +173,7 @@ fn not_movable(reason: &str) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -342,7 +343,7 @@ maki.api.register_tool({
         host: LocalHost,
         plugins: PluginHost,
         session: SessionId,
-        _cwd: TempDir,
+        cwd: TempDir,
         _state: TempDir,
     }
 
@@ -360,23 +361,12 @@ maki.api.register_tool({
                 lua: Some(LuaHost::shared(plugins.event_handle())),
                 ..HostParams::new(Arc::new(stack), storage)
             });
-            let open = OpenSession::New {
-                id: None,
-                cwd: cwd.path().to_path_buf(),
-                policy: Policy {
-                    background,
-                    questions: QuestionMode::Excluded,
-                    tools: ExcludedTools::default(),
-                },
-                config: StartConfig::default(),
-                mcp_servers: Vec::new(),
-            };
-            let session = host.open(open).await.unwrap().id;
+            let session = open(&host, cwd.path(), background).await;
             let rig = Self {
                 host,
                 plugins,
                 session,
-                _cwd: cwd,
+                cwd,
                 _state: state,
             };
             let watch = rig.watch().await;
@@ -385,6 +375,10 @@ maki.api.register_tool({
         }
 
         async fn watch(&self) -> Watch {
+            self.watch_of(&self.session).await
+        }
+
+        async fn watch_of(&self, session: &SessionId) -> Watch {
             let subscriber = Subscriber {
                 asks: AskKinds {
                     permission: true,
@@ -396,7 +390,7 @@ maki.api.register_tool({
                     kind: ClientKind::Tui,
                 },
             };
-            Watch::attach(&self.host, &self.session, subscriber).await
+            Watch::attach(&self.host, session, subscriber).await
         }
 
         fn plugins(&self) -> EventHandle {
@@ -435,6 +429,21 @@ maki.api.register_tool({
             }
             panic!("{HUNG}: {:#?}", watch.seen)
         }
+    }
+
+    async fn open(host: &LocalHost, cwd: &Path, background: BackgroundMode) -> SessionId {
+        let open = OpenSession::New {
+            id: None,
+            cwd: cwd.to_path_buf(),
+            policy: Policy {
+                background,
+                questions: QuestionMode::Excluded,
+                tools: ExcludedTools::default(),
+            },
+            config: StartConfig::default(),
+            mcp_servers: Vec::new(),
+        };
+        host.open(open).await.unwrap().id
     }
 
     fn prompt() -> Command {
@@ -555,6 +564,26 @@ maki.api.register_tool({
         let again = rig.send(&watch, THIRD, move_call(JOB_CALL)).await;
         assert!(refused_with(RejectCode::NotMovable, &again), "{again:?}");
         assert!(moves(watch.ready()).is_empty(), "{MOVED_TWICE}");
+    }
+
+    /// One plugin host serves every session, and another one can run a call of the same id.
+    #[tokio::test]
+    async fn a_call_of_the_same_id_in_another_session_stays() {
+        let script = vec![job(""), job(""), Turn::Text(REPLY), Turn::Text(REPLY)];
+        let (rig, mut watch) = Rig::new(script, BackgroundMode::Detached).await;
+        movable(&mut watch).await;
+        let beside = open(&rig.host, rig.cwd.path(), BackgroundMode::Detached).await;
+        let mut other = rig.watch_of(&beside).await;
+        rig.send(&other, FIRST, prompt()).await.unwrap();
+        movable(&mut other).await;
+
+        for mover in [&other, &watch] {
+            let moved = rig.send(mover, SECOND, move_call(JOB_CALL)).await;
+            assert_eq!(moved, Ok(CommandAck::Accepted));
+        }
+        for moved in [&mut other, &mut watch] {
+            assert_eq!(moves(moved.ready()).len(), 1);
+        }
     }
 
     /// A dev server goes on when its run is over. One that a subagent of the run started

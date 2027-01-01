@@ -101,6 +101,8 @@ impl App {
         view.draft_writers = meta.input_draft_writers.map(told_writers);
         view.plan_file = self.kept().plan;
         view.spend = self.spend_saved();
+        // The files and servers they come from are not the session's.
+        view.commands.clone_from(&self.view.commands);
         self.show_opened(Resync {
             view: Box::new(view),
             run: None,

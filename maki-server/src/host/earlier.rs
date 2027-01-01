@@ -1423,7 +1423,14 @@ maki.api.register_tool({
         let stored = many(NAMED_CALLS + 1, None, 0);
         let before = Instant::now();
 
-        let told = told(&stored, stored.messages(), &registry, |_| None, None).await;
+        let told = told(
+            &stored,
+            stored.messages(),
+            &registry,
+            |_| None,
+            Some(usize::MAX),
+        )
+        .await;
 
         assert!(before.elapsed() <= 2 * HEADERS_WAIT);
         let names = told.iter().map(|told| match &told.event {

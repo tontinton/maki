@@ -544,8 +544,9 @@ later run, which the agent's input-id watermark does today.
   at the next turn boundary like any steered prompt. With no run in flight it runs next.
   It never cancels a run, that takes a `Cancel`.
 - Slash commands are the host's. It publishes `Commands` (full replace) at open and when
-  its MCP prompts arrive. The commands of plugins are not among them (decision 42), so no
-  client is offered one that cannot run. `PromptInput` stays plain text: the host queues a leading
+  its MCP prompts arrive. The commands of plugins are marked
+  `plugin` and run by `UiInput::Run` (decision 45), so a client that shows no windows leaves
+  them out. `PromptInput` stays plain text: the host queues a leading
   `/compact` as a compaction, expands any other command when the item runs, and refuses
   one that cannot run as typed with `RejectCode::CommandUsage`. A queued prompt names the
   command it was read as (`QueuedWork::Prompt::command`). If that command stopped being
@@ -733,7 +734,7 @@ is gone, since a host of the same wire knows every command, and no client ever r
 
 ## 23. Plugin UI is data the host owns
 
-Replaced by decision 42.
+Replaced by decision 45.
 
 ## 24. A session starts from the open request alone
 
@@ -2174,34 +2175,7 @@ server for every change of the protocol. maki processes speak the native wire.
 
 ## 42. Plugin UI stays in the process of its plugins
 
-**Decision.** The windows, keymaps, status hints and slash commands of plugins show only in a
-TUI that runs the plugins itself. Nothing of them is on the wire, and a session on another host
-never shows them. In the TUI's own process they use plain channels, as on `main`.
-
-This replaces decision 23, and with it what decisions 8, 11, 14, 15, 16, 26 and 34 said of
-`SessionEvent::Ui`, `Command::Ui`, and the keymaps and commands of plugins. Those words are
-taken out, since the types are gone: `Ui`, `Keymaps` and `Hints` of `SessionEvent`,
-`Command::Ui`, `UiRequest`, `UiEvent`, `UiSupport` with `Subscriber::ui`, the feature `ui`,
-`plugin` and `max_args` of `CommandInfo`, and `Ask::Plugin`, `AskAnswer::Plugin` and
-`AskKinds::plugin`. No release had them.
-
-**Why.** No host ever fed that wire from its plugins and no client drew it. Every key in a window
-would have gone over the link and back. What a remote user misses is a handful of bundled
-windows, and the TUI can draw those itself from events it already has.
-
-**Consequences.**
-- **Tools of plugins** work on any session. A call, its output, its live body with styles and
-  layout (decision 34), and the asks it raises (decision 7) are session events.
-- **On a host without a TUI** a window reads as closed at once and `recv` answers `nil`, so a
-  plugin that opens one goes on. A question to the UI fails with "no interactive UI attached".
-- **Bundled windows** come to a remote session one by one, built into the TUI, as the form of
-  `question` did. The session picker reads `maki/list`, and the todo panel the `todo_write` calls
-  of the transcript.
-- **Files** needed a request, `maki/files`. The host ranks its folder for what the user typed and
-  sends the 100 best paths, and the client asks again with each key. The whole list would be
-  megabytes for a large repository, in front of every event on a slow link, and a list cut short
-  would lack files at random. The client narrows the last answer itself until the next one is
-  there, by the same ranking, so typing does not wait for the link.
+Replaced by decision 45.
 
 ## 43. Code has the names of its scopes
 
@@ -2273,3 +2247,34 @@ up, and running the bridge again needs no second transport.
   as in an editor (decision 10).
 - **The folder** starts from the home there, as over ssh. In the link a folder begins with a slash,
   so `/~/src/app` is the one in the home.
+
+## 45. Plugin UI runs on the host and is drawn by the client
+
+**Decision.** Dec 31. A plugin runs in the process of the session, and what it shows goes to the
+clients as `SessionEvent::Ui`. What a user does there comes back as `Command::Ui`. The tabs of the
+TUI's own process go the same way. This replaces decisions 23 and 42.
+
+**Why.** Windows that each client builds again for itself are two versions of one thing, and a
+plugin of a third party had none. A plugin does not split into a half that draws and one that knows
+the data, since its loop does both. So it stays whole, and only what it shows crosses.
+
+**Consequences.**
+- **Open windows are state of the session** (`SessionView::ui`), like its asks. A client that
+  comes back or comes late finds them, by the log that is there. A window without an owner, like
+  the todo panel, is shared by all clients of the session.
+- **Lists are instant.** `UiEvent::Pick` gives the client all rows. It draws, filters and moves by
+  itself, with the picker it has for its own lists, and sends only what was picked (`UiInput::Pick`).
+- **Keys of other windows** go over the link in batches, one under way for each window. What is
+  typed behind a command is held until its window is there, so nothing ends up in the wrong place.
+- **The host answers** what a plugin asks about sessions, models, tasks and plans. A client is
+  asked only for what it alone can do (`UiAsk`), and it is the one whose input led there.
+- **Commands of plugins** are in `Commands` with `plugin: true` and run by `UiInput::Run`.
+  `max_args` says how many words one takes, and a line with more is a prompt for the model.
+- **A host whose plugins have no UI** (ACP, the SDK, `-p`) refuses `Command::Ui` as unsupported. A
+  window reads as closed at once there, so a plugin that opens one goes on.
+- **The popup of `@` stays with the client**, since it edits the input box. It asks the host for
+  paths (`maki/files`). The host ranks its folder for what was typed and sends the 100 best, as the
+  whole list would be megabytes for a large repository. The client narrows the last answer itself
+  until the next one is there, by the same ranking, so typing does not wait for the link.
+- **Tools of plugins** work on any session. A call, its output, its live body (decision 34) and
+  the asks it raises (decision 7) are session events.

@@ -102,11 +102,11 @@ const REGISTER_FAILED: &str = "the suite's tools must register";
 
 pub(super) fn registry() -> Arc<ToolRegistry> {
     let registry = ToolRegistry::new();
-    let source = ToolSource {
-        plugin: Arc::from(PLUGIN),
+    let of = |plugin: &str| ToolSource {
+        plugin: Arc::from(plugin),
     };
     let waiting = Waiting::default();
-    let tools: [Arc<dyn Tool>; 9] = [
+    let tools: [Arc<dyn Tool>; 8] = [
         Arc::new(Guarded),
         Arc::new(Delegate),
         Arc::new(Hold),
@@ -115,12 +115,12 @@ pub(super) fn registry() -> Arc<ToolRegistry> {
         Arc::new(Outlive(waiting.clone())),
         Arc::new(Inquire(waiting.clone())),
         Arc::new(Message(waiting)),
-        mock_tool(QUESTION_TOOL_NAME, ToolAudience::MAIN),
     ];
-    for tool in tools {
-        registry
-            .register(tool, source.clone())
-            .expect(REGISTER_FAILED);
+    let tools = tools.map(|tool| (tool, PLUGIN));
+    // The host answers in place of the tool of that plugin alone.
+    let question = mock_tool(QUESTION_TOOL_NAME, ToolAudience::MAIN);
+    for (tool, plugin) in tools.into_iter().chain([(question, QUESTION_TOOL_NAME)]) {
+        registry.register(tool, of(plugin)).expect(REGISTER_FAILED);
     }
     Arc::new(registry)
 }
