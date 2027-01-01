@@ -138,8 +138,6 @@ pub enum OpenSession {
         source: SessionId,
         /// Proposed for the fork, like `--session-id` with `--fork-session`,
         /// and refused as `New` refuses one. `None` lets the host mint one.
-        /// An older host ignores it, so a client that proposes one checks
-        /// the id the host answers with.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<SessionId>,
         /// Where the fork runs. `None` runs it where the source runs, or

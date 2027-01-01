@@ -121,7 +121,7 @@ pub struct Cli {
     #[arg(long)]
     pub verbose: bool,
 
-    /// Resume the most recent session in this directory
+    /// Go on with the session you opened last in this directory
     #[arg(short = 'c', long = "continue")]
     pub continue_session: bool,
 

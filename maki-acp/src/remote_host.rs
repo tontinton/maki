@@ -15,10 +15,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::Stream;
+#[cfg(unix)]
+use maki_protocol::Stays;
 use maki_protocol::{
     ApiError, Bytes, Command, CommandAck, CommandKey, FileSearch, FoundFiles, HostInfo, HostLink,
     LinkState, ListFilter, OpenSession, OpenTerminal, RejectCode, Sequenced, SessionApi, SessionId,
-    SessionInfo, SessionSummary, SessionTotals, StartConfig, Stays, SubscribeRequest, Subscription,
+    SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscription,
     SubscriptionId, Terminal, TrustGrant,
 };
 use maki_storage::id::MakiId;
