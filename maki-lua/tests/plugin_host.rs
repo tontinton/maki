@@ -164,6 +164,16 @@ fn builtins_host_with(config: &PluginsConfig) -> (Arc<ToolRegistry>, PluginHost)
     (reg, host)
 }
 
+/// To load them all takes longer than most tests of one.
+fn builtin_host(name: &str) -> (Arc<ToolRegistry>, PluginHost) {
+    builtins_host_with(&PluginsConfig {
+        enabled: true,
+        names: vec![name.to_owned()],
+        packages: Vec::new(),
+        opts: HashMap::new(),
+    })
+}
+
 /// What the model reads with every built-in plugin's hints filled in. The
 /// bare templates are pinned in `maki-agent/src/prompts/tests`, which also
 /// covers the plan prompt, since no plugin hints into it.
@@ -6812,7 +6822,7 @@ fn write_tool_append_reports_appended_bytes_and_file_size() {
     const EXISTING: &str = "alpha\n";
     const APPENDED: &str = "beta\n";
 
-    let (reg, _host) = builtins_host();
+    let (reg, _host) = builtin_host("write");
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("notes.txt");
     std::fs::write(&path, EXISTING).unwrap();
@@ -6852,7 +6862,7 @@ fn write_tool_preserves_a_trailing_newline(
     append: bool,
     output_mode: ToolOutputMode,
 ) {
-    let (reg, _host) = builtins_host();
+    let (reg, _host) = builtin_host("write");
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("notes.txt");
     if !existing.is_empty() {
@@ -6942,7 +6952,7 @@ fn restore_rebuilds_body_from_input_content(
 #[test_case::test_case("git status" ; "parseable command")]
 #[test_case::test_case("echo 'unterminated" ; "unparseable command")]
 fn bash_permission_scopes_never_falls_back_to_json(command: &str) {
-    let (reg, _host) = builtins_host();
+    let (reg, _host) = builtin_host("bash");
 
     let input = serde_json::json!({ "command": command });
     let entry = reg.get("bash").expect("bash registered");
@@ -6988,7 +6998,7 @@ fn bash_permission_scopes_never_falls_back_to_json(command: &str) {
     ; "function_is_not_the_command_it_is_named_after"
 )]
 fn bash_permission_scopes_split_per_command(command: &str, expected: &[&str]) {
-    let (reg, _host) = builtins_host();
+    let (reg, _host) = builtin_host("bash");
 
     let input = serde_json::json!({ "command": command });
     let entry = reg.get("bash").expect("bash registered");
@@ -7052,7 +7062,7 @@ fn bash_permission_scopes_whole_line_keeps_deny_scopes(
     force_prompt: bool,
     deny_scopes: &[&str],
 ) {
-    let (reg, _host) = builtins_host();
+    let (reg, _host) = builtin_host("bash");
 
     let input = serde_json::json!({ "command": command });
     let entry = reg.get("bash").expect("bash registered");
@@ -7117,7 +7127,7 @@ fn bash_permission_scopes_whole_line_keeps_deny_scopes(
 #[test_case::test_case("git status\n\\\n> m" ; "redirect_glued_to_command")]
 #[test_case::test_case("git status > $\ntouch m" ; "line_glued_to_dollar")]
 fn bash_permission_scopes_prompt_on_hidden_command(command: &str) {
-    let (reg, _host) = builtins_host();
+    let (reg, _host) = builtin_host("bash");
 
     let input = serde_json::json!({ "command": command });
     let entry = reg.get("bash").expect("bash registered");
@@ -7154,7 +7164,7 @@ fn bash_permission_scopes_prompt_on_hidden_command(command: &str) {
 #[test_case::test_case("node -e \"xs.map(x=>(x*2))\"" ; "output_process_substitution_in_string")]
 #[test_case::test_case("cat <<E\nx=>({a:x}) $HOME\nE" ; "process_substitution_in_heredoc")]
 fn bash_permission_scopes_literal_text_stays_allowed(command: &str) {
-    let (reg, _host) = builtins_host();
+    let (reg, _host) = builtin_host("bash");
 
     let input = serde_json::json!({ "command": command });
     let entry = reg.get("bash").expect("bash registered");
@@ -8047,7 +8057,7 @@ fn call_tool_flattens_image_output_with_not_visible_note() {
 fn view_image_tool_returns_image_output() {
     use base64::Engine as _;
 
-    let (reg, _host) = builtins_host();
+    let (reg, _host) = builtin_host("view_image");
 
     // The code_execution bridge flattens output to text, so view_image is
     // pointless from the interpreter.
@@ -8081,7 +8091,7 @@ fn view_image_tool_returns_image_output() {
 
 #[test]
 fn view_image_tool_rejects_non_image() {
-    let (reg, _host) = builtins_host();
+    let (reg, _host) = builtin_host("view_image");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("notes.txt");
     std::fs::write(&path, "plain text").unwrap();
@@ -8109,7 +8119,7 @@ fn probe_output(data: &str) -> (image::ImageFormat, u32, u32) {
 
 #[test]
 fn view_image_downscales_oversized_png_with_honest_caption() {
-    let (reg, _host) = builtins_host();
+    let (reg, _host) = builtin_host("view_image");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wide.png");
     image::DynamicImage::new_rgb8(2000, 100)
@@ -8138,7 +8148,7 @@ fn view_image_downscales_oversized_png_with_honest_caption() {
 
 #[test]
 fn view_image_oversized_gif_reencodes_to_png_first_frame() {
-    let (reg, _host) = builtins_host();
+    let (reg, _host) = builtin_host("view_image");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("banner.gif");
     image::DynamicImage::new_rgb8(2000, 8)
@@ -8166,7 +8176,7 @@ fn view_image_oversized_gif_reencodes_to_png_first_frame() {
 fn view_image_small_gif_passes_through_unchanged() {
     use base64::Engine as _;
 
-    let (reg, _host) = builtins_host();
+    let (reg, _host) = builtin_host("view_image");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tiny.gif");
     image::DynamicImage::new_rgb8(4, 2)
@@ -8295,7 +8305,7 @@ mod read_tool_params {
     #[test_case::test_case(serde_json::json!({ "path": "/tmp/foo.txt", "limit": 2 }) ; "left_out")]
     #[test_case::test_case(serde_json::json!({ "path": "/tmp/foo.txt", "offset": null, "limit": 2 }) ; "null")]
     fn missing_offset_says_how_to_read_from_the_top(input: Value) {
-        let (reg, _host) = builtins_host();
+        let (reg, _host) = builtin_host("read");
         let entry = reg.get("read").expect("read registered");
         let err = entry
             .tool
@@ -8307,7 +8317,7 @@ mod read_tool_params {
 
     #[test]
     fn offset_one_reads_from_the_first_line() {
-        let (reg, _host) = builtins_host();
+        let (reg, _host) = builtin_host("read");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log.txt");
         std::fs::write(&path, "line 1\nline 2\n").unwrap();
@@ -8322,7 +8332,7 @@ mod read_tool_params {
 
     #[test]
     fn missing_limit_fails_parse() {
-        let (reg, _host) = builtins_host();
+        let (reg, _host) = builtin_host("read");
         let entry = reg.get("read").expect("read registered");
         let err = entry
             .tool
@@ -8339,7 +8349,7 @@ mod read_tool_params {
 
     #[test]
     fn both_offset_and_limit_present_parses() {
-        let (reg, _host) = builtins_host();
+        let (reg, _host) = builtin_host("read");
         let entry = reg.get("read").expect("read registered");
         let result = entry.tool.parse(&serde_json::json!({
             "path": "/tmp/foo.txt",
@@ -8351,7 +8361,7 @@ mod read_tool_params {
 
     #[test]
     fn limit_zero_reads_to_end_with_right_aligned_line_numbers() {
-        let (reg, _host) = builtins_host();
+        let (reg, _host) = builtin_host("read");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.txt");
         let content = (1..=100i32)
@@ -8384,7 +8394,7 @@ mod read_tool_params {
     #[test_case::test_case(-3, 2, "3: line 3\n4: line 4\n\n...\n\nTruncated lines: 5-5. Use offset=5 to read further." ; "limited_from_the_end")]
     #[test_case::test_case(-9, 0, "1: line 1\n2: line 2\n3: line 3\n4: line 4\n5: line 5" ; "more_than_the_file_has")]
     fn negative_offset_counts_from_the_end(offset: i32, limit: i32, expected: &str) {
-        let (reg, _host) = builtins_host();
+        let (reg, _host) = builtin_host("read");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log.txt");
         std::fs::write(&path, "line 1\nline 2\nline 3\nline 4\nline 5\n").unwrap();
@@ -8399,7 +8409,7 @@ mod read_tool_params {
 
     #[test]
     fn limit_zero_respects_2000_cap() {
-        let (reg, _host) = builtins_host();
+        let (reg, _host) = builtin_host("read");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge.txt");
         // Write 2500 lines
@@ -8439,7 +8449,7 @@ mod read_tool_params {
 
     #[test]
     fn explicit_limit_above_cap_is_clamped() {
-        let (reg, _host) = builtins_host();
+        let (reg, _host) = builtin_host("read");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge.txt");
         let content = (1..=MAX_OUTPUT_LINES + 500)
@@ -8481,7 +8491,7 @@ mod read_tool_params {
         const OVER_LUA_HEAP: u64 = 600 * 1024 * 1024;
         const DEFAULT_MAX_LINE_BYTES: usize = 500;
         const DEFAULT_MAX_SINGLE_LINE_BYTES: usize = 8192;
-        let (reg, _host) = builtins_host();
+        let (reg, _host) = builtin_host("read");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("huge.log");
         std::fs::write(&path, HEAD).unwrap();
@@ -8510,7 +8520,7 @@ mod read_tool_params {
     #[test_case::test_case(2000, 2000, "" ; "comes_whole")]
     #[test_case::test_case(9000, 8192, "...\n\nLines cut at 8192 bytes, the `...` at their end is not in the file: 2 (9000 bytes)." ; "is_cut_at_its_own_limit")]
     fn a_line_read_alone(line_bytes: usize, kept_bytes: usize, tail: &str) {
-        let (reg, _host) = builtins_host();
+        let (reg, _host) = builtin_host("read");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("long.txt");
         std::fs::write(&path, format!("short\n{}\n", "x".repeat(line_bytes))).unwrap();
@@ -8526,7 +8536,7 @@ mod read_tool_params {
     #[test]
     fn offset_beyond_file_says_past_end_instead_of_empty() {
         const NOTE: &str = "offset 100 is past the end of the file (10 lines)";
-        let (reg, _host) = builtins_host();
+        let (reg, _host) = builtin_host("read");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("small.txt");
         let content = (1..=10i32)
@@ -8551,7 +8561,7 @@ mod read_tool_params {
     #[test]
     fn empty_file_says_so_instead_of_empty() {
         const NOTE: &str = "(empty file)";
-        let (reg, _host) = builtins_host();
+        let (reg, _host) = builtin_host("read");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty.txt");
         std::fs::write(&path, "").unwrap();
