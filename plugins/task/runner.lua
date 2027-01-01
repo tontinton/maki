@@ -135,7 +135,7 @@ if opts.allow_background then
   table.insert(schema.properties, {
     name = "background",
     type = "boolean",
-    description = "Run the subagent in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the subagent and returns its result in this turn. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle.",
+    description = "Run the subagent in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the subagent and returns its result in this turn. Set to true unless your next step needs the result. Launch them all at once. Never sleep or poll, end your turn when idle.",
     needs_background = true,
   })
 end

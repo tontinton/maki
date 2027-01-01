@@ -778,7 +778,7 @@ case("unknown_command_points_at_the_edit_tool", function()
   for _, c in ipairs(cases) do
     local err = validate_input(c[1], "/home/u/mem")
     assert(err and err:find("unknown command", 1, true), tostring(err))
-    assert(err:find("`edit` on /home/u/mem", 1, true), "edit hint expected, got: " .. err)
+    assert(err:find("edit /home/u/mem", 1, true), "edit hint expected, got: " .. err)
     assert(err:find(c[2]), "expected '" .. c[2] .. "', got: " .. err)
   end
 

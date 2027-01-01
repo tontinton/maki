@@ -143,7 +143,7 @@ maki.api.register_tool({
 
 - Respects .gitignore. Matches dotfiles.
 - Returns paths sorted by modification time (newest first), relative to the cwd, or absolute outside it.
-- Prefer speculative parallel searches over sequential rounds of glob+grep.]],
+- Prefer speculative parallel searches over sequential rounds.]],
 
   schema = {
     type = "object",

@@ -19,7 +19,7 @@ local SIZE_STYLE = "dim"
 local WRITE_REJECT_PREFIX = "invalid tag(s) rejected: "
 local READ_REJECT_PREFIX = "warning: ignored invalid tag(s): "
 local UNREADABLE_PREFIX = "warning: unreadable memory files: "
-local EDIT_HINT = "Notes are plain files; to change one, use `edit` on "
+local EDIT_HINT = "Notes are plain files; to change one, edit "
 local NO_MATCH_MSG = "no memory files matched any of the given tags; use `list` to see available tags"
 local PRUNE_ADVISORY = "Consider removing or consolidating stale memories to stay under " .. M.MAX_TAGS .. " tags."
 local APPEND_TAGS_KEPT =
@@ -152,7 +152,7 @@ end
 
 -- `dir` only feeds the unknown-command hint: models trained on memory tools
 -- with in-tool edits (edit, str_replace, insert) land there, and the real
--- path lets them recover with the `edit` tool in one turn.
+-- path lets them recover with a file edit in one turn.
 function M.validate_input(input, dir)
   local cmd = input.command
   local has_path = input.path ~= nil and input.path ~= ""
