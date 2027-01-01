@@ -189,24 +189,13 @@ const NO_FOLDER: &str =
 const NO_HOME: &str = "maki does not know the home of a container, name the folder in full";
 const WORKS_AGAIN: &str = "the session works again, so it stays in its folder";
 const CWD_GONE: &str = "read the current directory";
-/// The process group of a redial the host did not answer yet, 0 for none.
-static LOGGING_IN: AtomicI32 = AtomicI32::new(0);
 /// The command that runs, 0 for none.
 static LINK_PID: AtomicI32 = AtomicI32::new(0);
 
-/// For a process that is about to exit, which runs no destructor. A command the
-/// host answered ends with its input, but an ssh that still logs in has no
-/// terminal to hang up on it and would try on by itself.
-pub fn stop_login() {
-    let group = LOGGING_IN.swap(0, Ordering::AcqRel).cast_unsigned();
-    if group != 0 {
-        sigkill_process_group(group);
-    }
-}
-
-/// For the TUI as it exits, which said all it had to. An ssh whose network is gone would
-/// stay until it noticed that itself.
-fn hang_up() {
+/// For a process that is about to exit, which runs no destructor. A TUI said all it had to by
+/// then. An ssh that still logs in has no terminal to hang up on it and would try on by itself,
+/// and one whose network is gone would stay until it noticed that.
+pub fn hang_up() {
     if let Some(command) = Pid::from_raw(LINK_PID.swap(0, Ordering::AcqRel)) {
         kill_link(command);
     }
@@ -949,9 +938,6 @@ impl Dialer for CommandDialer {
         };
         if let Some(pid) = command.id() {
             LINK_PID.store(pid.cast_signed(), Ordering::Release);
-            if is_redial {
-                LOGGING_IN.store(pid.cast_signed(), Ordering::Release);
-            }
         }
         let words = Words {
             host: self.way.host().to_owned(),
@@ -1177,10 +1163,7 @@ impl AsyncRead for CommandOutput {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.output).poll_read(cx, buf);
-        if !self.answered && is_of_maki(&buf.filled()[before..]) {
-            self.answered = true;
-            LOGGING_IN.store(0, Ordering::Release);
-        }
+        self.answered = self.answered || is_of_maki(&buf.filled()[before..]);
         polled
     }
 }
@@ -1199,7 +1182,6 @@ impl Drop for CommandOutput {
             kill_link(pid);
         }
         let _ = command.start_kill();
-        LOGGING_IN.store(0, Ordering::Release);
         if let Some(pid) = command.id() {
             // A later one may run by now.
             let (own, none) = (pid.cast_signed(), 0);
@@ -1687,7 +1669,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         timeout(GUARD, up).await.expect(NOT_DIALED).unwrap();
 
         match exits {
-            true => stop_login(),
+            true => hang_up(),
             false => drop(dialed.0),
         }
 

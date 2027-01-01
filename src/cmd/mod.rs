@@ -18,7 +18,7 @@ mod tui;
 mod usage;
 
 #[cfg(unix)]
-pub use attach::stop_login;
+pub use attach::hang_up;
 
 use std::env;
 use std::net::SocketAddr;

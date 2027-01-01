@@ -99,7 +99,7 @@ async fn exit(code: i32) -> ! {
 
 fn exit_at_once(code: i32) -> ! {
     #[cfg(unix)]
-    cmd::stop_login();
+    cmd::hang_up();
     std::process::exit(code)
 }
 
