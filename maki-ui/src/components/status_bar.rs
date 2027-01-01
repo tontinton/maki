@@ -29,6 +29,7 @@ const FAST_LABEL: &str = " [fast]";
 const WORKFLOW_LABEL: &str = " [workflow]";
 const RESTRICTED_LABEL: &str = " [restricted]";
 const YOLO_LABEL: &str = " [yolo]";
+const AUTO_SCROLL_PAUSED_LABEL: &str = " auto-scroll paused · ctrl+alt+g";
 const YOLO_DIM_FACTOR: f32 = 0.15;
 
 pub struct UsageStats {
@@ -201,7 +202,7 @@ impl StatusBar {
 
         if !ctx.auto_scroll {
             left_spans.push(Span::styled(
-                " auto-scroll paused",
+                AUTO_SCROLL_PAUSED_LABEL,
                 theme::current().status_dim,
             ));
         }
@@ -452,6 +453,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::components::keybindings::key;
     use crate::repaint::expect::QUIET;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -553,6 +555,15 @@ mod tests {
         ctx.restricted = restricted;
 
         draw(&ctx).contains(RESTRICTED_LABEL.trim())
+    }
+
+    #[test_case(false => true  ; "scrolled_up_names_the_key")]
+    #[test_case(true  => false ; "at_the_bottom_stays_quiet")]
+    fn the_bar_names_the_key_that_resumes_auto_scroll(auto_scroll: bool) -> bool {
+        let mut ctx = context(&Status::Idle, None, false, false);
+        ctx.auto_scroll = auto_scroll;
+
+        draw(&ctx).contains(&key::SCROLL_BOTTOM.label.to_lowercase())
     }
 
     #[test]
