@@ -25,7 +25,6 @@ use tokio::time::{timeout, timeout_at};
 use crate::agent_autocmd::HostEvent;
 use crate::api::keymap::{KeybindTicket, KeymapReader};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
-use crate::api::session::SessionSnapshotFn;
 use crate::api::slot::{LayeredTools, PLAN_FORM_ACTIONS_SLOT, PLAN_FORM_SLOT};
 use crate::api::ui::marks::InputRulesReader;
 use crate::api::util::command::{
@@ -1360,23 +1359,10 @@ impl EventHandle {
         });
     }
 
-    /// Headless hosts register each session they run, so `maki.session.read`
-    /// has something to answer with instead of "no interactive UI attached".
-    /// The registration lasts until the session's `SessionEnd` handlers ran.
-    /// {focused} answers an id-less read from outside any session's callbacks,
-    /// so only a host that runs one session sets it. The UI registers nothing
-    /// and answers through its event loop, which owns the live runtimes.
-    pub fn install_session_snapshot(
-        &self,
-        session: MakiId,
-        provider: SessionSnapshotFn,
-        focused: bool,
-    ) {
-        let _ = self.tx.send(Request::InstallSessionSnapshot {
-            session,
-            provider,
-            focused,
-        });
+    /// Who answers `maki.session.read` and `maki.session.current` in a process without a UI to
+    /// ask. Queued, so ask for it ahead of the first session.
+    pub fn attach_session_host(&self, asks: UnboundedSender<UiAction>) {
+        let _ = self.tx.send(Request::AttachSessionHost(asks));
     }
 
     /// Fires `SessionEnd` and kills the jobs of each session. Call it from every
@@ -1449,6 +1435,8 @@ impl EventHandle {
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Wake, Waker};
+
     use super::*;
     use crate::api::keymap::{
         CursorShape, CursorStyle, InputMode, InputSnapshot, TAKEN_ERR, UNKNOWN_CURSOR_SHAPE_ERR,
@@ -1515,32 +1503,29 @@ mod tests {
         assert!(host.load_source("later", "return {}").is_err());
     }
 
+    /// Wakes as the sender the VM holds drops, on the thread that drops it.
     struct RuntimeProbe(SyncSender<bool>);
 
-    impl Drop for RuntimeProbe {
-        fn drop(&mut self) {
+    impl Wake for RuntimeProbe {
+        fn wake(self: Arc<Self>) {
             let _ = self.0.send(Handle::try_current().is_ok());
         }
     }
 
-    /// A session snapshot provider is the one Rust value a test can hand the
+    /// The way to a session host is the one Rust value a test can hand the
     /// VM, and it drops with the VM. Loading the builtins is a round trip on
-    /// the lane the install request takes, so it is installed before the
+    /// the lane the attach request takes, so it is attached before the
     /// priority-lane `Shutdown`; it also checks that no bundled plugin keeps
     /// the VM open past the host.
     #[test]
     fn the_vm_closes_inside_the_runtime_when_the_host_drops() {
         let (seen_tx, seen_rx) = sync_channel(1);
-        let probe = RuntimeProbe(seen_tx);
+        let probe = Waker::from(Arc::new(RuntimeProbe(seen_tx)));
+        let (asks, mut asked) = unbounded_channel();
+        let closed = asked.poll_recv(&mut Context::from_waker(&probe));
+        assert!(closed.is_pending());
         let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
-        host.event_handle().install_session_snapshot(
-            MakiId::generate(),
-            Box::new(move || {
-                let _ = &probe;
-                Ok(serde_json::Value::Null)
-            }),
-            true,
-        );
+        host.event_handle().attach_session_host(asks);
         host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()))
             .unwrap();
 

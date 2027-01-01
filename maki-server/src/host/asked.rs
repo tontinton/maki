@@ -202,6 +202,22 @@ impl LocalHost {
         None
     }
 
+    /// For a process that runs one session and has no UI: a plugin that names none means
+    /// `session`.
+    pub fn runs_only(&self, session: &SessionId) {
+        if let Ok(session) = session_ref(session) {
+            self.registry.looked_at.send_replace(Some(session.id()));
+        }
+    }
+
+    /// Why an ask about the session on screen has no answer.
+    fn nobody_looks(&self) -> &'static str {
+        match self.plugins {
+            Some(_) => NOBODY_LOOKS,
+            None => NO_UI_ERR,
+        }
+    }
+
     /// One of a session that is not live is dropped, and a window then reads as closed.
     fn show(&self, asker: &Asker, action: UiAction) {
         if let Ok(hosted) = self.live_of(asker) {
@@ -210,17 +226,18 @@ impl LocalHost {
     }
 
     fn live_of(&self, asker: &Asker) -> Result<Hosted, String> {
-        let id = asker.session.ok_or(NOBODY_LOOKS)?;
+        let id = asker.session.ok_or_else(|| self.nobody_looks())?;
         self.registry.find(id).ok_or_else(|| NOT_LIVE.into())
     }
 
-    /// A read of the live session.
-    async fn look<T: Send + 'static>(
+    /// A read of the live session, which has all that the plugin may ask about by then.
+    pub(super) async fn look<T: Send + 'static>(
         &self,
         asker: &Asker,
         look: impl FnOnce(&Driver) -> T + Send + 'static,
     ) -> Result<T, String> {
         let hosted = self.live_of(asker)?;
+        drop(hosted.passing.lock().await);
         hosted.look(&hosted.name, look).await.map_err(said)
     }
 
@@ -270,7 +287,10 @@ impl LocalHost {
 
     async fn session(self, asker: Asker, req: SessionRequest) -> UiReply {
         match req {
-            SessionRequest::Current => Ok(json!(asker.session.ok_or(NOBODY_LOOKS)?)),
+            SessionRequest::Current => {
+                let current = asker.session.ok_or_else(|| self.nobody_looks())?;
+                Ok(json!(current))
+            }
             SessionRequest::List => {
                 let folder = self.look(&asker, Driver::folder).await?;
                 let storage = self.params.storage.clone();
@@ -319,8 +339,9 @@ impl LocalHost {
                 if self.live_of(&asker).is_ok() {
                     return self.look(&asker, Driver::snapshot).await?;
                 }
-                let stored = self.stored(&asker).await?;
-                serde_json::to_value(SessionSnapshot::stored(&stored)).map_err(said)
+                let id = asker.session.ok_or_else(|| self.nobody_looks())?;
+                let stored = SessionSnapshot::unhosted(id, self.params.storage.clone());
+                serde_json::to_value(stored.await?).map_err(said)
             }
             SessionRequest::Prompt { id, text } => {
                 let asker = asker.about(id.as_deref())?;

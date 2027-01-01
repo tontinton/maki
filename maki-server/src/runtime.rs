@@ -31,7 +31,7 @@ use maki_providers::model::Model;
 use maki_storage::id::SessionRef;
 use maki_storage::usage::UsageLog;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::lua::{LuaHost, LuaSession};
@@ -43,7 +43,7 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 pub(crate) struct RuntimeParams {
     pub(crate) setup: SessionSetup,
     pub(crate) policy: Policy,
-    /// The mode the session opens in, which plugins read until a switch.
+    /// The mode the session opens in.
     pub(crate) mode: AgentMode,
     /// `None` runs the session without plugins hearing of it, and its runs
     /// without prompt slots.
@@ -73,7 +73,12 @@ pub(crate) struct SessionRuntime {
     reader: JoinHandle<()>,
     lua: Option<LuaSession>,
     steering: Arc<Steering>,
+    /// See [`Self::passing`].
+    passing: Passing,
 }
+
+/// Held while one event goes to the plugins and on to the host.
+pub(crate) type Passing = Arc<AsyncMutex<()>>;
 
 /// What prompts must agree on to share a run: the sender, whose name the run
 /// goes by, and the agent's [`BatchKey`].
@@ -212,16 +217,7 @@ impl SessionRuntime {
             usage,
             ends_without_model,
         } = params;
-        // Before the session starts, so the snapshot is installed ahead of
-        // every event it folds.
-        let lua = lua.map(|host| {
-            host.open(
-                setup.resumed.id.clone(),
-                setup.initial_wd.to_string_lossy().into_owned(),
-                setup.model.spec(),
-                &mode,
-            )
-        });
+        let lua = lua.map(|host| host.open(setup.resumed.id.clone()));
         let (stop, token) = setup.stop.child();
         setup.stop = token;
         let steering = Arc::<Steering>::default();
@@ -239,7 +235,8 @@ impl SessionRuntime {
             ends_without_model,
         })
         .await;
-        let (reader, answered, events) = Reader::spawn(events, lua.clone());
+        let passing = Passing::default();
+        let (reader, answered, events) = Reader::spawn(events, lua.clone(), Arc::clone(&passing));
         (
             Self {
                 handle,
@@ -248,9 +245,16 @@ impl SessionRuntime {
                 reader,
                 lua,
                 steering,
+                passing,
             },
             events,
         )
+    }
+
+    /// Whoever took it once has the host know every event a plugin heard of by then, as a
+    /// handler that asks the host about its event can be faster than the event.
+    pub(crate) fn passing(&self) -> Passing {
+        Arc::clone(&self.passing)
     }
 
     /// Where the host offers the run in flight what it may take.
@@ -327,11 +331,7 @@ impl SessionRuntime {
         self.handle.model_tx.send(model).map_err(|_| SessionClosed)
     }
 
-    /// Plugins read the mode switched to as well.
     pub(crate) fn switch_mode(&self, mode: AgentMode) {
-        if let Some(lua) = &self.lua {
-            lua.switch_mode(&mode);
-        }
         self.handle.switch_mode(mode);
     }
 
@@ -463,6 +463,7 @@ impl Reader {
     fn spawn(
         events: SessionEvents,
         lua: Option<LuaSession>,
+        passing: Passing,
     ) -> (JoinHandle<()>, watch::Receiver<InputId>, RuntimeEvents) {
         let (answered, answered_rx) = watch::channel(0);
         let (out, out_rx) = unbounded_channel();
@@ -474,14 +475,15 @@ impl Reader {
             out,
         };
         (
-            tokio::spawn(reader.run()),
+            tokio::spawn(reader.run(passing)),
             answered_rx,
             RuntimeEvents(out_rx),
         )
     }
 
-    async fn run(mut self) {
+    async fn run(mut self, passing: Passing) {
         while let Some(envelope) = self.events.next().await {
+            let _passing = passing.lock().await;
             #[cfg(any(test, feature = "testing"))]
             if let Some(lua) = &self.lua {
                 lua.tell_observer(&envelope);
@@ -556,9 +558,8 @@ mod tests {
     use maki_config::SessionDefaults;
     use maki_config::project::{self, TrustMode};
     use maki_config::providers::Protocol;
-    use maki_lua::session_snapshot::STATUS_IDLE;
+    use maki_lua::PluginHost;
     use maki_lua::test_support::runtime;
-    use maki_lua::{EventHandle, PluginHost};
     use maki_protocol::ExcludedTools;
     use maki_providers::model::ModelTier;
     use maki_providers::plugin::{
@@ -570,6 +571,7 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::task::yield_now;
 
     use super::*;
 
@@ -601,7 +603,7 @@ maki.api.create_autocmd("TurnStart", { callback = function()
 end })
 maki.api.create_autocmd("TurnEnd", { callback = function(ev)
   local session = maki.session.read()
-  log[#log + 1] = string.format("TurnEnd:%s:%s:%s", ev.data.reason, session.status,
+  log[#log + 1] = string.format("TurnEnd:%s:%s", ev.data.reason,
     tostring(session.id == ev.data.session_id))
 end })
 maki.api.create_autocmd("SessionEnd", { callback = function(ev)
@@ -634,6 +636,9 @@ maki.api.register_tool({
         "a keep-alive session must run a woken turn once its input ended";
     const AGENT_SENDS_ON: &str =
         "a frontend that stopped reading must not fail what the agent sends";
+    const PASSED_UNHELD: &str = "a read could miss the event its handler heard of";
+    /// More than the reader needs to pass on what it has.
+    const ROUNDS: usize = 100;
     const FIRST_ITEM: &str = "k-1";
     const SECOND_ITEM: &str = "k-2";
     const TAKEN_TWICE: &str = "a take empties the offer";
@@ -792,7 +797,7 @@ maki.api.register_tool({
 
     /// What [`LISTENER`] logs for a run whose `TurnEnd` read its own session.
     fn own_turn_end() -> String {
-        format!("TurnEnd:{MAX_TURNS_REASON}:{STATUS_IDLE}:true")
+        format!("TurnEnd:{MAX_TURNS_REASON}:true")
     }
 
     fn own_turn() -> String {
@@ -820,8 +825,8 @@ maki.api.register_tool({
         panic!("the session ended before its run started");
     }
 
-    /// Runs [`LISTENER`] with no UI to answer a read no session answers, so
-    /// such a read fails rather than waits.
+    /// Runs [`LISTENER`] with no UI and no session host, so a read answers with what the
+    /// session publishes or fails, and never waits. What a host answers is tested with it.
     struct Listening {
         /// The VM lives as long as this does.
         _plugins: PluginHost,
@@ -829,13 +834,13 @@ maki.api.register_tool({
         lua: LuaHost,
     }
 
-    fn listening(host: fn(EventHandle) -> LuaHost) -> Listening {
+    fn listening() -> Listening {
         let registry = Arc::new(ToolRegistry::new());
         let mut plugins = PluginHost::new(Arc::clone(&registry)).unwrap();
         drop(plugins.take_ui_action_rx());
         plugins.load_source(LISTENER_PLUGIN, LISTENER).unwrap();
         Listening {
-            lua: host(plugins.event_handle()),
+            lua: LuaHost::shared(plugins.event_handle()),
             _plugins: plugins,
             registry,
         }
@@ -882,10 +887,9 @@ maki.api.register_tool({
         questions: QuestionMode,
         ending: Ending,
     ) {
-        let (host, model, reason): (fn(EventHandle) -> LuaHost, _, _) = match ending {
-            Ending::EndInput => (LuaHost::sole, scripted(), SessionEndReason::Completed),
+        let (model, reason) = match ending {
+            Ending::EndInput => (scripted(), SessionEndReason::Completed),
             Ending::Close => (
-                LuaHost::shared,
                 model(STALLED_SLUG, STALLED_MODEL_ID),
                 SessionEndReason::Delete,
             ),
@@ -894,7 +898,7 @@ maki.api.register_tool({
             _plugins,
             registry,
             lua,
-        } = listening(host);
+        } = listening();
         let tmp = TempDir::new().unwrap();
 
         let log = runtime().block_on(async {
@@ -925,7 +929,7 @@ maki.api.register_tool({
             _plugins,
             registry,
             lua,
-        } = listening(LuaHost::shared);
+        } = listening();
         let tmp = TempDir::new().unwrap();
 
         let log = runtime().block_on(async {
@@ -956,7 +960,7 @@ maki.api.register_tool({
             _plugins,
             registry,
             lua,
-        } = listening(LuaHost::shared);
+        } = listening();
         let tmp = TempDir::new().unwrap();
         let policy = policy(BackgroundMode::Blocking, QuestionMode::Excluded);
 
@@ -1006,7 +1010,7 @@ maki.api.register_tool({
             _plugins,
             registry,
             lua,
-        } = listening(LuaHost::sole);
+        } = listening();
         let tmp = TempDir::new().unwrap();
 
         let log = runtime().block_on(async {
@@ -1067,6 +1071,22 @@ maki.api.register_tool({
             reason: DoneReason::EndTurn,
         }));
         assert_eq!(*answered_rx.borrow(), expected);
+    }
+
+    /// Whoever takes the lock has to find the event on its way to the host.
+    #[tokio::test]
+    async fn an_event_is_passed_on_under_the_lock() {
+        let (guard, events) = event_stream();
+        let passing = Passing::default();
+        let held = passing.lock().await;
+        let (_reader, _answered, mut passed) = Reader::spawn(events, None, Arc::clone(&passing));
+        guard.sender(RUN_ID).send(AgentEvent::Nudge).unwrap();
+        for _ in 0..ROUNDS {
+            yield_now().await;
+        }
+        assert!(passed.next().now_or_never().is_none(), "{PASSED_UNHELD}");
+        drop(held);
+        assert!(passed.next().await.is_some());
     }
 
     fn offered(items: &[&str]) -> Vec<(QueueItemId, AgentInput)> {

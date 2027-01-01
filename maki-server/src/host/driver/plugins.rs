@@ -65,7 +65,10 @@ impl Driver {
     }
 
     pub(in crate::host) fn is_looked_at(&self) -> bool {
-        self.ui.as_ref().is_some_and(|ui| ui.is_looked_at())
+        match &self.ui {
+            Some(ui) => ui.is_looked_at(),
+            None => self.registration.looked_at() == self.chat(),
+        }
     }
 
     /// Whether somebody shows what a plugin of `client` asks for, see [`Windows::whom`].
@@ -88,7 +91,7 @@ impl Driver {
     pub(in crate::host) fn status(&self) -> Status {
         let view = &self.log.view;
         let asked = view.asks.first().map(|asked| attention(&asked.ask));
-        let is_working = self.is_busy() || view.plan_offer == PlanOffer::Reading;
+        let is_working = self.is_at_work() || view.plan_offer == PlanOffer::Reading;
         let plan_waits = !is_working && self.awaits_plan_answer();
         let waits = |window: &OpenWindow| window.config.visible && window.config.needs_input;
         let attention = asked
@@ -128,16 +131,22 @@ impl Driver {
         })
     }
 
+    /// What `maki.session.read` answers of a live session. A model nobody can resolve, like
+    /// one of a provider that is gone, keeps its name and the window the last turn told.
     pub(in crate::host) fn snapshot(&self) -> UiReply {
         let stored = self.recorder.session().ok_or(NOT_STORED)?;
         let view = &self.log.view;
-        let model = self.model()?;
-        let settings = chat_options(&self.defaults).clamped(&model);
+        let config = view.config.as_ref().ok_or(super::NO_CONFIG)?;
+        let model = self.model().ok();
+        let asked = chat_options(&self.defaults);
+        let settings = model.as_ref().map_or(asked, |model| asked.clamped(model));
+        let context = view.context.as_ref();
+        let window = model.map(|model| model.context_window);
         let is_prompt = |work: &QueuedWork| matches!(work, QueuedWork::Prompt { .. });
         let waiting = view.queue.iter().filter(|item| is_prompt(&item.work));
         let snapshot = SessionSnapshot {
             title: Some(self.shown_title()),
-            model: model.spec(),
+            model: config.model.clone(),
             mode: self.mode_name(),
             thinking: Some(settings.thinking.to_string()),
             fast: Some(settings.fast),
@@ -146,8 +155,8 @@ impl Driver {
             queue: Some(SessionQueueSnapshot {
                 count: waiting.count(),
             }),
-            context_size: view.context.as_ref().and_then(|it| it.size).unwrap_or(0),
-            context_window: Some(model.context_window),
+            context_size: context.and_then(|it| it.size).unwrap_or(0),
+            context_window: window.or(context.map(|it| it.window)),
             cost: view.root.totals.cost,
             ..SessionSnapshot::stored(&stored)
         };
@@ -203,9 +212,7 @@ impl Driver {
     /// connection it leads to.
     pub(in crate::host) fn model(&self) -> Result<Model, String> {
         let config = self.log.view.config.as_ref().ok_or(super::NO_CONFIG)?;
-        let slot = self
-            .runtime()
-            .and_then(|it| it.connection().borrow().clone());
+        let slot = self.connection.borrow().clone();
         let connected = slot.map(|slot| slot.model.clone());
         let model = match connected.filter(|model| model.spec() == config.model) {
             Some(model) => model,
@@ -289,5 +296,316 @@ impl Driver {
             })
         });
         [main].into_iter().chain(listed).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+    use std::time::Duration;
+
+    use futures::FutureExt;
+    use maki_agent::tools::ToolRegistry;
+    use maki_agent::tools::test_support::stub_ctx;
+    use maki_agent::{AgentMode, ToolOutput};
+    use maki_lua::session_snapshot::STATUS_STORED;
+    use maki_lua::{Interaction, NO_UI_ERR, PluginHost};
+    use maki_protocol::{
+        AskKinds, BackgroundMode, ClientInfo, ClientKind, Command, CommandKey, ConfigChange,
+        ExcludedTools, OpenSession, Policy, PromptInput, QuestionMode, SessionApi, SessionEvent,
+        SessionId, StartConfig, Subscriber,
+    };
+    use maki_storage::StateDir;
+    use tempfile::TempDir;
+    use test_case::test_case;
+    use tokio::task::yield_now;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::host::asked::Asker;
+    use crate::host::{HostParams, HostSettings, LocalHost, PluginUi, mint};
+    use crate::lua::LuaHost;
+    use crate::testing::{ScriptedProvider, ScriptedStack, Turn, Watch};
+
+    const PLUGIN: &str = "reads";
+    const READ: &str = "read_session";
+    const HEARD: &str = "read_heard";
+    /// Reads from a call, from the end of each turn and from the end of the session.
+    const READS: &str = r#"
+local heard = {}
+for _, event in ipairs({ "TurnEnd", "SessionEnd" }) do
+  maki.api.create_autocmd(event, { callback = function(ev)
+    local read = assert(maki.session.read())
+    assert(read.id == ev.data.session_id)
+    read.event = event
+    heard[#heard + 1] = read
+  end })
+end
+maki.api.register_tool({
+  name = "read_session",
+  description = "reads a session, its own if none is named",
+  schema = { type = "object", properties = { session = { type = "string" } } },
+  audiences = { "main" },
+  handler = function(input)
+    local read, err = maki.session.read({ session = input.session })
+    return (maki.json.encode(read or { error = err }))
+  end,
+})
+maki.api.register_tool({
+  name = "read_heard",
+  description = "what the handlers read",
+  schema = { type = "object", properties = {} },
+  audiences = { "main" },
+  handler = function() return (maki.json.encode({ heard = heard })) end,
+})
+"#;
+    const CLIENT: &str = "read-tests";
+    const PROMPT: &str = "go";
+    const REPLY: &str = "done";
+    const CALL: &str = "toolu_read";
+    /// The model resolves it, unlike the one a session here opens on.
+    const SWITCHED_TO: &str = "anthropic/claude-sonnet-4-6";
+    const THINKING: &str = "high";
+    const LONG_WAIT_MS: u64 = 3_600_000;
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+    const HUNG: &str = "the test hung: what it waited for never came";
+    /// More than a look takes to go to the driver and back.
+    const ROUNDS: usize = 100;
+    const TOO_FAST: &str = "a read went ahead of the event its handler heard of";
+    const NO_OUTPUT: &str = "the call has an output";
+
+    struct Rig {
+        host: LocalHost,
+        registry: Arc<ToolRegistry>,
+        _plugins: PluginHost,
+        cwd: TempDir,
+        _state: TempDir,
+    }
+
+    impl Rig {
+        fn new(turns: Vec<Turn>, has_ui: bool) -> Self {
+            let (cwd, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let registry = Arc::new(ToolRegistry::new());
+            let interaction = match has_ui {
+                true => Interaction::Clients,
+                false => Interaction::None,
+            };
+            let mut plugins = PluginHost::start(Arc::clone(&registry), interaction, true).unwrap();
+            plugins.load_source(PLUGIN, READS).unwrap();
+            let provider = ScriptedProvider::new(turns);
+            let stack = ScriptedStack::with_registry(provider, Arc::clone(&registry));
+            let storage = StateDir::from_path(state.path().to_path_buf());
+            let host = LocalHost::new(HostParams {
+                lua: Some(LuaHost::shared(plugins.event_handle())),
+                ui: PluginUi::of(&mut plugins, None),
+                settings: HostSettings {
+                    has_plugin_ui: has_ui,
+                    ..HostSettings::default()
+                },
+                ..HostParams::new(Arc::new(stack), storage)
+            });
+            Self {
+                host,
+                registry,
+                _plugins: plugins,
+                cwd,
+                _state: state,
+            }
+        }
+
+        async fn open(&self, background: BackgroundMode) -> (SessionId, Watch) {
+            let open = OpenSession::New {
+                id: None,
+                cwd: self.cwd.path().to_path_buf(),
+                policy: Policy {
+                    background,
+                    questions: QuestionMode::Excluded,
+                    tools: ExcludedTools::default(),
+                },
+                config: StartConfig::default(),
+                mcp_servers: Vec::new(),
+            };
+            let session = self.host.open(open).await.unwrap().id;
+            let subscriber = Subscriber {
+                asks: AskKinds::default(),
+                client: ClientInfo {
+                    name: CLIENT.into(),
+                    version: CLIENT.into(),
+                    kind: ClientKind::Print,
+                },
+            };
+            let watch = Watch::attach(&self.host, &session, subscriber).await;
+            (session, watch)
+        }
+
+        async fn send(&self, watch: &Watch, command: Command) {
+            let sent = self.host.send(&watch.id, CommandKey(mint()), command);
+            sent.await.unwrap();
+        }
+
+        /// Has the plugin run `tool` for no session.
+        async fn run(&self, tool: &str, input: Value) -> Value {
+            let entry = self.registry.get(tool).unwrap();
+            let call = entry.tool.parse(&input).unwrap();
+            let ctx = stub_ctx(&AgentMode::Build);
+            let ran = timeout(HANG_GUARD, call.execute(&ctx)).await.expect(HUNG);
+            parsed(&ran.output.unwrap())
+        }
+
+        async fn read(&self, session: &SessionId) -> Value {
+            self.run(READ, json!({ "session": session.0 })).await
+        }
+
+        /// What the handlers read, once `count` of them did.
+        async fn heard(&self, count: usize) -> Vec<Value> {
+            let heard = async {
+                loop {
+                    let told = self.run(HEARD, json!({})).await;
+                    if let Some(heard) = told["heard"].as_array().filter(|it| it.len() >= count) {
+                        return heard.clone();
+                    }
+                }
+            };
+            timeout(HANG_GUARD, heard).await.expect(HUNG)
+        }
+    }
+
+    fn parsed(output: &ToolOutput) -> Value {
+        serde_json::from_str(&output.as_text()).unwrap()
+    }
+
+    fn prompt() -> Command {
+        let input = PromptInput {
+            text: PROMPT.into(),
+            images: Vec::new(),
+        };
+        Command::Prompt { input }
+    }
+
+    fn input_of(read: &Value) -> Option<u64> {
+        read["usage"]["input_tokens"].as_u64()
+    }
+
+    async fn ended(watch: &mut Watch) {
+        let end = watch.find(|told| {
+            let is_end = matches!(told.event, SessionEvent::SessionEnded { .. });
+            is_end.then_some(())
+        });
+        timeout(HANG_GUARD, end).await.expect(HUNG);
+    }
+
+    #[test_case(true ; "in_a_ui")]
+    #[test_case(false ; "without_one")]
+    #[tokio::test]
+    async fn a_read_after_a_model_switch_names_the_new_model(has_ui: bool) {
+        let rig = Rig::new(Vec::new(), has_ui);
+        let (session, watch) = rig.open(BackgroundMode::Detached).await;
+        let model = ConfigChange::Model {
+            model: SWITCHED_TO.into(),
+        };
+        let thinking = ConfigChange::Thinking {
+            thinking: Some(THINKING.into()),
+        };
+        for change in [model, thinking] {
+            rig.send(&watch, Command::Config { change }).await;
+        }
+
+        let read = rig.read(&session).await;
+
+        assert_eq!(read["model"], SWITCHED_TO, "{read}");
+        assert_eq!(read["thinking"], THINKING, "{read}");
+        assert_eq!(read["fast"], false, "{read}");
+        assert_eq!(read["queue"]["count"], 0, "{read}");
+        assert_eq!(read["status"], STATUS_IDLE, "{read}");
+    }
+
+    /// Each frontend with a policy of its own, and with the end it gives its session.
+    #[test_case(BackgroundMode::Blocking, true ; "print")]
+    #[test_case(BackgroundMode::KeepAlive { wait_ms: LONG_WAIT_MS }, true ; "sdk")]
+    #[test_case(BackgroundMode::Detached, false ; "acp")]
+    #[tokio::test]
+    async fn a_handler_reads_the_totals_of_the_turn_that_ended(
+        background: BackgroundMode,
+        ends_input: bool,
+    ) {
+        let rig = Rig::new(vec![Turn::Text(REPLY), Turn::Text(REPLY)], false);
+        let (session, mut watch) = rig.open(background).await;
+        rig.send(&watch, prompt()).await;
+        rig.heard(1).await;
+        rig.send(&watch, prompt()).await;
+        match ends_input {
+            true => rig.send(&watch, Command::EndInput).await,
+            false => {
+                rig.heard(2).await;
+                rig.host.close(session.clone()).await.unwrap();
+            }
+        }
+        ended(&mut watch).await;
+
+        let heard = rig.heard(3).await;
+        let events: Vec<_> = heard.iter().map(|read| &read["event"]).collect();
+        assert_eq!(events, ["TurnEnd", "TurnEnd", "SessionEnd"]);
+        let spent = watch.view.root.totals.usage.input;
+        let inputs: Vec<_> = heard.iter().map(input_of).collect();
+        assert_eq!(inputs, [Some(spent / 2), Some(spent), Some(spent)]);
+        for read in &heard {
+            assert_eq!(read["status"], STATUS_IDLE, "{read}");
+            assert_eq!(read["queue"]["count"], 0, "{read}");
+        }
+        let stored = rig.read(&session).await;
+        assert_eq!(stored["status"], STATUS_STORED, "{stored}");
+        assert_eq!(input_of(&stored), Some(spent));
+    }
+
+    #[tokio::test]
+    async fn a_call_reads_its_own_session_at_work() {
+        let script = vec![Turn::tool(CALL, READ, json!({})), Turn::Text(REPLY)];
+        let rig = Rig::new(script, false);
+        let (session, mut watch) = rig.open(BackgroundMode::Blocking).await;
+        rig.send(&watch, prompt()).await;
+        timeout(HANG_GUARD, watch.run_ended()).await.expect(HUNG);
+
+        let mut calls = watch.view.root.calls.values();
+        let output = calls.find_map(|state| state.call.output.as_deref());
+        let read = parsed(output.expect(NO_OUTPUT));
+        assert_eq!(read["id"], session.0.as_str(), "{read}");
+        assert_eq!(read["status"], STATUS_WORKING, "{read}");
+    }
+
+    /// Code that runs for no session, as a timer does, means the one session of its process.
+    /// ACP runs many, and none of them stands in.
+    #[tokio::test]
+    async fn a_read_for_no_session_is_about_the_only_one() {
+        let rig = Rig::new(Vec::new(), false);
+        let (session, _watch) = rig.open(BackgroundMode::Blocking).await;
+        let read = rig.run(READ, json!({})).await;
+        assert_eq!(read["error"], NO_UI_ERR, "{read}");
+
+        rig.host.runs_only(&session);
+
+        let read = rig.run(READ, json!({})).await;
+        assert_eq!(read["id"], session.0.as_str(), "{read}");
+        assert_eq!(read["focused"], true, "{read}");
+    }
+
+    /// Plugins hear of an event a moment ahead of the driver.
+    #[tokio::test]
+    async fn a_read_waits_for_the_event_that_is_on_its_way() {
+        let rig = Rig::new(Vec::new(), false);
+        let (session, _watch) = rig.open(BackgroundMode::Blocking).await;
+        let id = session_ref(&session).unwrap().id();
+        let asker = Asker {
+            session: Some(id),
+            client: None,
+        };
+        let hosted = rig.host.registry.find(id).unwrap();
+        let passing = hosted.passing.lock().await;
+        let mut look = pin!(rig.host.look(&asker, Driver::status));
+        for _ in 0..ROUNDS {
+            assert!(look.as_mut().now_or_never().is_none(), "{TOO_FAST}");
+            yield_now().await;
+        }
+        drop(passing);
+        assert!(timeout(HANG_GUARD, look).await.expect(HUNG).is_ok());
     }
 }

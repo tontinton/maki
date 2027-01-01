@@ -5,9 +5,9 @@ use std::cell::Cell;
 use std::future::Future;
 use std::iter;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use maki_agent::AgentMode;
 use maki_agent::agent::{
@@ -25,7 +25,7 @@ use maki_lua::test_support::{
 };
 use maki_lua::{
     Permission, PlanActionOutcome, PlanFormRow, PlanMenu, PlanRowAction, PluginHost,
-    PluginPermissions, SessionEndReason, UiAction,
+    PluginPermissions, SessionEndReason, SessionRequest, UiAction,
 };
 use maki_providers::{
     CompactionMark, ContentBlock, ImageMediaType, ImageSource, Message, Role, TokenUsage,
@@ -3479,10 +3479,11 @@ fn slot_reload_semantics() {
 
 const HOSTED: &str = "hosted";
 const GONE: &str = "gone";
+const ASKED_OTHERWISE: &str = "a handler reads on behalf of the session of its event";
 
 /// Several sessions share one host, as under ACP, and none is focused: a
-/// handler's id-less read answers for the session its event is about, and a
-/// session that ended answers from its host no more.
+/// handler's id-less read asks for the session its event is about, and it
+/// asks each time, so one that ended answers no more.
 #[tokio::test]
 async fn a_handler_reads_the_session_its_event_is_about() {
     let (reg, mut host) = host();
@@ -3502,10 +3503,27 @@ end }})
     load(&host, "reader", &reader);
     let handle = host.event_handle();
     let sessions = [MakiId::generate(), MakiId::generate()];
-    for session in sessions {
-        let snapshot = serde_json::json!({ "id": session.to_string() });
-        handle.install_session_snapshot(session, Box::new(move || Ok(snapshot.clone())), false);
-    }
+    let live = Arc::new(Mutex::new(Vec::from(sessions)));
+    let (asks, mut asked) = unbounded_channel();
+    handle.attach_session_host(asks);
+    let known = Arc::clone(&live);
+    tokio::spawn(async move {
+        while let Some(action) = asked.recv().await {
+            let UiAction::Session {
+                session: Some(asker),
+                req: SessionRequest::Read { id: Some(id) },
+                reply_tx,
+                ..
+            } = action
+            else {
+                panic!("{ASKED_OTHERWISE}");
+            };
+            assert_eq!(id, asker.to_string());
+            let is_live = known.lock().unwrap().contains(&asker);
+            let reply = is_live.then(|| serde_json::json!({ "id": id }));
+            let _ = reply_tx.send(reply.ok_or_else(|| GONE.to_owned()));
+        }
+    });
     let reply = Message::user(PAYLOAD_VALUE.into());
     let turn = |session: &MakiId| {
         handle.fire(
@@ -3527,6 +3545,7 @@ end }})
     handle
         .end_sessions([sessions[0]], SessionEndReason::Delete)
         .await;
+    live.lock().unwrap().retain(|id| *id != sessions[0]);
     turn(&sessions[0]);
     handle.dispatched().await;
 

@@ -1,29 +1,25 @@
-//! What plugins see of a session, under every frontend. `maki.session.read`
-//! answers from the runtime's own fold, each event fires its autocmds on
-//! behalf of the session, and an ended session runs its `SessionEnd`
-//! handlers.
+//! What plugins see of a session, under every frontend. Each event fires its
+//! autocmds on behalf of the session, and an ended session runs its
+//! `SessionEnd` handlers. What a plugin reads of a session, its host answers.
 //!
 //! The plugin host forgets a session once its `SessionEnd` handlers ran, so
-//! nothing here unregisters on drop. The read provider holds only `Arc`s of
-//! plain data, so dropping it never touches the VM.
+//! nothing here unregisters on drop.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use maki_agent::headless::PromptSlots;
 use maki_agent::prompt::ResolvedPrompts;
 #[cfg(any(test, feature = "testing"))]
 use maki_agent::{AgentEvent, SessionEvents};
-use maki_agent::{AgentMode, Envelope, EventSender, RunOrigin, SessionEndReason};
+use maki_agent::{Envelope, EventSender, RunOrigin, SessionEndReason};
 use maki_lua::agent_autocmd::{self, HostEvent};
-use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
 use maki_lua::{
-    CommandCaller, EventHandle, KeybindTicket, LuaCommandInfo, MoveOutcome, RestoreItem,
+    CommandCaller, EventHandle, KeybindTicket, LuaCommandInfo, MoveOutcome, RestoreItem, UiAction,
 };
 use maki_protocol::{Ask, AskId, SessionId, SubscriptionId, ToolCallId};
 use maki_providers::provider::BoxFuture;
 use maki_storage::id::{MakiId, SessionRef};
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
 /// Hops of `maki.api.run_command` behind what the user typed.
@@ -43,28 +39,15 @@ type Listen = Arc<dyn Fn(MakiId) -> Observer + Send + Sync>;
 #[derive(Clone)]
 pub struct LuaHost {
     handle: EventHandle,
-    /// The process runs one session, so an id-less read from outside its
-    /// tool calls and event handlers means it.
-    sole: bool,
     /// See [`Self::overheard`].
     #[cfg(any(test, feature = "testing"))]
     listen: Option<Listen>,
 }
 
 impl LuaHost {
-    /// For a process that runs one session (`maki -p`, sdk mode).
-    pub fn sole(handle: EventHandle) -> Self {
-        Self {
-            sole: true,
-            ..Self::shared(handle)
-        }
-    }
-
-    /// For a process that runs many (ACP), where none is the default one.
     pub fn shared(handle: EventHandle) -> Self {
         Self {
             handle,
-            sole: false,
             #[cfg(any(test, feature = "testing"))]
             listen: None,
         }
@@ -198,46 +181,19 @@ impl LuaHost {
         handle.request_answered_click(chat, call, row, events, finished);
     }
 
-    /// An install is a queued request, so this never waits on the Lua thread.
-    pub(crate) fn open(
-        &self,
-        id: SessionRef,
-        cwd: String,
-        model: String,
-        mode: &AgentMode,
-    ) -> LuaSession {
-        let snapshot = HeadlessSnapshot::default();
-        let planning = Arc::new(AtomicBool::new(plans(mode)));
-        let session = LuaSession {
-            handle: self.handle.clone(),
-            id: id.clone(),
-            snapshot: snapshot.clone(),
-            planning: Arc::clone(&planning),
+    /// What a plugin reads of a session goes to `asks` from here on, if the process has no UI.
+    pub(crate) fn answer_by(&self, asks: UnboundedSender<UiAction>) {
+        self.handle.attach_session_host(asks);
+    }
+
+    pub(crate) fn open(&self, id: SessionRef) -> LuaSession {
+        LuaSession {
             #[cfg(any(test, feature = "testing"))]
             observer: self.listen.as_ref().map(|listen| listen(id.id())),
-        };
-        snapshot.install(
-            &self.handle,
-            HeadlessMeta {
-                id,
-                cwd,
-                model,
-                focused: self.sole,
-            },
-            move || {
-                if planning.load(Ordering::Relaxed) {
-                    MODE_PLAN
-                } else {
-                    MODE_BUILD
-                }
-            },
-        );
-        session
+            handle: self.handle.clone(),
+            id,
+        }
     }
-}
-
-fn plans(mode: &AgentMode) -> bool {
-    matches!(mode, AgentMode::Plan(_))
 }
 
 /// One session's place on the [`LuaHost`], owned by its runtime. The event
@@ -246,17 +202,12 @@ fn plans(mode: &AgentMode) -> bool {
 pub(crate) struct LuaSession {
     handle: EventHandle,
     id: SessionRef,
-    snapshot: HeadlessSnapshot,
-    planning: Arc<AtomicBool>,
     #[cfg(any(test, feature = "testing"))]
     observer: Option<Observer>,
 }
 
 impl LuaSession {
-    /// Folded in before the dispatch, so a plugin handling `TurnEnd` finds
-    /// the finished totals when it calls `maki.session.read()`.
     pub(crate) fn observe(&self, envelope: &Envelope, origin: Option<&RunOrigin>) {
-        self.snapshot.observe(envelope);
         agent_autocmd::dispatch(&self.handle, &self.id, envelope, origin);
     }
 
@@ -267,10 +218,6 @@ impl LuaSession {
             let (handle, id) = (handle.clone(), id.clone());
             Box::pin(async move { handle.collect_prompt_slots(Some(id.as_str())).await })
         })
-    }
-
-    pub(crate) fn switch_mode(&self, mode: &AgentMode) {
-        self.planning.store(plans(mode), Ordering::Relaxed);
     }
 
     /// Returns once the handlers of every event fired so far ran.

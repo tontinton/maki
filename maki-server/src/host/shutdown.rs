@@ -304,11 +304,7 @@ end }})"#
             self.host_through(Some(Arc::clone(&self.writer)), script)
         }
 
-        fn host_through(
-            &self,
-            writer: Option<Arc<StorageWriter>>,
-            script: Vec<Turn>,
-        ) -> LocalHost {
+        fn host_through(&self, writer: Option<Arc<StorageWriter>>, script: Vec<Turn>) -> LocalHost {
             let stack = ScriptedStack::new(ScriptedProvider::new(script));
             LocalHost::new(HostParams {
                 is_tui: true,

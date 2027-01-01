@@ -1357,9 +1357,7 @@ maki.api.register_tool({
         let source = ToolSource {
             plugin: Arc::from(TOOL),
         };
-        registry
-            .register(Arc::new(Plugin), source)
-            .unwrap();
+        registry.register(Arc::new(Plugin), source).unwrap();
         let state = TempDir::new().unwrap();
         let storage = StateDir::from_path(state.path().to_path_buf());
         let provider = ScriptedProvider::new(Vec::new());

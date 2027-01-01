@@ -19,8 +19,8 @@ use maki_agent::headless::Canceller;
 use maki_agent::mcp::McpHandle;
 use maki_agent::{
     AgentEvent, AgentInput, AgentMode, Cutter, Delivery, EndReason as ControlEnd, Envelope,
-    InputSource, McpCommand, SessionDefaults, SessionEndReason, SessionSpend, SubagentInfo,
-    chat_options,
+    InputSource, McpCommand, ModelSlot, SessionDefaults, SessionEndReason, SessionSpend,
+    SubagentInfo, chat_options,
 };
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, BackgroundTask, BtwId, BtwUpdate, CancelTarget,
@@ -197,6 +197,8 @@ pub(super) struct Driver {
     plan: Plan,
     /// The runtime's, so the host takes back a model it could not connect.
     kept_model: watch::Receiver<String>,
+    /// The runtime's, which plugins still read while the session ends.
+    connection: watch::Receiver<Option<Arc<ModelSlot>>>,
     /// Where plan files start.
     storage: StateDir,
     /// The project the session's rounds are billed in, which moves with its

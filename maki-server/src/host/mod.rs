@@ -83,6 +83,7 @@ pub use self::ui::PluginUi;
 use self::ui::{Readers, Windows};
 use crate::lua::LuaHost;
 use crate::persist::{Draft, StorageWriter, Unpriced, WeakRecorder, remove_calls, unnamed_tasks};
+use crate::runtime::Passing;
 use crate::services::models::Models;
 use crate::services::rules::SavedRules;
 use crate::services::{mcp, trust};
@@ -278,7 +279,8 @@ struct Registry {
     sessions: Mutex<HashMap<MakiId, Hosted>>,
     subscriptions: Mutex<HashMap<SubscriptionId, SessionId>>,
     rules: Arc<SavedRules>,
-    /// The session a client looked at last. A plugin that names none means this one.
+    /// The session a client looked at last, or the one of [`LocalHost::runs_only`]. A plugin
+    /// that names none means this one.
     looked_at: watch::Sender<Option<MakiId>>,
     /// Sessions without a message that a plugin made. The file is only there for whoever
     /// opens it, or the listings would offer a dead entry.
@@ -331,6 +333,10 @@ impl Registration {
     fn saved_rules(&self) -> Arc<SavedRules> {
         let registry = self.registry.upgrade();
         registry.map_or_else(Arc::default, |registry| Arc::clone(&registry.rules))
+    }
+
+    fn looked_at(&self) -> Option<MakiId> {
+        self.registry.upgrade()?.looked_at()
     }
 
     /// The sessions of the process.
@@ -391,6 +397,8 @@ struct Hosted {
     sends: Arc<AsyncMutex<()>>,
     /// For a host that goes while the session hangs.
     recorder: WeakRecorder,
+    /// See [`SessionRuntime::passing`].
+    passing: Passing,
 }
 
 impl Hosted {
@@ -480,9 +488,7 @@ enum Request {
     },
     /// Somebody opens the live session and has yet to attach, so it does not end for being
     /// left. Answered with `false` by one that is on its way out.
-    Stay {
-        reply: oneshot::Sender<bool>,
-    },
+    Stay { reply: oneshot::Sender<bool> },
     /// Answered with the final totals once the session ended.
     Close {
         plugins: SessionEndReason,
@@ -569,6 +575,10 @@ impl LocalHost {
         }));
         if let Some(PluginUi { shown, direct, .. }) = ui {
             tokio::spawn(route(shown, Arc::downgrade(&host.0), direct));
+        } else if let Some(lua) = &host.params.lua {
+            let (asks, asked) = unbounded_channel();
+            lua.answer_by(asks);
+            tokio::spawn(route(asked, Arc::downgrade(&host.0), None));
         }
         host
     }

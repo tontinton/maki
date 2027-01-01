@@ -10,14 +10,8 @@ impl Driver {
     /// that was handed over, one that waits for a rewind, or one that a result
     /// wakes in a session that ends after its background work.
     fn live_state(&self) -> LiveState {
-        let view = &self.log.view;
-        let is_due = !self.hand.rewinds.is_empty() || !view.queue.is_empty();
-        let is_ending =
-            matches!(self.lifecycle, Lifecycle::Finishing { .. }) && view.background.is_empty();
-        match view.state() {
-            LiveState::Idle if self.hand.dispatched.is_some() || is_due || is_ending => {
-                LiveState::Running
-            }
+        match self.log.view.state() {
+            LiveState::Idle if self.is_due() || self.is_ending() => LiveState::Running,
             state => state,
         }
     }
@@ -33,13 +27,28 @@ impl Driver {
         }
     }
 
+    fn is_due(&self) -> bool {
+        let waits = !self.hand.rewinds.is_empty() || !self.log.view.queue.is_empty();
+        waits || self.hand.dispatched.is_some()
+    }
+
+    fn is_ending(&self) -> bool {
+        matches!(self.lifecycle, Lifecycle::Finishing { .. }) && self.log.view.background.is_empty()
+    }
+
     /// Whether work is lost, or never happens, if the process ends now. This is the
     /// whole list, see [`LocalHost::is_busy`].
     ///
     /// [`LocalHost::is_busy`]: crate::host::LocalHost::is_busy
     pub(in crate::host) fn is_busy(&self) -> bool {
+        self.is_ending() || self.is_at_work()
+    }
+
+    /// The same without the end of the session, which plugins hear of by itself.
+    pub(super) fn is_at_work(&self) -> bool {
         // A run, a prompt or a rewind that waits, and a `!`.
-        self.live_state() != LiveState::Idle
+        self.log.view.state() != LiveState::Idle
+            || self.is_due()
             || !self.shells.is_idle()
             || has_work(&self.log.view)
             || self.has_wake()

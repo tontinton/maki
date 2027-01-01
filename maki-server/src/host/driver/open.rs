@@ -283,6 +283,7 @@ impl LocalHost {
             trust: Arc::new(trust),
             sends: Arc::default(),
             recorder: recorder.downgrade(),
+            passing: runtime.passing(),
         };
         let info = self.session_info(session.clone(), &hosted);
         // Before the driver runs, so even one that ends at once finds its
@@ -303,6 +304,7 @@ impl LocalHost {
             canceller: runtime.canceller(),
             hand: InHand::new(runtime.steering()),
             kept_model: runtime.kept_model(),
+            connection: runtime.connection(),
             spend: runtime.spend().clone(),
             lifecycle: Lifecycle::Running(Box::new(runtime)),
             events,

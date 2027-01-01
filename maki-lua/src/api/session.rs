@@ -26,7 +26,8 @@ use tokio::task::{spawn_blocking, yield_now};
 
 use crate::api::image::LuaImage;
 use crate::api::util::command::{
-    NO_UI_ERR, SessionRequest, UiAction, ui_json_roundtrip, ui_reachable, ui_roundtrip,
+    NO_UI_ERR, SessionRequest, UI_DROPPED_ERR, UiAction, UiReply, ui_json_roundtrip, ui_reachable,
+    ui_roundtrip,
 };
 use crate::api::util::convert::{TableExt, json_to_lua, json_to_lua_exact, lua_to_json};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
@@ -34,83 +35,31 @@ use crate::plugin_permissions::{Permission, PluginPermissions, require};
 use crate::runtime::Lineage;
 use crate::session_snapshot::SessionSnapshot;
 
-/// Answers `maki.session.read` for one session a host runs with no UI to ask,
-/// as a serialized [`crate::SessionSnapshot`].
-pub type SessionSnapshotFn =
-    Box<dyn Fn() -> Result<serde_json::Value, String> + Send + Sync + 'static>;
+/// Asks the session host of a process without a UI, which takes `read` and `current` alone. With
+/// a UI they go the way of all else plugins ask. It holds no Lua value, so dropping it never
+/// touches the VM.
+pub(crate) struct SessionHost(pub(crate) UnboundedSender<UiAction>);
 
-/// The sessions headless hosts run, each answering for itself only. Only the
-/// Lua thread touches this, and an entry holds no Lua value, so dropping one
-/// never touches the VM.
-#[derive(Default)]
-pub(crate) struct SessionSnapshots {
-    hosted: HashMap<MakiId, HostedSession>,
-    /// Counts installs. An end names the install it ends, so a session
-    /// reopened before that end was handled keeps its new install.
-    installs: u64,
-}
-
-struct HostedSession {
-    provider: SessionSnapshotFn,
-    /// Answers an id-less read from outside any session's tool calls and
-    /// event handlers: the one session `maki -p` or the sdk runs. ACP runs
-    /// many and has none.
-    focused: bool,
-    install: u64,
-}
-
-impl SessionSnapshots {
-    /// Registers {session} on {lua}, in place of any earlier install of it.
-    pub(crate) fn install_on(
-        lua: &Lua,
-        session: MakiId,
-        provider: SessionSnapshotFn,
-        focused: bool,
-    ) {
-        let mut hosted = lua.remove_app_data::<Self>().unwrap_or_default();
-        hosted.install(session, provider, focused);
-        lua.set_app_data(hosted);
-    }
-
-    fn install(&mut self, session: MakiId, provider: SessionSnapshotFn, focused: bool) {
-        self.installs += 1;
-        let install = self.installs;
-        self.hosted.insert(
-            session,
-            HostedSession {
-                provider,
-                focused,
-                install,
-            },
-        );
-    }
-
-    /// The install an end requested now would remove.
-    pub(crate) fn install_of(&self, session: MakiId) -> Option<u64> {
-        self.hosted.get(&session).map(|hosted| hosted.install)
-    }
-
-    pub(crate) fn remove(&mut self, session: MakiId, install: u64) {
-        if self.install_of(session) == Some(install) {
-            self.hosted.remove(&session);
-        }
-    }
-
-    /// `None` when no session here answers: one it does not host, or no
-    /// focused one for an id-less ask.
-    fn answer(&self, session: Option<MakiId>) -> Option<Result<JsonValue, String>> {
-        let hosted = match session {
-            Some(session) => self.hosted.get(&session),
-            None => self.hosted.values().find(|hosted| hosted.focused),
-        }?;
-        Some((hosted.provider)())
-    }
-}
-
-/// The borrow of the app data ends in here, so a caller never holds it while
-/// it parks the task.
-fn hosted_snapshot(lua: &Lua, session: Option<MakiId>) -> Option<Result<JsonValue, String>> {
-    lua.app_data_ref::<SessionSnapshots>()?.answer(session)
+/// Asks on behalf of {asker} whoever runs the sessions.
+async fn ask_host(
+    lua: &Lua,
+    tx: Option<&UnboundedSender<UiAction>>,
+    asker: Lineage,
+    req: SessionRequest,
+) -> Result<UiReply, &'static str> {
+    let ui = tx.filter(|tx| !tx.is_closed()).cloned();
+    // The borrow of the app data ends here, ahead of the wait.
+    let host = ui.or_else(|| Some(lua.app_data_ref::<SessionHost>()?.0.clone()));
+    let Lineage {
+        session, client, ..
+    } = asker;
+    ui_roundtrip(host.as_ref(), |reply_tx| UiAction::Session {
+        session,
+        client,
+        req,
+        reply_tx,
+    })
+    .await
 }
 
 const BLANK_NOTIFY_ERR: &str = "text must not be blank";
@@ -252,13 +201,9 @@ async fn live(lua: Lua, #[ctx] tx: Option<UnboundedSender<UiAction>>) -> LuaResu
     roundtrip(lua, tx, SessionRequest::Live).await
 }
 
-/// A session no host here answers for: one a headless driver runs from what
-/// it publishes, any other from disk without claiming it.
-async fn unhosted_snapshot(lua: &Lua, id: MakiId) -> Result<JsonValue, String> {
-    let snapshot = match live_header(id) {
-        Some(header) => SessionSnapshot::live_headless(id, Arc::unwrap_or_clone(header)),
-        None => from_disk(lua, id, |session| Ok(SessionSnapshot::stored(&session))).await?,
-    };
+/// A session with no host to ask, or one that ends with it.
+async fn unhosted_snapshot(lua: &Lua, id: MakiId) -> UiReply {
+    let snapshot = SessionSnapshot::unhosted(id, state_dir(lua)?).await?;
     serde_json::to_value(snapshot).map_err(|e| e.to_string())
 }
 
@@ -268,7 +213,9 @@ async fn unhosted_snapshot(lua: &Lua, id: MakiId) -> Result<JsonValue, String> {
 /// `session` names any session, live or stored. Without it, a tool call or
 /// event handler reads the session it runs for, and other code reads the
 /// focused tab, or the one session `maki -p` and SDK mode run. ACP has no
-/// focused tab, so there other code must name the session.
+/// focused tab, so there other code must name the session. The answer is the
+/// same wherever the session runs: in the TUI, under `maki -p`, in SDK mode or
+/// under ACP.
 ///
 /// Metadata only, so it needs no permission. Not to be confused with the
 /// `session_read` permission, which guards transcript content
@@ -278,22 +225,28 @@ async fn unhosted_snapshot(lua: &Lua, id: MakiId) -> Result<JsonValue, String> {
 /// ```text
 /// {
 ///   id, cwd, model, mode = "build" | "plan",
-///   thinking, fast,    -- nil under headless drivers
+///   thinking, fast,
 ///   status = "idle" | "working" | "needs_input" | "stored",
 ///   focused, updated_at,
 ///   usage = { input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens },
 ///   context_size,
 ///   context_window,    -- nil for a stored session
 ///   cost,              -- nil for a stored session
-///   queue = { count }, -- nil under headless drivers and for a stored session
+///   queue = { count }, -- nil for a stored session
 ///   title,
 /// }
 /// ```
 ///
 /// `status` is `"stored"` for a session nothing here runs. Its `model` is the
-/// one it was saved with, resolved only when it opens.
+/// one it was saved with, resolved only when it opens. A session stays
+/// `"working"` while its background work runs, as in `maki.session.live`.
 ///
-/// `usage` and `cost` include subagent spend. `context_size` is the main
+/// `model`, `thinking`, `fast` and `mode` are what the next turn runs with, so
+/// they change as soon as the user switches. `queue.count` is the number of
+/// prompts that wait for their turn.
+///
+/// `usage` and `cost` cover the whole session, also what it spent before it was
+/// opened again, and include subagent spend. `context_size` is the main
 /// session's own, since a subagent runs its own window. There is no
 /// `list_cost` here: the un-subsidised total for a run arrives on the
 /// `TurnEnd` autocmd, and `maki.model.info` carries the rates behind it.
@@ -314,61 +267,28 @@ async fn read(
     let named: Option<String> = opts.as_ref().opt("session")?;
     let session = try_pair!(named.as_deref().map(str::parse::<MakiId>).transpose())
         .or_else(|| Lineage::current(&lua).session);
-    // A headless host answers for each session it runs. The UI registers
-    // none and answers from its event loop, which owns the live runtimes.
-    let reply = match hosted_snapshot(&lua, session) {
-        Some(reply) => reply,
-        None => {
-            let Lineage {
-                session: asker,
-                client,
-                ..
-            } = Lineage::current(&lua);
-            let asked = ui_roundtrip(tx.as_ref(), |reply_tx| UiAction::Session {
-                session: asker,
-                client,
-                req: SessionRequest::Read {
-                    id: session.map(|session| session.to_string()),
-                },
-                reply_tx,
-            })
-            .await;
-            // An id no host answers for may still be another driver's, or stored.
-            match (asked, session) {
-                (Ok(reply), _) => reply,
-                (Err(NO_UI_ERR), Some(session)) => unhosted_snapshot(&lua, session).await,
-                (Err(e), _) => Err(e.to_owned()),
-            }
-        }
+    let req = SessionRequest::Read {
+        id: session.map(|session| session.to_string()),
+    };
+    let asked = ask_host(&lua, tx.as_ref(), Lineage::current(&lua), req).await;
+    let reply = match (asked, session) {
+        (Ok(reply), _) => reply,
+        (Err(NO_UI_ERR | UI_DROPPED_ERR), Some(session)) => unhosted_snapshot(&lua, session).await,
+        (Err(e), _) => Err(e.to_owned()),
     };
     let snapshot = try_pair!(reply);
     Ok((Some(json_to_lua(&lua, &snapshot)?), None))
 }
 
-/// The focused tab, or under a headless driver the one session it runs.
+/// The session this code runs for, else the focused tab, or the one session a headless driver
+/// runs.
 async fn focused_session(
     lua: &Lua,
     tx: Option<&UnboundedSender<UiAction>>,
 ) -> Result<String, String> {
-    let snapshot = match hosted_snapshot(lua, None) {
-        Some(snapshot) => snapshot?,
-        None => {
-            let Lineage {
-                session, client, ..
-            } = Lineage::current(lua);
-            ui_roundtrip(tx, |reply_tx| UiAction::Session {
-                session,
-                client,
-                req: SessionRequest::Current,
-                reply_tx,
-            })
-            .await??
-        }
-    };
-    // The UI answers with the bare id, a headless driver with its snapshot.
-    snapshot
-        .get("id")
-        .unwrap_or(&snapshot)
+    let asker = Lineage::current(lua);
+    let named = ask_host(lua, tx, asker, SessionRequest::Current).await??;
+    named
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| NO_FOCUSED_ERR.to_owned())
@@ -594,8 +514,9 @@ async fn messages(
     ))
 }
 
-/// Returns the id of the focused session. Under `maki -p` and the sdk,
-/// that is the one session they run.
+/// Returns the id of the session your code runs for, in a tool call or an event
+/// handler. Elsewhere it is the focused session, or the one session `maki -p`
+/// and SDK mode run.
 ///
 /// @return (string|nil, string|nil) Session id, or nil and an error.
 /// @example
@@ -1127,8 +1048,12 @@ async fn document_json(lua: &Lua, opts: &Table) -> LuaResult<Result<JsonValue, S
 /// `maki -r` find it there, else where maki runs. ACP holds many sessions, so
 /// it gets the process's directory too, never one of its sessions picked by
 /// how many happen to be open.
-fn headless_cwd(lua: &Lua) -> Result<String, String> {
-    let driver = hosted_snapshot(lua, None)
+async fn headless_cwd(lua: &Lua) -> Result<String, String> {
+    // On behalf of no session, so only that one answers.
+    let req = SessionRequest::Read { id: None };
+    let read = ask_host(lua, None, Lineage::default(), req).await;
+    let driver = read
+        .ok()
         .and_then(Result::ok)
         .and_then(|snapshot| snapshot.get(CWD_KEY)?.as_str().map(str::to_owned));
     if let Some(cwd) = driver {
@@ -1238,7 +1163,7 @@ async fn new(
         };
         return roundtrip(lua, tx, req).await;
     }
-    let base = StoredSession::new("", &try_pair!(headless_cwd(&lua)));
+    let base = StoredSession::new("", &try_pair!(headless_cwd(&lua).await));
     let dir = try_pair!(state_dir(&lua));
     let id = try_pair!(
         spawn_blocking(move || {
@@ -1400,9 +1325,9 @@ lua_table! {
     /// Without a UI, most functions return `nil, "no interactive UI attached"`.
     /// `current`, `read`, `export`, `messages`, `windows`, `subagents`,
     /// `notify` and `new` without `prompt` or `focus` still work. ACP has no
-    /// focused session, so there `current` fails and the read functions need
-    /// `session`, except `read` inside a tool call or event handler. Hook and
-    /// event payloads carry the session id as `session_id`.
+    /// focused session, so there `current` fails outside a tool call or event
+    /// handler, and the read functions need `session`. Hook and event payloads
+    /// carry the session id as `session_id`.
     "maki.session" => pub(crate) fn create_session_table(
         tx: Option<UnboundedSender<UiAction>>,
         perms: &PluginPermissions,
@@ -1450,6 +1375,7 @@ mod tests {
     use test_case::test_case;
 
     const FOCUSED_TEXT: &str = "focused";
+    const ASKS_TOO_MUCH: &str = "a driver without a UI is asked to read its sessions and no more";
     const TOOL_ID: &str = "toolu_1";
     const TOOL_ID_2: &str = "toolu_2";
     const PLUGIN_ID: &str = "plugin-1";
@@ -1480,8 +1406,8 @@ mod tests {
         lua
     }
 
-    #[test_case(headless_focused_on ; "headless_snapshot_id")]
-    #[test_case(ui_focused_on ; "ui_current_bare_id")]
+    #[test_case(headless_focused_on ; "headless")]
+    #[test_case(ui_focused_on ; "in_a_ui")]
     #[tokio::test]
     async fn data_dir_names_the_plugin_dir_under_the_session(focused_on: fn(MakiId) -> Lua) {
         let id = MakiId::generate();
@@ -1874,9 +1800,41 @@ mod tests {
 
     fn headless_focused_on(id: MakiId) -> Lua {
         let lua = lua_with_session(None);
-        let snapshot = json!({ "id": id.to_string(), "title": FOCUSED_TEXT });
-        SessionSnapshots::install_on(&lua, id, Box::new(move || Ok(snapshot.clone())), true);
+        run_sessions(&lua, Some(id), vec![(id, json!({}))]);
         lua
+    }
+
+    /// The host of a driver without a UI, with what each of its sessions reads as. An ask on
+    /// behalf of none is about {focused}.
+    fn run_sessions(lua: &Lua, focused: Option<MakiId>, sessions: Vec<(MakiId, JsonValue)>) {
+        let (tx, mut rx) = unbounded_channel::<UiAction>();
+        lua.set_app_data(SessionHost(tx));
+        std::thread::spawn(move || {
+            while let Some(action) = rx.blocking_recv() {
+                let UiAction::Session {
+                    session,
+                    req,
+                    reply_tx,
+                    ..
+                } = action
+                else {
+                    panic!("{ASKS_TOO_MUCH}");
+                };
+                let asked = session.or(focused);
+                let reply = match req {
+                    SessionRequest::Current => asked.map(|id| json!(id)),
+                    SessionRequest::Read { id } => {
+                        let id = id.map(|id| id.parse().unwrap()).or(asked);
+                        let mut known = sessions.iter();
+                        known
+                            .find(|(known, _)| Some(*known) == id)
+                            .map(|(_, snapshot)| snapshot.clone())
+                    }
+                    _ => panic!("{ASKS_TOO_MUCH}"),
+                };
+                let _ = reply_tx.send(reply.ok_or_else(|| NO_UI_ERR.to_owned()));
+            }
+        });
     }
 
     /// Runs what follows as a tool call or event handler of {session} does.
@@ -1901,11 +1859,8 @@ mod tests {
     ) {
         let sessions = [MakiId::generate(), MakiId::generate()];
         let lua = lua_with_session(None);
-        for session in sessions {
-            let snapshot = json!({ "id": session.to_string() });
-            let provider: SessionSnapshotFn = Box::new(move || Ok(snapshot.clone()));
-            SessionSnapshots::install_on(&lua, session, provider, false);
-        }
+        let snapshot = |id: MakiId| (id, json!({ "id": id }));
+        run_sessions(&lua, None, sessions.map(snapshot).into());
         if let Some(serving) = serving {
             serve(&lua, sessions[serving]);
         }
@@ -1924,26 +1879,6 @@ mod tests {
         );
     }
 
-    /// A session reopened before its old end was handled keeps answering.
-    #[test]
-    fn an_end_removes_only_the_install_it_names() {
-        const FIRST: &str = "first";
-        const REOPENED: &str = "reopened";
-        let session = MakiId::generate();
-        let mut hosted = SessionSnapshots::default();
-        hosted.install(session, Box::new(|| Ok(json!(FIRST))), false);
-        let first = hosted.install_of(session).unwrap();
-        hosted.install(session, Box::new(|| Ok(json!(REOPENED))), false);
-
-        hosted.remove(session, first);
-        assert_eq!(hosted.answer(Some(session)), Some(Ok(json!(REOPENED))));
-
-        let reopened = hosted.install_of(session).unwrap();
-        hosted.remove(session, reopened);
-        assert_eq!(hosted.answer(Some(session)), None);
-    }
-
-    /// The UI answers `Current` with the bare id, not a snapshot.
     fn ui_focused_on(id: MakiId) -> Lua {
         let (tx, mut rx) = unbounded_channel::<UiAction>();
         std::thread::spawn(move || {
@@ -1960,8 +1895,8 @@ mod tests {
         lua_with_session(Some(tx))
     }
 
-    #[test_case(headless_focused_on ; "headless_snapshot_id")]
-    #[test_case(ui_focused_on ; "ui_current_bare_id")]
+    #[test_case(headless_focused_on ; "headless")]
+    #[test_case(ui_focused_on ; "in_a_ui")]
     #[tokio::test]
     async fn current_names_the_focused_session(focused_on: fn(MakiId) -> Lua) {
         let id = MakiId::generate();
@@ -1975,8 +1910,8 @@ mod tests {
         assert_eq!(got, Some(id.to_string()));
     }
 
-    #[test_case(headless_focused_on ; "headless_snapshot_id")]
-    #[test_case(ui_focused_on ; "ui_current_bare_id")]
+    #[test_case(headless_focused_on ; "headless")]
+    #[test_case(ui_focused_on ; "in_a_ui")]
     #[tokio::test]
     async fn messages_defaults_to_the_focused_session(focused_on: fn(MakiId) -> Lua) {
         let id = MakiId::generate();
@@ -2905,12 +2840,7 @@ mod tests {
         const DRIVER_CWD: &str = "/driver/project";
         let (lua, _dir) = headless();
         let id = MakiId::generate();
-        SessionSnapshots::install_on(
-            &lua,
-            id,
-            Box::new(move || Ok(json!({ "id": id.to_string(), "cwd": DRIVER_CWD }))),
-            true,
-        );
+        run_sessions(&lua, Some(id), vec![(id, json!({ "cwd": DRIVER_CWD }))]);
 
         let id: String = eval(
             &lua,
@@ -2930,12 +2860,8 @@ mod tests {
         let (lua, _dir) = headless();
         let id = MakiId::generate();
         let _live = live_unsaved(id, Vec::new());
-        SessionSnapshots::install_on(
-            &lua,
-            id,
-            Box::new(move || Ok(json!({ "id": id.to_string(), "cwd": ACP_CWD }))),
-            false,
-        );
+        run_sessions(&lua, None, vec![(id, json!({ "cwd": ACP_CWD }))]);
+        serve(&lua, id);
 
         let id: String = eval(
             &lua,

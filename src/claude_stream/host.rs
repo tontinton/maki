@@ -83,6 +83,7 @@ impl HeadlessSession {
             start_type,
             notice,
         } = opened.await.context(OPEN_FAILED)?;
+        host.runs_only(&info.id);
         report_warnings(notice);
         setup::report_session_start(start_type, Some(&info.id));
         let client = ClientInfo {
@@ -172,7 +173,7 @@ fn local_host(boot: &Bootstrap, unattended_asks: Option<UnattendedAsks>) -> Arc<
     let (launch, stack) = (&boot.launch, &boot.stack);
     let factory = stack.session_factory(launch, McpStartup::Ready, boot.stop());
     Arc::new(LocalHost::new(HostParams {
-        lua: Some(LuaHost::sole(stack.plugin_host.event_handle())),
+        lua: Some(LuaHost::shared(stack.plugin_host.event_handle())),
         settings: HostSettings {
             unattended_asks: unattended_asks.unwrap_or(stack.config.unattended_asks),
             custom_commands: !launch.cli.no_commands,
