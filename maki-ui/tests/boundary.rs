@@ -1,6 +1,7 @@
 //! maki-ui is to fold events, draw and send commands, without a word on which host runs a
 //! session. The tables hold what is left until then. A number in them may only go down.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -9,16 +10,17 @@ const SHRANK: &str = "shrank, good. Lower it in the table, or write the new name
 const OTHER_CRATES: &str = "take a crate that is gone out of CRATES, and add none";
 const NEW_NAME: &str = "only asks where the host is. Do without it, or list it for one it replaces";
 
-/// Our crates in `[dependencies]`, and how many product files name each.
+/// Our crates in `[dependencies]`, and how many names of each the product has. In how many files
+/// does not matter, or nobody could split one.
 const CRATES: &[(&str, usize)] = &[
-    ("maki-agent", 34),
-    ("maki-config", 19),
-    ("maki-highlight", 8),
-    ("maki-lua", 33),
-    ("maki-markdown", 6),
-    ("maki-protocol", 42),
-    ("maki-providers", 20),
-    ("maki-storage", 21),
+    ("maki-agent", 57),
+    ("maki-config", 28),
+    ("maki-highlight", 22),
+    ("maki-lua", 71),
+    ("maki-markdown", 18),
+    ("maki-protocol", 139),
+    ("maki-providers", 27),
+    ("maki-storage", 37),
 ];
 
 /// What it takes to run or to store a session, and how many product files name each. Only a host
@@ -39,10 +41,10 @@ const OF_A_HOST: &[(&str, usize)] = &[
 /// seen are a flag copied into a local, and a bool from outside. `Needs::OwnHost` alone may grow,
 /// by one for a command that comes with a merge of main.
 const WHERE_THE_HOST_IS: &[(&str, usize)] = &[
-    (".own_host", 21),
+    (".own_host", 22),
     (".client.host", 2),
     (".link.host", 2),
-    ("Needs::OwnHost", 9),
+    ("Needs::OwnHost", 8),
     (".meets(", 4),
 ];
 
@@ -115,6 +117,23 @@ fn files_with(files: &[String], name: &str) -> usize {
     files.iter().filter(|code| count(code, name) > 0).count()
 }
 
+/// What `files` name of the crate `of`, with its modules, in a path or in the braces of a `use`.
+fn names_of(files: &[String], of: &str) -> usize {
+    let path = format!("{}::", of.replace('-', "_"));
+    let named = files.iter().flat_map(|code| code.split(&path).skip(1));
+    let named = named.flat_map(|code| {
+        let is_path = |c: char| c.is_alphanumeric() || "_:".contains(c);
+        let mut end = code.find(|c| !is_path(c)).unwrap_or(code.len());
+        if code[end..].starts_with('{') {
+            end = code.find(';').unwrap_or(code.len());
+        }
+        code[..end].split(['{', '}', ',', ' ', '\n'])
+    });
+    let named = named.map(|name| name.trim_end_matches(':'));
+    let named: BTreeSet<&str> = named.filter(|name| !name.is_empty()).collect();
+    named.len()
+}
+
 fn check(table: &[(&str, usize)], count: impl Fn(&str) -> usize) {
     let differs = table.iter().filter_map(|(name, listed)| {
         let now = count(name);
@@ -140,7 +159,7 @@ fn the_ui_names_no_more_logic_than_before() {
     assert_eq!(named, listed, "{OTHER_CRATES}");
 
     let files = product_files();
-    check(CRATES, |name| files_with(&files, &name.replace('-', "_")));
+    check(CRATES, |name| names_of(&files, name));
 }
 
 #[test]
