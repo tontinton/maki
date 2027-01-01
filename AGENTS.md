@@ -55,6 +55,7 @@ Rust workspace, key crates in root dir:
 - maki-config: User config
 - maki-lua: Lua plugin system (API mirrored from neovim for plugin compatibility), built-in plugins in ./plugins dir
 - maki-acp: ACP ndjson stdio server
+- maki-features: No code, only dependency features, so that `-p CRATE` and the whole workspace share what is compiled
 
 Built-in lua plugins live in ./plugins, one directory each; list the directory for the current set. Not obvious from the names: index (return a compact skeleton of a source file using tree-sitter), languages (Wasm grammars and index specs for the languages not compiled in, loaded lazily), code_execution (python sandbox).
 

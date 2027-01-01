@@ -3869,6 +3869,7 @@ dependencies = [
  "maki-acp",
  "maki-agent",
  "maki-config",
+ "maki-features",
  "maki-lua",
  "maki-otel",
  "maki-protocol",
@@ -3908,6 +3909,7 @@ dependencies = [
  "insta",
  "jiff 1.1.0",
  "maki-agent",
+ "maki-features",
  "maki-otel",
  "maki-protocol",
  "maki-providers",
@@ -4016,6 +4018,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "maki-features"
+version = "0.8.3"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "bitflags 2.13.2",
+ "bytemuck",
+ "clap",
+ "compact_str 0.10.0",
+ "derive_more",
+ "num-traits",
+ "parking_lot",
+ "rustix 1.1.6",
+ "serde_json",
+ "time",
+ "tracing-core",
+ "zerocopy",
+]
+
+[[package]]
 name = "maki-highlight"
 version = "0.8.3"
 dependencies = [
@@ -4060,6 +4082,7 @@ dependencies = [
  "jsonschema",
  "maki-agent",
  "maki-config",
+ "maki-features",
  "maki-highlight",
  "maki-interpreter",
  "maki-lua-macro",
@@ -4240,6 +4263,7 @@ dependencies = [
  "futures",
  "maki-agent",
  "maki-config",
+ "maki-features",
  "maki-lua",
  "maki-protocol",
  "maki-providers",
@@ -4299,6 +4323,7 @@ dependencies = [
  "maki-acp",
  "maki-agent",
  "maki-config",
+ "maki-features",
  "maki-highlight",
  "maki-lua",
  "maki-markdown",

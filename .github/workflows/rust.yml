@@ -209,6 +209,8 @@ jobs:
         with:
           tool: cargo-machete
       - run: cargo machete
+      - name: Crates share their dependencies
+        run: python3 scripts/check_features.py
 
   # Gated on dependency changes so a newly published advisory doesn't fail unrelated PRs.
   deny:

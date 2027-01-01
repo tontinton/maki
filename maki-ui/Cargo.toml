@@ -55,6 +55,7 @@ windows-sys = { workspace = true }
 [dev-dependencies]
 async-trait = { workspace = true }
 maki-acp = { workspace = true, features = ["testing"] }
+maki-features = { workspace = true }
 maki-server = { workspace = true, features = ["testing"] }
 test-case = { workspace = true }
 insta = { workspace = true }

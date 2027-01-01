@@ -82,6 +82,7 @@ fastrand = { workspace = true }
 image = { workspace = true }
 jiff = { workspace = true }
 maki-agent = { workspace = true }
+maki-features = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

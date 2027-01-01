@@ -32,6 +32,7 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
+maki-features = { workspace = true }
 maki-protocol = { workspace = true, features = ["testing"] }
 maki-server = { workspace = true, features = ["testing"] }
 proptest = { workspace = true }

@@ -54,6 +54,8 @@ tokio-rustls = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
+maki-acp = { workspace = true, features = ["testing"] }
+maki-features = { workspace = true }
 maki-server = { workspace = true, features = ["testing"] }
 regex = { workspace = true }
 shell-words = { workspace = true }
@@ -70,6 +72,7 @@ members = [
   "maki-config",
   "maki-config-macro",
   "maki-docgen",
+  "maki-features",
   "maki-highlight",
   "maki-interpreter",
   "maki-lua",
@@ -127,6 +130,10 @@ unnecessary_join = "warn"
 unnecessary_self_imports = "warn"
 wildcard_imports = "warn"
 
+# It has no code to be used.
+[workspace.metadata.cargo-machete]
+ignored = ["maki-features"]
+
 [workspace.dependencies]
 maki-agent = { path = "maki-agent" }
 maki-acp = { path = "maki-acp" }
@@ -135,6 +142,7 @@ maki-interpreter = { path = "maki-interpreter" }
 maki-providers = { path = "maki-providers" }
 maki-storage = { path = "maki-storage" }
 maki-ui = { path = "maki-ui" }
+maki-features = { path = "maki-features" }
 maki-lua = { path = "maki-lua" }
 maki-config-macro = { path = "maki-config-macro" }
 maki-lua-macro = { path = "maki-lua-macro" }

@@ -1,0 +1,47 @@
+[package]
+name = "maki-features"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+# A dependency is here with what only some of our crates turn on in it, by name or through
+# another dependency. `scripts/check_features.py` tells what is missing.
+[dependencies]
+anyhow = "1"
+arboard = { workspace = true, features = ["wayland-data-control"] }
+bitflags = { workspace = true, features = ["serde"] }
+bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
+clap = { workspace = true }
+compact_str = "0.10"
+derive_more = { version = "2", features = ["display", "from"] }
+num-traits = { version = "0.2", features = ["libm"] }
+parking_lot = { version = "0.12", features = ["send_guard"] }
+rustix = { workspace = true, features = ["pty"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+time = { version = "0.3", features = ["local-offset"] }
+tracing-core = "0.1"
+zerocopy = { version = "0.8", features = ["derive"] }
+
+[package.metadata.cargo-machete]
+ignored = [
+  "anyhow",
+  "arboard",
+  "bitflags",
+  "bytemuck",
+  "clap",
+  "compact_str",
+  "derive_more",
+  "num-traits",
+  "parking_lot",
+  "rustix",
+  "serde_json",
+  "time",
+  "tracing-core",
+  "zerocopy",
+]
