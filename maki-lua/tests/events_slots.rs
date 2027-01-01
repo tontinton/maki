@@ -2189,6 +2189,38 @@ fn output_ctx_carries_the_input_kind_and_receipt(receipt: bool) {
     );
 }
 
+#[test]
+fn an_output_layer_can_add_display_text() {
+    const DISPLAY: &str = "for the user";
+    let (reg, host) = host();
+    slotted_tool(&host);
+    load(
+        &host,
+        LAYER_PLUGIN,
+        &layer(
+            SLOT_TOOL,
+            HookStage::Output,
+            &format!(
+                r#"value.{display} = "{DISPLAY}"; return prev(value, ctx)"#,
+                display = hook::OUTPUT_DISPLAY
+            ),
+        ),
+    );
+
+    let verdict = fire(
+        &reg,
+        SLOT_TOOL,
+        CallOrigin::Model,
+        HookStage::Output,
+        serde_json::json!({ hook::OUTPUT_TEXT: "out", hook::OUTPUT_IS_ERROR: false }),
+    );
+    let Verdict::Replaced(value) = verdict else {
+        panic!("the layer added display text, got {verdict:?}");
+    };
+    assert_eq!(value[hook::OUTPUT_TEXT], "out");
+    assert_eq!(value[hook::OUTPUT_DISPLAY], DISPLAY);
+}
+
 /// Handing the value back untouched is a pass through and not a rewrite, so
 /// the prompt shows the call as the model made it.
 #[test_case("nil",                               None                  ; "ask_alone")]

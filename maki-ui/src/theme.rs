@@ -22,6 +22,9 @@ const THEMES_DIR: &str = "themes";
 const RESERVED_KEYS: &[&str] = &["palette", "ui", "inherits"];
 
 const HELIX_TO_TEXTMATE: &[(&str, &str)] = &[
+    ("diff.delta", "markup.changed"),
+    ("diff.minus", "markup.deleted"),
+    ("diff.plus", "markup.inserted"),
     ("comment", "comment, comment punctuation.definition.comment"),
     (
         "comment.line",
@@ -1051,6 +1054,19 @@ mod tests {
         a: 0xFF,
     };
 
+    const GREEN_COLOR: SynColor = SynColor {
+        r: 0x50,
+        g: 0xfa,
+        b: 0x7b,
+        a: 0xFF,
+    };
+    const RED_COLOR: SynColor = SynColor {
+        r: 0xff,
+        g: 0x55,
+        b: 0x55,
+        a: 0xFF,
+    };
+
     fn resolve_color_for_scope(
         theme: &syntect::highlighting::Theme,
         scope_str: &str,
@@ -1089,6 +1105,8 @@ mod tests {
                 "source.rust meta.path.rust punctuation.accessor.rust",
                 PINK_COLOR,
             ),
+            ("source.diff markup.inserted.diff", GREEN_COLOR),
+            ("source.diff markup.deleted.diff", RED_COLOR),
         ];
         for (scope, expected) in cases {
             assert_eq!(
