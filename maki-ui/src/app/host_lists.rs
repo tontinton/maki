@@ -11,7 +11,7 @@ use tokio::sync::oneshot::error::TryRecvError;
 
 use super::{App, InputWriter};
 use crate::components::input::InputAction;
-use crate::components::{Action, Reply};
+use crate::components::{Action, Overlay, Reply};
 use crate::repaint::Dirty;
 
 const MENTION: char = '@';

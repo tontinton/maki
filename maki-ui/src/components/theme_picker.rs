@@ -1,5 +1,5 @@
 use crate::components::Overlay;
-use crate::components::list_picker::{ListPicker, PickerAction};
+use crate::components::list_picker::{ListPicker, Picker, PickerAction};
 use crate::components::scrollbar::ScrollOwner;
 use crate::repaint::Cadence;
 use crate::theme;
@@ -10,11 +10,6 @@ use ratatui::layout::{Position, Rect};
 
 const TITLE: &str = " Themes ";
 const MAX_VISIBLE: u16 = 15;
-
-pub enum ThemePickerAction {
-    Consumed,
-    Closed,
-}
 
 pub struct ThemePicker {
     picker: ListPicker<String>,
@@ -41,60 +36,13 @@ impl ThemePicker {
         self.picker.select(current_idx);
     }
 
-    pub fn is_open(&self) -> bool {
-        self.picker.is_open()
-    }
-
-    pub fn close(&mut self) {
-        self.picker.close();
-        self.original_theme_name = None;
-    }
-
-    pub fn handle_key(&mut self, key: KeyEvent) -> ThemePickerAction {
+    pub fn handle_key(&mut self, key: KeyEvent) {
         match self.picker.handle_key(key) {
-            PickerAction::Consumed => {
-                self.apply_preview();
-                ThemePickerAction::Consumed
-            }
-            PickerAction::Select(name) => {
-                theme::persist_theme(&name);
-                self.original_theme_name = None;
-                ThemePickerAction::Closed
-            }
-            PickerAction::Close => {
-                self.restore_original();
-                self.original_theme_name = None;
-                ThemePickerAction::Closed
-            }
-            PickerAction::Toggle(..) => ThemePickerAction::Consumed,
+            PickerAction::Consumed => return self.apply_preview(),
+            PickerAction::Select(name) => theme::persist_theme(&name),
+            PickerAction::Close => self.restore_original(),
         }
-    }
-
-    pub fn contains(&self, pos: Position) -> bool {
-        self.picker.contains(pos)
-    }
-
-    pub fn scroll(&mut self, delta: i32) {
-        self.picker.scroll(delta);
-    }
-
-    /// Setting a theme redraws every tool row in the chat, even when that theme
-    /// is already on, so only a drag that reaches another one may do it.
-    pub fn scroll_to(&mut self, offset: u32) {
-        let before = self.picker.selected_index();
-        self.picker.scroll_to(offset);
-        if self.picker.selected_index() != before {
-            self.apply_preview();
-        }
-    }
-
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
-        self.picker.view(frame, area)
-    }
-
-    pub fn handle_paste(&mut self, text: &str) {
-        self.picker.handle_paste(text);
-        self.apply_preview();
+        self.original_theme_name = None;
     }
 
     fn apply_preview(&self) {
@@ -120,15 +68,45 @@ impl Overlay for ThemePicker {
     }
 
     fn is_open(&self) -> bool {
-        self.is_open()
+        self.picker.is_open()
     }
 
     fn close(&mut self) {
-        self.close()
+        self.picker.close();
+        self.original_theme_name = None;
     }
 
     fn cadence(&self) -> Cadence {
         self.picker.cadence()
+    }
+}
+
+impl Picker for ThemePicker {
+    fn contains(&self, pos: Position) -> bool {
+        self.picker.contains(pos)
+    }
+
+    fn scroll(&mut self, delta: i32) {
+        self.picker.scroll(delta);
+    }
+
+    /// Setting a theme redraws every tool row in the chat, even when that theme
+    /// is already on, so only a drag that reaches another one may do it.
+    fn scroll_to(&mut self, offset: u32) {
+        let before = self.picker.selected_index();
+        self.picker.scroll_to(offset);
+        if self.picker.selected_index() != before {
+            self.apply_preview();
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        self.picker.handle_paste(text);
+        self.apply_preview();
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
+        self.picker.view(frame, area)
     }
 }
 
@@ -177,8 +155,7 @@ mod tests {
     fn enter_closes() {
         let mut p = ThemePicker::new();
         p.open();
-        let action = p.handle_key(key(KeyCode::Enter));
-        assert!(matches!(action, ThemePickerAction::Closed));
+        p.handle_key(key(KeyCode::Enter));
         assert!(!p.is_open());
     }
 
@@ -188,8 +165,7 @@ mod tests {
         let mut p = ThemePicker::new();
         p.open();
         p.handle_key(key(KeyCode::Down));
-        let action = p.handle_key(cancel_key);
-        assert!(matches!(action, ThemePickerAction::Closed));
+        p.handle_key(cancel_key);
         assert!(!p.is_open());
     }
 }

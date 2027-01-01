@@ -30,7 +30,7 @@ use crate::components::messages::CallRow;
 use crate::components::question_form::one_line;
 use crate::components::usage_modal::billed;
 use crate::components::{
-    BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, RetryInfo, Status,
+    BackgroundOutcome, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status,
 };
 
 /// What a moved call has as its output once it ended.
@@ -820,7 +820,7 @@ impl App {
             self.finish_turn_subagent(call);
         }
         self.show_logins(|_, _| true);
-        if self.permissions_picker.is_open() {
+        if self.permissions_picker.list.is_open() {
             // A host that restarted tells no rules until somebody asks.
             self.open_permissions();
         }

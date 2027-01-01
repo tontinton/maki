@@ -33,14 +33,6 @@ impl AlertModal {
         self.message = Some(message);
     }
 
-    pub fn is_open(&self) -> bool {
-        self.message.is_some()
-    }
-
-    pub fn close(&mut self) {
-        self.message = None;
-    }
-
     pub fn handle_key(&mut self, key_event: KeyEvent) {
         if matches!(key_event.code, KeyCode::Esc | KeyCode::Enter) || key::QUIT.matches(key_event) {
             self.close();
@@ -102,11 +94,11 @@ impl Overlay for AlertModal {
     }
 
     fn is_open(&self) -> bool {
-        self.is_open()
+        self.message.is_some()
     }
 
     fn close(&mut self) {
-        self.close()
+        self.message = None;
     }
 }
 

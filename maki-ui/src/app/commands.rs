@@ -15,7 +15,6 @@ use super::{
 };
 use crate::agent::shared_queue::mint_key;
 use crate::components::command::{ParsedCommand, USER_ONLY_SUFFIX, needs_of};
-use crate::components::permissions_picker::PermissionsPickerAction;
 use crate::components::{Action, ExitRequest, Needs, Status};
 
 /// The user typed the command or picked it from the list. Only this module makes one, so what
@@ -300,18 +299,6 @@ impl App {
         let told = self.view.permission_rules.as_ref();
         self.permissions_picker.open(told);
         self.queue.tab.read_permission_rules();
-        vec![]
-    }
-
-    /// The host takes the rule out for every session that goes by it, and tells the list
-    /// without it, or refuses.
-    pub(crate) fn handle_permissions_action(
-        &mut self,
-        action: PermissionsPickerAction,
-    ) -> Vec<Action> {
-        if let PermissionsPickerAction::Delete(rule) = action {
-            self.queue.tab.remove_permission_rule(rule);
-        }
         vec![]
     }
 

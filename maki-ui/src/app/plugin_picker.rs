@@ -12,7 +12,7 @@ use crate::agent::TabQueue;
 use crate::components::Overlay;
 use crate::components::list_picker::own_keys::{Did, PickKey};
 use crate::components::list_picker::{
-    Key, ListPicker, PickDid, PickList, PickPatch, PickRow, PickerItem, RowId, SnapshotSpan,
+    Key, ListPicker, PickDid, PickList, PickPatch, PickRow, Picker, PickerItem, RowId, SnapshotSpan,
 };
 use crate::components::scrollbar::ScrollOwner;
 use crate::repaint::Cadence;
@@ -179,40 +179,6 @@ impl PluginPicker {
         }
     }
 
-    pub(super) fn contains(&self, pos: Position) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|slot| slot.picker.contains(pos))
-    }
-
-    pub(super) fn scroll(&mut self, delta: i32) {
-        if let Some(slot) = &mut self.0 {
-            slot.picker.scroll(delta);
-        }
-    }
-
-    /// Takes the cursor along.
-    pub(super) fn scroll_to(&mut self, offset: u32) {
-        if let Some(slot) = &mut self.0 {
-            slot.is_touched = true;
-            slot.picker.scroll_to(offset);
-        }
-    }
-
-    pub(super) fn handle_paste(&mut self, text: &str) {
-        if let Some(slot) = &mut self.0 {
-            slot.is_touched = true;
-            slot.picker.handle_paste(text);
-        }
-    }
-
-    pub(super) fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
-        match &mut self.0 {
-            Some(slot) => slot.picker.view(frame, area),
-            None => (Rect::default(), None),
-        }
-    }
-
     /// Tells the host what needs no key: that the list is closed, or where the cursor rests.
     /// Returns the list if it closed.
     fn sync(&mut self, queue: &TabQueue, is_reachable: bool) -> Option<WinId> {
@@ -256,6 +222,42 @@ impl Overlay for PluginPicker {
     fn cadence(&self) -> Cadence {
         let slot = self.0.as_ref();
         slot.map_or(Cadence::IDLE, |slot| slot.picker.cadence())
+    }
+}
+
+impl Picker for PluginPicker {
+    fn contains(&self, pos: Position) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|slot| slot.picker.contains(pos))
+    }
+
+    fn scroll(&mut self, delta: i32) {
+        if let Some(slot) = &mut self.0 {
+            slot.picker.scroll(delta);
+        }
+    }
+
+    /// Takes the cursor along.
+    fn scroll_to(&mut self, offset: u32) {
+        if let Some(slot) = &mut self.0 {
+            slot.is_touched = true;
+            slot.picker.scroll_to(offset);
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        if let Some(slot) = &mut self.0 {
+            slot.is_touched = true;
+            slot.picker.handle_paste(text);
+        }
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
+        match &mut self.0 {
+            Some(slot) => slot.picker.view(frame, area),
+            None => (Rect::default(), None),
+        }
     }
 }
 

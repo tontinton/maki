@@ -93,6 +93,10 @@ pub trait PickerItem {
     fn depth(&self) -> u8 {
         0
     }
+    /// Whether it is on, in a list that switches its rows on and off.
+    fn enabled(&self) -> Option<bool> {
+        None
+    }
     /// Why the row cannot be picked.
     fn locked(&self) -> Option<&str> {
         None
@@ -112,8 +116,24 @@ impl PickerItem for String {
 pub enum PickerAction<T> {
     Consumed,
     Select(T),
-    Toggle(usize, bool),
     Close,
+}
+
+/// A list on its own window, as the app scrolls, fills and draws it.
+pub(crate) trait Picker: Overlay {
+    fn contains(&self, pos: Position) -> bool;
+    fn scroll(&mut self, delta: i32);
+    /// The wheel turned at {pos}, which scrolls nothing outside of the list.
+    fn scroll_at(&mut self, pos: Position, delta: i32) {
+        if self.contains(pos) {
+            self.scroll(delta);
+        }
+    }
+    /// Scrolls to {offset}, in the units its scrollbar draws.
+    fn scroll_to(&mut self, offset: u32);
+    fn handle_paste(&mut self, text: &str);
+    /// Returns what it covers, and the cell its caret is in.
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>);
 }
 
 pub struct ListPicker<T> {
@@ -135,11 +155,12 @@ struct State<T> {
     scroll_offset: usize,
     viewport_height: usize,
     inner_area: Rect,
-    enabled: Option<Vec<bool>>,
     query: Query,
     notice: Option<String>,
     /// Always about the selected row, so it ends when the cursor leaves it.
     asks: Option<Asks>,
+    /// The same in a line above the list, as the native pickers ask.
+    warning: Option<String>,
 }
 
 impl<T: PickerItem> State<T> {
@@ -152,10 +173,10 @@ impl<T: PickerItem> State<T> {
             scroll_offset: 0,
             viewport_height: 20,
             inner_area: Rect::default(),
-            enabled: None,
             query: Query::new(filter),
             notice: None,
             asks: None,
+            warning: None,
         };
         state.rebuild_filter();
         state
@@ -168,7 +189,7 @@ impl<T: PickerItem> State<T> {
         self.rebuild_filter();
         let is_same_row = id.is_some_and(|id| self.follow(&id));
         if !is_same_row {
-            self.asks = None;
+            self.ask_nothing();
         }
         self.clamp_selection();
     }
@@ -203,7 +224,7 @@ impl<T: PickerItem> State<T> {
 
     fn update_search_and_clamp(&mut self) {
         self.rebuild_filter();
-        self.asks = None;
+        self.ask_nothing();
         if let Some(first) = self.query.first_hit(&self.items, &self.filtered) {
             self.selected = first;
         }
@@ -213,8 +234,13 @@ impl<T: PickerItem> State<T> {
     fn select(&mut self, selected: usize) {
         if self.selected != selected {
             self.selected = selected;
-            self.asks = None;
+            self.ask_nothing();
         }
+    }
+
+    fn ask_nothing(&mut self) {
+        self.asks = None;
+        self.warning = None;
     }
 
     /// Moves the cursor if {key} is one that does, and answers whether it is.
@@ -237,11 +263,7 @@ impl<T: PickerItem> State<T> {
         if len == 0 {
             return;
         }
-        self.selected = if self.selected == 0 {
-            len - 1
-        } else {
-            self.selected - 1
-        };
+        self.select(self.selected.checked_sub(1).unwrap_or(len - 1));
         self.ensure_visible();
     }
 
@@ -251,7 +273,7 @@ impl<T: PickerItem> State<T> {
             return;
         }
         let step = self.viewport_height.max(1);
-        self.selected = self.selected.saturating_sub(step);
+        self.select(self.selected.saturating_sub(step));
         self.ensure_visible();
     }
 
@@ -261,7 +283,7 @@ impl<T: PickerItem> State<T> {
             return;
         }
         let step = self.viewport_height.max(1);
-        self.selected = (self.selected + step).min(len - 1);
+        self.select((self.selected + step).min(len - 1));
         self.ensure_visible();
     }
 
@@ -270,11 +292,7 @@ impl<T: PickerItem> State<T> {
         if len == 0 {
             return;
         }
-        self.selected = if self.selected == len - 1 {
-            0
-        } else {
-            self.selected + 1
-        };
+        self.select((self.selected + 1) % len);
         self.ensure_visible();
     }
 
@@ -342,18 +360,6 @@ impl<T: PickerItem> ListPicker<T> {
         self.title = title;
     }
 
-    pub fn open_toggleable(&mut self, items: Vec<T>, enabled: Vec<bool>, title: impl Into<String>) {
-        assert_eq!(
-            items.len(),
-            enabled.len(),
-            "items and enabled must have same length"
-        );
-        self.title = title.into();
-        let mut state = State::new(items, self.filter);
-        state.enabled = Some(enabled);
-        self.state = Some(state);
-    }
-
     pub fn open(&mut self, items: Vec<T>, title: impl Into<String>) {
         self.title = title.into();
         self.state = Some(State::new(items, self.filter));
@@ -386,10 +392,22 @@ impl<T: PickerItem> ListPicker<T> {
         self.error_text = text.map(|text| format!("{ERROR_LABEL}{text}"));
     }
 
-    /// A line in the error style that is not a failure, such as a question
-    /// to confirm before acting.
-    pub fn set_alert_text(&mut self, text: Option<String>) {
-        self.error_text = text;
+    /// Says {line} of the selected row, above the list and in place of an error there.
+    pub fn warn(&mut self, line: &str) {
+        if let Some(s) = self.state.as_mut() {
+            s.warning = Some(line.to_owned());
+        }
+    }
+
+    /// Asks {question} before a key acts on the selected row. `true` if it stood there
+    /// already, so this is the yes.
+    pub fn ask_again(&mut self, question: &str) -> bool {
+        let asked = self.state.as_mut().and_then(|s| s.warning.take());
+        let is_yes = asked.as_deref() == Some(question);
+        if !is_yes {
+            self.warn(question);
+        }
+        is_yes
     }
 
     /// A dim line under the list, for state that is not an item.
@@ -405,49 +423,10 @@ impl<T: PickerItem> ListPicker<T> {
         }
     }
 
-    pub fn replace_toggleable(&mut self, items: Vec<T>, enabled: Vec<bool>) {
-        if let Some(s) = self.state.as_mut() {
-            s.enabled = Some(enabled);
-            s.replace_items(items);
-        }
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.state.is_some()
-    }
-
-    pub fn cadence(&self) -> Cadence {
-        Cadence::when(
-            self.state
-                .as_ref()
-                .is_some_and(|s| s.items.iter().any(row::is_spinning)),
-            Cadence::SPINNER,
-        )
-    }
-
-    pub fn close(&mut self) {
-        self.state = None;
-    }
-
-    pub fn contains(&self, pos: Position) -> bool {
-        self.state
-            .as_ref()
-            .is_some_and(|s| s.inner_area.contains(pos))
-    }
-
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction<T> {
-        if self.state.is_none() {
+        let Some(s) = self.state.as_mut() else {
             return PickerAction::Close;
-        }
-        self.handle_ready_key(key)
-    }
-
-    fn handle_ready_key(&mut self, key: KeyEvent) -> PickerAction<T> {
-        let s = self
-            .state
-            .as_mut()
-            .expect("handle_ready_key called without state");
-
+        };
         if key::QUIT.matches(key) {
             self.state = None;
             return PickerAction::Close;
@@ -461,23 +440,9 @@ impl<T: PickerItem> ListPicker<T> {
             return PickerAction::Consumed;
         }
         match key.code {
-            KeyCode::Enter => {
-                let idx = s.selected_item_index();
-                if let (Some(enabled), Some(idx)) = (&mut s.enabled, idx) {
-                    enabled[idx] = !enabled[idx];
-                    return PickerAction::Toggle(idx, enabled[idx]);
-                }
-                if s.enabled.is_some() {
-                    return PickerAction::Consumed;
-                }
-                match idx {
-                    Some(idx) => {
-                        let mut state = self.state.take().unwrap();
-                        PickerAction::Select(state.items.swap_remove(idx))
-                    }
-                    None => PickerAction::Consumed,
-                }
-            }
+            KeyCode::Enter => self
+                .take_selected()
+                .map_or(PickerAction::Consumed, PickerAction::Select),
             KeyCode::Esc => {
                 self.state = None;
                 PickerAction::Close
@@ -517,6 +482,11 @@ impl<T: PickerItem> ListPicker<T> {
         s.selected_item_index().map(|i| &s.items[i])
     }
 
+    pub fn selected_item_mut(&mut self) -> Option<&mut T> {
+        let s = self.state.as_mut()?;
+        s.selected_item_index().map(|i| &mut s.items[i])
+    }
+
     pub fn selected_index(&self) -> Option<usize> {
         self.state.as_ref().and_then(|s| s.selected_item_index())
     }
@@ -528,24 +498,39 @@ impl<T: PickerItem> ListPicker<T> {
         let mut state = self.state.take()?;
         Some(state.items.swap_remove(idx))
     }
+}
 
-    pub fn item(&self, idx: usize) -> Option<&T> {
-        self.state.as_ref().and_then(|s| s.items.get(idx))
+impl<T: PickerItem> Overlay for ListPicker<T> {
+    fn is_prompting(&self) -> bool {
+        false
     }
 
-    pub fn handle_paste(&mut self, text: &str) {
-        let Some(s) = self.state.as_mut() else {
-            return;
-        };
-        if let Some(Asks::Text(prompt)) = &mut s.asks {
-            prompt.text.insert_text(text);
-            return;
-        }
-        s.search.insert_text(text);
-        s.update_search_and_clamp();
+    fn is_open(&self) -> bool {
+        self.state.is_some()
     }
 
-    pub fn scroll(&mut self, delta: i32) {
+    fn close(&mut self) {
+        self.state = None;
+    }
+
+    fn cadence(&self) -> Cadence {
+        Cadence::when(
+            self.state
+                .as_ref()
+                .is_some_and(|s| s.items.iter().any(row::is_spinning)),
+            Cadence::SPINNER,
+        )
+    }
+}
+
+impl<T: PickerItem> Picker for ListPicker<T> {
+    fn contains(&self, pos: Position) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|s| s.inner_area.contains(pos))
+    }
+
+    fn scroll(&mut self, delta: i32) {
         let Some(s) = self.state.as_mut() else {
             return;
         };
@@ -564,7 +549,7 @@ impl<T: PickerItem> ListPicker<T> {
 
     /// Scrolls to the visual row {offset}, the unit the scrollbar draws, and
     /// down to the item that starts there.
-    pub fn scroll_to(&mut self, offset: u32) {
+    fn scroll_to(&mut self, offset: u32) {
         let Some(s) = self.state.as_mut() else {
             return;
         };
@@ -597,7 +582,19 @@ impl<T: PickerItem> ListPicker<T> {
         s.scroll_offset = scroll_offset;
     }
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
+    fn handle_paste(&mut self, text: &str) {
+        let Some(s) = self.state.as_mut() else {
+            return;
+        };
+        if let Some(Asks::Text(prompt)) = &mut s.asks {
+            prompt.text.insert_text(text);
+            return;
+        }
+        s.search.insert_text(text);
+        s.update_search_and_clamp();
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
         match self.state.as_mut() {
             None => (Rect::default(), None),
             Some(s) => render_ready(
@@ -614,24 +611,6 @@ impl<T: PickerItem> ListPicker<T> {
     }
 }
 
-impl<T: PickerItem> Overlay for ListPicker<T> {
-    fn is_prompting(&self) -> bool {
-        false
-    }
-
-    fn is_open(&self) -> bool {
-        self.is_open()
-    }
-
-    fn close(&mut self) {
-        self.close()
-    }
-
-    fn cadence(&self) -> Cadence {
-        self.cadence()
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_ready<T: PickerItem>(
     frame: &mut Frame,
@@ -644,6 +623,7 @@ fn render_ready<T: PickerItem>(
     owner: &ScrollOwner,
 ) -> (Rect, Option<Position>) {
     let notice = s.notice.clone();
+    let error_text = s.warning.clone().or(error_text.map(str::to_owned));
     let content_rows = if s.filtered.is_empty() {
         1
     } else {
@@ -851,7 +831,6 @@ fn render_list<T: PickerItem>(frame: &mut Frame, area: Rect, s: &mut State<T>) {
             is_peer: !is_selected
                 && selected_key.is_some()
                 && item.row_id().map(|id| &id.key) == selected_key.as_ref(),
-            enabled: s.enabled.as_ref().map(|enabled| enabled[item_idx]),
             question: question.filter(|_| is_selected),
             hits: s.query.hits(item.label()),
         };
@@ -1299,24 +1278,6 @@ mod tests {
         assert_eq!(s.scroll_offset, 0);
     }
 
-    #[test]
-    fn toggle_mode_enter_flips_enabled() {
-        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
-        p.open_toggleable(entries(&["A", "B"]), vec![true, true], " Test ");
-        let action = p.handle_key(key(KeyCode::Enter));
-        assert!(matches!(action, PickerAction::Toggle(0, false)));
-        assert!(p.is_open());
-    }
-
-    #[test]
-    fn toggle_mode_search_targets_correct_item() {
-        let mut p = ListPicker::new(ScrollOwner::ModelPicker);
-        p.open_toggleable(entries(&["Alpha", "Beta"]), vec![true, true], " Test ");
-        p.handle_key(key(KeyCode::Char('b')));
-        let action = p.handle_key(key(KeyCode::Enter));
-        assert!(matches!(action, PickerAction::Toggle(1, false)));
-    }
-
     #[test_case("short", 10 => "short" ; "no_truncation_needed")]
     #[test_case("abcdefghijklmno", 10 => "abcdefghi\u{2026}" ; "long_ascii_truncated")]
     #[test_case("ab\u{4e16}\u{754c}cde", 6 => "ab\u{4e16}\u{2026}" ; "wide_chars_truncated")]
@@ -1369,7 +1330,8 @@ mod tests {
 
     impl<T: PickerItem> ListPicker<T> {
         pub(crate) fn alert_text(&self) -> Option<&str> {
-            self.error_text.as_deref()
+            let warning = self.state.as_ref().and_then(|s| s.warning.as_deref());
+            warning.or(self.error_text.as_deref())
         }
     }
 }

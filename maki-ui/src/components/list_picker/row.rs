@@ -30,8 +30,6 @@ pub(super) struct Look<'a> {
     pub(super) is_selected: bool,
     /// It has the key of the selected row, so it is the same thing once more.
     pub(super) is_peer: bool,
-    /// For a list that switches its rows on and off.
-    pub(super) enabled: Option<bool>,
     /// Waits for an answer, so it takes the place of the detail.
     pub(super) question: Option<&'a str>,
     /// Byte ranges of the label that match what is typed.
@@ -73,7 +71,7 @@ pub(super) fn line<'a, T: PickerItem>(item: &'a T, look: Look<'a>, width: usize)
         (true, false) => t.item_match_selected,
         (false, false) => t.item_match,
     };
-    let checkbox = look.enabled.map(|is_on| {
+    let checkbox = item.enabled().map(|is_on| {
         let sym = if is_on { "✓ " } else { "✗ " };
         let sty = if look.is_selected {
             style

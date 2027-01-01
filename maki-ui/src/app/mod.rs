@@ -46,6 +46,7 @@ use crate::components::help_modal::HelpModal;
 use crate::components::host_forms::HostForms;
 use crate::components::input::{InputAction, InputBox, Placeholder, Submission, sent_text};
 use crate::components::keybindings::key;
+use crate::components::list_picker::Picker;
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::lua_float::FloatManager;
 use crate::components::mcp_picker::McpPicker;
@@ -59,7 +60,7 @@ use crate::components::rewind_picker::{RewindEntry, RewindPicker, RewindPickerAc
 use crate::components::scrollbar::{self, ScrollOwner, ScrollTarget};
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::status_bar::{Motion, StatusBar};
-use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
+use crate::components::theme_picker::ThemePicker;
 use crate::components::usage_modal::UsageModal;
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Needs, Overlay, RetryInfo, Status, is_ctrl,
@@ -269,6 +270,17 @@ enum KeyboardOwner {
     /// bindings and maki's built-in keys run from here.
     Chat,
 }
+
+/// The pickers of maki itself, in the order they are drawn.
+const PICKERS: [KeyboardOwner; 7] = [
+    KeyboardOwner::FilePicker,
+    KeyboardOwner::RewindPicker,
+    KeyboardOwner::ThemePicker,
+    KeyboardOwner::ModelPicker,
+    KeyboardOwner::LoginPicker,
+    KeyboardOwner::McpPicker,
+    KeyboardOwner::Permissions,
+];
 
 /// For a typed key `Swallowed` and `Handled` mean the same thing, the key is
 /// used up. A plugin's submit has to tell them apart, because a swallowed
@@ -1379,28 +1391,20 @@ impl App {
     /// A float or picker under {pos} takes the scroll, so it does not leak to
     /// the zone behind it.
     fn scroll_surface_at(&mut self, pos: Position, delta: i32) -> bool {
-        macro_rules! try_picker {
-            ($picker:expr) => {
-                if $picker.is_open() {
-                    if $picker.contains(pos) {
-                        $picker.scroll(delta);
-                    }
-                    return true;
-                }
-            };
+        if self.plugin_picker.is_open() {
+            self.plugin_picker.scroll_at(pos, delta);
+            return true;
         }
-        try_picker!(self.plugin_picker);
         if self.float_mgr.is_open() && self.float_mgr.contains(pos) {
             self.float_mgr.scroll(delta);
             return true;
         }
-        try_picker!(self.file_picker);
-        try_picker!(self.rewind_picker);
-        try_picker!(self.theme_picker);
-        try_picker!(self.model_picker);
-        try_picker!(self.login_picker);
-        try_picker!(self.mcp_picker);
-        try_picker!(self.permissions_picker);
+        for owner in PICKERS {
+            if let Some(picker) = self.picker_mut(owner).filter(|picker| picker.is_open()) {
+                picker.scroll_at(pos, delta);
+                return true;
+            }
+        }
         if self.host_forms.contains(pos) {
             self.host_forms.scroll(delta);
             return true;
@@ -1635,12 +1639,11 @@ impl App {
                 RewindPickerAction::Consumed => vec![],
                 RewindPickerAction::Select(entry) => self.rewind_to(entry),
                 RewindPickerAction::Fork(entry) => self.fork_session(Some(entry)),
-                RewindPickerAction::Close => vec![],
             }),
-            KeyboardOwner::ThemePicker => Some(match self.theme_picker.handle_key(key) {
-                ThemePickerAction::Consumed => vec![],
-                ThemePickerAction::Closed => vec![],
-            }),
+            KeyboardOwner::ThemePicker => {
+                self.theme_picker.handle_key(key);
+                Some(vec![])
+            }
             KeyboardOwner::ModelPicker => Some(match self.model_picker.handle_key(key) {
                 ModelPickerAction::AssignTier(..)
                 | ModelPickerAction::UnassignTier(..)
@@ -1649,7 +1652,7 @@ impl App {
                 {
                     vec![]
                 }
-                ModelPickerAction::Consumed | ModelPickerAction::Close => vec![],
+                ModelPickerAction::Consumed => vec![],
                 ModelPickerAction::Select(spec) => {
                     vec![Action::ChangeModel(spec)]
                 }
@@ -1687,8 +1690,12 @@ impl App {
                 Some(vec![])
             }
             KeyboardOwner::Permissions => {
-                let action = self.permissions_picker.handle_key(key);
-                Some(self.handle_permissions_action(action))
+                // The host takes it out for every session that goes by it, and tells the
+                // list without it, or refuses.
+                if let Some(rule) = self.permissions_picker.handle_key(key) {
+                    self.queue.tab.remove_permission_rule(rule);
+                }
+                Some(vec![])
             }
             KeyboardOwner::Chat
                 if sight.for_window && (key.code == KeyCode::Esc || key::QUIT.matches(key)) =>
@@ -2682,12 +2689,12 @@ impl App {
             KeyboardOwner::FocusedFloat => &self.float_mgr,
             KeyboardOwner::Search => &self.search_modal,
             KeyboardOwner::FilePicker => &self.file_picker,
-            KeyboardOwner::RewindPicker => &self.rewind_picker,
+            KeyboardOwner::RewindPicker => &self.rewind_picker.list,
             KeyboardOwner::ThemePicker => &self.theme_picker,
             KeyboardOwner::ModelPicker => &self.model_picker,
             KeyboardOwner::LoginPicker => &self.login_picker,
-            KeyboardOwner::McpPicker => &self.mcp_picker,
-            KeyboardOwner::Permissions => &self.permissions_picker,
+            KeyboardOwner::McpPicker => &self.mcp_picker.list,
+            KeyboardOwner::Permissions => &self.permissions_picker.list,
             KeyboardOwner::PlanForm
             | KeyboardOwner::FocusedSplit
             | KeyboardOwner::Queue
@@ -2704,20 +2711,23 @@ impl App {
             KeyboardOwner::Help => &mut self.help_modal,
             KeyboardOwner::Usage => &mut self.usage_modal,
             KeyboardOwner::Btw => &mut self.btw_modal,
-            KeyboardOwner::PluginPicker => &mut self.plugin_picker,
             KeyboardOwner::FocusedFloat => &mut self.float_mgr,
             KeyboardOwner::Search => &mut self.search_modal,
+            _ => return self.picker_mut(owner).map(|picker| picker as _),
+        })
+    }
+
+    fn picker_mut(&mut self, owner: KeyboardOwner) -> Option<&mut dyn Picker> {
+        Some(match owner {
+            KeyboardOwner::PluginPicker => &mut self.plugin_picker,
             KeyboardOwner::FilePicker => &mut self.file_picker,
-            KeyboardOwner::RewindPicker => &mut self.rewind_picker,
+            KeyboardOwner::RewindPicker => &mut self.rewind_picker.list,
             KeyboardOwner::ThemePicker => &mut self.theme_picker,
             KeyboardOwner::ModelPicker => &mut self.model_picker,
             KeyboardOwner::LoginPicker => &mut self.login_picker,
-            KeyboardOwner::McpPicker => &mut self.mcp_picker,
-            KeyboardOwner::Permissions => &mut self.permissions_picker,
-            KeyboardOwner::PlanForm
-            | KeyboardOwner::FocusedSplit
-            | KeyboardOwner::Queue
-            | KeyboardOwner::Chat => return None,
+            KeyboardOwner::McpPicker => &mut self.mcp_picker.list,
+            KeyboardOwner::Permissions => &mut self.permissions_picker.list,
+            _ => return None,
         })
     }
 
@@ -2946,16 +2956,8 @@ impl App {
     fn route_text_paste(&mut self, text: &str, turn: &Turn) {
         let text = &normalize_line_endings(text);
         match self.keyboard_owner() {
-            KeyboardOwner::Alert
-            | KeyboardOwner::PackReview
-            | KeyboardOwner::PlanForm
-            | KeyboardOwner::Help
-            | KeyboardOwner::Usage
-            | KeyboardOwner::Btw
-            | KeyboardOwner::Queue => {}
             KeyboardOwner::Permission => self.permission_prompt.handle_paste(text),
             KeyboardOwner::HostForm => self.host_forms.handle_paste(text),
-            KeyboardOwner::PluginPicker => self.plugin_picker.handle_paste(text),
             KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => {
                 self.dispatch_focused_window(&Pressed::Paste(text.to_owned()), turn);
             }
@@ -2963,19 +2965,17 @@ impl App {
                 self.search_modal.handle_paste(text);
                 self.refresh_search_matches();
             }
-            KeyboardOwner::FilePicker => self.file_picker.handle_paste(text),
-            KeyboardOwner::RewindPicker => self.rewind_picker.handle_paste(text),
-            KeyboardOwner::ThemePicker => self.theme_picker.handle_paste(text),
-            KeyboardOwner::ModelPicker => self.model_picker.handle_paste(text),
-            KeyboardOwner::LoginPicker => self.login_picker.handle_paste(text),
-            KeyboardOwner::McpPicker => self.mcp_picker.handle_paste(text),
-            KeyboardOwner::Permissions => self.permissions_picker.handle_paste(text),
             KeyboardOwner::Chat => {
                 let pressed = Pressed::Paste(text.to_owned());
                 if !self.dispatch_on_screen_windows(&pressed)
                     && !self.dispatch_binding(&pressed, turn)
                 {
                     self.builtin_paste(text);
+                }
+            }
+            owner => {
+                if let Some(picker) = self.picker_mut(owner) {
+                    picker.handle_paste(text);
                 }
             }
         }

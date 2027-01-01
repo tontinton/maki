@@ -16,7 +16,7 @@ use maki_providers::spec::ProviderRegistry;
 use maki_storage::model::with_recent;
 
 use crate::components::Overlay;
-use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::list_picker::{ListPicker, Picker, PickerAction, PickerItem};
 use crate::components::question_form::one_line;
 use crate::components::scrollbar::ScrollOwner;
 use crate::repaint::{Cadence, Dirty};
@@ -103,7 +103,6 @@ pub enum ModelPickerAction {
     Folded,
     /// Enter on a provider that cannot serve models until it is set up.
     Login(String),
-    Close,
 }
 
 struct ModelEntry {
@@ -339,26 +338,6 @@ impl ModelPicker {
         false
     }
 
-    pub fn is_open(&self) -> bool {
-        self.picker.is_open()
-    }
-
-    pub fn close(&mut self) {
-        self.picker.close();
-    }
-
-    pub fn contains(&self, pos: Position) -> bool {
-        self.picker.contains(pos)
-    }
-
-    pub fn scroll(&mut self, delta: i32) {
-        self.picker.scroll(delta);
-    }
-
-    pub fn scroll_to(&mut self, offset: u32) {
-        self.track_anchor(|p| p.picker.scroll_to(offset));
-    }
-
     fn selected_anchor(&self) -> Option<(bool, String)> {
         self.picker
             .selected_item()
@@ -374,10 +353,6 @@ impl ModelPicker {
             self.anchor = self.selected_anchor();
         }
         result
-    }
-
-    pub fn handle_paste(&mut self, text: &str) {
-        self.track_anchor(|p| p.picker.handle_paste(text));
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> ModelPickerAction {
@@ -450,16 +425,10 @@ impl ModelPicker {
             }
         } else {
             match self.picker.handle_key(key) {
-                PickerAction::Consumed => ModelPickerAction::Consumed,
+                PickerAction::Consumed | PickerAction::Close => ModelPickerAction::Consumed,
                 PickerAction::Select(entry) => ModelPickerAction::Select(entry.spec),
-                PickerAction::Close => ModelPickerAction::Close,
-                PickerAction::Toggle(..) => ModelPickerAction::Consumed,
             }
         }
-    }
-
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
-        self.picker.view(frame, area)
     }
 }
 
@@ -469,15 +438,37 @@ impl Overlay for ModelPicker {
     }
 
     fn is_open(&self) -> bool {
-        self.is_open()
+        self.picker.is_open()
     }
 
     fn close(&mut self) {
-        self.close()
+        self.picker.close();
     }
 
     fn cadence(&self) -> Cadence {
         self.picker.cadence()
+    }
+}
+
+impl Picker for ModelPicker {
+    fn contains(&self, pos: Position) -> bool {
+        self.picker.contains(pos)
+    }
+
+    fn scroll(&mut self, delta: i32) {
+        self.picker.scroll(delta);
+    }
+
+    fn scroll_to(&mut self, offset: u32) {
+        self.track_anchor(|p| p.picker.scroll_to(offset));
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        self.track_anchor(|p| p.picker.handle_paste(text));
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
+        self.picker.view(frame, area)
     }
 }
 
@@ -860,8 +851,8 @@ mod tests {
     fn close_keys(cancel_key: KeyEvent) {
         let mut p = picker(test_models());
         p.open("");
-        let action = p.handle_key(cancel_key);
-        assert!(matches!(action, ModelPickerAction::Close));
+        p.handle_key(cancel_key);
+        assert!(!p.is_open());
         assert!(!p.is_open());
     }
 

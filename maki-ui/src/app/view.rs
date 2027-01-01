@@ -1,5 +1,6 @@
 use crate::components::Overlay;
 use crate::components::input::BORDER_ROWS;
+use crate::components::list_picker::Picker;
 use crate::components::queue_panel;
 use crate::components::scrollbar::Thumbs;
 use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, carve};
@@ -15,7 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Widget};
 
 use super::host_windows::clean_hints;
-use super::{App, KeyboardOwner};
+use super::{App, KeyboardOwner, PICKERS};
 
 /// A tab without an input box, a finished task's or a moved call's, has
 /// only this hint to say how to get out and where to stop it.
@@ -366,44 +367,10 @@ impl App {
                 self.search_modal.view(frame, layout.msg_area),
             );
         }
-        if self.file_picker.is_open() {
-            record(
-                KeyboardOwner::FilePicker,
-                self.file_picker.view(frame, full),
-            );
-        }
-        if self.rewind_picker.is_open() {
-            record(
-                KeyboardOwner::RewindPicker,
-                self.rewind_picker.view(frame, full),
-            );
-        }
-        if self.theme_picker.is_open() {
-            record(
-                KeyboardOwner::ThemePicker,
-                self.theme_picker.view(frame, full),
-            );
-        }
-        if self.model_picker.is_open() {
-            record(
-                KeyboardOwner::ModelPicker,
-                self.model_picker.view(frame, full),
-            );
-        }
-        if self.login_picker.is_open() {
-            record(
-                KeyboardOwner::LoginPicker,
-                self.login_picker.view(frame, full),
-            );
-        }
-        if self.mcp_picker.is_open() {
-            record(KeyboardOwner::McpPicker, self.mcp_picker.view(frame, full));
-        }
-        if self.permissions_picker.is_open() {
-            record(
-                KeyboardOwner::Permissions,
-                self.permissions_picker.view(frame, full),
-            );
+        for owner in PICKERS {
+            if let Some(picker) = self.picker_mut(owner).filter(|picker| picker.is_open()) {
+                record(owner, picker.view(frame, full));
+            }
         }
 
         (overlay_rect, picker_caret)

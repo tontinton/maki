@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crate::clipboard::{self, CopyResult};
+use crate::components::list_picker::Picker;
 use crate::components::messages::ClickOutcome;
 use crate::components::scrollbar::{ScrollOwner, ScrollTarget, Thumbs};
 use crate::selection::{
@@ -128,12 +129,12 @@ impl App {
             ScrollOwner::Float(id) => self.float_mgr.scroll_to(*id, position),
             ScrollOwner::FilePicker => self.file_picker.scroll_to(position),
             ScrollOwner::PluginPicker => self.plugin_picker.scroll_to(position),
-            ScrollOwner::RewindPicker => self.rewind_picker.scroll_to(position),
+            ScrollOwner::RewindPicker => self.rewind_picker.list.scroll_to(position),
             ScrollOwner::ThemePicker => self.theme_picker.scroll_to(position),
             ScrollOwner::ModelPicker => self.model_picker.scroll_to(position),
             ScrollOwner::LoginPicker => self.login_picker.scroll_to(position),
-            ScrollOwner::McpPicker => self.mcp_picker.scroll_to(position),
-            ScrollOwner::Permissions => self.permissions_picker.scroll_to(position),
+            ScrollOwner::McpPicker => self.mcp_picker.list.scroll_to(position),
+            ScrollOwner::Permissions => self.permissions_picker.list.scroll_to(position),
             ScrollOwner::Form => self.host_forms.scroll_to(position),
         }
     }

@@ -16,7 +16,7 @@ use super::{
 };
 use crate::app::Msg;
 use crate::app::host_lists::NOTHING_TO_PICK_MSG;
-use crate::components::{Action, Reply, key};
+use crate::components::{Action, Overlay, Reply, key};
 
 const ESCAPE: char = '\u{1b}';
 const MAIN: &str = "src/main.rs";

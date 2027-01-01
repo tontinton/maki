@@ -1,13 +1,10 @@
 use crate::components::Overlay;
 use crate::components::keybindings::key;
-use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::list_picker::{ListPicker, PickerItem};
 use crate::components::scrollbar::ScrollOwner;
-use crate::repaint::Cadence;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_protocol::{PermissionRule, PermissionRules, RuleEffect, RuleLayer};
-use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
 
 const TITLE: &str = " Permissions ";
 const FOOTER: &[(&str, &str)] = &[("↑↓", "select"), (key::DELETE.label, "remove")];
@@ -37,7 +34,7 @@ fn title(layer: &RuleLayer) -> &'static str {
 }
 
 #[derive(Clone)]
-struct PermissionEntry {
+pub(crate) struct PermissionEntry {
     rule: PermissionRule,
     label: String,
 }
@@ -61,7 +58,7 @@ impl PermissionEntry {
 
 /// A rule, or the placeholder that keeps an empty layer visible.
 #[derive(Clone)]
-enum PickerRow {
+pub(crate) enum PickerRow {
     Rule(PermissionEntry),
     Empty(RuleLayer),
 }
@@ -99,147 +96,62 @@ impl PickerItem for PickerRow {
     }
 }
 
-pub enum PermissionsPickerAction {
-    Consumed,
-    Delete(PermissionRule),
-    Close,
-}
-
 /// Removing a rule takes two presses, the way the sessions and rewind pickers
 /// delete. Enter stays free for editing a rule.
 pub struct PermissionsPicker {
-    picker: ListPicker<PickerRow>,
-    /// The rule the confirm line was shown for, so a second press on the same
-    /// rule removes it while any move asks again.
-    armed: Option<PermissionRule>,
-    /// A permissions file that could not be read, restored once a confirm
-    /// line is gone.
-    load_error: Option<String>,
+    /// What is open, for the app to draw and scroll.
+    pub(crate) list: ListPicker<PickerRow>,
     project_read_only: bool,
 }
 
 impl PermissionsPicker {
     pub fn new() -> Self {
         Self {
-            picker: ListPicker::new(ScrollOwner::Permissions).with_footer(FOOTER),
-            armed: None,
-            load_error: None,
+            list: ListPicker::new(ScrollOwner::Permissions).with_footer(FOOTER),
             project_read_only: false,
         }
     }
 
     /// `None` before the host told its rules, which reads as such and not as none.
     pub fn open(&mut self, rules: Option<&PermissionRules>) {
-        self.armed = None;
-        self.load_error = None;
-        self.picker.open(Vec::new(), TITLE);
-        self.show_line();
+        self.list.set_error_text(None);
+        self.list.open(Vec::new(), TITLE);
         match rules {
             Some(rules) => self.show(rules),
-            None => self.picker.set_notice(Some(WAITING_NOTICE)),
+            None => self.list.set_notice(Some(WAITING_NOTICE)),
         }
     }
 
     /// The rules changed, or came. So the next press asks again, as another one may be
     /// selected by now.
     pub fn show(&mut self, rules: &PermissionRules) {
-        if !self.is_open() {
+        if !self.list.is_open() {
             return;
         }
-        self.armed = None;
-        self.load_error.clone_from(&rules.error);
         self.project_read_only = rules.project_read_only;
-        self.picker.replace_items(layout(&rules.rules));
-        self.show_line();
+        self.list.replace_items(layout(&rules.rules));
+        self.list.set_error_text(rules.error.clone());
         let notice = rules.project_read_only.then_some(UNTRUSTED_PROJECT_NOTICE);
-        self.picker.set_notice(notice);
+        self.list.set_notice(notice);
     }
 
-    pub fn is_open(&self) -> bool {
-        self.picker.is_open()
-    }
-
-    pub fn close(&mut self) {
-        self.picker.close();
-    }
-
-    pub fn contains(&self, pos: Position) -> bool {
-        self.picker.contains(pos)
-    }
-
-    pub fn scroll(&mut self, delta: i32) {
-        self.picker.scroll(delta);
-        self.disarm_if_moved();
-    }
-
-    pub fn scroll_to(&mut self, offset: u32) {
-        self.picker.scroll_to(offset);
-        self.disarm_if_moved();
-    }
-
-    pub fn handle_key(&mut self, key: KeyEvent) -> PermissionsPickerAction {
-        if key::DELETE.matches(key) {
-            return self.handle_remove_key();
-        }
-        if key.code == KeyCode::Enter {
-            return PermissionsPickerAction::Consumed;
-        }
-        let action = match self.picker.handle_key(key) {
-            PickerAction::Close => PermissionsPickerAction::Close,
-            PickerAction::Consumed | PickerAction::Select(_) | PickerAction::Toggle(..) => {
-                PermissionsPickerAction::Consumed
+    /// The rule to remove, once {key} is the second press for it.
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<PermissionRule> {
+        if !key::DELETE.matches(key) {
+            if key.code != KeyCode::Enter {
+                self.list.handle_key(key);
             }
-        };
-        self.disarm_if_moved();
-        action
-    }
-
-    fn handle_remove_key(&mut self) -> PermissionsPickerAction {
-        let Some(PickerRow::Rule(entry)) = self.picker.selected_item() else {
-            return PermissionsPickerAction::Consumed;
+            return None;
+        }
+        let PickerRow::Rule(entry) = self.list.selected_item()? else {
+            return None;
         };
         let rule = entry.rule.clone();
         if self.project_read_only && rule.layer == RuleLayer::Project {
-            self.picker
-                .set_alert_text(Some(UNTRUSTED_PROJECT_ALERT.into()));
-            return PermissionsPickerAction::Consumed;
+            self.list.warn(UNTRUSTED_PROJECT_ALERT);
+            return None;
         }
-        if self.armed.as_ref() != Some(&rule) {
-            self.armed = Some(rule);
-            self.picker.set_alert_text(Some(CONFIRM.into()));
-            return PermissionsPickerAction::Consumed;
-        }
-        self.armed = None;
-        self.show_line();
-        PermissionsPickerAction::Delete(rule)
-    }
-
-    /// The confirm line belongs to one rule, so moving off it asks again.
-    fn disarm_if_moved(&mut self) {
-        let selected = match self.picker.selected_item() {
-            Some(PickerRow::Rule(entry)) => Some(&entry.rule),
-            _ => None,
-        };
-        if self.armed.is_some() && self.armed.as_ref() != selected {
-            self.armed = None;
-            self.show_line();
-        }
-    }
-
-    fn show_line(&mut self) {
-        match &self.load_error {
-            Some(error) => self.picker.set_error_text(Some(error.clone())),
-            None => self.picker.set_alert_text(None),
-        }
-    }
-
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
-        self.picker.view(frame, area)
-    }
-
-    pub fn handle_paste(&mut self, text: &str) {
-        self.picker.handle_paste(text);
-        self.disarm_if_moved();
+        self.list.ask_again(CONFIRM).then_some(rule)
     }
 }
 
@@ -260,24 +172,6 @@ fn layout(rules: &[PermissionRule]) -> Vec<PickerRow> {
             .then_with(|| a.detail().cmp(&b.detail()))
     });
     rows
-}
-
-impl Overlay for PermissionsPicker {
-    fn is_prompting(&self) -> bool {
-        false
-    }
-
-    fn is_open(&self) -> bool {
-        self.is_open()
-    }
-
-    fn close(&mut self) {
-        self.close()
-    }
-
-    fn cadence(&self) -> Cadence {
-        self.picker.cadence()
-    }
 }
 
 #[cfg(test)]
@@ -313,7 +207,7 @@ mod tests {
 
     fn selected_label(picker: &PermissionsPicker) -> String {
         picker
-            .picker
+            .list
             .selected_item()
             .map(PickerItem::label)
             .unwrap_or_default()
@@ -324,7 +218,7 @@ mod tests {
         kb::DELETE.to_key_event()
     }
 
-    fn press(picker: &mut PermissionsPicker, code: KeyCode) -> PermissionsPickerAction {
+    fn press(picker: &mut PermissionsPicker, code: KeyCode) -> Option<PermissionRule> {
         picker.handle_key(KeyEvent::from(code))
     }
 
@@ -337,14 +231,11 @@ mod tests {
             press(&mut picker, KeyCode::Down);
         }
 
-        assert!(matches!(
-            picker.handle_key(delete_key()),
-            PermissionsPickerAction::Consumed
-        ));
+        assert_eq!(picker.handle_key(delete_key()), None);
         assert_eq!(picker.alert_text(), Some(CONFIRM));
         let action = picker.handle_key(delete_key());
 
-        assert!(matches!(action, PermissionsPickerAction::Delete(gone) if gone == rule));
+        assert_eq!(action, Some(rule));
         assert_eq!(picker.alert_text(), None);
     }
 
@@ -363,10 +254,7 @@ mod tests {
             picker.alert_text().is_none(),
             "the confirm line followed the old rule"
         );
-        assert!(matches!(
-            picker.handle_key(delete_key()),
-            PermissionsPickerAction::Consumed
-        ));
+        assert_eq!(picker.handle_key(delete_key()), None);
     }
 
     /// Another client took the rule away right before the second press.
@@ -380,10 +268,7 @@ mod tests {
         picker.show(&told(vec![second]));
 
         assert_eq!(selected_label(&picker), "bash git *");
-        assert!(matches!(
-            picker.handle_key(delete_key()),
-            PermissionsPickerAction::Consumed
-        ));
+        assert_eq!(picker.handle_key(delete_key()), None);
     }
 
     /// The host is away, or has yet to answer.
@@ -393,10 +278,7 @@ mod tests {
         picker.open(None);
 
         assert_eq!(selected_label(&picker), "");
-        assert!(matches!(
-            picker.handle_key(delete_key()),
-            PermissionsPickerAction::Consumed
-        ));
+        assert_eq!(picker.handle_key(delete_key()), None);
 
         picker.show(&told(Vec::new()));
         assert_eq!(selected_label(&picker), EMPTY_ROW_LABEL);
@@ -424,8 +306,8 @@ mod tests {
 
         let action = press(&mut picker, KeyCode::Enter);
 
-        assert!(matches!(action, PermissionsPickerAction::Consumed));
-        assert!(picker.is_open());
+        assert_eq!(action, None);
+        assert!(picker.list.is_open());
         assert_eq!(selected_label(&picker), "bash ls *");
     }
 
@@ -441,7 +323,7 @@ mod tests {
         for _ in 0..2 {
             let action = picker.handle_key(delete_key());
 
-            assert!(matches!(action, PermissionsPickerAction::Consumed));
+            assert_eq!(action, None);
             assert_eq!(picker.alert_text(), Some(UNTRUSTED_PROJECT_ALERT));
         }
     }
@@ -452,7 +334,8 @@ mod tests {
 
         let action = press(&mut picker, KeyCode::Esc);
 
-        assert!(matches!(action, PermissionsPickerAction::Close));
+        assert_eq!(action, None);
+        assert!(!picker.list.is_open());
     }
 
     #[test]
@@ -494,14 +377,14 @@ mod tests {
 
         let action = picker.handle_key(delete_key());
 
-        assert!(matches!(action, PermissionsPickerAction::Consumed));
-        assert!(picker.is_open());
+        assert_eq!(action, None);
+        assert!(picker.list.is_open());
         assert!(picker.alert_text().is_none());
     }
 
     impl PermissionsPicker {
         pub(crate) fn alert_text(&self) -> Option<&str> {
-            self.picker.alert_text()
+            self.list.alert_text()
         }
     }
 }

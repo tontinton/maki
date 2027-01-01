@@ -14,7 +14,7 @@ use maki_storage::auth::{
 };
 use maki_storage::model::persist_model;
 
-use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::list_picker::{ListPicker, Picker, PickerAction, PickerItem};
 use crate::components::modal::Modal;
 use crate::components::scrollbar::ScrollOwner;
 use crate::components::{Overlay, chevron_span, field_line, painted_caret};
@@ -297,22 +297,6 @@ impl LoginPicker {
         }
     }
 
-    /// A list step filters on what is pasted, as typing does. A step with no
-    /// field drops it.
-    pub fn handle_paste(&mut self, text: &str) {
-        match &mut self.step {
-            Step::PickProvider(picker) => picker.handle_paste(text),
-            Step::PickPlan { picker, .. } => picker.handle_paste(text),
-            Step::CustomProtocol { picker, .. } => picker.handle_paste(text),
-            Step::EnterKey { input, .. }
-            | Step::CustomName { input }
-            | Step::CustomUrl { input, .. }
-            | Step::EditEndpoint { input, .. }
-            | Step::BuiltinUrl { input, .. } => input.insert_text(text),
-            Step::Closed | Step::Done { .. } => {}
-        }
-    }
-
     pub fn handle_key(&mut self, key: KeyEvent) -> LoginPickerAction {
         let action = match &mut self.step {
             Step::Closed => return LoginPickerAction::Consumed,
@@ -364,7 +348,7 @@ impl LoginPicker {
                     }
                 }
                 PickerAction::Close => StepAction::Close,
-                PickerAction::Consumed | PickerAction::Toggle(..) => {
+                PickerAction::Consumed => {
                     return LoginPickerAction::Consumed;
                 }
             },
@@ -381,7 +365,7 @@ impl LoginPicker {
                     }
                 }
                 PickerAction::Close => StepAction::Back,
-                PickerAction::Consumed | PickerAction::Toggle(..) => {
+                PickerAction::Consumed => {
                     return LoginPickerAction::Consumed;
                 }
             },
@@ -444,7 +428,7 @@ impl LoginPicker {
                     protocol: item.0.to_string(),
                 },
                 PickerAction::Close => StepAction::Back,
-                PickerAction::Consumed | PickerAction::Toggle(..) => {
+                PickerAction::Consumed => {
                     return LoginPickerAction::Consumed;
                 }
             },
@@ -773,8 +757,24 @@ impl LoginPicker {
             }
         }
     }
+}
 
-    pub fn contains(&self, pos: Position) -> bool {
+impl Overlay for LoginPicker {
+    fn is_prompting(&self) -> bool {
+        false
+    }
+
+    fn is_open(&self) -> bool {
+        !matches!(self.step, Step::Closed)
+    }
+
+    fn close(&mut self) {
+        self.step = Step::Closed;
+    }
+}
+
+impl Picker for LoginPicker {
+    fn contains(&self, pos: Position) -> bool {
         match &self.step {
             Step::PickProvider(picker) => picker.contains(pos),
             Step::PickPlan { picker, .. } => picker.contains(pos),
@@ -783,7 +783,7 @@ impl LoginPicker {
         }
     }
 
-    pub fn scroll(&mut self, delta: i32) {
+    fn scroll(&mut self, delta: i32) {
         match &mut self.step {
             Step::PickProvider(picker) => picker.scroll(delta),
             Step::PickPlan { picker, .. } => picker.scroll(delta),
@@ -792,7 +792,7 @@ impl LoginPicker {
         }
     }
 
-    pub fn scroll_to(&mut self, offset: u32) {
+    fn scroll_to(&mut self, offset: u32) {
         match &mut self.step {
             Step::PickProvider(picker) => picker.scroll_to(offset),
             Step::PickPlan { picker, .. } => picker.scroll_to(offset),
@@ -801,7 +801,23 @@ impl LoginPicker {
         }
     }
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
+    /// A list step filters on what is pasted, as typing does. A step with no
+    /// field drops it.
+    fn handle_paste(&mut self, text: &str) {
+        match &mut self.step {
+            Step::PickProvider(picker) => picker.handle_paste(text),
+            Step::PickPlan { picker, .. } => picker.handle_paste(text),
+            Step::CustomProtocol { picker, .. } => picker.handle_paste(text),
+            Step::EnterKey { input, .. }
+            | Step::CustomName { input }
+            | Step::CustomUrl { input, .. }
+            | Step::EditEndpoint { input, .. }
+            | Step::BuiltinUrl { input, .. } => input.insert_text(text),
+            Step::Closed | Step::Done { .. } => {}
+        }
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
         match &mut self.step {
             Step::Closed => (Rect::default(), None),
             Step::PickProvider(picker) => picker.view(frame, area),
@@ -872,20 +888,6 @@ impl LoginPicker {
                 (popup, None)
             }
         }
-    }
-}
-
-impl Overlay for LoginPicker {
-    fn is_prompting(&self) -> bool {
-        false
-    }
-
-    fn is_open(&self) -> bool {
-        !matches!(self.step, Step::Closed)
-    }
-
-    fn close(&mut self) {
-        self.step = Step::Closed;
     }
 }
 

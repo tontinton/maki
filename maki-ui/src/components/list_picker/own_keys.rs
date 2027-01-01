@@ -5,6 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 
 use super::filter::Filter;
 use super::{Key, ListPicker, PickDid, PickerItem, Then};
+use crate::components::Overlay;
 use crate::components::keybindings::key;
 use crate::text_buffer::{EditResult, TextBuffer};
 
@@ -197,7 +198,7 @@ impl<T: PickerItem> ListPicker<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::RowId;
+    use super::super::{Picker, RowId};
     use super::*;
     use crate::components::buffer_text;
     use crate::components::scrollbar::ScrollOwner;

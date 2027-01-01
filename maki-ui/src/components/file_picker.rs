@@ -15,6 +15,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::animation::spinner_frame;
 use crate::components::keybindings::key;
+use crate::components::list_picker::Picker;
 use crate::components::modal::Modal;
 use crate::components::scrollbar::{ScrollOwner, render_vertical_scrollbar};
 use crate::components::{Overlay, chevron_span, render_field};
@@ -135,49 +136,6 @@ impl FilePickerModal {
         self.session.as_ref().map(|s| s.search.value())
     }
 
-    pub fn close(&mut self) {
-        self.session = None;
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.session.is_some()
-    }
-
-    pub fn contains(&self, pos: Position) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.visible && s.inner_area.contains(pos))
-    }
-
-    pub fn scroll(&mut self, delta: i32) {
-        let Some(s) = &mut self.session else { return };
-        if delta > 0 {
-            move_selection(s, -(delta as isize));
-        } else {
-            move_selection(s, delta.unsigned_abs() as isize);
-        }
-    }
-
-    pub fn scroll_to(&mut self, offset: u32) {
-        let Some(s) = &mut self.session else { return };
-        if s.matches.is_empty() {
-            return;
-        }
-        let max = s.matches.len().saturating_sub(s.viewport_height);
-        s.scroll_offset = usize::try_from(offset).unwrap_or(usize::MAX).min(max);
-        let last = (s.scroll_offset + s.viewport_height.saturating_sub(1)).min(s.matches.len() - 1);
-        s.selected = s.selected.clamp(s.scroll_offset, last);
-        ensure_visible(s);
-    }
-
-    pub fn handle_paste(&mut self, text: &str) {
-        let Some(s) = &mut self.session else {
-            return;
-        };
-        s.search.insert_text(text);
-        reparse_pattern(s);
-    }
-
     pub fn handle_key(&mut self, key: KeyEvent) -> FilePickerModalAction {
         let Some(s) = &mut self.session else {
             return FilePickerModalAction::Close;
@@ -226,25 +184,6 @@ impl FilePickerModal {
         FilePickerModalAction::Consumed
     }
 
-    pub fn cadence(&self) -> Cadence {
-        let Some(s) = self.session.as_ref() else {
-            return Cadence::IDLE;
-        };
-        Cadence::any([
-            Cadence::when(s.visible && s.is_walking, Cadence::SPINNER),
-            // Results stream in all through the walk, and the spinner above is
-            // already bringing the loop back for them. Once it ends, every
-            // keystroke leaves one last answer in flight, and the list sits on
-            // the old query until someone looks.
-            Cadence::when(s.matching && !s.is_walking, Cadence::PENDING),
-            // The rows stay only for so long.
-            Cadence::when(s.asked_at.is_some(), Cadence::PENDING),
-            // A corpus is handed over a batch per tick, so the loop has to
-            // come back for the rest of it however quiet everything else is.
-            Cadence::when(s.injected < s.index.corpus().len(), Cadence::PENDING),
-        ])
-    }
-
     pub fn tick(&mut self) -> Dirty {
         let Some(s) = self.session.as_mut() else {
             return Dirty::NO;
@@ -273,8 +212,78 @@ impl FilePickerModal {
 
         dirty
     }
+}
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
+impl Overlay for FilePickerModal {
+    fn is_prompting(&self) -> bool {
+        false
+    }
+
+    fn is_open(&self) -> bool {
+        self.session.is_some()
+    }
+
+    fn close(&mut self) {
+        self.session = None;
+    }
+
+    fn cadence(&self) -> Cadence {
+        let Some(s) = self.session.as_ref() else {
+            return Cadence::IDLE;
+        };
+        Cadence::any([
+            Cadence::when(s.visible && s.is_walking, Cadence::SPINNER),
+            // Results stream in all through the walk, and the spinner above is
+            // already bringing the loop back for them. Once it ends, every
+            // keystroke leaves one last answer in flight, and the list sits on
+            // the old query until someone looks.
+            Cadence::when(s.matching && !s.is_walking, Cadence::PENDING),
+            // The rows stay only for so long.
+            Cadence::when(s.asked_at.is_some(), Cadence::PENDING),
+            // A corpus is handed over a batch per tick, so the loop has to
+            // come back for the rest of it however quiet everything else is.
+            Cadence::when(s.injected < s.index.corpus().len(), Cadence::PENDING),
+        ])
+    }
+}
+
+impl Picker for FilePickerModal {
+    fn contains(&self, pos: Position) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.visible && s.inner_area.contains(pos))
+    }
+
+    fn scroll(&mut self, delta: i32) {
+        let Some(s) = &mut self.session else { return };
+        if delta > 0 {
+            move_selection(s, -(delta as isize));
+        } else {
+            move_selection(s, delta.unsigned_abs() as isize);
+        }
+    }
+
+    fn scroll_to(&mut self, offset: u32) {
+        let Some(s) = &mut self.session else { return };
+        if s.matches.is_empty() {
+            return;
+        }
+        let max = s.matches.len().saturating_sub(s.viewport_height);
+        s.scroll_offset = usize::try_from(offset).unwrap_or(usize::MAX).min(max);
+        let last = (s.scroll_offset + s.viewport_height.saturating_sub(1)).min(s.matches.len() - 1);
+        s.selected = s.selected.clamp(s.scroll_offset, last);
+        ensure_visible(s);
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        let Some(s) = &mut self.session else {
+            return;
+        };
+        s.search.insert_text(text);
+        reparse_pattern(s);
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
         let s = match &mut self.session {
             Some(s) if s.visible => s,
             _ => return (Rect::default(), None),
@@ -318,24 +327,6 @@ impl FilePickerModal {
         }
 
         (popup, caret)
-    }
-}
-
-impl Overlay for FilePickerModal {
-    fn is_prompting(&self) -> bool {
-        false
-    }
-
-    fn is_open(&self) -> bool {
-        self.is_open()
-    }
-
-    fn close(&mut self) {
-        self.close();
-    }
-
-    fn cadence(&self) -> Cadence {
-        self.cadence()
     }
 }
 

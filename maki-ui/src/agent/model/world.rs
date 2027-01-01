@@ -43,7 +43,6 @@ use super::stored::{TITLE, Wanted};
 use super::{Feed, TRACE_VAR};
 use crate::agent::{DRAFT_GAP, Left};
 use crate::app::Mode;
-use crate::components::permissions_picker::PermissionsPickerAction;
 
 pub(super) const CWD: &str = "/tmp";
 const CD_COMMAND: &str = "/cd";
@@ -274,8 +273,7 @@ impl Tab {
                 scope: None,
                 effect: RuleEffect::Allow,
             };
-            let app = &mut self.desk.app;
-            app.handle_permissions_action(PermissionsPickerAction::Delete(told));
+            self.desk.app.queue.tab.remove_permission_rule(told);
             for _ in 0..MAX_ROUNDS {
                 if !rights.session_rules_snapshot().contains(&rule) {
                     break;

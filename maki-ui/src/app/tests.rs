@@ -2813,7 +2813,7 @@ fn double_esc_idle_opens_rewind_picker() {
 
     app.last_esc = Some(Instant::now());
     app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(app.rewind_picker.is_open());
+    assert!(app.rewind_picker.list.is_open());
 }
 
 /// The first Esc of two stops nothing by itself, and the second one has to go by what waits.
@@ -2827,7 +2827,7 @@ fn double_esc_stops_a_prompt_that_waits_and_opens_no_picker(status: Status) {
     app.update(Msg::Key(key(KeyCode::Esc)));
     app.update(Msg::Key(key(KeyCode::Esc)));
 
-    assert!(!app.rewind_picker.is_open());
+    assert!(!app.rewind_picker.list.is_open());
     assert!(!app.queue.tab.awaits_run());
 }
 
@@ -2852,7 +2852,7 @@ fn double_esc_idle_no_user_turns_flashes_error() {
     let mut app = test_app();
     app.last_esc = Some(Instant::now());
     app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(!app.rewind_picker.is_open());
+    assert!(!app.rewind_picker.list.is_open());
 }
 
 /// The whole point of issue 778: a settled session paints nothing at all. Any
@@ -5765,7 +5765,7 @@ fn a_rewind_closes_a_picker_opened_since() {
     let mut app = build_rewind_app();
     app.rewind_to(rewind_to_second_turn());
     app.open_rewind_picker();
-    assert!(app.rewind_picker.is_open());
+    assert!(app.rewind_picker.list.is_open());
 
     app.host_cuts(SMALL_HISTORY);
     app.rewound(SMALL_HISTORY);
@@ -6328,7 +6328,7 @@ fn search_escape_restores_scroll(scroll: ScrollPos, auto_scroll: bool) {
 fn mcp_command_opens_picker() {
     let mut app = test_app();
     app.execute_command(cmd("/mcp"));
-    assert!(app.mcp_picker.is_open());
+    assert!(app.mcp_picker.list.is_open());
 }
 
 #[test_case(

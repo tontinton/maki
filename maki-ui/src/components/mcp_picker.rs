@@ -1,12 +1,9 @@
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent};
 use maki_protocol::{McpServer, McpStatus, SessionView};
-use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
 
 use crate::components::Overlay;
-use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::list_picker::{ListPicker, PickerItem};
 use crate::components::scrollbar::ScrollOwner;
-use crate::repaint::Cadence;
 
 const TITLE: &str = " MCP Servers ";
 const SEPARATOR: &str = " \u{00b7} ";
@@ -36,9 +33,10 @@ fn detail(server: &McpServer, on_host: &str) -> String {
     parts.join(SEPARATOR)
 }
 
-struct McpEntry {
+pub(crate) struct McpEntry {
     name: String,
     detail_text: String,
+    is_on: bool,
 }
 
 impl PickerItem for McpEntry {
@@ -49,17 +47,22 @@ impl PickerItem for McpEntry {
     fn detail(&self) -> Option<&str> {
         Some(&self.detail_text)
     }
+
+    fn enabled(&self) -> Option<bool> {
+        Some(self.is_on)
+    }
 }
 
 pub struct McpPicker {
-    picker: ListPicker<McpEntry>,
+    /// What is open, for the app to draw and scroll.
+    pub(crate) list: ListPicker<McpEntry>,
     on_host: String,
 }
 
 impl McpPicker {
     pub fn new() -> Self {
         Self {
-            picker: ListPicker::new(ScrollOwner::McpPicker),
+            list: ListPicker::new(ScrollOwner::McpPicker),
             on_host: String::new(),
         }
     }
@@ -70,89 +73,47 @@ impl McpPicker {
     }
 
     pub fn open(&mut self, told: &SessionView) {
-        self.picker.open_toggleable(Vec::new(), Vec::new(), TITLE);
+        self.list.open(Vec::new(), TITLE);
         self.show(told);
     }
 
     /// The host told its servers, or they are to show as it did.
     pub fn show(&mut self, told: &SessionView) {
-        if !self.is_open() {
+        if !self.list.is_open() {
             return;
         }
         let entries = told.mcp.iter().map(|server| McpEntry {
             name: server.name.clone(),
             detail_text: detail(server, &self.on_host),
-        });
-        let is_on = |server: &McpServer| {
-            matches!(
+            is_on: matches!(
                 server.status,
                 McpStatus::Connecting | McpStatus::Connected { .. }
-            )
-        };
-        let enabled = told.mcp.iter().map(is_on).collect();
-        self.picker.replace_toggleable(entries.collect(), enabled);
-        self.picker.set_error_text(told.mcp_error.clone());
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.picker.is_open()
-    }
-
-    pub fn handle_paste(&mut self, text: &str) {
-        self.picker.handle_paste(text);
+            ),
+        });
+        self.list.replace_items(entries.collect());
+        self.list.set_error_text(told.mcp_error.clone());
     }
 
     /// The server this key switches, and whether to on.
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<(String, bool)> {
-        let PickerAction::Toggle(idx, enabled) = self.picker.handle_key(key) else {
+        if key.code != KeyCode::Enter {
+            self.list.handle_key(key);
             return None;
-        };
-        Some((self.picker.item(idx)?.name.clone(), enabled))
-    }
-
-    pub fn contains(&self, pos: Position) -> bool {
-        self.picker.contains(pos)
-    }
-
-    pub fn scroll(&mut self, delta: i32) {
-        self.picker.scroll(delta);
-    }
-
-    pub fn scroll_to(&mut self, offset: u32) {
-        self.picker.scroll_to(offset);
-    }
-
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
-        self.picker.view(frame, area)
-    }
-}
-
-impl Overlay for McpPicker {
-    fn is_prompting(&self) -> bool {
-        false
-    }
-
-    fn is_open(&self) -> bool {
-        self.is_open()
-    }
-
-    fn close(&mut self) {
-        self.picker.close()
-    }
-
-    fn cadence(&self) -> Cadence {
-        self.picker.cadence()
+        }
+        let entry = self.list.selected_item_mut()?;
+        entry.is_on = !entry.is_on;
+        Some((entry.name.clone(), entry.is_on))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::KeyCode;
     use test_case::test_case;
 
     use super::*;
     use crate::components::key;
     use crate::components::keybindings::key as kb;
+    use crate::components::list_picker::Picker;
 
     const NAME: &str = "github";
     const STDIO: &str = "stdio";
@@ -183,6 +144,31 @@ mod tests {
         let mut p = McpPicker::new();
         p.open(&SessionView::default());
         assert_eq!(p.handle_key(cancel_key), None);
-        assert!(!p.is_open());
+        assert!(!p.list.is_open());
+    }
+
+    /// The row shows it at once, and the host has the last word.
+    #[test]
+    fn enter_switches_the_server_the_cursor_is_on() {
+        let server = |name: &str, status| McpServer {
+            name: name.into(),
+            status,
+            transport: None,
+        };
+        let told = SessionView {
+            mcp: vec![
+                server("files", connected(1, 0)),
+                server(NAME, McpStatus::Disabled),
+            ],
+            ..SessionView::default()
+        };
+        let mut p = McpPicker::new();
+        p.open(&told);
+        p.list.handle_paste(NAME);
+        for is_on in [true, false] {
+            let switched = p.handle_key(key(KeyCode::Enter));
+            assert_eq!(switched, Some((NAME.to_owned(), is_on)));
+        }
+        assert!(p.list.is_open());
     }
 }

@@ -2,16 +2,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::app::tasks::count_phrase;
-use crate::components::Overlay;
 use crate::components::keybindings::key;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::scrollbar::ScrollOwner;
-use crate::repaint::Cadence;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use maki_providers::{Message, Role};
-use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
 
 const TITLE: &str = " Rewind ";
 const PREVIEW_MAX_LEN: usize = 80;
@@ -51,7 +47,6 @@ pub enum RewindPickerAction {
     Consumed,
     Select(RewindEntry),
     Fork(RewindEntry),
-    Close,
 }
 
 /// A background task a rewind may stop.
@@ -78,18 +73,17 @@ impl PickerItem for RewindEntry {
 /// A rewind that would stop background tasks says so on the first Enter and
 /// acts on the second, the way quitting does.
 pub struct RewindPicker {
-    picker: ListPicker<RewindEntry>,
+    /// What is open, for the app to draw and scroll.
+    pub(crate) list: ListPicker<RewindEntry>,
     /// What each turn that stops tasks says, keyed by `turn_index`.
     stops: HashMap<usize, String>,
-    armed: Option<usize>,
 }
 
 impl RewindPicker {
     pub fn new() -> Self {
         Self {
-            picker: ListPicker::new(ScrollOwner::RewindPicker).with_footer(FOOTER),
+            list: ListPicker::new(ScrollOwner::RewindPicker).with_footer(FOOTER),
             stops: HashMap::new(),
-            armed: None,
         }
     }
 
@@ -149,102 +143,37 @@ impl RewindPicker {
                 (!stopped.is_empty()).then(|| (turn, stop_notice(&stopped)))
             })
             .collect();
-        self.armed = None;
-        self.picker.set_error_text(None);
-        self.picker.open(entries, TITLE);
+        self.list.open(entries, TITLE);
         Ok(())
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.picker.is_open()
-    }
-
-    pub fn close(&mut self) {
-        self.picker.close();
-    }
-
-    pub fn contains(&self, pos: Position) -> bool {
-        self.picker.contains(pos)
-    }
-
-    pub fn scroll(&mut self, delta: i32) {
-        self.picker.scroll(delta);
-        self.disarm_if_moved();
-    }
-
-    pub fn scroll_to(&mut self, offset: u32) {
-        self.picker.scroll_to(offset);
-        self.disarm_if_moved();
-    }
-
-    pub fn handle_paste(&mut self, text: &str) {
-        self.picker.handle_paste(text);
-        self.disarm_if_moved();
-    }
-
-    /// The confirmation is for the entry it was shown on. Coming back to
-    /// that entry asks again rather than rewinding on the first Enter.
-    fn disarm_if_moved(&mut self) {
-        let selected = self.picker.selected_item().map(|entry| entry.turn_index);
-        if self.armed.is_some() && self.armed != selected {
-            self.armed = None;
-            self.picker.set_alert_text(None);
-        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> RewindPickerAction {
         if key::FORK.matches(key) {
             return self
-                .picker
+                .list
                 .take_selected()
                 .map_or(RewindPickerAction::Consumed, RewindPickerAction::Fork);
         }
         if key.code == KeyCode::Enter
-            && let Some(turn) = self.picker.selected_item().map(|entry| entry.turn_index)
-            && self.armed != Some(turn)
-            && let Some(notice) = self.stops.get(&turn)
+            && let Some(entry) = self.list.selected_item()
+            && let Some(notice) = self.stops.get(&entry.turn_index)
+            && !self.list.ask_again(notice)
         {
-            self.armed = Some(turn);
-            self.picker.set_alert_text(Some(notice.clone()));
             return RewindPickerAction::Consumed;
         }
-        let action = self.picker.handle_key(key);
-        self.disarm_if_moved();
-        match action {
-            PickerAction::Consumed => RewindPickerAction::Consumed,
+        match self.list.handle_key(key) {
             PickerAction::Select(entry) => RewindPickerAction::Select(entry),
-            PickerAction::Close => RewindPickerAction::Close,
-            PickerAction::Toggle(..) => RewindPickerAction::Consumed,
+            PickerAction::Consumed | PickerAction::Close => RewindPickerAction::Consumed,
         }
-    }
-
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> (Rect, Option<Position>) {
-        self.picker.view(frame, area)
-    }
-}
-
-impl Overlay for RewindPicker {
-    fn is_prompting(&self) -> bool {
-        false
-    }
-
-    fn is_open(&self) -> bool {
-        self.is_open()
-    }
-
-    fn close(&mut self) {
-        self.close()
-    }
-
-    fn cadence(&self) -> Cadence {
-        self.picker.cadence()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::Overlay;
     use crate::components::buffer_text;
+    use crate::components::list_picker::Picker;
     use crossterm::event::KeyModifiers;
     use maki_agent::USER_CANCEL_MARKER;
     use maki_providers::ContentBlock;
@@ -290,7 +219,7 @@ mod tests {
             user_msg("third"),
         ];
         picker.open(&msgs, &[]).unwrap();
-        let item = picker.picker.selected_item().unwrap();
+        let item = picker.list.selected_item().unwrap();
         assert!(item.label().contains("third"));
         assert_eq!(item.turn_index, 4);
     }
@@ -300,7 +229,7 @@ mod tests {
         let mut picker = RewindPicker::new();
         let long_text = "a".repeat(120);
         picker.open(&[user_msg(&long_text)], &[]).unwrap();
-        let item = picker.picker.selected_item().unwrap();
+        let item = picker.list.selected_item().unwrap();
         assert!(item.label().ends_with("..."));
         assert!(item.label().len() < 90);
         assert_eq!(item.prompt_text, long_text);
@@ -312,7 +241,7 @@ mod tests {
         picker
             .open(&[user_msg("first line\nsecond line")], &[])
             .unwrap();
-        let item = picker.picker.selected_item().unwrap();
+        let item = picker.list.selected_item().unwrap();
         assert!(item.label().contains("first line"));
         assert!(!item.label().contains("second"));
         assert_eq!(item.prompt_text, "first line\nsecond line");
@@ -323,7 +252,7 @@ mod tests {
         let mut picker = RewindPicker::new();
         let msg = Message::user_display("ai sees this".into(), "user typed this".into());
         picker.open(&[msg], &[]).unwrap();
-        let item = picker.picker.selected_item().unwrap();
+        let item = picker.list.selected_item().unwrap();
         assert!(item.label().contains("user typed this"));
         assert_eq!(item.prompt_text, "user typed this");
     }
@@ -338,7 +267,7 @@ mod tests {
             Message::synthetic(USER_CANCEL_MARKER.into()),
         ];
         picker.open(&msgs, &[]).unwrap();
-        let item = picker.picker.selected_item().unwrap();
+        let item = picker.list.selected_item().unwrap();
         assert!(item.label().contains("real prompt"));
         assert_eq!(item.turn_index, 1);
     }
@@ -355,7 +284,7 @@ mod tests {
     fn rewind_takes_the_updates_sent_with_the_prompt(msgs: Vec<Message>, expected: usize) {
         let mut picker = RewindPicker::new();
         picker.open(&msgs, &[]).unwrap();
-        assert_eq!(picker.picker.selected_item().unwrap().turn_index, expected);
+        assert_eq!(picker.list.selected_item().unwrap().turn_index, expected);
     }
 
     #[test]
@@ -369,7 +298,7 @@ mod tests {
             user_msg("second"),
         ];
         picker.open(&msgs, &[]).unwrap();
-        let top = picker.picker.selected_item().unwrap();
+        let top = picker.list.selected_item().unwrap();
         assert!(top.label().starts_with("2: second"));
     }
 
@@ -386,7 +315,7 @@ mod tests {
             panic!("the fork key commits the selection as a fork");
         };
         assert_eq!(entry.turn_index, 2);
-        assert!(!picker.is_open());
+        assert!(!picker.list.is_open());
     }
 
     fn press(picker: &mut RewindPicker, code: KeyCode) -> RewindPickerAction {
@@ -437,7 +366,7 @@ mod tests {
             press(&mut picker, KeyCode::Enter),
             RewindPickerAction::Consumed
         ));
-        assert!(picker.is_open());
+        assert!(picker.list.is_open());
         assert!(matches!(
             press(&mut picker, KeyCode::Enter),
             RewindPickerAction::Select(entry) if entry.turn_index == 0
@@ -473,7 +402,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(NARROW, TALL)).unwrap();
         terminal
             .draw(|frame| {
-                picker.view(frame, frame.area());
+                picker.list.view(frame, frame.area());
             })
             .unwrap();
 
@@ -482,17 +411,16 @@ mod tests {
     }
 
     #[test_case(|picker: &mut RewindPicker| { press(picker, KeyCode::Up); } ; "a_key")]
-    #[test_case(|picker: &mut RewindPicker| picker.handle_paste(LATER_TURN_FILTER) ; "a_paste")]
+    #[test_case(|picker: &mut RewindPicker| picker.list.handle_paste(LATER_TURN_FILTER) ; "a_paste")]
     fn moving_off_the_armed_entry_disarms_it(move_off: fn(&mut RewindPicker)) {
         let mut picker = picker_with_receipt_in_first_turn();
         press(&mut picker, KeyCode::Down);
         press(&mut picker, KeyCode::Enter);
-        assert_eq!(picker.armed, Some(0));
+        assert!(picker.list.alert_text().is_some());
 
         move_off(&mut picker);
 
-        assert_eq!(picker.armed, None);
-        assert_eq!(picker.picker.alert_text(), None);
+        assert_eq!(picker.list.alert_text(), None);
     }
 
     #[test]
@@ -508,6 +436,6 @@ mod tests {
             press(&mut picker, KeyCode::Enter),
             RewindPickerAction::Consumed
         ));
-        assert!(picker.is_open());
+        assert!(picker.list.is_open());
     }
 }

@@ -68,10 +68,6 @@ impl SearchModal {
         self.saved_scroll = Some((scroll, auto_scroll));
     }
 
-    pub fn close(&mut self) {
-        self.reset();
-    }
-
     fn reset(&mut self) {
         self.open = false;
         self.search.clear();
@@ -79,10 +75,6 @@ impl SearchModal {
         self.selected = 0;
         self.scroll_offset = 0;
         self.saved_scroll = None;
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.open
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -307,11 +299,11 @@ impl Overlay for SearchModal {
     }
 
     fn is_open(&self) -> bool {
-        self.is_open()
+        self.open
     }
 
     fn close(&mut self) {
-        self.close()
+        self.reset();
     }
 }
 
