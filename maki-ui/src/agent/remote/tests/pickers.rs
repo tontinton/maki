@@ -17,6 +17,7 @@ use super::{
 };
 use crate::app::Msg;
 use crate::app::host_lists::NOTHING_TO_PICK_MSG;
+use crate::app::mention::STILL_LOOKS;
 use crate::components::{Action, Overlay, Reply, key};
 
 const ESCAPE: char = '\u{1b}';
@@ -82,6 +83,7 @@ impl There {
         assert!(search.mention.is_some());
         reply.send(found).unwrap();
         let _ = self.app.tick();
+        self.screen();
     }
 
     /// The matcher answers on a thread of its own.
@@ -184,15 +186,75 @@ fn a_mention_becomes_a_path_of_the_host(open: fn(SessionView) -> There) {
     assert!(!there.screen().contains(FOOTER));
 }
 
-/// The row that was on top for less of the word is not what he typed.
+/// The row that was on top for less of the word is not what he typed, and he never saw the one
+/// that takes its place.
 #[test]
-fn an_enter_right_behind_a_letter_takes_what_matches_all_of_it() {
+fn an_enter_right_behind_a_letter_shows_another_row_before_it_takes_it() {
     let mut there = There::open(view_with(config()));
     type_text(&mut there.app, "@");
     there.offers(completed(&[NOTES, MAIN], Vec::new()));
     type_text(&mut there.app, "main");
+    for _ in 0..2 {
+        there.press(key(KeyCode::Enter));
+        assert_eq!(there.input(), "@main");
+    }
+    assert!(there.screen().contains(MAIN));
     there.press(key(KeyCode::Enter));
     assert_eq!(there.input(), format!("{MAIN} "));
+}
+
+#[test_case(&[], "main", MAIN ; "the_one_on_top")]
+#[test_case(&[KeyCode::Down], "notes", NOTES ; "the_one_he_moved_to")]
+fn an_enter_right_behind_a_letter_takes_a_row_that_stays(
+    moves: &[KeyCode],
+    typed: &str,
+    taken: &str,
+) {
+    let mut there = There::open(view_with(config()));
+    type_text(&mut there.app, "@");
+    there.offers(completed(&[MAIN, NOTES], Vec::new()));
+    for code in moves {
+        there.press(key(*code));
+    }
+    type_text(&mut there.app, typed);
+    there.press(key(KeyCode::Enter));
+    assert_eq!(there.input(), format!("{taken} "));
+}
+
+/// The one that picks a row may be pressed twice by mistake, and the prompt has yet to show it.
+#[test]
+fn an_enter_ahead_of_the_frame_behind_a_pick_sends_nothing() {
+    let mut there = There::open(view_with(config()));
+    type_text(&mut there.app, "@");
+    there.offers(completed(&[MAIN], Vec::new()));
+    for _ in 0..2 {
+        there.press(key(KeyCode::Enter));
+        assert_eq!(there.input(), format!("{MAIN} "));
+    }
+    assert_eq!(there.prompts(), []);
+    there.screen();
+    there.press(key(KeyCode::Enter));
+    assert_eq!(there.input(), "");
+}
+
+/// As an Esc that stops the run does, or a rewind by another client.
+#[test]
+fn a_popup_whose_window_is_gone_takes_no_keys() {
+    let mut there = There::open(view_with(config()));
+    type_text(&mut there.app, "@ma");
+    there.offers(completed(&[MAIN], Vec::new()));
+    there.app.close_all_overlays();
+    there.press(key(KeyCode::Enter));
+    assert_eq!(there.input(), "");
+
+    type_text(&mut there.app, "@m");
+    there.offers(completed(&[MAIN], Vec::new()));
+    there.app.close_all_overlays();
+    let _ = there.app.tick();
+    assert!(!there.screen().contains(FOOTER));
+    type_text(&mut there.app, "a");
+    there.offers(completed(&[MAIN], Vec::new()));
+    assert!(there.screen().contains(FOOTER));
 }
 
 #[test]
@@ -246,10 +308,27 @@ fn a_row_for_less_of_the_word_waits_for_its_source() {
     there.press(key(KeyCode::Enter));
     assert_eq!(there.input(), "#13");
     assert!(there.screen().contains(ISSUE));
+    assert_eq!(there.flash(), STILL_LOOKS);
 
     there.offers(completed(&[], vec![offer("#13", false)]));
     there.press(key(KeyCode::Enter));
     assert_eq!(there.input(), "#13 ");
+}
+
+/// Its source is slow, and he sees the row he wants.
+#[test_case("#1", "2" ; "by_its_text")]
+#[test_case("#cra", "SH" ; "by_its_label")]
+fn a_row_that_still_matches_waits_for_no_source(first: &str, then: &str) {
+    let mut there = There::open(view_with(config()));
+    type_text(&mut there.app, first);
+    let row = Offer {
+        label: Some(LABEL.into()),
+        ..offer(ISSUE, false)
+    };
+    there.offers(completed(&[], vec![row]));
+    type_text(&mut there.app, then);
+    there.press(key(KeyCode::Enter));
+    assert_eq!(there.input(), format!("{ISSUE} "));
 }
 
 #[test]
@@ -385,6 +464,29 @@ fn no_escape_of_the_host_reaches_the_terminal() {
     assert!(!there.screen().contains(ESCAPE));
     there.press(key(KeyCode::Enter));
     assert!(!there.input().contains(ESCAPE));
+}
+
+/// A name can have a line break in it, which a row cannot show.
+#[test_case(true ; "of_the_popup")]
+#[test_case(false ; "of_the_window")]
+fn a_path_goes_in_as_its_row_shows_it(is_popup: bool) {
+    let evil = format!("{MAIN}\nand\tmore{ESCAPE}[2J");
+    let clean = format!("{MAIN} and  more");
+    let mut there = There::open(view_with(config()));
+    match is_popup {
+        true => {
+            type_text(&mut there.app, "@");
+            there.offers(completed(&[&evil], Vec::new()));
+        }
+        false => {
+            there.press(ctrl('s'));
+            let (_, reply) = there.searched();
+            reply.send(found(&[&evil])).unwrap();
+        }
+    }
+    there.until(|screen| screen.contains(&clean));
+    there.press(key(KeyCode::Enter));
+    assert_eq!(there.input().trim_end(), clean);
 }
 
 fn quota_of(provider: &str, name: Option<&str>, state: QuotaState) -> ProviderQuota {

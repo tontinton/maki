@@ -30,8 +30,10 @@ const PAD_CELLS: usize = 2;
 /// How long the rows stay for the answer to the next letter. A host of this process is faster,
 /// so there the list changes once per letter.
 const ROWS_STAY: Duration = Duration::from_millis(100);
-/// How long Enter waits for the first row before it closes the popup.
+/// How long Enter waits for a row that matches before it closes the popup.
 const SCAN_WAIT: Duration = Duration::from_secs(3);
+/// To an Enter with nothing to take yet.
+pub(crate) const STILL_LOOKS: &str = "Still looking, press Enter again once it is listed";
 const NOT_INSERTED: &str = "The completion was not inserted:";
 /// What the user types behind these goes to a shell or is a command.
 const NO_PROMPT: [char; 2] = ['/', '!'];
@@ -74,6 +76,13 @@ struct Row {
 }
 
 impl Row {
+    /// Whether it is for what is typed by now. Its source matches as it likes, so a stale one
+    /// has to say the whole word.
+    fn answers(&self, query: &str) -> bool {
+        let says = |text: &str| text.to_lowercase().contains(&query.to_lowercase());
+        !self.stale || says(&self.text) || self.label.as_deref().is_some_and(says)
+    }
+
     fn width(&self) -> usize {
         let label = self.label.as_ref();
         self.text.width() + label.map_or(0, |label| LABEL_GAP.len() + label.width())
@@ -122,7 +131,10 @@ pub(super) struct Popup {
     offers: Option<Offers>,
     rows: Vec<Row>,
     selected: usize,
-    /// In the float manager, from the first answer on.
+    /// A frame had the highlighted row, or the user moved there from one that had.
+    is_seen: bool,
+    /// In the float manager, from the first answer on. Whatever closes the floats closes it too,
+    /// see [`App::is_popup_shown`].
     window: Option<u32>,
     /// The host completes nothing here, so this word needs no second question.
     pub is_off: bool,
@@ -139,6 +151,7 @@ impl Popup {
             offers: None,
             rows: Vec::new(),
             selected: 0,
+            is_seen: false,
             window: None,
             is_off: false,
         }
@@ -188,6 +201,7 @@ impl Popup {
         let rows: Vec<Row> = rows.take(offers.max_items).collect();
         let had = self.rows.get(self.selected).map(|row| &row.text);
         let stays = had.and_then(|had| rows.iter().position(|row| row.text == *had));
+        self.is_seen &= stays.is_some();
         self.selected = stays.unwrap_or(0);
         self.rows = rows;
     }
@@ -307,12 +321,21 @@ impl App {
         }
     }
 
+    /// The user sees by now what the last keys did.
+    pub(super) fn popup_drawn(&mut self) {
+        self.lists.is_pick_unseen = false;
+        if let Some(popup) = &mut self.lists.popup {
+            popup.is_seen = true;
+        }
+    }
+
     /// A prompt or a window over the box takes the popup away.
     pub(super) fn tick_popup(&mut self) -> Dirty {
         let Some(popup) = &self.lists.popup else {
             return Dirty::NO;
         };
-        if !self.input_focused() {
+        let is_lost = popup.window.is_some() && !self.is_popup_shown();
+        if is_lost || !self.input_focused() {
             self.close_popup();
             return Dirty::YES;
         }
@@ -353,8 +376,8 @@ impl App {
     }
 
     fn is_popup_shown(&self) -> bool {
-        let popup = self.lists.popup.as_ref();
-        popup.is_some_and(|it| it.window.is_some())
+        let window = self.lists.popup.as_ref().and_then(|it| it.window);
+        window.is_some_and(|window| self.float_mgr.has(window))
     }
 
     fn move_in_popup(&mut self, by: isize) {
@@ -365,8 +388,9 @@ impl App {
         }
     }
 
-    /// Puts the highlighted row in the place of the word, or closes a popup without one. It
-    /// waits for a row that the host still owes. `false` if there is no popup.
+    /// Puts the highlighted row in the place of the word, or closes a popup without one that
+    /// matches, unless the host still looks. A row that the user has not seen is only shown.
+    /// `false` if there is no popup.
     pub(super) fn accept_completion(&mut self) -> bool {
         if !self.has_popup() {
             return false;
@@ -383,8 +407,12 @@ impl App {
             return false;
         };
         let row = popup.rows.get(popup.selected);
-        let is_early = !popup.is_complete && popup.typed_at.elapsed() < SCAN_WAIT;
-        if row.map_or(is_early, |row| row.stale) {
+        if row.is_some() && !popup.is_seen {
+            return true;
+        }
+        let row = row.filter(|row| row.answers(&popup.word.query));
+        if row.is_none() && !popup.is_complete && popup.typed_at.elapsed() < SCAN_WAIT {
+            self.flash(STILL_LOOKS.to_owned());
             return true;
         }
         let buffer = &self.input_box.buffer;
@@ -402,7 +430,10 @@ impl App {
             .input_box
             .apply_edits(version, vec![edit], None, None, None)
         {
-            Ok(_) => self.input_changed(InputWriter::Anyone),
+            Ok(_) => {
+                self.lists.is_pick_unseen = true;
+                self.input_changed(InputWriter::Anyone);
+            }
             Err(why) => self.flash(format!("{NOT_INSERTED} {why}")),
         }
         true
@@ -411,9 +442,49 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use maki_protocol::Offer;
     use test_case::test_case;
 
     use super::*;
+    use crate::app::Msg;
+    use crate::app::tests::test_app;
+    use crate::components::key;
+
+    /// A host that never answers again holds no Enter for good.
+    #[test]
+    fn a_row_that_matches_no_more_is_waited_for_with_a_limit() {
+        let mut app = test_app();
+        for letter in "#1".chars() {
+            app.update(Msg::Key(key(KeyCode::Char(letter))));
+        }
+        app.follow_word(false);
+        let row = Offer {
+            text: "#12".into(),
+            label: None,
+            above_files: false,
+            stale: false,
+        };
+        let offers = Offers {
+            max_items: 1,
+            rows: vec![row],
+            complete: true,
+        };
+        app.popup_answered(FoundFiles {
+            paths: Vec::new(),
+            complete: true,
+            offers: Some(offers),
+        });
+        app.popup_drawn();
+        app.update(Msg::Key(key(KeyCode::Char('3'))));
+
+        app.update(Msg::Key(key(KeyCode::Enter)));
+        assert!(app.is_popup_shown());
+        app.lists.popup.as_mut().unwrap().typed_at -= SCAN_WAIT;
+        app.update(Msg::Key(key(KeyCode::Enter)));
+
+        assert!(!app.is_popup_shown());
+        assert_eq!(app.input_box.buffer.value(), "#13");
+    }
 
     #[test_case("explain @src/ma", 15 => Some((8, '@', "src/ma")) ; "at_the_caret")]
     #[test_case("@", 1 => Some((0, '@', "")) ; "a_bare_at_sign")]

@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 
 use super::App;
+use super::host_windows::clean;
 use super::mention::Popup;
 use crate::components::{Action, Overlay, Reply};
 use crate::repaint::Dirty;
@@ -60,6 +61,9 @@ pub(super) struct HostLists {
     /// The host has more by then, so the same question is worth asking again.
     again_at: Option<Instant>,
     pub popup: Option<Popup>,
+    /// No frame had the row yet that went in last, so the next key is blind to it, see
+    /// [`super::typeahead::Sight`].
+    pub is_pick_unseen: bool,
     /// See [`Mention::client`] and [`Mention::nth`].
     client: String,
     pub nth: u32,
@@ -73,6 +77,7 @@ impl Default for HostLists {
             searched: None,
             again_at: None,
             popup: None,
+            is_pick_unseen: false,
             client: MakiId::generate().to_string(),
             nth: 0,
         }
@@ -91,8 +96,10 @@ impl HostLists {
     fn take_in(&mut self, found: &mut FoundFiles) {
         let is_complete = found.complete && found.offers.as_ref().is_none_or(|it| it.complete);
         self.again_at = (!is_complete).then(|| Instant::now() + ASKS_AGAIN_AFTER);
-        self.files
-            .publish(mem::take(&mut found.paths), found.complete);
+        // A row is what a pick puts in, so it has to show all of that.
+        let paths = mem::take(&mut found.paths);
+        let paths = paths.iter().map(|path| clean(path)).collect();
+        self.files.publish(paths, found.complete);
     }
 
     /// A tick has something to do for the popup soon.

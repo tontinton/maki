@@ -9476,6 +9476,7 @@ fn answer_popup(app: &mut App) {
         offers: Some(offers),
     }));
     let _ = app.tick();
+    draw_to_buffer(app);
 }
 
 /// `completion.accept` asks its callers for all it uses, sending what it
@@ -9515,6 +9516,7 @@ fn tab_composed_in_init_lua_accepts_a_completion_or_falls_back(
             assert_eq!(app.input_box.buffer.value(), format!("{POPUP_ROW} "));
             app.update(Msg::Key(key(KeyCode::Tab)));
             assert_eq!(serve_handler(&mut app, &mut ui).0, [ASKED_FALLBACK]);
+            draw_to_buffer(&mut app);
             press_enter(&mut app).unwrap();
         }
         Some(perm) => {

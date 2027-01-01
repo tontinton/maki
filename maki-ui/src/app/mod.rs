@@ -13,7 +13,7 @@ mod host_windows;
 mod image_paste;
 mod keyboard;
 mod leave;
-mod mention;
+pub(crate) mod mention;
 pub(crate) mod mode;
 mod mouse;
 pub(crate) mod next;

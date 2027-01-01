@@ -133,6 +133,7 @@ impl App {
             .collect();
         self.apply_selection(frame, render_chat, &thumbs);
         self.ask_for_rows();
+        self.popup_drawn();
         self.keyboard_caret(owner, caret, prompt_caret, picker_caret)
     }
 

@@ -458,6 +458,10 @@ impl FloatManager {
         self.windows.sort_by_key(|w| w.config.zindex);
     }
 
+    pub fn has(&self, id: u32) -> bool {
+        self.windows.iter().any(|w| w.id == id)
+    }
+
     pub fn close(&mut self, id: u32) {
         self.remove_windows(|w| w.id == id);
     }

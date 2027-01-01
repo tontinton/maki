@@ -206,6 +206,10 @@ impl App {
         } else {
             key
         };
+        let sight = Sight {
+            blind: sight.blind || self.lists.is_pick_unseen,
+            ..sight
+        };
         self.clear_selection_unless_pending_copy();
         if !key::QUIT.matches(key) {
             self.quit_copied = false;
