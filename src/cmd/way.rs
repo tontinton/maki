@@ -55,6 +55,9 @@ pub(super) const REDIAL_ARGS: [&str; 8] = [
     "-o",
     "LogLevel=VERBOSE",
 ];
+/// The ssh of a question is killed if the user leaves in the middle of it, and nobody else may be
+/// on it then. The first dial came before, so a `ControlPersist` of the user has its master by now.
+pub(super) const QUESTION_ARGS: [&str; 2] = ["-o", "ControlMaster=no"];
 /// Names no program, so no window asks in place of the terminal either. The
 /// ssh of a `ProxyJump` reads it too, which gets none of the options, and so does
 /// the one that docker runs for a `DOCKER_HOST` on another machine.
@@ -137,9 +140,11 @@ impl Way {
                     false => WITHOUT_TERMINAL,
                 };
                 command.arg(terminal).args(SSH_ARGS);
-                if is_redial {
-                    command.args(REDIAL_ARGS);
-                }
+                match errand {
+                    Errand::Question => command.args(QUESTION_ARGS),
+                    Errand::FirstDial => &mut command,
+                    Errand::Redial => command.args(REDIAL_ARGS),
+                };
                 run_maki_of(host, &mut command)
                     .args(args)
                     .args([END_OF_OPTIONS, &quoted(&folder.to_string_lossy())]);
@@ -169,7 +174,8 @@ impl Way {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
         }
-        command.kill_on_drop(true);
+        // Whoever has a dial says himself how it ends.
+        command.kill_on_drop(is_question);
         prepare(&mut command, is_redial);
         let named =
             |e: io::Error| io::Error::new(e.kind(), format!("{NOT_STARTED} {program}: {e}"));

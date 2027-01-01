@@ -69,12 +69,13 @@ pub(super) const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const INTERRUPTED_EXIT_CODE: i32 = 130;
 const NOT_ASKED: &str = "ask whether to trust the folder on";
 const NO_PIPES: &str = "the command of the link started without its pipes";
-/// The command that runs, 0 for none.
+/// The command that runs and that nobody else may use, 0 for none.
 static LINK_PID: AtomicI32 = AtomicI32::new(0);
 
 /// For a process that is about to exit, which runs no destructor. A TUI said all it had to by
-/// then. An ssh that still logs in has no terminal to hang up on it and would try on by itself,
-/// and one whose network is gone would stay until it noticed that.
+/// then. An ssh that still logs in would go on asking on the shell of the user, and a redial has
+/// no terminal to hang up on it. One that is let go instead, see [`CommandOutput::is_lent`], hears
+/// from the exit of this process that its input ended.
 pub fn hang_up() {
     if let Some(command) = Pid::from_raw(LINK_PID.swap(0, Ordering::AcqRel)) {
         kill_link(command);
@@ -206,6 +207,7 @@ impl Dialer for CommandDialer {
         let reader = CommandOutput {
             output,
             answered: false,
+            can_be_master: !is_redial && matches!(self.way, Way::Ssh(_)),
             command: Some((command, ended)),
         };
         Ok((Box::new(reader), Box::new(input)))
@@ -280,9 +282,12 @@ async fn hear_out(
             mut command,
             answered,
         } = end.await.ok()?;
+        // One that others use may stay for hours.
+        if answered {
+            return None;
+        }
         // `None` for one that was killed.
-        let code = command.wait().await.ok()?.code();
-        code.filter(|_| !answered)
+        command.wait().await.ok()?.code()
     };
     let unheard = {
         let mut ended = pin!(ended);
@@ -384,11 +389,31 @@ struct Ended {
 }
 
 /// A command's output, which holds the command: once the connection lets go of it, that
-/// is killed, so a link given up on never leaves one running.
+/// is killed, so a link given up on never leaves one running, unless it [`Self::is_lent`].
 struct CommandOutput {
     output: ChildStdout,
     answered: bool,
+    can_be_master: bool,
     command: Option<(Child, oneshot::Sender<Ended>)>,
+}
+
+impl CommandOutput {
+    /// With `ControlMaster auto` in the config of the user the first ssh is the master of his
+    /// other sessions on that machine from its login on, and a kill would drop them all. So it
+    /// ends by itself once its pipes are closed, as it does for who leaves his first shell, and
+    /// its keepalives bound that on a dead link. Until the host said something it may still ask
+    /// for a password.
+    fn is_lent(&self) -> bool {
+        self.can_be_master && self.answered
+    }
+}
+
+/// A later one may run by now.
+fn forget(command: &Child) {
+    if let Some(pid) = command.id() {
+        let (own, none) = (pid.cast_signed(), 0);
+        let _ = LINK_PID.compare_exchange(own, none, Ordering::AcqRel, Ordering::Relaxed);
+    }
 }
 
 /// Whether what came is of the bridge there, which begins with an empty line, or of a host,
@@ -405,7 +430,12 @@ impl AsyncRead for CommandOutput {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.output).poll_read(cx, buf);
-        self.answered = self.answered || is_of_maki(&buf.filled()[before..]);
+        if !self.answered && is_of_maki(&buf.filled()[before..]) {
+            self.answered = true;
+            if let Some((command, _)) = self.command.as_ref().filter(|_| self.is_lent()) {
+                forget(command);
+            }
+        }
         polled
     }
 }
@@ -415,20 +445,18 @@ impl Drop for CommandOutput {
         let Some((mut command, ended)) = self.command.take() else {
             return;
         };
-        // Nobody waited on it yet, so its pid is still its own, and one that already
-        // ended keeps its exit status.
-        if let Some(pid) = command
-            .id()
-            .and_then(|pid| Pid::from_raw(pid.cast_signed()))
-        {
-            kill_link(pid);
+        if !self.is_lent() {
+            // Nobody waited on it yet, so its pid is still its own, and one that already
+            // ended keeps its exit status.
+            if let Some(pid) = command
+                .id()
+                .and_then(|pid| Pid::from_raw(pid.cast_signed()))
+            {
+                kill_link(pid);
+            }
+            let _ = command.start_kill();
         }
-        let _ = command.start_kill();
-        if let Some(pid) = command.id() {
-            // A later one may run by now.
-            let (own, none) = (pid.cast_signed(), 0);
-            let _ = LINK_PID.compare_exchange(own, none, Ordering::AcqRel, Ordering::Relaxed);
-        }
+        forget(&command);
         let answered = self.answered;
         let _ = ended.send(Ended { command, answered });
     }
@@ -468,7 +496,7 @@ mod tests {
 
     use super::super::attach::{Client, UNREACHABLE};
     use super::super::serve;
-    use super::super::way::{NO_ASKPASS, NOT_STARTED, REDIAL_ARGS, SSH, SSH_ARGS};
+    use super::super::way::{NO_ASKPASS, NOT_STARTED, QUESTION_ARGS, REDIAL_ARGS, SSH, SSH_ARGS};
     use super::*;
     use crate::remote::{Engine, MAKI_THERE, Target};
 
@@ -542,6 +570,9 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
     const NOT_REFUSED: &str = "a refused login was taken for a lost link";
     const TAKEN_FOR_REFUSED: &str = "a lost link was taken for a refused login";
     const KNOCKED_AGAIN: &str = "a refused login was tried again";
+    const LEFT: &str = "left";
+    const WAITED: &str = "maki waited for an ssh that others use";
+    const KILLED: &str = "an ssh that others may use was killed";
     const OUTLIVED: &str = "a link given up on left a process running";
     const NOT_CONNECTED: &str = "the fake host was not reached";
     const REACHED: &str = "an ssh that fails reached a host";
@@ -705,14 +736,8 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         assert_eq!(run_out(&dialer(), true).await, words);
     }
 
-    /// An ssh whose network is gone stays for long after its input ended.
-    #[tokio::test]
-    async fn no_ssh_outlives_the_tui() {
-        let fake = FakeSsh::new();
-        let ssh = dialer();
-        fake.fifo(NEVER);
-        let alive = fake.fifo(ALIVE);
-        fake.acts(&format!("exec 9>{ALIVE}; read -r _ <{NEVER}"));
+    /// Whether something has the fifo `alive` open, and then that nothing does any more.
+    fn watched(alive: PathBuf) -> (oneshot::Receiver<()>, oneshot::Receiver<bool>) {
         let (opened, up) = oneshot::channel();
         let (gone, all_gone) = oneshot::channel();
         thread::spawn(move || {
@@ -720,6 +745,46 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
             let _ = opened.send(());
             gone.send(alive.read_to_end(&mut Vec::new()).is_ok())
         });
+        (up, all_gone)
+    }
+
+    /// He quit as others go through it, like a shell in the next window, and it stays for them.
+    #[test_case(false ; "let_go")]
+    #[test_case(true ; "maki_exits")]
+    #[tokio::test]
+    async fn an_ssh_that_others_may_use_ends_by_itself(exits: bool) {
+        let fake = FakeSsh::new();
+        let ssh = dialer();
+        let others = fake.fifo(NEVER);
+        let (_, all_gone) = watched(fake.fifo(ALIVE));
+        fake.acts(&format!(
+            "exec 9>{ALIVE}; echo; read -r _; read -r _ <{NEVER}; : >{LEFT}"
+        ));
+        let (mut reader, input) = ssh.dial(false).await.expect(NOT_DIALED);
+        let said = timeout(GUARD, reader.read_u8()).await;
+        assert_eq!(said.expect(NOT_DIALED).unwrap(), b'\n');
+
+        if exits {
+            hang_up();
+        }
+        drop((reader, input));
+
+        let unheard = timeout(GUARD, ssh.unheard()).await;
+        assert_eq!(unheard.expect(WAITED), None);
+        thread::spawn(move || fs::write(others, "\n"));
+        let all_gone = timeout(GUARD, all_gone).await;
+        assert!(matches!(all_gone, Ok(Ok(true))), "{OUTLIVED}");
+        assert!(fake.dir.path().join(LEFT).exists(), "{KILLED}");
+    }
+
+    /// It may still ask for a password, and would do so on the shell of the user.
+    #[tokio::test]
+    async fn no_ssh_that_logs_in_outlives_the_tui() {
+        let fake = FakeSsh::new();
+        let ssh = dialer();
+        fake.fifo(NEVER);
+        let (up, all_gone) = watched(fake.fifo(ALIVE));
+        fake.acts(&format!("exec 9>{ALIVE}; read -r _ <{NEVER}"));
         let _dialed = ssh.dial(false).await.expect(NOT_DIALED);
         timeout(GUARD, up).await.expect(NOT_DIALED).unwrap();
 
@@ -795,7 +860,8 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
         let options = SSH_ARGS.join(" ");
         calls
             .map(|call| {
-                let call = call.replace(&format!(" {options} -- {HOST} {RUNS_MAKI}"), "");
+                let call = call.replace(&format!(" {options}"), "");
+                let call = call.replace(&format!(" -- {HOST} {RUNS_MAKI}"), "");
                 call.replace(&format!(" -- {QUOTED_FOLDER} [{USER_ASKPASS}]"), "")
             })
             .collect()
@@ -811,13 +877,10 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
 
         let _host = connected(true).await.expect(NOT_CONNECTED);
 
+        let question = format!("-t {} trust ask", QUESTION_ARGS.join(" "));
         assert_eq!(
             commands(&fake),
-            [
-                "-T attach --stdio --ask",
-                "-t trust ask",
-                "-T attach --stdio",
-            ]
+            ["-T attach --stdio --ask", &question, "-T attach --stdio",]
         );
     }
 
@@ -852,18 +915,11 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
     async fn a_hung_redial_takes_its_children_along(exits: bool) {
         let fake = FakeSsh::new();
         let ssh = dialer();
-        let alive = fake.fifo(ALIVE);
+        let (up, all_gone) = watched(fake.fifo(ALIVE));
         fake.fifo(NEVER);
         fake.acts(&format!(
             "(exec 9>{ALIVE}; read -r _ <{NEVER}) &\nread -r _ <{NEVER}"
         ));
-        let (opened, up) = oneshot::channel();
-        let (gone, all_gone) = oneshot::channel();
-        thread::spawn(move || {
-            let mut alive = File::open(alive).expect(SETUP_FAILED);
-            let _ = opened.send(());
-            gone.send(alive.read_to_end(&mut Vec::new()).is_ok())
-        });
         let dialed = ssh.dial(true).await.expect(NOT_DIALED);
         timeout(GUARD, up).await.expect(NOT_DIALED).unwrap();
 

@@ -1083,7 +1083,8 @@ listener in front of the same bridge.
   live already ignores the `StartConfig` (decision 6). If yolo is off there, the TUI says that
   `--yolo` did nothing. The host does not turn it on, since other clients may be on the session.
 - **A dropped link** leaves the run in the host, and its client dials again (decision 26).
-- **A host that does not come up** is given up on after five starts in a row.
+- **A host that does not come up** is given up on after five starts in a row, and never within 30
+  seconds, as an update or a full machine may keep it from starting for that long.
 - **The trust question.** The bridge has no terminal, since its stdio is the wire. So the
   first dial of a `--remote` whose user has one names the folder of the session and `--ask`:
   `maki attach --stdio --ask -- <folder>`. If a start in the folder would ask, by the store
@@ -1137,6 +1138,10 @@ listener in front of the same bridge.
   `ControlMaster` that runs already but never becomes one, since other sessions on it
   would die with the link. It gets 30 seconds, and its whole process group is killed
   when the link is given up or the client exits during the login.
+- **The first ssh may be the master** of the user's other sessions there, by a `ControlMaster auto`
+  of his. So maki kills it only until the host said something, as it may still ask for a password.
+  From then on maki closes its pipes and waits for nothing. The bridge ends, and then ssh, once the
+  last other session is over. Its keepalives end it on a dead link.
 - **A refused login** ends the redial at once, for good, with ssh's own words, so
   nobody is banned for knocking. It counts only when ssh exits with 255, one of its own
   lines says so before it was logged in or as its last word, and the host sent nothing.
