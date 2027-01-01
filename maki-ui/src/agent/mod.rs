@@ -116,6 +116,7 @@ pub(crate) mod tests {
     const SECOND_PROMPT: &str = "second-turn";
     const FIRST_ANSWER: &str = "nothing to run";
     const LAST_ANSWER: &str = "the echo came back";
+    const WOKEN_ANSWER: &str = "the helper is done";
     const IMAGE_DATA: &str = "dGVzdA==";
     const ECHO_PLUGIN: &str = "echo-plugin";
     const ECHO_TOOL: &str = "echo_probe";
@@ -644,7 +645,7 @@ maki.api.register_tool({
     /// The shim stands in for the host in every test that feeds the tab agent
     /// events alone, so both have to draw the same. The run holds a steered
     /// prompt and a call that writes a body, opens a subagent and moves to the
-    /// background, where it ends after the run.
+    /// background, where it ends after the run and wakes the next one.
     #[test]
     fn one_trace_draws_alike_through_the_shim_and_the_host() {
         let (release, hold) = unbounded_channel();
@@ -656,6 +657,7 @@ maki.api.register_tool({
                 .streaming(HELPER_ANSWER)
                 .held(hold_helper),
             Step::new(answer(LAST_ANSWER)),
+            Step::new(answer(WOKEN_ANSWER)),
         ];
         let mut world = World::start(ECHO_PLUGIN, ECHO_SOURCE, steps);
         let mut hosted = world.handles.app();
@@ -677,16 +679,9 @@ maki.api.register_tool({
         let moved = plugins.request_background_in(world.chat(), HELPER_CALL.to_owned());
         assert_eq!(wait_reply(moved, LONG_TIMEOUT), Some(MoveOutcome::Moved));
         let _ = world.next_request();
+        let mut said = told_until(&mut world.handles, drains(&hosted));
         release_helper.send(()).expect(GATE_CLOSED);
-        let (drained, ended) = (Cell::new(false), Cell::new(false));
-        let drains = drains(&hosted);
-        let is_over = |update: &HostUpdate| {
-            drained.set(drained.get() || drains(update));
-            let ends = |event: &SessionEvent| matches!(event, SessionEvent::ToolCall { call } if call.ended_at.is_some());
-            ended.set(ended.get() || is_told(update, ends));
-            drained.get() && ended.get()
-        };
-        let said = told_until(&mut world.handles, is_over);
+        said.extend(told_until(&mut world.handles, drained()));
 
         while let Ok(envelope) = try_recv(&mut world.handles.said) {
             shimmed.hear(envelope);
