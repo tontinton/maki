@@ -8,7 +8,6 @@
 
 mod acks;
 mod asked;
-mod attached;
 mod busy;
 #[cfg(test)]
 mod crash;
@@ -34,7 +33,6 @@ mod ui;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
-use std::future::Future;
 use std::io::{self, Write as _};
 use std::mem;
 use std::ops::Deref;
@@ -76,7 +74,6 @@ use tokio::time::timeout;
 use tracing::warn;
 
 use self::asked::route;
-pub use self::attached::{AttachRequest, Attached, AttachedStack, AttachingHost};
 use self::driver::{Carried, Driver, Opening, PendingCost};
 pub use self::driver::{WRITER_DRAIN, stored_title};
 #[cfg(any(test, feature = "testing"))]
@@ -95,7 +92,7 @@ use crate::persist::{
     Draft, Recorder, Recording, StorageWriter, Unpriced, WeakRecorder, remove_calls,
     rules_from_stored, unnamed_tasks,
 };
-use crate::runtime::{RuntimeParams, SessionRuntime, Steering};
+use crate::runtime::{RuntimeParams, SessionRuntime};
 use crate::services::commands::SessionCommands;
 use crate::services::models::Models;
 use crate::services::quota::Quotas;
@@ -131,9 +128,6 @@ const DEFAULT_RETAINED_BYTES: usize = 31 * 1024 * 1024;
 /// Hundreds of usual outputs, and little to send to a client that attaches over a slow
 /// link.
 const DEFAULT_EARLIER_BYTES: usize = 2 * 1024 * 1024;
-/// What a host that only takes attached sessions refuses.
-#[cfg(any(test, feature = "testing"))]
-const OPEN_FEATURE: &str = "open";
 const NOT_ALLOWED: &str = "the model policy does not allow it";
 /// How many commands may be on their way to a session at once. Any more wait.
 const COMMANDS_MAX: u32 = 1 << 16;
@@ -200,149 +194,6 @@ impl HostParams {
             writer: None,
             models: Models::default(),
         }
-    }
-
-    /// For a host its frontend only attaches sessions to, see
-    /// [`AttachingHost::attach`]: it opens none itself.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn attached(storage: StateDir) -> Self {
-        Self {
-            is_tui: true,
-            ..Self::new(Arc::new(AttachOnly), storage)
-        }
-    }
-}
-
-#[cfg(any(test, feature = "testing"))]
-struct AttachOnly;
-
-#[cfg(any(test, feature = "testing"))]
-#[async_trait]
-impl SessionFactory for AttachOnly {
-    async fn setup(&self, _request: SetupRequest) -> Result<SessionSetup, ApiError> {
-        Err(unsupported(OPEN_FEATURE))
-    }
-
-    fn model_policy(&self) -> Arc<ModelPolicy> {
-        Arc::default()
-    }
-}
-
-/// A session as the in-process frontend that attached it reaches it.
-pub struct LocalSession {
-    pub info: SessionInfo,
-    subscriber: Subscriber,
-    /// A rebind keeps it, unless its grace ran out.
-    subscription: Mutex<SubscriptionId>,
-    requests: UnboundedSender<Request>,
-    /// The session's, for [`Self::withdraw`].
-    steering: Arc<Steering>,
-    /// Checks a model switch as it is posted, so the switch keeps its place
-    /// among the commands.
-    model_policy: Arc<ModelPolicy>,
-    plans: Arc<Plans>,
-}
-
-impl LocalSession {
-    fn subscription(&self) -> MutexGuard<'_, SubscriptionId> {
-        self.subscription
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Reaches the session before this returns, so commands apply in the
-    /// order posted, like [`SessionApi::send`] in the order sent, and the
-    /// ack follows.
-    pub fn post(
-        &self,
-        key: CommandKey,
-        command: Command,
-    ) -> impl Future<Output = Result<CommandAck, ApiError>> + Send + 'static {
-        let send = &mut |request| self.requests.send(request).is_ok();
-        self.post_with((key, command), send)
-    }
-
-    /// [`Self::post`] for several at once. The session takes them in one step, so
-    /// no save has some of them queued and the rest nowhere.
-    pub fn post_all(
-        &self,
-        posts: Vec<(CommandKey, Command)>,
-    ) -> Vec<impl Future<Output = Result<CommandAck, ApiError>> + Send + use<>> {
-        let mut requests = Vec::with_capacity(posts.len());
-        let acks = posts.into_iter().map(|post| {
-            self.post_with(post, &mut |request| {
-                requests.push(request);
-                true
-            })
-        });
-        let acks = acks.collect();
-        // A session that ended drops them, and their acks say so.
-        let _ = self.requests.send(Request::Together(requests));
-        acks
-    }
-
-    fn post_with(
-        &self,
-        (key, command): (CommandKey, Command),
-        send: &mut dyn FnMut(Request) -> bool,
-    ) -> impl Future<Output = Result<CommandAck, ApiError>> + Send + use<> {
-        let (reply, answer) = oneshot::channel();
-        let (model, refused) = match &command {
-            Command::Config {
-                change: ConfigChange::Model { model },
-            } => match model_now(model, &self.model_policy) {
-                Ok(model) => (Some(model), None),
-                Err(refused) => (None, Some(refused)),
-            },
-            _ => (None, None),
-        };
-        let path = self.plans.look_up_own(&command);
-        let by = self.subscription().clone();
-        let sent = refused.is_none()
-            && send(Request::Command {
-                by,
-                key,
-                command,
-                model: model.map(Box::new),
-                path,
-                is_frontends: true,
-                reply,
-            });
-        let session = self.info.id.clone();
-        async move {
-            if let Some(refused) = refused {
-                return Err(refused);
-            }
-            if !sent {
-                return Err(ended(&session));
-            }
-            answer.await.map_err(|_| ended(&session))?
-        }
-    }
-
-    /// The frontend is stopping the session: the host takes nothing more
-    /// off the queue, so what is queued stays queued for the frontend to
-    /// keep, and what a post adds from here on too.
-    pub fn withdraw(&self) {
-        self.steering.close();
-    }
-
-    /// Takes over the subscription again once its stream was dropped, from
-    /// `resume` on: a frontend that fell behind misses nothing.
-    pub async fn resubscribe(&self, resume: ResumePoint) -> Result<Subscription, ApiError> {
-        let session = self.info.id.clone();
-        let (reply, answer) = oneshot::channel();
-        self.requests
-            .send(Request::Subscribe {
-                subscriber: self.subscriber.clone(),
-                resume: Some(resume),
-                rebind: Some(self.subscription().clone()),
-                reply,
-            })
-            .map_err(|_| ended(&session))?;
-        let subscription = answered(&self.requests, answer, &session).await?;
-        *self.subscription() = subscription.id.clone();
-        Ok(subscription)
     }
 }
 
@@ -598,7 +449,6 @@ impl Hosted {
             command,
             model: model.map(Box::new),
             path,
-            is_frontends: false,
             reply,
         })
     }
@@ -620,13 +470,8 @@ enum Request {
         /// The path `command` names, looked up by the host. The driver goes by
         /// this one and never by the client's spelling.
         path: Option<Found>,
-        /// Sent by the frontend of this process, whose file keeps a prompt that comes too
-        /// late.
-        is_frontends: bool,
         reply: oneshot::Sender<Result<CommandAck, ApiError>>,
     },
-    /// Commands the session takes in one step, see [`LocalSession::post_all`].
-    Together(Vec<Request>),
     /// What a plugin shows in the session, see [`route`].
     Shown(Box<UiAction>),
     /// What a plugin reads of the session.
@@ -790,11 +635,6 @@ impl LocalHost {
 
     fn writer_slot(&self) -> MutexGuard<'_, Weak<StorageWriter>> {
         self.writer.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// See [`AttachingHost::save_through`].
-    fn save_through(&self, writer: &Arc<StorageWriter>) {
-        *self.writer_slot() = Arc::downgrade(writer);
     }
 
     fn writer(&self) -> Arc<StorageWriter> {
@@ -1748,9 +1588,8 @@ async fn resolve_model(spec: &str, policy: &ModelPolicy) -> Result<Model, ApiErr
         .map_err(|e| rejected(RejectCode::UnknownModel, &format!("{spec}: {e}")))
 }
 
-/// Like [`resolve_model`] without warming the catalog, for a switch that
-/// must not wait behind it: an in-process frontend only offers what its
-/// catalog lists.
+/// Like [`resolve_model`] without warming the catalog, for an open that must not wait
+/// behind it.
 fn model_now(spec: &str, policy: &ModelPolicy) -> Result<Model, ApiError> {
     let refused =
         |reason: &dyn Display| rejected(RejectCode::UnknownModel, &format!("{spec}: {reason}"));
@@ -1901,21 +1740,23 @@ mod tests {
     use std::slice;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use futures::future::join_all;
     use futures::{FutureExt, StreamExt};
+    use maki_agent::permissions::PermissionCheck;
     use maki_agent::tools::test_support::mock_tool;
     use maki_agent::tools::{
         DescriptionContext, ParseError, Tool, ToolAudience, ToolInvocation, ToolRegistry,
         ToolSource,
     };
-    use maki_agent::{Cutter, TaskEnd, ToolOutput};
-    use maki_config::{ModelDefaults, install_model_settings};
+    use maki_agent::{AgentSeed, Cutter, TaskEnd, ToolOutput};
+    use maki_config::{ModelDefaults, ToolKey, install_model_settings};
     use maki_lua::test_support::{BundledLoad, load_source_as_bundled};
     use maki_lua::{Interaction, PluginHost};
     use maki_protocol::{
         AskAnswer, AskId, AskKinds, CancelTarget, ClientInfo, ClientKind, DraftWriters,
         ExcludedTools, MessageId, Origin, PermissionAnswer, PlanFile, PromptInput, QueueItemId,
-        Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall, ToolCallId,
-        ToolStatus, Unread,
+        QueuedWork, Sequenced, SessionConfig, SessionEvent, SessionView, TokenUsage, ToolCall,
+        ToolCallId, ToolStatus, Unread,
     };
     use maki_providers::provider::{BoxFuture as ProviderFuture, Provider};
     use maki_providers::{
@@ -1946,6 +1787,8 @@ mod tests {
     const THIRD: &str = "k-3";
     const PLAN: &str = "plan.md";
     const KNOWN: &str = "the plan the session was stored with";
+    const WRITE: &str = "write";
+    const NO_GRANT: &str = "a folder the session moved to must still ask for a write";
     const DRAFT: &str = "half a thought";
     const CLIENT: &str = "host-tests";
     const REPLY: &str = "done";
@@ -2177,14 +2020,16 @@ maki.api.register_tool({
         }
     }
 
-    /// Also if the model calls it by its name all the same.
-    #[test_case(true, 1 ; "on")]
-    #[test_case(false, 0 ; "off")]
+    /// Also if the model calls it by its name all the same. A tool of the user's own under
+    /// that name answers by itself.
+    #[test_case(Some(QUESTION_TOOL_NAME), 1 ; "on")]
+    #[test_case(Some(CLIENT), 0 ; "one_of_the_users_own")]
+    #[test_case(None, 0 ; "off")]
     #[tokio::test]
-    async fn a_question_is_asked_only_if_its_plugin_is_on(is_on: bool, asked: usize) {
+    async fn a_question_is_asked_only_if_its_plugin_is_on(plugin: Option<&str>, asked: usize) {
         let registry = ToolRegistry::new();
-        if is_on {
-            let plugin = QUESTION_TOOL_NAME.into();
+        if let Some(plugin) = plugin {
+            let plugin = plugin.into();
             let tool = mock_tool(QUESTION_TOOL_NAME, ToolAudience::MAIN);
             registry.register(tool, ToolSource { plugin }).unwrap();
         }
@@ -2288,6 +2133,156 @@ maki.api.register_tool({
         });
         assert_eq!(notices.collect::<Vec<_>>(), Vec::<&String>::new());
         host.close(session).await.unwrap();
+    }
+
+    /// The host has all of them, in this order, before it gets to the first.
+    async fn send_at_once<'a>(
+        host: &LocalHost,
+        subscription: &Subscription,
+        commands: impl IntoIterator<Item = (&'a str, Command)>,
+    ) {
+        let commands = commands.into_iter();
+        join_all(commands.map(|(key, command)| send(host, subscription, key, command))).await;
+    }
+
+    /// A tab says each change ahead of the prompt it is for. The last two wait behind the
+    /// first, and neither may join a run of the other workflow.
+    #[tokio::test]
+    async fn a_prompt_runs_in_the_workflow_it_was_sent_under() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let turns = vec![Turn::Text(REPLY), Turn::Text(REPLY), Turn::Text(REPLY)];
+        let host = scripted_host(turns, &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        let workflow = |on| Command::Config {
+            change: ConfigChange::Workflow { on },
+        };
+        let commands = [
+            (FIRST, prompt()),
+            (FOURTH, workflow(true)),
+            (SECOND, prompt()),
+            (FIFTH, workflow(false)),
+            (THIRD, prompt()),
+        ];
+        send_at_once(&host, &subscription, commands).await;
+
+        let (mut view, mut sent_under) = (SessionView::default(), Vec::new());
+        let ended = |view: &SessionView| {
+            let runs = view.root.runs.iter();
+            runs.filter(|run| run.ended.is_some()).count()
+        };
+        while ended(&view) < 3 {
+            let told = subscription.events.next().await.expect(RUN_NEVER_ENDED);
+            view.apply(&told);
+            if let SessionEvent::Queue { items } = &told.event
+                && let Some(item) = items.last()
+                && let QueuedWork::Prompt { workflow, .. } = &item.work
+            {
+                sent_under.push(*workflow);
+            }
+        }
+
+        assert_eq!(sent_under, [false, true, false]);
+        let shared = view.root.runs.iter().map(|run| run.cause.items().len());
+        assert_eq!(shared.collect::<Vec<_>>(), [1, 1, 1]);
+        host.close(session).await.unwrap();
+    }
+
+    /// The agent has the first one by then, so a steer waits behind it.
+    #[tokio::test]
+    async fn a_steer_queues_behind_the_prompt_that_runs() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let host = scripted_host(vec![Turn::Text(REPLY), Turn::Text(REPLY)], &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        let input = PromptInput {
+            text: REPLY.into(),
+            images: Vec::new(),
+        };
+        let commands = [(FIRST, prompt()), (SECOND, Command::Steer { input })];
+        send_at_once(&host, &subscription, commands).await;
+
+        let queue = loop {
+            let told = subscription.events.next().await.expect(NOT_SEEN);
+            if let SessionEvent::Queue { items } = told.event
+                && items.len() > 1
+            {
+                break items;
+            }
+        };
+        let queue: Vec<_> = queue.into_iter().map(|item| item.id.0).collect();
+        assert_eq!(queue, [FIRST, SECOND]);
+        host.close(session).await.unwrap();
+    }
+
+    /// The second prompt comes with a new offer while the queue still lists the first.
+    #[tokio::test]
+    async fn a_run_is_not_offered_the_prompt_it_has() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let host = scripted_host(vec![Turn::Text(REPLY), Turn::Text(REPLY)], &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        let commands = [(FIRST, prompt()), (SECOND, prompt())];
+        send_at_once(&host, &subscription, commands).await;
+
+        let mut view = SessionView::default();
+        for told in events_until(&mut subscription, root_run_ended).await {
+            view.apply(&told);
+        }
+        let items = [FIRST, SECOND].map(|key| QueueItemId(key.into()));
+        assert_eq!(view.root.runs[0].cause.items(), items);
+        assert_eq!(view.root.transcript.len(), 4);
+        host.close(session).await.unwrap();
+    }
+
+    /// The client hears that and still has it, so nobody else may bring it back.
+    #[tokio::test]
+    async fn a_refused_prompt_is_its_clients_to_keep() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let host = tabs_host(vec![Turn::Stall(PARTIAL)], HostSettings::default(), &state);
+        let (session, mut subscription) = subscribed(&host, &cwd).await;
+        send(&host, &subscription, FIRST, prompt()).await;
+        let is_streaming =
+            |told: &Sequenced| matches!(told.event, SessionEvent::MessageChunk { .. });
+        events_until(&mut subscription, is_streaming).await;
+        send(&host, &subscription, SECOND, Command::EndInput).await;
+
+        let late = CommandKey(THIRD.into());
+        let refused = host.send(&subscription.id, late, prompt()).await;
+        assert_eq!(refused, Err(ended(&session)));
+        host.close(session.clone()).await.unwrap();
+
+        let stored = load(&state, &session).unwrap();
+        assert_eq!(prompts(&stored), 1);
+        let queued = &stored.meta.queued_messages;
+        assert!(queued.is_empty(), "{queued:?}");
+    }
+
+    /// The session's rounds are billed in the folder from then on. Its permissions stay with
+    /// the one it opened in, or a client could give the agent a folder by moving there.
+    #[tokio::test]
+    async fn a_session_moves_its_bill_but_not_its_grants() {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let host = tabs_host(vec![Turn::Text(REPLY)], HostSettings::default(), &state);
+        let (session, mut subscription) = detached(&host, &cwd).await;
+        let elsewhere = TempDir::new().unwrap();
+        send(&host, &subscription, FIRST, move_to(elsewhere.path())).await;
+        send(&host, &subscription, SECOND, prompt()).await;
+        next_run_end(&mut subscription).await;
+
+        let id = session_ref(&session).unwrap().id();
+        let elsewhere = elsewhere.path().canonicalize().unwrap();
+        let target = elsewhere.join(PLAN);
+        let permissions = Arc::clone(&AgentSeed::live(id).unwrap().permissions);
+        let write = ToolKey::native(WRITE);
+        let asked = permissions.check(&write, &target.to_string_lossy(), None);
+        assert!(
+            matches!(asked, PermissionCheck::NeedsPrompt { .. }),
+            "{NO_GRANT}: {asked:?}"
+        );
+        host.close(session).await.unwrap();
+        flush().await;
+        let mut rows = usage_scan(&state.path().join(SESSIONS_DIR)).unwrap();
+        let rows = rows.remove(&id).unwrap();
+        let billed: Vec<&str> = rows.iter().map(|row| &*row.cwd).collect();
+        assert_eq!(billed, [elsewhere.to_string_lossy()], "{NOT_ONCE}");
     }
 
     /// Any subscriber may set them, and they are the session's from then on.
@@ -2555,7 +2550,6 @@ maki.api.register_tool({
                     command,
                     model: None,
                     path,
-                    is_frontends: false,
                     reply,
                 })
             };
@@ -3480,6 +3474,51 @@ maki.api.register_tool({{
         let stored =
             StoredSession::read_only(session_ref(&session).unwrap().id(), &host.params.storage);
         assert!(!stored.unwrap().meta.thinking_explicit);
+    }
+
+    /// The stack of a config that asks for a level on any model.
+    struct Thinks(ScriptedStack, Option<StoredThinking>);
+
+    #[async_trait]
+    impl SessionFactory for Thinks {
+        async fn setup(&self, request: SetupRequest) -> Result<SessionSetup, ApiError> {
+            let mut setup = self.0.setup(request).await?;
+            setup.defaults.thinking = self.1;
+            Ok(setup)
+        }
+
+        fn model_policy(&self) -> Arc<ModelPolicy> {
+            self.0.model_policy()
+        }
+
+        fn connector(&self) -> Option<Arc<dyn Connector>> {
+            self.0.connector()
+        }
+    }
+
+    /// The config has a level of its own for the model the session leaves, and none for the
+    /// next one.
+    #[test_case(Some(MEDIUM), MEDIUM ; "back_to_the_default")]
+    #[test_case(None, HIGH ; "with_nothing_to_go_back_to")]
+    #[tokio::test]
+    async fn a_switch_leaves_the_level_of_a_model_behind(
+        default: Option<StoredThinking>,
+        expected: StoredThinking,
+    ) {
+        let (state, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let _settings = ModelSettings::install(&[(LEVELED, Some(HIGH), None)]);
+        let model = Attentive::default();
+        let stack = ScriptedStack::with_registry(model.clone(), Arc::new(ToolRegistry::new()));
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let host = LocalHost::new(HostParams::new(Arc::new(Thinks(stack, default)), storage));
+        let (session, mut subscription) = opened_on(&host, &cwd, LEVELED, None).await;
+        assert_eq!(run_on(&host, &mut subscription, &model, FIRST).await, HIGH);
+
+        let config = switch(&host, &mut subscription, UNLEVELED).await;
+        assert_eq!(config.thinking, Some(expected.to_string()));
+        let asked = run_on(&host, &mut subscription, &model, SECOND).await;
+        assert_eq!(asked, expected);
+        host.close(session).await.unwrap();
     }
 
     /// A level somebody picked beats the config, on a switch and once the
@@ -4524,6 +4563,67 @@ maki.api.register_tool({{
         let stored = load(&state, &session).expect(PANIC_STORED);
         let last = stored.messages().last().unwrap().message_id.as_deref();
         assert_eq!(last, Some(SECOND), "{PANIC_STORED}");
+    }
+
+    /// Takes the agent down as it connects for the last time. The host hands over what it
+    /// can meanwhile.
+    struct Dies {
+        model: ScriptedProvider,
+        connects_left: AtomicUsize,
+    }
+
+    impl Connector for Dies {
+        fn connect<'a>(
+            &'a self,
+            model: &'a mut Model,
+            timeouts: Timeouts,
+        ) -> ProviderFuture<'a, Result<Arc<dyn Provider>, AgentError>> {
+            Box::pin(async move {
+                time::sleep(GRACE_MARGIN).await;
+                let left = self.connects_left.fetch_sub(1, Ordering::Relaxed);
+                assert!(left > 0, "{REFUSED}");
+                self.model.connect(model, timeouts).await
+            })
+        }
+    }
+
+    /// The run of a prompt has no message yet, or never started. Nothing tells the recorder
+    /// that it ended.
+    #[test_case(0 ; "ahead_of_the_run")]
+    #[test_case(1 ; "as_the_run_starts")]
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_of_an_agent_that_panics_stays_queued(connects_left: usize) {
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let model = ScriptedProvider::model().spec();
+        let mut stored = StoredSession::new(&model, &state.path().to_string_lossy());
+        stored.push_message(named(PROMPTED, Message::user(ANSWER.into())));
+        let claim = SessionClaim::acquire(stored.id, &storage).unwrap();
+        stored.save(&claim, &storage).unwrap();
+        drop(claim);
+        let dies = Dies {
+            model: ScriptedProvider::new(Vec::new()),
+            connects_left: connects_left.into(),
+        };
+        let stack = ScriptedStack::with_registry(dies, Arc::new(ToolRegistry::new()));
+        let host = LocalHost::new(HostParams::new(Arc::new(stack), storage));
+        let session = resume_id(&host, SessionId(stored.id.to_string())).await;
+        let mut subscription = attach(&host, &session, interactive()).await;
+        // A run connects the model it finds changed.
+        let change = ConfigChange::Model {
+            model: UNLEVELED.into(),
+        };
+        send(&host, &subscription, FIRST, Command::Config { change }).await;
+        send(&host, &subscription, SECOND, prompt()).await;
+
+        let mut started = 0;
+        while let Some(told) = subscription.events.next().await {
+            started += usize::from(matches!(told.event, SessionEvent::RunStarted { .. }));
+        }
+
+        assert_eq!(started, 1);
+        let queued = load(&state, &session).unwrap().meta.queued_messages;
+        assert_eq!(queued, [REPLY], "{PANIC_STORED}");
     }
 
     /// What a client is told a session cost is what its file will say, on

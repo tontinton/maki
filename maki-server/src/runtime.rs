@@ -13,16 +13,15 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use maki_agent::headless::{
-    self, AttachedParams, BackgroundMode as AgentBackground, BatchKey, Canceller, Connector,
-    InteractiveHandle, InteractiveParams, SessionClosed, SessionInput, SessionSetup, SessionStop,
-    no_prompt_slots,
+    self, BackgroundMode as AgentBackground, BatchKey, Canceller, Connector, InteractiveHandle,
+    InteractiveParams, SessionClosed, SessionInput, SessionSetup, SessionStop, no_prompt_slots,
 };
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::QUESTION_TOOL_NAME;
 use maki_agent::{
-    AgentEvent, AgentInput, AgentMode, Envelope, ExtractedCommand, InputId, InterruptInput,
-    InterruptSource, ModelSlot, RunTracker, SessionEndReason, SessionEvents, SessionMailbox,
-    SessionSpend, SharedMessages,
+    AgentInput, AgentMode, Envelope, ExtractedCommand, InputId, InterruptInput, InterruptSource,
+    ModelSlot, RunTracker, SessionEndReason, SessionEvents, SessionMailbox, SessionSpend,
+    SharedMessages,
 };
 use maki_protocol::{
     BackgroundMode, DropReason, Policy, QuestionMode, QueueItemId, SubscriptionId,
@@ -35,7 +34,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::lua::{LuaHost, LuaSession, PluginFeed};
+use crate::lua::{LuaHost, LuaSession};
 
 /// How long a closed session's run may take to wind down before it is
 /// aborted. Some awaits ignore the stop, see [`headless::await_stopped`].
@@ -95,8 +94,6 @@ struct Offer {
     offered: Vec<(QueueItemId, AgentInput)>,
     /// Taken and not landed yet, oldest first.
     taken: VecDeque<Taken>,
-    /// The host takes nothing more off its queue.
-    closed: bool,
 }
 
 struct Taken {
@@ -126,55 +123,26 @@ impl Steering {
     /// Replaces the offer, leaving out what the run took since the host
     /// read the queue.
     pub(crate) fn offer(&self, items: Vec<(QueueItemId, AgentInput)>) {
-        let mut offer = self.offer_guard();
-        if !offer.closed {
-            offer.replace(items);
-        }
+        self.offer_guard().replace(items);
     }
 
     /// Hands work to the idle agent with `send` and offers what may join its
     /// run, in one step, so the run finds the offer from its first turn
-    /// on. `None` once closed, when nothing is sent.
+    /// on.
     pub(crate) fn hand_over<E>(
         &self,
         items: Vec<(QueueItemId, AgentInput)>,
         send: impl FnOnce() -> Result<InputId, E>,
-    ) -> Option<Result<InputId, E>> {
+    ) -> Result<InputId, E> {
         let mut offer = self.offer_guard();
-        if offer.closed {
-            return None;
-        }
-        let sent = send();
-        if sent.is_ok() {
-            offer.replace(items);
-        }
-        Some(sent)
-    }
-
-    /// Lets the host `act` on what the next host shares with it, unless the frontend
-    /// [closed](Self::close) the session, which waits meanwhile.
-    pub(crate) fn while_open(&self, act: impl FnOnce()) {
-        let offer = self.offer_guard();
-        if !offer.closed {
-            act();
-        }
+        let sent = send()?;
+        offer.replace(items);
+        Ok(sent)
     }
 
     /// Nothing more is taken until the next offer.
     pub(crate) fn withdraw(&self) {
         self.offer_guard().offered.clear();
-    }
-
-    /// The frontend is stopping the session: the run takes nothing more and
-    /// the host hands nothing over, so what is queued stays queued.
-    pub(crate) fn close(&self) {
-        let mut offer = self.offer_guard();
-        offer.closed = true;
-        offer.offered.clear();
-    }
-
-    pub(crate) fn closed(&self) -> bool {
-        self.offer_guard().closed
     }
 
     /// Whether the run took `item` and has not landed it yet.
@@ -270,7 +238,7 @@ impl SessionRuntime {
             ends_without_model,
         })
         .await;
-        let (reader, answered, events) = Reader::spawn(events, PluginFeed::to(lua.clone()));
+        let (reader, answered, events) = Reader::spawn(events, lua.clone());
         (
             Self {
                 handle,
@@ -278,33 +246,6 @@ impl SessionRuntime {
                 answered,
                 reader,
                 lua,
-                steering,
-            },
-            events,
-        )
-    }
-
-    /// The session its frontend runs in process, see [`AttachedParams`].
-    /// The frontend ends it for plugins, so all the runtime does for them is to
-    /// tell `plugins` of each event.
-    pub(crate) fn attach(params: AttachedParams, plugins: PluginFeed) -> (Self, RuntimeEvents) {
-        let (stop, token) = SessionStop::sharing_mailbox(&params.stop);
-        let steering = Arc::<Steering>::default();
-        let (handle, events) = headless::spawn_attached(
-            AttachedParams {
-                stop: token,
-                ..params
-            },
-            Arc::clone(&steering) as Arc<dyn InterruptSource>,
-        );
-        let (reader, answered, events) = Reader::spawn(events, plugins);
-        (
-            Self {
-                handle,
-                stop,
-                answered,
-                reader,
-                lua: None,
                 steering,
             },
             events,
@@ -510,9 +451,7 @@ async fn hear_out(reader: JoinHandle<()>, lua: Option<LuaSession>, reason: Sessi
 struct Reader {
     events: SessionEvents,
     runs: RunTracker,
-    /// The session is in a root run.
-    in_run: bool,
-    plugins: PluginFeed,
+    lua: Option<LuaSession>,
     answered: watch::Sender<InputId>,
     out: UnboundedSender<Envelope>,
 }
@@ -520,15 +459,14 @@ struct Reader {
 impl Reader {
     fn spawn(
         events: SessionEvents,
-        plugins: PluginFeed,
+        lua: Option<LuaSession>,
     ) -> (JoinHandle<()>, watch::Receiver<InputId>, RuntimeEvents) {
         let (answered, answered_rx) = watch::channel(0);
         let (out, out_rx) = unbounded_channel();
         let reader = Self {
             events,
             runs: RunTracker::default(),
-            in_run: false,
-            plugins,
+            lua,
             answered,
             out,
         };
@@ -542,32 +480,24 @@ impl Reader {
     async fn run(mut self) {
         while let Some(envelope) = self.events.next().await {
             #[cfg(any(test, feature = "testing"))]
-            self.plugins.tell_observer(&envelope);
+            if let Some(lua) = &self.lua {
+                lua.tell_observer(&envelope);
+            }
             self.observe(&envelope);
             // A frontend may stop reading. The session goes on all the same.
             let _ = self.out.send(envelope);
         }
         #[cfg(any(test, feature = "testing"))]
-        self.plugins.hear_late(self.events);
-    }
-
-    /// Whether a root run ends with `envelope`.
-    fn ends_run(&mut self, envelope: &Envelope) -> bool {
-        match envelope.event {
-            _ if envelope.subagent.is_some() => false,
-            AgentEvent::RunStarted { .. } => {
-                self.in_run = true;
-                false
-            }
-            AgentEvent::Done { .. } | AgentEvent::Error { .. } => mem::take(&mut self.in_run),
-            _ => false,
+        if let Some(lua) = self.lua {
+            lua.hear_late(self.events);
         }
     }
 
     fn observe(&mut self, envelope: &Envelope) {
-        let ends_run = self.ends_run(envelope);
         let origin = self.runs.observe(envelope);
-        self.plugins.hear(envelope, origin, ends_run);
+        if let Some(lua) = &self.lua {
+            lua.observe(envelope, origin);
+        }
         if let Some(input) = envelope.answered_input(origin) {
             self.answered
                 .send_modify(|answered| *answered = (*answered).max(input));
@@ -616,9 +546,9 @@ mod tests {
     use maki_agent::tools::test_support::stub_ctx;
     use maki_agent::tools::{LocalTools, ToolRegistry};
     use maki_agent::{
-        AgentConfig, AgentInput, BackgroundNotice, CancelToken, DoneReason, HostPrompt,
-        InputSource, PermissionsConfig, RunOrigin, RunTotals, SessionMailbox, SubagentInfo,
-        TaskEnd, ToolOutput, ToolOutputLines, event_stream,
+        AgentConfig, AgentEvent, AgentInput, BackgroundNotice, CancelToken, DoneReason, HostPrompt,
+        InputSource, PermissionsConfig, RunOrigin, SessionMailbox, TaskEnd, ToolOutput,
+        ToolOutputLines, event_stream,
     };
     use maki_config::SessionDefaults;
     use maki_config::project::{self, TrustMode};
@@ -708,7 +638,6 @@ maki.api.register_tool({
     const UNNAMED_DROPPED: &str = "a take no cancel named stays queued when its run ends";
     const NOT_DROPPED_ONCE: &str = "a cancelled take drops once, unless its run landed it";
     const NAMED_RELEASED: &str = "a remove leaves a take to the run that took it";
-    const CLOSED_TAKEN: &str = "a closed host hands over and offers nothing";
 
     struct Listing;
 
@@ -1112,8 +1041,7 @@ maki.api.register_tool({
         let mut reader = Reader {
             events,
             runs: RunTracker::default(),
-            in_run: false,
-            plugins: PluginFeed::default(),
+            lua: None,
             answered,
             out: unbounded_channel().0,
         };
@@ -1136,59 +1064,6 @@ maki.api.register_tool({
             reason: DoneReason::EndTurn,
         }));
         assert_eq!(*answered_rx.borrow(), expected);
-    }
-
-    /// The log need not tell of a failure between two runs, so a tab that waited for
-    /// that would wait for good. Nor of a subagent's end.
-    #[test]
-    fn only_the_end_of_a_root_run_counts() {
-        let plugins = PluginFeed::default();
-        let mut reader = Reader {
-            events: event_stream().1,
-            runs: RunTracker::default(),
-            in_run: false,
-            plugins: plugins.clone(),
-            answered: watch::channel(0).0,
-            out: unbounded_channel().0,
-        };
-        let failed = || AgentEvent::Error {
-            message: NOTICE_BODY.into(),
-            auth: false,
-            totals: RunTotals::default(),
-        };
-        let origin = RunOrigin::Compact {
-            input: ANSWERED_INPUT,
-        };
-        let subagent = |event| Envelope {
-            event,
-            subagent: Some(SubagentInfo {
-                parent_tool_use_id: TASK_ID.into(),
-                name: TASK_ID.into(),
-                prompt: None,
-                model: None,
-                opts: None,
-                answer_tx: None,
-                control: Arc::default(),
-                parent_call: None,
-                plugin: None,
-            }),
-            run_id: RUN_ID,
-        };
-        let root = |event| Envelope {
-            event,
-            subagent: None,
-            run_id: RUN_ID,
-        };
-        for (envelope, ended) in [
-            (root(failed()), 0),
-            (root(AgentEvent::RunStarted { origin }), 0),
-            (subagent(failed()), 0),
-            (root(failed()), 1),
-            (root(failed()), 1),
-        ] {
-            reader.observe(&envelope);
-            assert_eq!(plugins.runs_ended(), ended);
-        }
     }
 
     fn offered(items: &[&str]) -> Vec<(QueueItemId, AgentInput)> {
@@ -1272,17 +1147,5 @@ maki.api.register_tool({
         assert!(steering.holds(&first), "{NAMED_RELEASED}");
         assert_eq!(steering.landed(), Some(first), "{NAMED_RELEASED}");
         assert!(steering.release().is_empty(), "{NAMED_RELEASED}");
-    }
-
-    #[test]
-    fn a_closed_host_hands_over_and_offers_nothing() {
-        let steering = Steering::default();
-        steering.close();
-
-        let handed = steering.hand_over(offered(&[FIRST_ITEM]), || Ok::<InputId, ()>(1));
-        assert!(handed.is_none(), "{CLOSED_TAKEN}");
-        steering.while_open(|| panic!("{CLOSED_TAKEN}"));
-        steering.offer(offered(&[SECOND_ITEM]));
-        assert!(taken(&steering).is_empty(), "{CLOSED_TAKEN}");
     }
 }

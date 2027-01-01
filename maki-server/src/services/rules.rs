@@ -458,7 +458,7 @@ mod tests {
     }
 
     /// A file saves it as the default of the server, which is no rule in there. The
-    /// other session is a fork, as those a frontend attaches are.
+    /// other session is a fork, as those of a TUI are.
     #[test]
     fn a_deny_of_a_whole_server_goes_too() {
         let _home = isolated_home();

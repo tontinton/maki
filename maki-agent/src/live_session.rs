@@ -44,8 +44,8 @@ static LIVE_TASKS: LazyLock<Mutex<HashMap<(MakiId, String), SessionMailbox>>> =
 
 /// Every frontend registers the mailbox, but only an interactive agent loop
 /// publishes a seed. The seed is held weakly, so it dies with its loop. The
-/// mailbox lives on through a respawn, because the new loop registers before
-/// the old one lets go.
+/// mailbox lives on over a `/reload`, because whoever shut the last host down
+/// holds it until the next one opened the session.
 #[derive(Default)]
 struct LiveSession {
     mailbox: Mutex<Mailbox>,

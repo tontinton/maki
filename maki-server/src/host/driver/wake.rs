@@ -23,8 +23,7 @@ impl Driver {
         let is_free = self.is_idle()
             && self.log.view.queue.is_empty()
             && !is_waited_for
-            && !self.log.wakes_are_held()
-            && !self.steering.closed();
+            && !self.log.wakes_are_held();
         is_free.then(|| mailbox.clone())
     }
 
@@ -120,13 +119,9 @@ impl Driver {
         }
     }
 
-    /// Not once a frontend [withdrew] from the session, which gives the wake back itself.
-    /// By the time this host hears of the end, the next one may have claimed it.
-    ///
-    /// [withdrew]: crate::host::LocalSession::withdraw
     fn with_own_mailbox(&self, act: impl FnOnce(&SessionMailbox)) {
         if let Some(runtime) = self.runtime() {
-            self.steering.while_open(|| act(runtime.mailbox()));
+            act(runtime.mailbox());
         }
     }
 
@@ -141,7 +136,7 @@ impl Driver {
                 .send(take(runtime.mailbox()).ok_or(())?)
                 .map_err(drop)
         };
-        self.steering.hand_over(Vec::new(), send)?.ok()
+        self.steering.hand_over(Vec::new(), send).ok()
     }
 
     fn started_alone(&mut self, input: InputId, cause: RunCause, joining: Joining) {

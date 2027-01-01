@@ -45,9 +45,8 @@
 //! What a session closed in peace leaves is all its host told and what it spent
 //! untold, and nothing of what a rewind cut or left unreached, or of a deleted
 //! task. One that is only opened and closed keeps its file, byte by byte. A
-//! reload hands the session over in memory, or leaves it with the writer of the
-//! process, and what its disk never got of it is in the file once somebody opened
-//! and closed it.
+//! reload leaves the session with the writer of the process, and what its disk
+//! never got of it is in the file once somebody opened and closed it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -64,7 +63,7 @@ use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
 use maki_agent::SessionMailbox;
 use maki_agent::headless::{Connector, SessionSetup};
-use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
+use maki_agent::session::{StoredSession, tool_use_ids};
 use maki_agent::tools::{ToolRegistry, ToolSource};
 use maki_config::ModelPolicy;
 use maki_protocol::{
@@ -100,14 +99,13 @@ use tokio::time::{Instant, sleep};
 
 use self::Step::{
     Answer, AskCompact, BlockDisk, Cancel, Cd, Censors, Compact, Crash, Draft, EndWork, Forget,
-    HandOver, Hold, Look, Plan, PlanFile, Prompt, Reload, Remove, Restart, Rewind, Save, Steer,
-    Stop, Switch, Title, Turns, UnblockDisk, Wait,
+    HandOver, Hold, Look, Plan, PlanFile, Prompt, Remove, Restart, Rewind, Save, Steer, Stop,
+    Switch, Title, Turns, UnblockDisk, Wait,
 };
 use super::{
-    HostParams, Launch, LocalHost, Request, SessionFactory, SetupRequest, mint, request,
-    session_ref,
+    HostParams, LocalHost, Request, SessionFactory, SetupRequest, mint, request, session_ref,
 };
-use crate::persist::{GAP, Recorder, StorageWriter, Taken, hold_queued_prompts};
+use crate::persist::{GAP, StorageWriter, hold_queued_prompts};
 use crate::testing::sessions::{
     self, Censor, Checked, Held, Hunt, Kind, SESSION, WORK, Work, bill, bill_untold, call,
     check_receipts, copy_dir, end_work, ensure, is_working, log_in, next_name, outline, pick,
@@ -208,9 +206,6 @@ enum Step {
     Restart,
     /// The session closes, and somebody opens it, only looks, and closes it.
     Look,
-    /// A reload takes the session back, whatever the disk did, and opens it from
-    /// memory. Somebody only looks at it then, and closes it.
-    Reload,
     /// A reload of a process whose hosts share a writer. The next one opens the session by
     /// its id, whatever the disk did. A host with a writer of its own only restarts.
     HandOver,
@@ -1008,7 +1003,6 @@ impl World {
             command,
             model: model.map(Box::new),
             path,
-            is_frontends: false,
             reply,
         });
         let ack = sent.await.ok()?.ok();
@@ -1162,7 +1156,6 @@ impl World {
             UnblockDisk => self.block(false),
             Restart => self.restart().await?,
             Look => self.peek().await?,
-            Reload => self.reload().await?,
             HandOver => self.hand_over().await?,
             Crash(cut) => self.crash(*cut).await?,
         }
@@ -1637,82 +1630,6 @@ impl World {
         Ok(())
     }
 
-    async fn reload(&mut self) -> Checked {
-        self.look();
-        let recorder = Recorder::last_opened().unwrap();
-        let writer = self.host.writer();
-        self.close().await;
-        let Taken {
-            session,
-            claim,
-            is_on_disk,
-        } = recorder.take().unwrap();
-        // What is not in here is lost, and the files checked below lack it too.
-        let past = &self.past;
-        let untouched = &past.transcripts[past.newest_stored()];
-        let told = [past.transcripts.last().unwrap(), untouched];
-        let settings = past.settings.last().unwrap();
-        ensure(
-            told.contains(&&session.messages().to_vec()) && Settings::of(&session) == *settings,
-            || {
-                format!(
-                    "told {:?} and {settings:?}, taken back as {session:?}",
-                    told[0]
-                )
-            },
-        )?;
-        let _ = writer.shutdown(A_WHILE).await;
-        // What it still owes keeps the session claimed.
-        drop(writer);
-        let is_born = self.is_born(session.messages());
-        ensure(is_on_disk || self.blocked || !is_born, || {
-            "a write that landed is not known".into()
-        })?;
-        self.block(false);
-        let before = fs::read(self.log()).ok();
-
-        let (script, censor) = (Script::default(), Censor::default());
-        let host = host_on(&self.state, &script, &censor, self.whose, self.tail);
-        let planned = session.meta.plan_path.clone().map(PathBuf::from);
-        let policy = policy(self.wakes);
-        let start = host.admit(StartConfig::default(), &[], planned);
-        let start = start.await.unwrap();
-        let launch = Launch {
-            cwd: PathBuf::from(&session.cwd),
-            start,
-            resumed: Resumed::stored(
-                session_ref(&self.session).unwrap(),
-                StoredSession::clone(&session),
-            ),
-            claim,
-            is_on_disk,
-            policy,
-            mcp_servers: Vec::new(),
-        };
-        host.spawn(launch).await.unwrap();
-        sleep(A_WHILE).await;
-        host.close(self.session.clone()).await.unwrap();
-        self.until_gone().await;
-
-        // What only the open changed is in no file, and is no reason to write.
-        if is_on_disk {
-            let after = fs::read(self.log()).ok();
-            ensure(before == after, || "a look changed the file".into())?;
-        } else if is_born {
-            let dir = storage(&self.state);
-            let stored = StoredSession::read_only(self.id(), &dir).map_err(|e| e.to_string())?;
-            ensure(
-                stored.messages() == session.messages()
-                    && stored.usage_by_spec() == session.usage_by_spec()
-                    && stored.meta.queued_messages == session.meta.queued_messages
-                    && Settings::of(&stored) == Settings::of(&session),
-                || format!("taken back as {session:?}, stored as {stored:?}"),
-            )?;
-        }
-        self.reopen().await;
-        Ok(())
-    }
-
     async fn hand_over(&mut self) -> Checked {
         let Some(writer) = self.host.params.writer.clone() else {
             return self.restart().await;
@@ -2082,8 +1999,7 @@ fn any_step() -> impl Strategy<Value = Step> {
         1 => Just(UnblockDisk),
         2 => Just(Restart),
         1 => Just(Look),
-        2 => Just(Reload),
-        2 => Just(HandOver),
+        4 => Just(HandOver),
         4 => option::of(any::<u16>()).prop_map(Crash),
     ]
 }
@@ -2133,21 +2049,20 @@ fn a_crash_loses_nothing_that_was_flushed() {
 #[test_case(Whose::Tui, &[Prompt, Answer(Reply::Calls(vec![Kind::Batch, Kind::MovedTask, Kind::Session])), Turns(30), Save, Restart] ; "tasks_at_work_since_their_calls_moved")]
 #[test_case(Whose::Tui, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved])), Turns(30), Draft(true), Title, PlanFile(0), Crash(None), Look] ; "a_look_at_a_session_with_a_lost_task")]
 #[test_case(Whose::Script, &[Prompt, Answer(Reply::Calls(vec![Kind::Task])), Turns(30), EndWork(0), Turns(30), Answer(Reply::Text), Restart, Forget(0), Save, Crash(None)] ; "a_task_of_an_earlier_process_deleted")]
-#[test_case(Whose::Tui, &[Prompt, Turns(30), BlockDisk, Reload] ; "a_reload_of_a_session_its_file_has")]
-#[test_case(Whose::Tui, &[BlockDisk, Prompt, Answer(Reply::Text), Turns(30), Reload] ; "a_reload_of_a_session_with_no_file")]
-#[test_case(Whose::Tui, &[Prompt, Answer(Reply::Text), Save, BlockDisk, Cd(0), Title, Reload] ; "a_reload_of_a_session_ahead_of_its_file")]
+#[test_case(Whose::Tui, &[Prompt, Turns(30), BlockDisk, HandOver] ; "a_next_host_for_a_session_its_file_has")]
+#[test_case(Whose::Tui, &[Prompt, Answer(Reply::Text), Save, BlockDisk, Cd(0), Title, HandOver] ; "a_next_host_for_a_session_moved_ahead_of_its_file")]
 #[test_case(Whose::Script, &[Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Task])), Turns(8), Cancel, Answer(Reply::Text), Turns(14), Compact, Prompt, Rewind(4)] ; "a_rewind_to_nothing_past_a_summary_on_its_way")]
 #[test_case(Whose::Tui, &[Prompt, Wait(4), Restart, Prompt, Prompt, Turns(3), Rewind(1), Hold(false), Draft(true), AskCompact, Save, Look] ; "a_prompt_behind_a_compaction_as_it_closes")]
 #[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, Compact, Answer(Reply::Text), Turns(30), Save, Crash(None)] ; "a_summary_of_a_summary_over_the_same_turns")]
 #[test_case(Whose::Tui, &[Prompt, Answer(Reply::Text), Turns(30), Prompt, Answer(Reply::Calls(vec![Kind::Moved, Kind::Quick])), Turns(30), Answer(Reply::Text), Turns(30), Compact, Answer(Reply::Text), Turns(30), Save, EndWork(0), Turns(30), Answer(Reply::Text), Turns(30), Rewind(5), Turns(30), Crash(None)] ; "a_receipt_among_the_turns_a_compaction_kept")]
-#[test_case(Whose::Tui, &[Answer(Reply::Calls(vec![Kind::Batch, Kind::Batch, Kind::Batch])), Steer, Turns(30), Prompt, Answer(Reply::Text), Answer(Reply::Text), Draft(true), Turns(1), AskCompact, Compact, Prompt, Answer(Reply::Calls(vec![Kind::Session, Kind::Moved])), EndWork(0), Reload, Rewind(0), Prompt, Turns(29), Crash(None)] ; "a_rewind_to_nothing_takes_the_tasks_of_an_earlier_process")]
+#[test_case(Whose::Tui, &[Answer(Reply::Calls(vec![Kind::Batch, Kind::Batch, Kind::Batch])), Steer, Turns(30), Prompt, Answer(Reply::Text), Answer(Reply::Text), Draft(true), Turns(1), AskCompact, Compact, Prompt, Answer(Reply::Calls(vec![Kind::Session, Kind::Moved])), EndWork(0), HandOver, Rewind(0), Prompt, Turns(29), Crash(None)] ; "a_rewind_to_nothing_takes_the_tasks_of_an_earlier_process")]
 #[test_case(Whose::Tui, &[Prompt, Remove(0), Answer(Reply::Text)] ; "a_remove_of_a_prompt_the_agent_has")]
 #[test_case(Whose::Tui, &[Prompt, Cancel] ; "a_cancel_of_a_prompt_the_agent_has")]
 #[test_case(Whose::Tui, &[Prompt, Steer, Answer(Reply::Text), Answer(Reply::Text)] ; "a_steer_behind_a_prompt_the_agent_has")]
 #[test_case(Whose::Tui, &[Prompt, Wait(1), Censors, Steer, Answer(Reply::Calls(vec![Kind::Quick])), Wait(1), Save, Crash(None)] ; "a_steer_a_plugin_dropped_whose_run_goes_on")]
 #[test_case(Whose::Script, &[Prompt, Wait(1), Censors, Prompt, Prompt, Answer(Reply::Text), Wait(1), Save, Crash(None)] ; "one_of_two_prompts_a_plugin_dropped")]
 #[test_case(Whose::Script, &[Prompt, Restart, Plan(true)] ; "plan_mode_after_a_restart")]
-#[test_case(Whose::Script, &[Prompt, Restart, Plan(true), Reload] ; "plan_mode_after_a_restart_and_a_reload")]
+#[test_case(Whose::Tui, &[Prompt, Restart, Plan(true), HandOver] ; "plan_mode_after_a_restart_and_a_reload")]
 #[test_case(Whose::Script, &[Prompt, Restart, Plan(true), Title, Save, Prompt, Answer(Reply::Text)] ; "plan_mode_after_a_restart_and_then_a_run")]
 #[test_case(Whose::Script, &[Prompt, Answer(Reply::Text), PlanFile(0), Restart, PlanFile(2)] ; "a_plan_taken_back_after_a_restart")]
 #[test_case(Whose::Tui, &[BlockDisk, Prompt, Answer(Reply::Text), Turns(30), HandOver] ; "a_next_host_for_a_session_with_no_file")]

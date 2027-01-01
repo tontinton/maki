@@ -35,6 +35,8 @@ use crate::components::host_forms::HostForms;
 #[derive(Default)]
 pub(crate) struct Alone {
     saved: Recorder,
+    /// Of the session that is saved, which the writer may still hold as the next recorder opens.
+    claim: Option<SessionClaim>,
     /// What the agent publishes, if the test has one.
     pub(super) published: Option<SharedMessages>,
     /// The same, as the recorder reads it.
@@ -122,12 +124,11 @@ impl App {
         let session = &mut self.state.session;
         let id = session.id;
         name_messages(session);
-        let had = self.alone.saved.session().filter(|had| had.id == id);
-        let had = had.and_then(|_| self.alone.saved.take());
-        let had = had.map(|taken| taken.claim);
+        let had = self.alone.claim.take().filter(|had| had.id() == id);
         let Some(claim) = had.or_else(|| SessionClaim::acquire(id, &self.storage).ok()) else {
             return;
         };
+        self.alone.claim = Some(claim.clone());
         self.alone.transcript.store(Arc::new(HistorySnapshot {
             messages: Arc::clone(session.shared_messages()),
             frame: session.frame().cloned(),
@@ -147,7 +148,8 @@ impl App {
             spend: SessionSpend::default(),
             writer: Arc::downgrade(&self.storage_writer),
         });
-        saved.frontend_leads();
+        // The box of the tab has them.
+        saved.let_go_of_held();
         self.alone.saved = saved;
     }
 
@@ -170,8 +172,12 @@ impl App {
         let is_cutting = self.pending_rewind.is_some();
         self.store_subagents();
         self.alone.saved.checkpoint(&self.told_alone(), is_cutting);
-        self.alone.saved.save_now();
         self.refresh();
+    }
+
+    /// The session ends, with what its last checkpoint held back.
+    pub(super) fn end_alone(&self) {
+        self.alone.saved.finish(&self.told_alone(), false);
     }
 
     /// What the host's fold would be.

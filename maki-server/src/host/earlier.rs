@@ -82,15 +82,6 @@ pub(super) async fn told(
     told
 }
 
-/// [`told`] without a budget, for a tab that its frontend attached.
-pub(super) fn told_whole(
-    stored: &StoredSession,
-    history: &[Message],
-    queued_end: impl Fn(&str) -> Option<TaskEnd>,
-) -> Vec<Projected> {
-    tell(stored, history, ToolRegistry::global(), queued_end, None)
-}
-
 /// What a client has of `stored` as its host opened it, for tests that have no host.
 #[cfg(any(test, feature = "testing"))]
 pub fn stored_view(
@@ -98,7 +89,7 @@ pub fn stored_view(
     queued_end: impl Fn(&str) -> Option<TaskEnd>,
 ) -> SessionView {
     let history = opened_history(stored.messages().to_vec(), stored.id);
-    let earlier = told_whole(stored, &history, queued_end);
+    let earlier = tell(stored, &history, ToolRegistry::global(), queued_end, None);
     let reset = SessionEvent::HistoryReset {
         keep_through: None,
         messages: committed(history),
@@ -1439,5 +1430,51 @@ maki.api.register_tool({
         });
         let expected = [vec![name; NAMED_CALLS], vec![TOOL]].concat();
         assert_eq!(names.collect::<Vec<_>>(), expected);
+    }
+
+    /// `/tasks` lists those before anybody saw their rows. Any other call is named once its
+    /// row is seen.
+    #[tokio::test]
+    async fn without_a_budget_a_call_that_moved_is_named_at_once() {
+        let registry = ToolRegistry::new();
+        let source = ToolSource {
+            plugin: Arc::from(TOOL),
+        };
+        registry
+            .register(Arc::new(Plugin { answers: true }), source)
+            .unwrap();
+        let state = TempDir::new().unwrap();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let provider = ScriptedProvider::new(Vec::new());
+        let stack = ScriptedStack::with_registry(provider, Arc::new(registry));
+        let host = LocalHost::new(HostParams {
+            settings: HostSettings {
+                earlier_bytes: None,
+                ..HostSettings::default()
+            },
+            ..HostParams::new(Arc::new(stack), storage)
+        });
+        let ids = [CALL, MOVED];
+        let calls = ids.map(|id| ContentBlock::tool_use(id, TOOL, json!({})));
+        let results = ids.map(|id| ContentBlock::tool_result(id, RECEIPT, false));
+        let mut stored = StoredSession::new(MODEL, ROOT);
+        stored.push_message(Message {
+            role: Role::Assistant,
+            content: calls.to_vec(),
+            ..Message::default()
+        });
+        stored.push_message(Message {
+            content: results.to_vec(),
+            receipts: vec![MOVED.into()],
+            ..Message::default()
+        });
+        let rig = Rig::on(Arc::new(host), state, stored).await;
+
+        let (mut client, mut view) = rig.attach().await;
+        while call(&view.root, MOVED).summary.as_deref() != Some(HEADER) {
+            follow(&mut client, &mut view, |_| true).await;
+        }
+
+        assert_eq!(call(&view.root, CALL).summary.as_deref(), Some(TOOL));
     }
 }

@@ -16,7 +16,7 @@ use arc_swap::ArcSwap;
 use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_providers::model::Model;
 use maki_providers::provider::{self, BoxFuture, Provider};
-use maki_providers::{ContextGauge, Message, RequestOptions, Timeouts};
+use maki_providers::{Message, RequestOptions, Timeouts};
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::usage::UsageLog;
 use maki_storage::{blocking, eprintln};
@@ -33,18 +33,18 @@ use crate::agent::{self, AgentHooks, CompactTrigger, HostPrompt, RunContext, Run
 use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedPrompts;
-use crate::session::{Resumed, SessionTrack, SessionTurn};
+use crate::session::{Resumed, SessionTrack};
 use crate::template;
 use crate::tools::{
     BackgroundFor, FileAccess, LocalTools, RequestTools, ToolAudience, ToolRegistry,
 };
 use crate::types::EventSender;
 use crate::{
-    Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams,
-    AgentSeed, CompactRequest, DoneReason, EarlierInput, EventStreamGuard, History, InputId,
-    InputSource, InterruptSource, McpHandle, McpSession, ModelSlot, PermissionsConfig, RunLedger,
-    RunOrigin, RunTotals, SessionEvents, SessionMailbox, SessionSpend, SharedMessages,
-    ToolDeferral, ToolOutputLines, event_stream,
+    Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentSeed,
+    CompactRequest, DoneReason, EarlierInput, EventStreamGuard, InputId, InputSource,
+    InterruptSource, McpHandle, McpSession, ModelSlot, PermissionsConfig, RunOrigin, RunTotals,
+    SessionEvents, SessionMailbox, SessionSpend, SharedMessages, ToolDeferral, ToolOutputLines,
+    event_stream,
 };
 
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,7 +56,6 @@ const STOPPED_CAUSE: &str = "the session stopped";
 const FAILED_CAUSE: &str = "the last run failed";
 /// How the notice of a switch that left the session on its model starts.
 pub const SWITCH_FAILED: &str = "Could not switch to";
-const CONNECTING: &str = "the session is still connecting to its model";
 
 /// What a session does with tool calls that move off their turn.
 #[derive(Clone, Debug)]
@@ -334,9 +333,7 @@ enum Work {
 /// Where an interactive session's turns come from.
 struct Inputs {
     host: UnboundedReceiver<(InputId, SessionInput)>,
-    /// `None` for a session of a frontend in this process. Its host starts every
-    /// run, and leaves the mailbox open for the host that takes it over.
-    keep_alive: Option<KeepAlive>,
+    keep_alive: KeepAlive,
     /// Ends the session at once, whatever is still out.
     stop: CancelToken,
 }
@@ -357,18 +354,15 @@ impl Inputs {
     /// The stop wins over an input that is ready in the same poll, so a
     /// stopped session never takes notices it would not deliver.
     async fn next(&mut self) -> Option<Step> {
-        let stop = self.stop.clone();
+        let Self {
+            host,
+            keep_alive,
+            stop,
+        } = self;
         let next = async {
-            let Some(keep_alive) = self.keep_alive.as_mut() else {
-                return self
-                    .host
-                    .recv()
-                    .await
-                    .map(|(id, asked)| Step::asked(id, asked));
-            };
             let asked = tokio::select! {
                 biased;
-                asked = self.host.recv() => asked.map(|(id, asked)| Step::asked(id, asked)),
+                asked = host.recv() => asked.map(|(id, asked)| Step::asked(id, asked)),
                 request = keep_alive.mailbox.next_compact(), if keep_alive.takes_compactions => {
                     Some(Step::Run(Box::new(Next::Requested(request))))
                 }
@@ -391,32 +385,16 @@ impl Inputs {
             () = stop.cancelled() => None,
             next = next => next,
         };
-        if next.is_none()
-            && let Some(keep_alive) = &self.keep_alive
-        {
+        if next.is_none() {
             keep_alive.mailbox.close();
         }
         next
     }
 
-    fn follow(&mut self, input: &AgentInput) {
-        if let Some(keep_alive) = &mut self.keep_alive {
-            keep_alive.follow(input);
-        }
-    }
-
-    fn fail(&mut self) {
-        if let Some(keep_alive) = &mut self.keep_alive {
-            keep_alive.fail();
-        }
-    }
-
     /// What never reached the model dies with the process once stopped.
     fn warn_if_stopped(&self) {
-        if let Some(keep_alive) = &self.keep_alive
-            && self.stop.is_cancelled()
-        {
-            warn_unreported(keep_alive.mailbox.unsettled().len(), STOPPED_CAUSE);
+        if self.stop.is_cancelled() {
+            warn_unreported(self.keep_alive.mailbox.unsettled().len(), STOPPED_CAUSE);
         }
     }
 }
@@ -687,8 +665,8 @@ pub struct InteractiveParams {
     /// compactions' too. `None` records nothing.
     pub usage: Option<Arc<UsageLog>>,
     /// Whether a model it cannot reach as it opens ends the session with an error, for a
-    /// host whose user cannot switch to another. Any other session goes on like an
-    /// attached one, see [`spawn_attached`].
+    /// host whose user cannot switch to another. Any other session stays up, and a notice
+    /// and each run say why.
     pub ends_without_model: bool,
 }
 
@@ -696,41 +674,25 @@ pub struct InteractiveParams {
 /// (an ACP close). Dropping it stops the session too.
 pub struct SessionStop {
     trigger: CancelTrigger,
-    /// The mailbox the stop closes, `None` for one the session shares.
-    mailbox: Option<MakiId>,
+    session_id: MakiId,
 }
 
 impl SessionStop {
     /// The token goes in [`SessionSetup::stop`], and {parent} fires it too.
     pub fn under(parent: &CancelToken, session_id: MakiId) -> (Self, CancelToken) {
         let (trigger, token) = parent.child();
-        (
-            Self {
-                trigger,
-                mailbox: Some(session_id),
-            },
-            token,
-        )
-    }
-
-    /// [`Self::under`] for a session whose mailbox outlives it: the next
-    /// session a frontend attaches under the same id takes it on.
-    pub fn sharing_mailbox(parent: &CancelToken) -> (Self, CancelToken) {
-        let (trigger, token) = parent.child();
-        (
-            Self {
-                trigger,
-                mailbox: None,
-            },
-            token,
-        )
+        let stop = Self {
+            trigger,
+            session_id,
+        };
+        (stop, token)
     }
 
     /// Closes the mailbox before the cancel. A `request_compact` made once
     /// this returns is refused, and the session checks its stop before its
     /// queue, so no requested compaction starts after a stop.
     pub fn stop(self) {
-        if let Some(mailbox) = self.mailbox.and_then(|id| SessionMailbox::open(id).ok()) {
+        if let Ok(mailbox) = SessionMailbox::open(self.session_id) {
             mailbox.close();
         }
         self.trigger.cancel();
@@ -1113,20 +1075,20 @@ async fn spawn_with_vars(
             base_tx,
             inputs: Inputs {
                 host: input_rx,
-                keep_alive: Some(KeepAlive::new(mailbox.clone(), background, mode_rx)),
+                keep_alive: KeepAlive::new(mailbox.clone(), background, mode_rx),
                 stop: params.stop,
             },
             cancels: cancel_rx,
-            run_ids: RunIds::Sequence(0),
+            runs: 0,
             models: Box::new(models),
-            keeper: Keeper::Tracked(Box::new(track)),
+            track,
             context,
             seed,
             mailbox,
             mcp,
             answers: Arc::new(Mutex::new(answer_rx)),
             interrupts,
-            subagent_cancels: Some(session_subagents),
+            subagent_cancels: session_subagents,
             config: params.config,
             tool_output_lines: params.tool_output_lines,
             permissions: task_permissions,
@@ -1173,234 +1135,6 @@ pub fn no_prompt_slots() -> PromptSlots {
     })
 }
 
-/// A session a host runs for a frontend in its process, the TUI: the frontend
-/// reads the transcript and the mailbox, while the host stores the session,
-/// connects its models, queues, dispatches and cancels its runs.
-pub struct AttachedParams {
-    pub session_id: SessionRef,
-    /// What the session starts on. It connects the model itself, and takes
-    /// a switch at the next run like every hosted session.
-    pub model: Model,
-    /// `None` for the providers the process registered.
-    pub connector: Option<Arc<dyn Connector>>,
-    pub context_cap: Option<u32>,
-    pub config: AgentConfig,
-    pub tool_output_lines: ToolOutputLines,
-    pub permissions: Arc<PermissionManager>,
-    pub mcp: Option<McpHandle>,
-    pub timeouts: Timeouts,
-    pub model_policy: Arc<ModelPolicy>,
-    /// What background work reads as the chat's thinking, fast and mode
-    /// until a run or a switch says otherwise.
-    pub chat: (RequestOptions, AgentMode),
-    pub mailbox: SessionMailbox,
-    /// Mirrored into `transcript` already, so the frontend reads it before any
-    /// run.
-    pub history: History,
-    pub transcript: SharedMessages,
-    pub gauge: ContextGauge,
-    pub host_prompt: HostPrompt,
-    /// See [`SessionSetup::local_tools`].
-    pub local_tools: LocalTools,
-    pub prompt_slots: PromptSlots,
-    /// Ends the session, never a mere cancel. The session never closes the
-    /// mailbox: a session attached under the same id shares it.
-    pub stop: CancelToken,
-    /// See [`InteractiveParams::usage`].
-    pub usage: Option<Arc<UsageLog>>,
-}
-
-/// The session runs on the frontend's mailbox, and every run is named by its
-/// input's id, which the host takes from the frontend. Its seed is published
-/// before this returns. It connects its own model before it takes any input,
-/// so a session the frontend attaches after a login runs on the new credentials. A model it cannot reach still brings it up, so
-/// the frontend keeps its tab: a notice and each run then say why.
-pub fn spawn_attached(
-    params: AttachedParams,
-    interrupts: Arc<dyn InterruptSource>,
-) -> (InteractiveHandle, SessionEvents) {
-    let AttachedParams {
-        session_id,
-        model,
-        connector,
-        context_cap,
-        config,
-        tool_output_lines,
-        permissions,
-        mcp,
-        timeouts,
-        model_policy,
-        chat,
-        mailbox,
-        history,
-        transcript,
-        gauge,
-        host_prompt,
-        local_tools,
-        prompt_slots,
-        stop,
-        usage,
-    } = params;
-    let (guard, events) = event_stream();
-    let base_tx = guard.sender(0);
-    let history = history.reporting_to(base_tx.clone());
-    let (
-        input_tx,
-        canceller,
-        InputReceiver {
-            inputs: input_rx,
-            cancels: cancel_rx,
-        },
-    ) = input_channel();
-    let (answer_tx, answers) = unbounded_channel::<String>();
-    let (model_tx, switches) = unbounded_channel::<Model>();
-    let (context_cap_tx, context_caps) = watch::channel(context_cap);
-    let (live, connection) = watch::channel(None);
-    let (kept, kept_model) = watch::channel(model.spec());
-    let subagent_cancels = Arc::new(CancelMap::new());
-    let handle_cancels = Arc::clone(&subagent_cancels);
-    let handle_session = session_id.clone();
-    let handle_permissions = Arc::clone(&permissions);
-    let handle_mailbox = mailbox.clone();
-    let mcp = mcp.map(|handle| McpSession::new(handle, history.as_slice()));
-    // Out here and before the connect, so a mode, thinking or fast switch
-    // the host makes meanwhile reaches background work, and plan mode
-    // blocks writes from the start.
-    let slot = Arc::new(ArcSwap::from_pointee(ModelSlot {
-        model: model
-            .capped_context(context_cap)
-            .unwrap_or_else(|| model.clone()),
-        provider: Arc::from(provider::unconfigured(CONNECTING.into())),
-    }));
-    let spend = SessionSpend::recorded(None, usage);
-    let seed = AgentSeed::new(
-        session_id.clone(),
-        Arc::clone(&slot),
-        config.clone(),
-        tool_output_lines,
-        Arc::clone(&permissions),
-        mcp.clone(),
-        timeouts,
-        Arc::clone(&model_policy),
-        base_tx.clone(),
-        Arc::clone(&spend.apart),
-        history.call_ids().clone(),
-    );
-    let (opts, mode) = chat;
-    seed.set_chat_settings(opts, &mode);
-    let seed = mailbox.publish_seed(seed);
-    let runs = Arc::clone(&spend.runs);
-    // The MCP servers are the host's, and outlive every session it attaches.
-    let task = tokio::spawn(run_session(guard, None, async move {
-        let mut model = model;
-        let provider = match connect(&mut model, timeouts, connector.as_deref()).await {
-            Ok(provider) => provider,
-            Err(e) => without_model(&e, &base_tx),
-        };
-        let models = Connection {
-            model,
-            provider,
-            connector,
-            switches,
-            listing: Listing::Due,
-            context_cap: context_caps,
-            timeouts,
-            policy: Arc::clone(&model_policy),
-            slot,
-            live,
-            kept,
-            wanted: None,
-        };
-        models.publish();
-        let registry = Arc::clone(ToolRegistry::global_arc());
-        let spec = ContextSpec {
-            host_prompt,
-            ..ContextSpec::new(config.clone(), registry, mcp.as_deref())
-        };
-        let context = LiveContext::open(spec, Arc::new(template::env_vars), prompt_slots).await;
-        context.share_instruction_files(Some(&seed));
-        Driver {
-            session_id,
-            base_tx,
-            inputs: Inputs {
-                host: input_rx,
-                keep_alive: None,
-                stop,
-            },
-            cancels: cancel_rx,
-            run_ids: RunIds::Inputs,
-            models: Box::new(models),
-            keeper: Keeper::Mirrored(Box::new(MirroredTranscript {
-                history,
-                gauge,
-                workflow: false,
-                runs,
-            })),
-            context,
-            mailbox,
-            mcp,
-            answers: Arc::new(Mutex::new(answers)),
-            interrupts: Some(interrupts),
-            subagent_cancels: Some(subagent_cancels),
-            config,
-            tool_output_lines,
-            permissions,
-            timeouts,
-            file_access: Arc::clone(&seed.file_access),
-            model_policy,
-            registry: Arc::clone(ToolRegistry::global_arc()),
-            local_tools,
-            seed: Some(seed),
-        }
-        .run()
-        .await
-    }));
-    (
-        InteractiveHandle {
-            tool_names: Vec::new(),
-            input_tx,
-            answer_tx,
-            canceller,
-            model_tx,
-            context_cap: context_cap_tx,
-            // Nobody reads it: background work reads the mode off the seed,
-            // which `InteractiveHandle::switch_mode` sets.
-            mode_tx: unbounded_channel().0,
-            session_id: handle_session,
-            permissions: handle_permissions,
-            task: AbortOnDropHandle::new(task),
-            spend,
-            subagent_cancels: handle_cancels,
-            mailbox: handle_mailbox,
-            connection,
-            kept_model,
-            transcript,
-        },
-        events,
-    )
-}
-
-/// How a session names its runs on the event stream.
-enum RunIds {
-    /// In the order they start, from 0.
-    Sequence(u64),
-    /// By the input each answers, as [`InputSender::send`] numbers them.
-    Inputs,
-}
-
-impl RunIds {
-    fn next(&mut self, next: &Next) -> u64 {
-        match self {
-            Self::Sequence(count) => {
-                let run_id = *count;
-                *count += 1;
-                run_id
-            }
-            Self::Inputs => next.input().unwrap_or_default(),
-        }
-    }
-}
-
 /// Where each run gets its model and provider: the session connects the
 /// models a host switches to itself.
 struct Connection {
@@ -1409,7 +1143,7 @@ struct Connection {
     connector: Option<Arc<dyn Connector>>,
     switches: UnboundedReceiver<Model>,
     listing: Listing,
-    /// The cap a TUI session stored holds wherever it is resumed, and a
+    /// The cap a stored session has holds wherever it is resumed, and a
     /// host changes it with the session's config.
     context_cap: watch::Receiver<Option<u32>>,
     timeouts: Timeouts,
@@ -1555,135 +1289,22 @@ async fn until_connected(connecting: &mut Option<BoxFuture<'static, Connected>>)
     }
 }
 
-/// Who keeps the transcript between runs.
-enum Keeper {
-    /// The session, which bills each turn and tells readers of it.
-    Tracked(Box<SessionTrack>),
-    Mirrored(Box<MirroredTranscript>),
-}
-
-/// A transcript whose frontend tells readers of its turns.
-struct MirroredTranscript {
-    history: History,
-    gauge: ContextGauge,
-    /// The last turn's, which a compaction's frame keeps.
-    workflow: bool,
-    /// What every turn's ledger passes its spend up to, so the host knows of a
-    /// turn that was cut before it could say so.
-    runs: Arc<RunLedger>,
-}
-
-/// One run against a [`Keeper`]'s transcript.
-enum KeptTurn<'a> {
-    Tracked(SessionTurn<'a>),
-    Mirrored {
-        history: &'a mut History,
-        gauge: &'a mut ContextGauge,
-        ledger: Arc<RunLedger>,
-        workflow: bool,
-    },
-}
-
-impl Keeper {
-    fn turn(&mut self, model_spec: String, input: &AgentInput) -> KeptTurn<'_> {
-        match self {
-            Self::Tracked(track) => KeptTurn::Tracked(track.turn(model_spec, input)),
-            Self::Mirrored(transcript) => {
-                transcript.workflow = input.workflow;
-                transcript.turn()
-            }
-        }
+/// See [`SessionTrack::rewind`]. The model waits again for each answer the cut
+/// took from a receipt that stays, so `mailbox` gets those back. Nothing in
+/// it may answer a call that went, or the next run would take that.
+fn rewind(track: &mut SessionTrack, through: Option<&str>, mailbox: &SessionMailbox) -> bool {
+    let Some(keep) = track.history().kept_through(through) else {
+        return false;
+    };
+    let before = Arc::clone(&track.history().snapshot().messages);
+    let (kept, cut) = before.split_at(keep);
+    if kept.is_empty() {
+        mailbox.forget_every_call();
+    } else {
+        mailbox.forget_calls(cut);
     }
-
-    /// See [`History::report_under`].
-    fn report_under(&mut self, run_id: u64) {
-        match self {
-            Self::Tracked(track) => track.report_under(run_id),
-            Self::Mirrored(transcript) => transcript.history.report_under(run_id),
-        }
-    }
-
-    fn turn_as_before(&mut self, model_spec: String) -> KeptTurn<'_> {
-        match self {
-            Self::Tracked(track) => KeptTurn::Tracked(track.turn_as_before(model_spec)),
-            Self::Mirrored(transcript) => transcript.turn(),
-        }
-    }
-
-    fn into_track(self) -> Option<SessionTrack> {
-        match self {
-            Self::Tracked(track) => Some(*track),
-            Self::Mirrored(_) => None,
-        }
-    }
-
-    /// See [`History::rewind`]. The model waits again for each answer the cut
-    /// took from a receipt that stays, so `mailbox` gets those back. Nothing in
-    /// it may answer a call that went, or the next run would take that.
-    fn rewind(&mut self, through: Option<&str>, mailbox: &SessionMailbox) -> bool {
-        let history = match self {
-            Self::Tracked(track) => track.history(),
-            Self::Mirrored(transcript) => &transcript.history,
-        };
-        let Some(keep) = history.kept_through(through) else {
-            return false;
-        };
-        let before = Arc::clone(&history.snapshot().messages);
-        let (kept, cut) = before.split_at(keep);
-        if kept.is_empty() {
-            mailbox.forget_every_call();
-        } else {
-            mailbox.forget_calls(cut);
-        }
-        mailbox.put_back(kept, cut);
-        match self {
-            Self::Tracked(track) => track.rewind(through),
-            Self::Mirrored(transcript) => transcript.history.rewind(through, &mut transcript.gauge),
-        }
-    }
-}
-
-impl MirroredTranscript {
-    fn turn(&mut self) -> KeptTurn<'_> {
-        KeptTurn::Mirrored {
-            history: &mut self.history,
-            gauge: &mut self.gauge,
-            ledger: RunLedger::child(&self.runs),
-            workflow: self.workflow,
-        }
-    }
-}
-
-impl KeptTurn<'_> {
-    fn ledger(&self) -> Arc<RunLedger> {
-        match self {
-            Self::Tracked(turn) => turn.ledger(),
-            Self::Mirrored { ledger, .. } => Arc::clone(ledger),
-        }
-    }
-
-    fn workflow(&self) -> bool {
-        match self {
-            Self::Tracked(turn) => turn.workflow(),
-            Self::Mirrored { workflow, .. } => *workflow,
-        }
-    }
-
-    fn run_params(
-        &mut self,
-        event_tx: EventSender,
-        context: RunContextBuilder,
-    ) -> AgentRunParams<'_> {
-        match self {
-            Self::Tracked(turn) => turn.run_params(event_tx, context),
-            Self::Mirrored { history, gauge, .. } => AgentRunParams {
-                history,
-                gauge,
-                event_tx,
-                context,
-            },
-        }
-    }
+    mailbox.put_back(kept, cut);
+    track.rewind(through)
 }
 
 /// Reads what a prompt states of the machine, like its date.
@@ -1757,9 +1378,10 @@ struct Driver {
     base_tx: EventSender,
     inputs: Inputs,
     cancels: watch::Receiver<InputId>,
-    run_ids: RunIds,
+    /// How many opened so far, which names the next one on the event stream.
+    runs: u64,
     models: Box<Connection>,
-    keeper: Keeper,
+    track: SessionTrack,
     context: LiveContext,
     /// Held for the session's life, see [`publish_seed`].
     seed: Option<Arc<AgentSeed>>,
@@ -1767,9 +1389,8 @@ struct Driver {
     mcp: Option<McpSession>,
     answers: Arc<Mutex<UnboundedReceiver<String>>>,
     interrupts: Option<Arc<dyn InterruptSource>>,
-    /// One map for the session when the frontend stops subagents by call
-    /// id, emptied as each run ends. `None` gives every run its own.
-    subagent_cancels: Option<Arc<CancelMap<String>>>,
+    /// Where a host stops a subagent by its call id, emptied as each run ends.
+    subagent_cancels: Arc<CancelMap<String>>,
     config: AgentConfig,
     tool_output_lines: ToolOutputLines,
     permissions: Arc<PermissionManager>,
@@ -1786,15 +1407,16 @@ impl Driver {
             let next = match step {
                 Step::Run(next) => *next,
                 Step::Rewind(through) => {
-                    if !self.keeper.rewind(through.as_deref(), &self.mailbox) {
+                    if !rewind(&mut self.track, through.as_deref(), &self.mailbox) {
                         let _ = self.base_tx.send(AgentEvent::RewindMissed);
                     }
                     continue;
                 }
             };
-            let run_id = self.run_ids.next(&next);
+            let run_id = self.runs;
+            self.runs += 1;
             let event_tx = self.base_tx.with_run_id(run_id);
-            self.keeper.report_under(run_id);
+            self.track.report_under(run_id);
             let run = RunScope::open(event_tx.clone(), next.origin());
             let (trigger, cancel) = self.inputs.stop.child();
             let cancel_task = relay_cancel(&self.cancels, trigger, next.input());
@@ -1803,13 +1425,11 @@ impl Driver {
             let _ = cancel_task.await;
             // A call id only names work inside the run that made the call,
             // so the run ending is what stops whatever still hangs off one.
-            if let Some(subagents) = &self.subagent_cancels {
-                subagents.cancel_all();
-            }
+            self.subagent_cancels.cancel_all();
             run.end(ended);
         }
         self.inputs.warn_if_stopped();
-        self.keeper.into_track()
+        Some(self.track)
     }
 
     async fn serve(
@@ -1835,7 +1455,7 @@ impl Driver {
         let (mut input, key) = match next.into_work() {
             Work::Compact(trigger, workflow) => {
                 return compact_session(
-                    &mut self.keeper,
+                    &mut self.track,
                     &provider,
                     &model,
                     event_tx,
@@ -1865,12 +1485,11 @@ impl Driver {
         }
 
         adopt_chat_settings(self.seed.as_deref(), &input);
-        self.inputs.follow(&input);
+        self.inputs.keep_alive.follow(&input);
 
-        let subagent_cancels = self.subagent_cancels.clone().unwrap_or_default();
         // Outlives `agent` and drops at the end, so readers hear of the whole
         // turn before the next input is read.
-        let mut turn = self.keeper.turn(model.spec(), &input);
+        let mut turn = self.track.turn(model.spec(), &input);
         let ledger = turn.ledger();
         let instructions = &self.context.spec.instructions;
         let notices = event_tx.clone();
@@ -1888,7 +1507,7 @@ impl Driver {
                 timeouts: self.timeouts,
                 file_access: Arc::clone(&self.file_access),
                 prompt_slots: slots,
-                subagent_cancels,
+                subagent_cancels: Arc::clone(&self.subagent_cancels),
                 ledger: Arc::clone(&ledger),
                 audience: ToolAudience::MAIN,
                 model_policy: Arc::clone(&self.model_policy),
@@ -1920,7 +1539,7 @@ impl Driver {
         };
         drop(agent);
         if result.is_err() {
-            self.inputs.fail();
+            self.inputs.keep_alive.fail();
         }
         (result, ledger.totals())
     }
@@ -1932,7 +1551,7 @@ impl Driver {
 /// the frame keeps the one the last turn ran under.
 #[allow(clippy::too_many_arguments)]
 async fn compact_session(
-    keeper: &mut Keeper,
+    track: &mut SessionTrack,
     provider: &Arc<dyn Provider>,
     model: &Model,
     event_tx: EventSender,
@@ -1959,7 +1578,7 @@ async fn compact_session(
         ))
         .await
         .unwrap_or_else(|_| (Arc::clone(provider), model.clone()));
-    let mut turn = keeper.turn_as_before(model.spec());
+    let mut turn = track.turn_as_before(model.spec());
     let ledger = turn.ledger();
     let workflow = workflow.unwrap_or_else(|| turn.workflow());
     let run = turn.run_params(event_tx, Arc::clone(context));
@@ -3398,13 +3017,10 @@ mod tests {
 
     /// The model knows of a call from its summary for as long as that stays, and
     /// an empty chat waits for nothing.
-    #[test_case(false, Some(REWIND_THROUGH), &[TASK_ID] ; "to_the_summary")]
-    #[test_case(false, None, &[] ; "to_nothing")]
-    #[test_case(true, Some(REWIND_THROUGH), &[TASK_ID] ; "to_the_summary_of_an_attached_session")]
-    #[test_case(true, None, &[] ; "to_nothing_in_an_attached_session")]
+    #[test_case(Some(REWIND_THROUGH), &[TASK_ID] ; "to_the_summary")]
+    #[test_case(None, &[] ; "to_nothing")]
     #[tokio::test]
     async fn a_rewind_forgets_a_summarized_call_only_with_its_summary(
-        is_attached: bool,
         through: Option<&str>,
         owed: &[&str],
     ) {
@@ -3415,25 +3031,14 @@ mod tests {
             message_id: Some(REWIND_THROUGH.into()),
             ..Message::user(LAYER_SUMMARY.into())
         };
-        let messages = vec![summary, Message::user(PROMPT.into())];
-        let spend = SessionSpend::default();
-        let mut keeper = if is_attached {
-            Keeper::Mirrored(Box::new(MirroredTranscript {
-                history: History::new(messages),
-                gauge: ContextGauge::restored(0),
-                workflow: false,
-                runs: Arc::clone(&spend.runs),
-            }))
-        } else {
-            let resumed = Resumed {
-                history: messages,
-                ..Resumed::fresh()
-            };
-            Keeper::Tracked(Box::new(SessionTrack::open(resumed, spend, events, CWD)))
+        let resumed = Resumed {
+            history: vec![summary, Message::user(PROMPT.into())],
+            ..Resumed::fresh()
         };
+        let mut track = SessionTrack::open(resumed, SessionSpend::default(), events, CWD);
         mailbox.track(TASK_ID);
 
-        assert!(keeper.rewind(through, &mailbox));
+        assert!(rewind(&mut track, through, &mailbox));
 
         assert_eq!(mailbox.unsettled(), owed);
         settle_waking(&mailbox);
@@ -3828,7 +3433,7 @@ mod tests {
         let (mode_tx, modes) = unbounded_channel();
         let inputs = Inputs {
             host: receiver.inputs,
-            keep_alive: Some(KeepAlive::new(mailbox.clone(), background, modes)),
+            keep_alive: KeepAlive::new(mailbox.clone(), background, modes),
             stop,
         };
         (inputs, prompt_tx, mode_tx)
@@ -3873,7 +3478,7 @@ mod tests {
             !prompt.survives_failed_switch(),
             "{PROMPT_ANSWERED_BY_ERROR}"
         );
-        inputs.follow(&prompt.into_input());
+        inputs.keep_alive.follow(&prompt.into_input());
 
         settle_waking(&mailbox);
         assert!(
@@ -3911,7 +3516,7 @@ mod tests {
                 .into_run()
                 .into_input();
             adopt_chat_settings(seed.as_deref(), &prompt);
-            inputs.follow(&prompt);
+            inputs.keep_alive.follow(&prompt);
 
             mode_tx.send(plan_mode()).unwrap();
             drop(prompt_tx);
@@ -3955,8 +3560,8 @@ mod tests {
             .expect(PROMPT_ARRIVES)
             .into_run()
             .into_input();
-        inputs.follow(&prompt);
-        inputs.fail();
+        inputs.keep_alive.follow(&prompt);
+        inputs.keep_alive.fail();
 
         settle_waking(&mailbox);
         assert!(inputs.next().await.is_none(), "{FAILED_RUN_ENDS_SESSION}");
@@ -4057,7 +3662,7 @@ mod tests {
         let (mut inputs, prompt_tx, _mode_tx) =
             inputs_for(&mailbox, BackgroundMode::KeepAlive(LONG_WAIT), stop);
         drop(prompt_tx);
-        inputs.follow(&prompt_input());
+        inputs.keep_alive.follow(&prompt_input());
 
         let mut next = pin!(inputs.next());
         assert!(next.as_mut().now_or_never().is_none(), "{WAITS_FOR_WORK}");
@@ -4081,7 +3686,7 @@ mod tests {
             prompt_tx.send(prompt_input()).unwrap();
         } else {
             drop(prompt_tx);
-            inputs.follow(&prompt_input());
+            inputs.keep_alive.follow(&prompt_input());
         }
         settle_waking(&mailbox);
         trigger.cancel();

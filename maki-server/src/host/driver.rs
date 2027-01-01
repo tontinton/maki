@@ -24,7 +24,6 @@ use maki_agent::{
     Envelope, InputId, InputSource, McpCommand, RunTotals, SessionDefaults, SessionEndReason,
     SessionSpend, SubagentInfo,
 };
-use maki_config::model_thinking_default;
 use maki_protocol::{
     ApiError, Ask, AskId, AskKinds, AskResolver, BackgroundTask, BtwId, BtwUpdate, CancelTarget,
     ClientKind, Command, CommandAck, CommandInfo, CommandKey, ConfigChange, Cursor, DraftWriters,
@@ -157,11 +156,9 @@ pub(super) struct Opening {
     pub(super) wakes: bool,
     pub(super) recorder: Recorder,
     /// The host's one writer, which lives as long as a session of it stores through it.
-    /// `None` when that is the one of the process, see [`HostParams::writer`] and
-    /// [`AttachingHost::save_through`].
+    /// `None` when that is the one of the process, see [`HostParams::writer`].
     ///
     /// [`HostParams::writer`]: super::HostParams::writer
-    /// [`AttachingHost::save_through`]: super::AttachingHost::save_through
     pub(super) writer: Option<Arc<StorageWriter>>,
 }
 
@@ -721,8 +718,8 @@ impl Driver {
     /// ended. The host's last live session shuts the writer down too, with its
     /// last try at every write still owed. A session that ends without its last
     /// write is named on stderr, since a host draws no screen and its process may
-    /// exit right after. The writer of a frontend is not the host's to shut down,
-    /// and what it could not write is told in the frontend.
+    /// exit right after. The writer of the process is not the host's to shut down,
+    /// and the process names what it could not write.
     fn save_last(&mut self) -> Finish {
         let recorder = mem::take(&mut self.recorder);
         recorder.finish(&self.log.view, self.root_running());
@@ -1029,16 +1026,11 @@ impl Driver {
         taken
     }
 
-    /// Work the agent stopped before starting still gets its one run,
-    /// unless its frontend closed the session to keep what never ran
-    /// queued, see [`Steering::close`]. Then it drops with the rest of the queue.
+    /// Work the agent stopped before starting still gets its one run.
     fn fail_unstarted(&mut self) {
         let Some(dispatch) = self.dispatched.take() else {
             return;
         };
-        if self.steering.closed() {
-            return;
-        }
         self.start(dispatch);
         let projected = self.projection.project(Input::Agent {
             event: AgentEvent::Error {
@@ -1338,7 +1330,7 @@ impl Driver {
             let offer = self.steering_offer(&items);
             let sent = self
                 .runtime()
-                .and_then(|runtime| self.steering.hand_over(offer, || runtime.send(input)));
+                .map(|runtime| self.steering.hand_over(offer, || runtime.send(input)));
             let Some(Ok(sent)) = sent else {
                 self.joining = Joining::Closed;
                 return;
@@ -1495,7 +1487,6 @@ impl Driver {
                 command,
                 model,
                 path,
-                is_frontends,
                 reply,
             } => {
                 let sent_as = key.clone();
@@ -1504,7 +1495,7 @@ impl Driver {
                 } else {
                     let model = model.map(|model| *model);
                     let found = Resolved { model, path };
-                    self.command(by, key, command, found, is_frontends)
+                    self.command(by, key, command, found)
                 };
                 match acked.transpose() {
                     Some(acked) => {
@@ -1515,11 +1506,6 @@ impl Driver {
                             self.draft_acks.wait(&sent_as, reply);
                         }
                     }
-                }
-            }
-            Request::Together(requests) => {
-                for request in requests {
-                    self.on_request(request);
                 }
             }
             Request::Shown(action) => {
@@ -1572,17 +1558,9 @@ impl Driver {
         }
     }
 
-    /// The first subscriber of a session whose frontend is in this process. It holds
-    /// wakes until it says otherwise, as it has yet to queue what waited in the file.
-    pub(super) fn subscribe_frontend(&mut self, subscriber: Subscriber) -> Subscription {
-        let subscription = self.subscribe(subscriber, None, None);
-        self.log.hold_wakes(&subscription.id, true);
-        subscription
-    }
-
     /// Streams dropped since the select last looked start their grace
     /// first, so a rebind finds them dropped.
-    pub(super) fn subscribe(
+    fn subscribe(
         &mut self,
         subscriber: Subscriber,
         resume: Option<ResumePoint>,
@@ -1686,12 +1664,11 @@ impl Driver {
         key: CommandKey,
         command: Command,
         found: Resolved,
-        is_frontends: bool,
     ) -> Result<Option<CommandAck>, ApiError> {
         // A hold ends with its subscription, so one sent again under a new one
         // has to hold again.
         if matches!(command, Command::HoldWakes { .. }) {
-            return self.act(&by, &key, command, found, is_frontends).map(Some);
+            return self.act(&by, &key, command, found).map(Some);
         }
         for acks in [&self.acks, &self.draft_acks] {
             if let Some(resent) = acks.resend(&key) {
@@ -1705,7 +1682,7 @@ impl Driver {
             command,
             Command::SetDraft { .. } | Command::DrawCall { .. } | Command::Ui(_)
         );
-        let ack = self.take(by, &key, command, found, is_frontends)?;
+        let ack = self.take(by, &key, command, found)?;
         let acks = match is_frequent {
             true => &mut self.draft_acks,
             false => &mut self.acks,
@@ -1724,7 +1701,6 @@ impl Driver {
         key: &CommandKey,
         command: Command,
         found: Resolved,
-        is_frontends: bool,
     ) -> Result<Option<CommandAck>, ApiError> {
         if let Some(work) = Work::of(&command) {
             self.rules.start(work, key.clone(), by);
@@ -1750,7 +1726,7 @@ impl Driver {
             }
             (command, _) => command,
         };
-        self.act(&by, key, command, found, is_frontends).map(Some)
+        self.act(&by, key, command, found).map(Some)
     }
 
     fn act(
@@ -1759,20 +1735,19 @@ impl Driver {
         key: &CommandKey,
         command: Command,
         Resolved { model, path }: Resolved,
-        is_frontends: bool,
     ) -> Result<CommandAck, ApiError> {
         match command {
             Command::Prompt { input } => {
                 let work = self.prompt_work(input)?;
-                self.enqueue(by, key, work, false, is_frontends)
+                self.enqueue(by, key, work, false)
             }
             Command::Steer { input } => {
                 let work = self.prompt_work(input)?;
-                self.enqueue(by, key, work, true, is_frontends)
+                self.enqueue(by, key, work, true)
             }
             Command::Compact { instructions } => {
                 let work = QueuedWork::Compact { instructions };
-                self.enqueue(by, key, work, false, is_frontends)
+                self.enqueue(by, key, work, false)
             }
             Command::QueueRemove { item } => {
                 match self.inboxes.take_back(&item.0) {
@@ -1885,7 +1860,6 @@ impl Driver {
         key: &CommandKey,
         work: QueuedWork,
         steer: bool,
-        is_frontends: bool,
     ) -> Result<CommandAck, ApiError> {
         let id = QueueItemId(key.0.clone());
         if self.knows_item(&id) {
@@ -1898,9 +1872,6 @@ impl Driver {
             steer,
         };
         if self.input_ended || self.runtime().is_none() {
-            if is_frontends {
-                self.recorder.refuse(&item);
-            }
             return Err(ended(&self.session));
         }
         if let QueuedWork::Prompt { input, .. } = &item.work
@@ -2217,7 +2188,7 @@ impl Driver {
                 runtime
                     .switch_model(switched)
                     .map_err(|_| ended(&self.session))?;
-                defaults.thinking = self.level_on(&config.model, &spec);
+                defaults.thinking = self.level_on(&spec);
                 config.thinking = defaults.thinking.map(|thinking| thinking.to_string());
                 config.fast = defaults.fast;
                 config.model = spec;
@@ -2383,14 +2354,13 @@ impl Driver {
         Ok(CommandAck::Accepted)
     }
 
-    /// The thinking level of the session once it goes from the model `from` to `to`: what
-    /// the config asks for there, unless somebody picked one. A config that names no level
-    /// for either of the two moves none, or a session stored before anybody could pick one
-    /// would lose its own.
-    fn level_on(&self, from: &str, to: &str) -> Option<StoredThinking> {
-        let is_named = |spec| model_thinking_default(spec).is_some();
-        let follows = from != to && !self.is_thinking_picked && (is_named(from) || is_named(to));
-        let configured = follows.then(|| self.configured.thinking_for(to)).flatten();
+    /// The thinking level of the session on `model`: what the config asks for there, unless
+    /// somebody picked one. If the config names none, the session keeps the one it has.
+    fn level_on(&self, model: &str) -> Option<StoredThinking> {
+        let follows = !self.is_thinking_picked;
+        let configured = follows
+            .then(|| self.configured.thinking_for(model))
+            .flatten();
         configured.or(self.defaults.thinking)
     }
 
@@ -2405,7 +2375,7 @@ impl Driver {
         if config.model == kept {
             return;
         }
-        self.defaults.thinking = self.level_on(&config.model, &kept);
+        self.defaults.thinking = self.level_on(&kept);
         let config = SessionConfig {
             model: kept,
             thinking: self.defaults.thinking.map(|thinking| thinking.to_string()),

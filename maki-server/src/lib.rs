@@ -15,10 +15,9 @@ mod stack;
 pub mod testing;
 
 pub use host::{
-    AttachRequest, Attached, AttachedStack, AttachingHost, HostParams, HostSettings, LocalHost,
-    LocalSession, PluginUi, SHUTDOWN_LIMIT, SessionFactory, SetupRequest, Shutdown, WRITER_DRAIN,
-    last_cut, stored_message_id, stored_title,
+    HostParams, HostSettings, LocalHost, PluginUi, SHUTDOWN_LIMIT, SessionFactory, SetupRequest,
+    Shutdown, WRITER_DRAIN, last_cut, stored_message_id, stored_title,
 };
-pub use lua::{LuaHost, PluginFeed};
+pub use lua::LuaHost;
 pub use runtime::background_after_input;
 pub use stack::{Fixed, StackFactory};

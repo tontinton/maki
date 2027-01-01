@@ -44,25 +44,16 @@ pub enum StoreError {
 }
 
 /// Writes a session nobody holds yet, under its own claim, which drops once
-/// it is on disk.
-pub fn store_new(session: StoredSession, dir: &StateDir) -> Result<MakiId, StoreError> {
+/// it is on disk. Every new session reaches the disk through here. One with no
+/// messages is refused, since the picker and `--continue` would offer it as a
+/// dead entry. The check runs on what is about to be written, so a history that
+/// repaired down to nothing is caught too.
+pub fn store_new(mut session: StoredSession, dir: &StateDir) -> Result<MakiId, StoreError> {
     let claim = SessionClaim::acquire(session.id, dir)?;
-    save_new(session, &claim, dir)
-}
-
-/// Every new session reaches the disk through here. One with no messages is
-/// refused, since the picker and `--continue` would offer it as a dead entry.
-/// The check runs on what is about to be written, so a history that repaired
-/// down to nothing is caught too.
-pub fn save_new(
-    mut session: StoredSession,
-    claim: &SessionClaim,
-    dir: &StateDir,
-) -> Result<MakiId, StoreError> {
     if session.messages().is_empty() {
         return Err(StoreError::Empty);
     }
-    session.save(claim, dir)?;
+    session.save(&claim, dir)?;
     Ok(session.id)
 }
 

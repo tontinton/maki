@@ -64,11 +64,11 @@ impl LocalHost {
             let hanging = self.registry.live();
             warn!(?hanging, ?limit, "sessions outlived the shutdown");
         }
-        // One that hangs is written once more by this, and its driver has no say after that.
-        let taken = recorders.iter().filter_map(Recorder::take);
         Shutdown {
             mailboxes,
-            drafts: taken.map(|it| (it.session.id, it.held())).collect(),
+            // One that hangs is written once more by this, and its driver has no say after
+            // that.
+            drafts: recorders.iter().filter_map(Recorder::let_go).collect(),
             all_ended,
         }
     }
@@ -120,6 +120,7 @@ mod tests {
     /// The prompt and its answer, the result and what the model said to that.
     const WOKEN: usize = 4;
     const NOT_KEPT: &str = "what the last host had in memory is lost";
+    const UNTOLD: &str = "a tab that just opened takes the session for idle";
     const CLOSED: &str = "a session of the next host takes no receipts";
     const DRAFT: &str = "half a thought";
 
@@ -400,6 +401,7 @@ end }})"#
         host.open(resume(&session)).await.unwrap();
         drop(left);
         let mut watch = attach(&host, &session).await;
+        assert!(watch.view.wakes, "{UNTOLD}");
         while watch.view.root.transcript.len() < WOKEN {
             watch.find(|_| Some(())).await;
         }

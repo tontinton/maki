@@ -16,7 +16,8 @@ const TEXT_GAP: &str = "\n\n";
 const EXIT_WORD: &str = "exit";
 const RUN_PREFIXES: [char; 2] = ['/', '!'];
 
-/// Puts the queue of a session a TUI opens into its draft.
+/// Puts the queue of a session into its draft, as the box shows it once the session opens.
+#[cfg(any(test, feature = "testing"))]
 pub fn hold_queued_prompts(meta: &mut SessionMeta) {
     if let Some(whole) = Held::of(meta).whole() {
         whole.store(meta);

@@ -4517,6 +4517,7 @@ fn checkpoint_persists_observations_without_using_them_as_title() {
 }
 
 fn drain_writer(app: App, writer: Arc<StorageWriter>) {
+    app.end_alone();
     drop(app);
     let writer = Arc::try_unwrap(writer)
         .ok()

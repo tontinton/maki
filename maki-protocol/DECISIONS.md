@@ -605,8 +605,7 @@ cursors and a client can never hold one nobody told it about.
   may be ahead of storage. Any other source forks from storage. `cwd` defaults to where
   the source runs or ran.
 - A fork is titled "fork of" and the title of its source. The draft and the queued prompts
-  stay with the source, or they could be sent in both. A TUI forks its own tabs by the
-  same rules (`Session::fork`, `last_cut`).
+  stay with the source, or they could be sent in both.
 - `OpenSession::Fork` may propose the fork's `id`. An older host ignores it, so a
   client that proposes one checks the id it gets back, and deletes the fork the host
   made under its own.
@@ -794,9 +793,7 @@ starts before its config lands runs with the wrong one.
   `ConfigChange::Thinking` is a choice, which stays on every later switch and on a `Resume`.
   `SessionConfig::thinking_picked` says so, and a client that opens another session on the same
   settings names no other level. A `ConfigChange::Thinking` that names no level takes the choice
-  back. A switch between two models that
-  `provider.models` names no level for moves none, nor does one the config has none for. All
-  of this holds for a session that a frontend attached as well, so no client works out a level.
+  back. A switch to a model the config has no level for moves none. No client works out a level.
 - **`Config` says what was asked for**, also if the model does less of it. The agent cuts it to
   the model for each request, and a client for what it shows. So a level outlives a model that
   does not think. Fast mode does not: a switch to a model without it turns it off, or it would
@@ -1283,7 +1280,7 @@ and without a UI the model's notice was the one trace of it, or nothing was when
   prompt. No run's bill holds what they spend, nor does the budget cap. They bill a ledger
   of their own, `SessionSpend::apart`, which the totals of `SessionEnded` and the stored
   usage both add once, as the root's `Usage` totals already have it. So a resume starts
-  from what the close said. The recorder of a TUI tab bills and stores these turns too.
+  from what the close said.
 - **Nested sessions.** A nested session whose call moved reports through the session it was
   opened in, under that one's stamp, with a UI attached or not.
 - **ACP v1** ends a moved call twice: `completed` with the receipt, then an update with the
@@ -1600,8 +1597,8 @@ waiting for the next prompt.
   a later open. So a path a client could pick freely would be a grant to write anywhere. The host
   takes only one inside the folder it keeps plans in, or the one the session was stored with,
   compared as the write would land, with links and `..` followed. Any other is `invalid_value`.
-  One check covers `SetPlanFile`, `Mode::Plan` in a `Config` and in an open. The TUI that attached
-  a session may name any plan for it, as it is the same process. The host goes on with its own
+  One check covers `SetPlanFile`, `Mode::Plan` in a `Config` and in an open, also those of the
+  TUI in the process of the host. The host goes on with its own
   spelling of the path, so a link the client named cannot lead elsewhere later. The file need not
   exist, since the agent may not have written it yet.
 - **Forgetting a task** names the call that opened it, as `TaskStop` and the TUI do. `part` names
@@ -1658,10 +1655,7 @@ waiting for the next prompt.
   left. If it closes under a woken run that has yet to read its result, as while that waits for an
   MCP server, the host gives the wake back (`SessionMailbox::give_back_wake`), and the new one starts
   the run again. Not so for a run that ended or that a client stopped, as the host ends the wake with
-  it (`SessionMailbox::end_wake`). A frontend in the process of the host gives the
-  wake back itself, right after it told the host to take nothing more (`LocalSession::withdraw`)
-  and before another can attach. The old host hears of its end later, when the next one may have
-  claimed the wake, so it gives none back.
+  it (`SessionMailbox::end_wake`).
 - **With nobody there.** A result wakes the session also once every client left, as it does in a TUI
   left open in `tmux`. The user pays for work he started. A woken run can start a task whose end
   wakes the next one, and nothing limits how often, since any number would stop somebody who has
@@ -1742,15 +1736,14 @@ a tab.
 - **The draft and the queue** of every session are stored. A prompt that waits is written at once,
   as its client may be gone when the host crashes. Its queue is what the fold queues (decision 16)
   and the transcript lacks, so each write holds a prompt once. While a rewind is on its way the
-  file takes in no message, and once the frontend left, the session is told to end or the agent is
+  file takes in no message, and once the session is told to end or the agent is
   gone, the end of a run says nothing of what the user wants. So a prompt the fold lets go of then
   stays queued in the file until its message is there or the cut came. The file keeps no images of
   what waits, so one of images alone is not stored.
-- **What waited does not run by itself** in the next process. A TUI that starts and a host that
-  opens a session put it into the input, behind the draft (`hold_queued_prompts`), and so does a
-  TUI that opens one of its list. Only `--exit-on-done` sends it, as nobody is there to press Enter.
-  A host leaves the draft and the queue apart in the file until a client that saw both in its input
-  says a draft (`Held`), so no restart mixes them, and `maki -p -c` changes neither. A
+- **What waited does not run by itself** in the next process. The host that opens the session tells
+  it as the draft, behind what the draft was. Only `--exit-on-done` sends it, as nobody is there to
+  press Enter. A host leaves the draft and the queue apart in the file until a client that saw both
+  in its input says a draft (`Held`), so no restart mixes them, and `maki -p -c` changes neither. A
   prompt that reads like a command, a `!` line or `exit` makes the draft one of the `agent`
   (decision 35), as a plugin or another client may have sent it.
 - **When a session gets its file** (`Recording::is_lasting`): with its first message if somebody comes
@@ -1762,16 +1755,6 @@ a tab.
 - **What a client set** is stored without a run: a title, a folder, a plan file and each setting. What
   only the opener of a stored session named waits for the first prompt, or for the first thing a
   client sets, so a look and a `-p` that fails change nothing.
-- **The TUI's tabs** read the session from their recorder and write nothing. So saving goes on while
-  the TUI waits for an editor or a slow terminal.
-- **A tab that leaves its session** tells the recorder what only it knows (`Leaving`): the draft in
-  the box, the prompts that wait behind a rewind or that the host may not have got to, those the
-  user took back, the tasks he deleted, and the settings and the plan file he changed that the host
-  has yet to show. What the host showed already is not in there, so a tab that is behind undoes
-  nothing another client set. Prompts keep the order they were typed in, and one a plugin dropped is
-  not stored. The agent names that one (`AgentEvent::Steered::item`). The host then stores what the
-  session still says until it ended, also after `/new`. A quit and a `/reload` wait 3 s for that.
-  Then they take each session as it is, and whatever its agent says later goes nowhere.
 - **A restored command** is expanded again, since the file has only what was typed. If the server
   of an MCP prompt is not up yet, or the file of a custom command is gone, the text goes into the
   input box of the tab and nothing is sent.
@@ -1779,8 +1762,8 @@ a tab.
   a repaired message, a price, or in a tab a model that is gone, stays in memory and goes out
   with the first real change. `maki -c` still goes on with it, since a TUI that opens it moves the
   folder's entry in the index. That holds only if the file has the session, so whoever opens a
-  `Recorder` says whether it does. One forked in memory, or taken back while its last write
-  failed or was still on its way, is written as it opens.
+  `Recorder` says whether it does. One whose last write failed or is still on its way as the next
+  host opens it is written then.
 - **A stored subagent names its plugin** only once it left the turn: the call it runs under
   moved, or a plugin runs it beside the chat. A restore goes by that. Older hosts stored the
   plugin for every one.
@@ -1788,14 +1771,12 @@ a tab.
   events. A turn that is cut as the session closes has no event, so the close bills it to the
   session's model. What an older build billed and put in no row goes to the model the file
   names, at today's list price, once, as the session opens. Clients are told the same.
-- **One writer.** The recorder holds the session's claim. The driver closes it as the session
-  ends and drops its clone, which frees the claim unless somebody else has one.
-  `Recorder::take` hands session and claim back once, says whether the file has the session, and
-  seals it. `Recorder::delete` seals it too. A sealed one never writes, however late it is asked. A
-  closed one still stores a title, a folder and a draft, as a tab whose agent died still has its
-  user. It keeps the prompts that never ran, also those only the host knew of.
+- **One writer.** The recorder holds the session's claim. The driver finishes it as the session
+  ends, and the claim is free once the last write landed. `LocalHost::shutdown` then seals each
+  (`Recorder::let_go`), which gives it the input box of the session. A sealed one never writes,
+  however late it is asked.
 - **A driver that hangs** loses no turns, unless it hangs through a compaction or a rewind:
-  `take`, `close` and `save_now` read the transcript the agent publishes. They leave one that lost
+  `let_go` reads the transcript the agent publishes. It leaves one that lost
   turns alone, since only a driver knows what went with them, and then the turns after the cut are
   missing too. A permission ask waits for no disk, as the host does not read the file it is
   about. Only editors show the change, so `maki acp` reads the file itself. It runs on the machine

@@ -11,8 +11,6 @@
 //! it. A snapshot the writer still holds makes the next change copy the maps
 //! around the transcript and the outputs, at most once per write.
 
-#[cfg(test)]
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::mem;
@@ -27,15 +25,15 @@ use maki_agent::{
     owe_cut_answers,
 };
 use maki_protocol::{
-    CommittedMessage, ConfigChange, DraftWriters, Mode, PlanFile, QueueItem, QueueItemId,
-    QueuedWork, SessionConfig, SessionEvent, SessionId, SessionView, Subagent, SubagentStatus,
-    ToolCallId, ToolStatus,
+    CommittedMessage, DraftWriters, Mode, PlanFile, QueueItem, QueueItemId, QueuedWork,
+    SessionConfig, SessionEvent, SessionId, SessionView, Subagent, SubagentStatus, ToolCallId,
+    ToolStatus,
 };
 use maki_providers::{ContentBlock, Message, Model, Role, TokenUsage, add_cost, model_cost};
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{
-    HistorySnapshot, SessionClaim, SessionError, SessionMeta, StoredMode, StoredSubagent,
-    StoredThinking, StoredWriters,
+    HistorySnapshot, SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking,
+    StoredWriters,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::Instant;
@@ -44,7 +42,7 @@ use tracing::warn;
 use super::held::Held;
 use super::{
     StorageWriter, lock, measured, remove_calls, rules_to_stored, session_has_content,
-    spared_tasks, unnamed_tasks, writer_gone,
+    spared_tasks, unnamed_tasks,
 };
 
 /// The shortest gap between two writes. A crash loses no more than this, or the rest a
@@ -74,8 +72,8 @@ pub struct Recording {
     pub claim: SessionClaim,
     /// `None` for a session nothing was ever stored for.
     pub stored: Option<Arc<StoredSession>>,
-    /// Whether the file holds `stored` as it is. One forked in memory has no file,
-    /// and one taken back can be ahead of its own, see [`Taken::is_on_disk`].
+    /// Whether the file holds `stored` as it is. One that the writer still owes is ahead
+    /// of its file or has none, see [`StorageWriter::unsaved`].
     pub is_on_disk: bool,
     pub cwd: PathBuf,
     /// What the session runs on, and a new one is stored under.
@@ -92,77 +90,6 @@ pub struct Recording {
 
 /// A prompt that did not run yet, by the id its message will have.
 pub type Waiting = (QueueItemId, String);
-
-/// What the frontend of a session knows better than its host as it leaves. It goes
-/// over what the host says from then on.
-#[derive(Default)]
-pub struct Leaving {
-    /// The box as it is left. Its last keystrokes may not have reached the host, which
-    /// can also be gone by then.
-    pub draft: Option<Draft>,
-    /// Prompts the frontend would send again, oldest first. A rewind can take
-    /// one with the run that had it, and nobody else knows of it then.
-    pub waiting: Vec<Waiting>,
-    /// Its other prompts that did not run yet, in case the host never gets to those
-    /// sent last.
-    pub sent: Vec<Waiting>,
-    /// The plan file the frontend set last, or that it has none, unless its host said since
-    /// that it knows.
-    pub plan: Option<Option<PlanFile>>,
-    /// The settings the frontend changed that its host has yet to answer.
-    pub changes: Vec<ConfigChange>,
-    /// Prompts the user took back, which a run may have been handed just then.
-    pub taken_back: HashSet<QueueItemId>,
-    /// The calls of the tasks the user deleted. The host may not have got to some.
-    pub forgotten: Vec<String>,
-}
-
-impl Leaving {
-    /// The prompts that may not have run, what runs next first: the host's as `hosted`, and
-    /// each that only the frontend would send again ahead of those typed after it. Ids are
-    /// minted as the user types.
-    fn prompts<'a>(&'a self, hosted: impl Iterator<Item = &'a Waiting>) -> Vec<&'a Waiting> {
-        let mut prompts: Vec<_> = hosted.chain(&self.sent).collect();
-        for waiting in &self.waiting {
-            let (id, _) = waiting;
-            if prompts.iter().all(|(known, _)| known != id) {
-                let next = prompts.iter().position(|(known, _)| known > id);
-                prompts.insert(next.unwrap_or(prompts.len()), waiting);
-            }
-        }
-        prompts
-    }
-
-    fn model(&self) -> Option<&String> {
-        self.changes.iter().find_map(|change| match change {
-            ConfigChange::Model { model } => Some(model),
-            _ => None,
-        })
-    }
-
-    fn store(&self, meta: &mut SessionMeta) {
-        if let Some(draft) = &self.draft {
-            draft.store(meta);
-        }
-        if let Some(plan) = &self.plan {
-            store_plan(meta, plan.as_ref());
-        }
-        for change in &self.changes {
-            match change {
-                ConfigChange::Mode { mode } => meta.mode = Some(stored_mode(mode)),
-                ConfigChange::Workflow { on } => meta.workflow = *on,
-                ConfigChange::ContextWindow { tokens } => meta.context_window = *tokens,
-                ConfigChange::Thinking { thinking } => {
-                    meta.thinking = Some(stored_level(thinking.as_deref()));
-                    meta.thinking_explicit = thinking.is_some();
-                }
-                ConfigChange::Fast { on } => meta.fast = *on,
-                // The model is no meta, and the permissions have yolo.
-                ConfigChange::Model { .. } | ConfigChange::Yolo { .. } => {}
-            }
-        }
-    }
-}
 
 /// The text in the input box and who else wrote it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -215,32 +142,10 @@ impl WeakRecorder {
     pub(crate) fn upgrade(&self) -> Option<Recorder> {
         self.0.upgrade().map(Recorder)
     }
-
-    pub(crate) fn is_open(&self) -> bool {
-        self.upgrade()
-            .is_some_and(|recorder| matches!(&*lock(&recorder.0), State::Open(_)))
-    }
-}
-
-/// A session handed back, for whoever opens it next.
-pub struct Taken {
-    pub session: Arc<StoredSession>,
-    pub claim: SessionClaim,
-    /// `false` as long as its last write failed or may still be on its way.
-    pub is_on_disk: bool,
-}
-
-impl Taken {
-    /// The input box as whoever opens the session next shows it, with the prompts that
-    /// never ran behind the draft.
-    pub fn held(&self) -> Draft {
-        let held = Held::of(&self.session.meta);
-        held.whole().unwrap_or(held.draft)
-    }
 }
 
 /// The one writer of an open session. Every clone is the same recorder, so
-/// whoever takes the session back with [`Self::take`] seals it for the driver
+/// whoever seals the session with [`Self::let_go`] seals it for the driver
 /// too: a sealed recorder does nothing, however late it is asked. The default
 /// is one sealed from the start.
 #[derive(Clone, Default)]
@@ -249,92 +154,13 @@ pub struct Recorder(Arc<Mutex<State>>);
 #[derive(Default)]
 enum State {
     Open(Box<Record>),
-    /// The session ended and is written no more. The claim is held for as long
-    /// as somebody has a clone of the recorder and may still take it.
-    Closed(Ended),
+    /// The session ended and is written no more, but can still be read.
+    Closed {
+        session: Arc<StoredSession>,
+        writer: Weak<StorageWriter>,
+    },
     #[default]
     Sealed,
-}
-
-struct Ended {
-    session: Arc<StoredSession>,
-    claim: SessionClaim,
-    writer: Weak<StorageWriter>,
-    permissions: Arc<PermissionManager>,
-    restores_rights: bool,
-    /// The prompts that may not have run. The frontend knows neither all of those a run
-    /// took nor those of other clients.
-    prompts: Vec<Waiting>,
-    /// The writer got all of it.
-    is_sent: bool,
-}
-
-impl Ended {
-    fn is_on_disk(&self) -> bool {
-        let writer = self.writer.upgrade();
-        self.is_sent && writer.is_some_and(|writer| !writer.owes(self.session.id))
-    }
-
-    /// The agent is gone and its user is not, who still names things and types.
-    fn amend(&mut self, edit: impl FnOnce(&mut StoredSession)) {
-        let before = self.session.revision();
-        edit(Arc::make_mut(&mut self.session));
-        if self.session.revision() == before {
-            return;
-        }
-        self.is_sent = false;
-        if session_has_content(&self.session)
-            && let Some(writer) = self.writer.upgrade()
-        {
-            writer.send(Arc::clone(&self.session), self.claim.clone());
-            self.is_sent = true;
-        }
-    }
-
-    fn amend_meta(&mut self, edit: impl FnOnce(&mut SessionMeta)) {
-        let mut meta = self.session.meta.clone();
-        if self.restores_rights {
-            store_permissions(&mut meta, &self.permissions);
-        }
-        edit(&mut meta);
-        self.amend(|session| session.set_meta(meta));
-    }
-
-    /// The agent died a while ago, and the user may have given up on what waited.
-    fn leave(&mut self, leaving: Leaving) {
-        self.amend(|session| {
-            for call in &leaving.forgotten {
-                session.remove_subagent(call, tool_use_ids);
-            }
-            if let Some(model) = leaving.model() {
-                session.set_model(model.clone());
-            }
-        });
-        let messages = Arc::clone(self.session.shared_messages());
-        let is_over = |id: &QueueItemId| leaving.taken_back.contains(id);
-        let waiting = leaving.prompts(self.prompts.iter());
-        let queue = unplaced(waiting, ids_of(&messages).collect(), is_over);
-        self.amend_meta(|meta| {
-            leaving.store(meta);
-            meta.queued_messages = queue;
-        });
-    }
-}
-
-impl From<Record> for Ended {
-    fn from(record: Record) -> Self {
-        let prompts = record.prompts().into_iter();
-        let prompts = prompts.filter(|(id, _)| !record.dropped.contains(id));
-        Self {
-            prompts: prompts.cloned().collect(),
-            is_sent: record.sent.has(&record.session),
-            session: record.session,
-            claim: record.claim,
-            writer: record.writer,
-            permissions: record.permissions,
-            restores_rights: record.restores_rights,
-        }
-    }
 }
 
 impl State {
@@ -342,45 +168,16 @@ impl State {
     fn close(&mut self) {
         *self = match mem::take(self) {
             Self::Open(mut record) => {
-                for call in mem::take(&mut record.leaving.forgotten) {
-                    record.forget(&call);
-                }
                 record.bill_unheard();
                 record.catch_up();
                 record.write(false);
-                Self::Closed(Ended::from(*record))
+                let Record {
+                    session, writer, ..
+                } = *record;
+                Self::Closed { session, writer }
             }
             ended => ended,
         };
-    }
-}
-
-/// What the frontend set in the document and the host has yet to hear of.
-#[derive(Default)]
-struct Ahead {
-    title: Option<String>,
-    cwd: Option<Moved>,
-    draft: Option<Draft>,
-}
-
-struct Moved {
-    to: String,
-    /// The folder the host has meanwhile, and stays in if it refuses.
-    from: String,
-}
-
-impl Ahead {
-    fn takes_title(&mut self, title: &str) -> bool {
-        self.title.take_if(|ahead| ahead == title);
-        self.title.is_none()
-    }
-
-    fn takes_cwd(&mut self, cwd: &str) -> bool {
-        self.cwd.take_if(|ahead| ahead.to == cwd);
-        if let Some(ahead) = &mut self.cwd {
-            cwd.clone_into(&mut ahead.from);
-        }
-        self.cwd.is_none()
     }
 }
 
@@ -422,23 +219,14 @@ struct Record {
     /// The prompts that wait, what runs next first: those the fold queues, and at times
     /// some it let go of, see [`Self::adopt`].
     waits: Vec<Waiting>,
-    /// The prompts the host refused as the session was ending.
-    refused: Vec<Waiting>,
-    /// The items that never run, as a client or a plugin dropped them or their user took
-    /// them back. The frontend may not have heard of it as it leaves.
+    /// The items that never run, as a client or a plugin dropped them.
     dropped: HashSet<QueueItemId>,
     /// What waited as the last host of the session went, until somebody deals with it. The
-    /// file keeps it as it was, a draft and a queue. A tab has nothing in here, as its
-    /// frontend puts that into its box or sends it again.
+    /// file keeps it as it was, a draft and a queue.
     held: Held,
-    /// The host has queued something, or a restored prompt it never got to was taken back.
-    /// So the queue of a tab as loaded is over.
-    has_queued: bool,
-    /// The frontend let go of the session or its agent is gone, so that is what cuts a run
-    /// from here on, and no user.
+    /// The session was told to end or its agent is gone, so that is what cuts a run from
+    /// here on, and no user.
     is_ending: bool,
-    leaving: Leaving,
-    ahead: Ahead,
     /// The next write waits for nothing: a run ended, or turns are about to go
     /// or just went.
     is_urgent: bool,
@@ -490,18 +278,7 @@ struct Sent {
     at: Option<Instant>,
 }
 
-#[cfg(test)]
-thread_local! {
-    /// For a test that takes a session back from under its host.
-    static LAST_OPENED: RefCell<Weak<Mutex<State>>> = const { RefCell::new(Weak::new()) };
-}
-
 impl Recorder {
-    #[cfg(test)]
-    pub(crate) fn last_opened() -> Option<Self> {
-        LAST_OPENED.with_borrow(Weak::upgrade).map(Self)
-    }
-
     /// Takes over the session under `claim`. What the restore repaired is taken
     /// in memory only: a session nothing happens in keeps its file as it is,
     /// and the first change writes the repair with it. One the file does not
@@ -561,13 +338,9 @@ impl Recorder {
             outlived: Vec::new(),
             late: HashMap::new(),
             waits: Vec::new(),
-            refused: Vec::new(),
             dropped: HashSet::new(),
             held,
-            has_queued: true,
             is_ending: false,
-            leaving: Leaving::default(),
-            ahead: Ahead::default(),
             is_urgent: false,
             sent: match is_on_disk {
                 true => Sent::of(&session, None),
@@ -576,25 +349,12 @@ impl Recorder {
             due: None,
             session,
         })))));
-        #[cfg(test)]
-        LAST_OPENED.set(Arc::downgrade(&recorder.0));
         (recorder, unpriced)
     }
 
-    /// The frontend of an attached session puts the restored queue into its box or sends it
-    /// again, so none of it is held here, and the file keeps it until then. It also gave the
-    /// settings the session starts with.
-    pub fn frontend_leads(&self) {
-        self.with(|record| {
-            record.held = Held::default();
-            record.has_queued = false;
-            record.takes_settings = true;
-        });
-    }
-
-    /// What the fold has to start from: the title, and the draft and the plan file, which
-    /// the recorder stores as the fold has them. A session that opens in `mode` on another
-    /// plan file has left the stored one.
+    /// What the fold has to start from: the title, the draft and the plan file, which the
+    /// recorder stores as the fold has them, and the tasks somebody deleted. A session that
+    /// opens in `mode` on another plan file has left the stored one.
     pub fn told_at_open(&self, mode: &Mode) -> Vec<SessionEvent> {
         self.with(|record| {
             let meta = &record.session.meta;
@@ -618,13 +378,12 @@ impl Recorder {
         .unwrap_or_default()
     }
 
-    /// The title of the session if `told` has another, as after the first prompt. One the
-    /// frontend set is told as its command gets to the host, which says whose it is.
+    /// The title of the session if `told` has another, as after the first prompt.
     pub fn untold_title(&self, told: &SessionView) -> Option<String> {
         self.with(|record| {
             let title = record.title()?;
             let is_told = told.title.as_ref() == Some(title);
-            (!is_told && record.ahead.title.is_none()).then(|| title.clone())
+            (!is_told).then(|| title.clone())
         })
         .flatten()
     }
@@ -670,76 +429,18 @@ impl Recorder {
     pub fn session(&self) -> Option<Arc<StoredSession>> {
         match &*lock(&self.0) {
             State::Open(record) => Some(Arc::clone(&record.session)),
-            State::Closed(ended) => Some(Arc::clone(&ended.session)),
-            State::Sealed => None,
-        }
-    }
-
-    /// What the transcript measured last, which [`Self::session`] says from the
-    /// next checkpoint on. `None` once sealed.
-    pub fn context_size(&self) -> Option<u32> {
-        match &*lock(&self.0) {
-            State::Open(record) => Some(record.context_size),
-            State::Closed(ended) => Some(ended.session.meta.context_size),
+            State::Closed { session, .. } => Some(Arc::clone(session)),
             State::Sealed => None,
         }
     }
 
     /// The title a client gave the session, which no prompt changes any more.
     pub fn set_title(&self, title: String) {
-        self.with(|record| {
-            if record.ahead.takes_title(&title) {
-                record.edit().set_title(title);
-            }
-        });
+        self.with(|record| record.edit().set_title(title));
     }
 
     pub fn set_cwd(&self, cwd: String) {
-        self.with(|record| {
-            if record.ahead.takes_cwd(&cwd) {
-                record.edit().set_cwd(cwd);
-            }
-        });
-    }
-
-    /// [`Self::set_title`] by the frontend, which tells its host too. Until that got to it,
-    /// what the host says is older.
-    pub fn rename(&self, title: String) {
-        self.with(|record| record.ahead.title = Some(title.clone()));
-        self.amend(|session| session.set_title(title));
-    }
-
-    /// The same for the folder.
-    pub fn move_to(&self, cwd: String) {
-        self.with(|record| {
-            let last = record.ahead.cwd.take();
-            let from = last.map_or_else(|| record.session.cwd.clone(), |last| last.from);
-            let to = cwd.clone();
-            record.ahead.cwd = Some(Moved { to, from });
-        });
-        self.amend(|session| session.set_cwd(cwd));
-    }
-
-    /// The host took none of it, so the session is where the host has it, and what that
-    /// says of the folder counts again. A session on its way out refuses good folders too,
-    /// and its user is in the one he set.
-    pub fn folder_refused(&self) {
-        self.with(|record| {
-            if let Some(refused) = record.ahead.cwd.take()
-                && !record.is_ending
-            {
-                record.edit().set_cwd(refused.from);
-            }
-        });
-    }
-
-    /// What a user sets, who may outlive the agent.
-    fn amend(&self, edit: impl FnOnce(&mut StoredSession)) {
-        match &mut *lock(&self.0) {
-            State::Open(record) => edit(record.edit()),
-            State::Closed(ended) => ended.amend(edit),
-            State::Sealed => {}
-        }
+        self.with(|record| record.edit().set_cwd(cwd));
     }
 
     /// Drops the task `call` opened, and says whether the session had it. The
@@ -784,15 +485,6 @@ impl Recorder {
         self.with(|record| record.takes_settings = true);
     }
 
-    /// The frontend put all of the restored queue in the input box, and `draft` is what that
-    /// has now. The two go in with one write.
-    pub fn queue_to_draft(&self, draft: Draft) {
-        self.with(|record| {
-            record.has_queued = true;
-            record.ahead.draft = Some(draft);
-        });
-    }
-
     /// A client from before a restart sends `prompt` again, which runs. Returns the box
     /// without it if it was in there.
     pub(crate) fn sent_again(&self, prompt: &str) -> Option<Draft> {
@@ -817,7 +509,7 @@ impl Recorder {
     }
 
     /// Somebody who saw all of the box says what is left of it.
-    pub(crate) fn let_go_of_held(&self) {
+    pub fn let_go_of_held(&self) {
         self.with(|record| record.held = Held::default());
     }
 
@@ -825,12 +517,6 @@ impl Recorder {
     /// takes its prompts off the queue, and nobody read these.
     pub fn ending(&self) {
         self.with(|record| record.is_ending = true);
-    }
-
-    /// The session is ending and takes `item` no more. The frontend that sent it may be
-    /// gone, and then nobody but the file has it.
-    pub fn refuse(&self, item: &QueueItem) {
-        self.with(|record| record.refused.extend(waiting(item)));
     }
 
     /// A client dropped `item`, which may be in a run by then. It never runs.
@@ -855,37 +541,6 @@ impl Recorder {
         self.with(|record| record.due).flatten()
     }
 
-    /// The frontend is about to let go of the session, which may go on for a while.
-    /// All it is by now goes to the writer.
-    pub fn leave(&self, mut leaving: Leaving) {
-        match &mut *lock(&self.0) {
-            State::Open(record) => {
-                let taken_back = mem::take(&mut leaving.taken_back);
-                record.has_queued |= !taken_back.is_empty();
-                record.dropped.extend(taken_back);
-                record.is_ending = true;
-                record.leaving = leaving;
-                record.catch_up();
-                record.write(false);
-            }
-            State::Closed(ended) => ended.leave(leaving),
-            State::Sealed => {}
-        }
-    }
-
-    /// Hands the writer all the session is by now, for a process about to quit or a
-    /// rule that is gone. It asks no driver, which may hang.
-    pub fn save_now(&self) {
-        match &mut *lock(&self.0) {
-            State::Open(record) => {
-                record.catch_up();
-                record.write(false);
-            }
-            State::Closed(ended) => ended.amend_meta(|_| {}),
-            State::Sealed => {}
-        }
-    }
-
     /// A rewind emptied the session and every client heard of it, so its file
     /// goes, whoever wrote it. The next answer writes it again.
     pub fn delete_emptied(&self) {
@@ -899,26 +554,18 @@ impl Recorder {
         });
     }
 
-    /// [`Self::close`] by a driver, once nothing is said any more. `cut` when
-    /// the last run never got to say how it ended.
+    /// The session ended, and nothing is said any more. What the last checkpoint held back
+    /// goes out without waiting for a gap, and nothing after it. `cut` when the last run
+    /// never got to say how it ended.
     pub fn finish(&self, told: &SessionView, cut: bool) {
         let mut state = lock(&self.0);
         if let State::Open(record) = &mut *state {
             record.unborn &= !cut;
             record.bill_unheard();
-            // The host got to all of them.
-            record.leaving.sent.clear();
             record.adopt(told, false);
             record.warn_if_apart(told);
         }
         state.close();
-    }
-
-    /// The session ended. What the last checkpoint held back goes out without
-    /// waiting for a gap, and nothing after it. Whoever still has a clone can
-    /// take the session.
-    pub fn close(&self) {
-        lock(&self.0).close();
     }
 
     /// Resolves once the disk had its try at all that was written so far. The wait
@@ -926,7 +573,7 @@ impl Recorder {
     pub fn flush(&self) -> Option<impl Future<Output = Vec<MakiId>> + Send + 'static + use<>> {
         let writer = match &*lock(&self.0) {
             State::Open(record) => record.writer.upgrade(),
-            State::Closed(ended) => ended.writer.upgrade(),
+            State::Closed { writer, .. } => writer.upgrade(),
             State::Sealed => None,
         };
         writer.map(|writer| writer.flush())
@@ -936,43 +583,24 @@ impl Recorder {
         WeakRecorder(Arc::downgrade(&self.0))
     }
 
-    /// Seals the recorder and hands the session and its claim back, once. One
-    /// that is still open is closed first.
-    pub fn take(&self) -> Option<Taken> {
-        let ended = self.seal(State::close)?;
-        Some(Taken {
-            is_on_disk: ended.is_on_disk(),
-            session: ended.session,
-            claim: ended.claim,
-        })
-    }
-
-    /// Seals the recorder and deletes the session. Nothing brings it back, as
-    /// long as its agent may go on.
-    pub fn delete(&self, done: impl FnOnce(Result<(), SessionError>) + Send + 'static) {
-        let ended = self.seal(|_| {});
-        let writer = ended.as_ref().and_then(|ended| ended.writer.upgrade());
-        match ended.zip(writer) {
-            Some((ended, writer)) => writer.delete(ended.session.id, Some(ended.claim), done),
-            None => done(Err(writer_gone())),
-        }
-    }
-
-    /// Takes the session out of reach of every clone, after `last`.
-    fn seal(&self, last: impl FnOnce(&mut State)) -> Option<Ended> {
+    /// Seals the recorder, after a last write of all the session is by now if its driver has
+    /// yet to [finish](Self::finish) it. It asks no driver, which may hang. Returns the
+    /// session's id and its input box as whoever opens it next shows it, with the prompts
+    /// that never ran behind the draft. `None` once sealed.
+    pub(crate) fn let_go(&self) -> Option<(MakiId, Draft)> {
         let mut state = lock(&self.0);
-        last(&mut state);
-        match mem::take(&mut *state) {
-            State::Open(record) => Some(Ended::from(*record)),
-            State::Closed(ended) => Some(ended),
-            State::Sealed => None,
-        }
+        state.close();
+        let State::Closed { session, .. } = mem::take(&mut *state) else {
+            return None;
+        };
+        let held = Held::of(&session.meta);
+        Some((session.id, held.whole().unwrap_or(held.draft)))
     }
 
     fn with<T>(&self, act: impl FnOnce(&mut Record) -> T) -> Option<T> {
         match &mut *lock(&self.0) {
             State::Open(record) => Some(act(record)),
-            State::Closed(_) | State::Sealed => None,
+            State::Closed { .. } | State::Sealed => None,
         }
     }
 }
@@ -1244,12 +872,11 @@ impl Record {
             store_plan(&mut meta, told.plan_file.as_ref());
             if let Some(config) = &told.config {
                 settle_config(&mut meta, config);
-                if self.session.model != config.model && self.leaving.model().is_none() {
+                if self.session.model != config.model {
                     self.edit().set_model(config.model.clone());
                 }
             }
         }
-        self.settle_wishes(&mut meta);
         if snapshot.is_some_and(|next| self.session.loses_turns_to(next)) {
             self.offer_before_cut();
         }
@@ -1276,8 +903,7 @@ impl Record {
     fn catch_up(&mut self) {
         let snapshot = self.transcript.load_full();
         let grown = (!self.session.loses_turns_to(&snapshot)).then_some(&*snapshot);
-        let mut meta = self.meta_with(grown);
-        self.settle_wishes(&mut meta);
+        let meta = self.meta_with(grown);
         let usage = self.spent();
         StoredSession::checkpoint(
             &mut self.session,
@@ -1287,19 +913,6 @@ impl Record {
             tool_use_ids,
             Vec::new,
         );
-    }
-
-    /// What the user wants goes over what his host has got to.
-    fn settle_wishes(&mut self, meta: &mut SessionMeta) {
-        if let Some(draft) = &self.ahead.draft {
-            draft.store(meta);
-        }
-        self.leaving.store(meta);
-        if let Some(model) = self.leaving.model().cloned()
-            && self.session.model != model
-        {
-            self.edit().set_model(model);
-        }
     }
 
     /// What the recorder knows by itself of the session with the transcript
@@ -1346,14 +959,12 @@ impl Record {
         }
     }
 
-    fn settle_draft(&mut self, meta: &mut SessionMeta, told: &SessionView) {
+    fn settle_draft(&self, meta: &mut SessionMeta, told: &SessionView) {
         if !self.held.prompts.is_empty() {
             self.held.draft.store(meta);
             return;
         }
-        let draft = Draft::said(told.draft.clone(), told.draft_writers.as_ref());
-        self.ahead.draft.take_if(|ahead| *ahead == draft);
-        draft.store(meta);
+        Draft::said(told.draft.clone(), told.draft_writers.as_ref()).store(meta);
     }
 
     fn spent(&self) -> TokenUsage {
@@ -1369,29 +980,18 @@ impl Record {
         owed
     }
 
-    /// The prompts the transcript does not have, what runs next first, each once.
-    /// `messages` is the transcript this queue is stored with, so no prompt is
-    /// in both or in neither. What is held comes first, and the queue a tab was loaded
-    /// with stays until the host queues something.
+    /// The prompts the transcript does not have, what runs next first. `messages` is the
+    /// transcript this queue is stored with, so no prompt is in both or in neither. What is
+    /// held comes first. One without a text has images alone, and the file keeps none of
+    /// what waits.
     fn settle_queue(&mut self, meta: &mut SessionMeta, messages: &[Message]) {
-        if self.prompts().is_empty() {
-            if self.has_queued {
-                meta.queued_messages.clone_from(&self.held.prompts);
-            }
-            return;
-        }
-        self.has_queued = true;
         let landed: HashSet<&str> = ids_of(messages).collect();
         self.waits.retain(|(id, _)| !landed.contains(id.0.as_str()));
         let is_over = |id: &QueueItemId| self.dropped.contains(id);
-        meta.queued_messages.clone_from(&self.held.prompts);
-        let waiting = unplaced(self.prompts(), landed, is_over);
-        meta.queued_messages.extend(waiting);
-    }
-
-    /// See [`Leaving::prompts`]. One can be named twice.
-    fn prompts(&self) -> Vec<&Waiting> {
-        self.leaving.prompts(self.waits.iter().chain(&self.refused))
+        let waits = self.waits.iter();
+        let waits = waits.filter(|(id, text)| !text.trim().is_empty() && !is_over(id));
+        let held = self.held.prompts.iter();
+        meta.queued_messages = held.chain(waits.map(|(_, text)| text)).cloned().collect();
     }
 
     /// `paced` waits for the gap and for the disk.
@@ -1481,20 +1081,6 @@ fn settle_spend(session: &mut StoredSession, current: &Model) -> Unpriced {
 fn ids_of(messages: &[Message]) -> impl Iterator<Item = &str> {
     let ids = messages.iter();
     ids.filter_map(|message| message.message_id.as_deref())
-}
-
-/// What the `prompts` say that have not `landed` and are not over, each once. One without
-/// a text has images alone, and the file keeps none of what waits.
-fn unplaced<'a>(
-    prompts: Vec<&'a Waiting>,
-    mut landed: HashSet<&'a str>,
-    is_over: impl Fn(&QueueItemId) -> bool,
-) -> Vec<String> {
-    let prompts = prompts.into_iter();
-    prompts
-        .filter(|(id, text)| !text.trim().is_empty() && !is_over(id) && landed.insert(&id.0))
-        .map(|(_, text)| text.clone())
-        .collect()
 }
 
 fn store_plan(meta: &mut SessionMeta, plan: Option<&PlanFile>) {
@@ -1642,13 +1228,9 @@ mod tests {
     const PLAN: &str = "/plans/plan.md";
     const OTHER_PLAN: &str = "/plans/other.md";
     const DRAFT: &str = "half a thought";
-    const LAST_DRAFT: &str = "half a thought more";
     const PICTURED: &str = "an image alone";
     const IMAGE_DATA: &str = "dGVzdA==";
     const REFUSED: &str = "a plugin says no";
-    const UNHEARD_CHANGE: &str = "what the user changed last is stored, though no host heard it";
-    const TAKEN_BACK: &str = "never mind that one";
-    const UNHEARD: &str = "sent as the host hung";
     const TOOL: &str = "bash";
     const CALL: &str = "toolu_1";
     const TASK_CALL: &str = "toolu_task";
@@ -1680,10 +1262,9 @@ mod tests {
     const HELD: &str = "a change held back must say when it goes";
     const LOADED_KEPT: &str = "a host must not wipe what it never loaded";
     const ONCE: &str = "a prompt is in the transcript or in the queue, never in both or neither";
+    const FREE: &str = "nobody holds on to a session that ended";
     const SEALED: &str = "a sealed recorder must do nothing";
-    const TAKEN_ONCE: &str = "a session is handed back once";
-    const GONE_FOR_GOOD: &str = "nothing may bring a deleted session back";
-    const ANSWERED: &str = "whoever deletes a session must hear how it went";
+    const LEFT_ONCE: &str = "a session is let go of once";
     const STORED_LATE: &str = "a call can run before the disk has its prompt";
     const NOT_FORGOTTEN: &str = "what a forgotten task still says must not be stored";
     const TOLD_ONCE: &str = "a disk that keeps failing is told once";
@@ -1693,7 +1274,7 @@ mod tests {
     const NOT_A_REWIND: &str = "the archive of a rewind must say so";
     const LOST_TOO_MUCH: &str = "a crash must lose no more than the gap between two writes";
     const CUT_OR_END_WAITS: &str = "the end of a run and a cut must not wait for the gap";
-    const TAKEN_LATE: &str = "a session taken back must be on disk as it was handed over";
+    const LEFT_LATE: &str = "a session let go of must be on disk as it was by then";
     const EARLIER_COST: &str = "what a session cost before it was resumed must stay in its file";
     const ONE_BILL: &str = "the bill of a session must be what its models spent";
 
@@ -1753,8 +1334,7 @@ mod tests {
     const FIXTURE_LOADS: &str = "a session the release build wrote must load";
     const HOST_WRITE_LOADS: &str = "what the host wrote back must load as it was";
 
-    /// A session of an attached tab, or of a host that restores no rights and nobody comes
-    /// back to.
+    /// A session of a TUI, or of a host that restores no rights and nobody comes back to.
     #[derive(Clone, Copy, PartialEq)]
     enum Whose {
         Tab,
@@ -1884,9 +1464,6 @@ mod tests {
             spend: spend.clone(),
             writer: Arc::downgrade(&writer),
         });
-        if whose == Whose::Tab {
-            recorder.frontend_leads();
-        }
         let mut rig = Rig {
             dir,
             id,
@@ -2408,6 +1985,7 @@ mod tests {
         let mut rig = rig.restart(Whose::Tab).await;
         assert_eq!(std::fs::read(rig.log()).unwrap(), before, "{UNTOUCHED}");
 
+        rig.recorder.let_go_of_held();
         rig.draft("", None);
         rig.recorder.checkpoint(&rig.view, false);
         let stored = rig.stored().await;
@@ -2729,7 +2307,7 @@ mod tests {
     #[test_case(|rig, end| { rig.rewind(Some(PROMPT)); rig.say(end) } ; "cut_before_its_end")]
     #[test_case(|rig, end| { rig.say(end); rig.rewind(Some(PROMPT)) } ; "cut_after_its_end")]
     #[test_case(|rig, end| { rig.say(end); rig.recorder.forget(CALL); } ; "forgotten")]
-    #[test_case(|rig, end| { rig.say(end); rig.recorder.close() } ; "the_session_ended")]
+    #[test_case(|rig, end| { rig.say(end); rig.recorder.finish(&rig.view, false) } ; "the_session_ended")]
     #[tokio::test(start_paused = true)]
     async fn a_late_result_goes_with_its_call(lose: fn(&mut Rig, AgentEvent)) {
         let mut rig = rig(Whose::Tab);
@@ -3130,17 +2708,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_session_taken_back_leaves_nothing_behind() {
+    async fn a_session_let_go_of_leaves_nothing_behind() {
         let mut rig = rig(Whose::Script);
         rig.prompt(PROMPT);
         rig.answered();
         rig.push(calling(CALL));
         assert!(rig.recorder.deadline().is_some(), "{HELD}");
 
-        let Taken { session, .. } = rig.recorder.take().unwrap();
+        rig.recorder.let_go().unwrap();
         rig.written().await;
-        assert_eq!(rig.load().messages(), session.messages(), "{TAKEN_LATE}");
-        assert_eq!(session.messages(), rig.history.as_slice(), "{TAKEN_LATE}");
+        assert_eq!(rig.load().messages(), rig.history.as_slice(), "{LEFT_LATE}");
     }
 
     /// A process that dies with work out leaves only the meta to say so. An
@@ -3413,8 +2990,7 @@ mod tests {
         assert_eq!(rig.load().meta.queued_messages, [SECOND_PROMPT]);
     }
 
-    /// The queue as loaded stays until the host queues something, since its
-    /// tab sends those prompts again only once it is up.
+    /// What waited as it was loaded stays ahead of what comes, until somebody deals with it.
     #[tokio::test(start_paused = true)]
     async fn a_tab_stores_its_rules_its_yolo_and_its_queue() {
         let mut rig = reopened(Whose::Tab, stored_as_a_tab());
@@ -3436,12 +3012,14 @@ mod tests {
         );
         assert_eq!(meta.queued_messages, [SECOND_PROMPT], "{LOADED_KEPT}");
 
-        rig.publish(SessionEvent::Queue {
-            items: vec![queued(OTHER_TASK)],
-        });
+        rig.queue(&[OTHER_TASK]);
+        rig.recorder.checkpoint(&rig.view, false);
+        let queue = rig.stored().await.meta.queued_messages;
+        assert_eq!(queue, [SECOND_PROMPT, OTHER_TASK]);
+        rig.recorder.let_go_of_held();
         rig.recorder.checkpoint(&rig.view, false);
         assert_eq!(rig.stored().await.meta.queued_messages, [OTHER_TASK]);
-        rig.publish(SessionEvent::Queue { items: Vec::new() });
+        rig.queue(&[]);
         rig.recorder.checkpoint(&rig.view, false);
         assert!(rig.stored().await.meta.queued_messages.is_empty());
     }
@@ -3473,6 +3051,7 @@ mod tests {
             path: None,
             shown: false,
         });
+        rig.recorder.client_set();
         rig.recorder.checkpoint(&rig.view, false);
         let meta = rig.stored().await.meta;
         assert_eq!((meta.input_draft, meta.input_draft_writers), (None, None));
@@ -3663,10 +3242,12 @@ mod tests {
         assert!(stored.meta.queued_messages.is_empty(), "{ONCE}");
     }
 
-    /// The file says so from the moment the host heard of the cut, whoever has it written.
-    /// What had yet to run waits on.
+    /// The file says so from the moment the host heard of the cut, also if it hangs right
+    /// then. What had yet to run waits on.
+    #[test_case(false ; "and_the_host_goes_on")]
+    #[test_case(true ; "and_the_host_hangs")]
     #[tokio::test(start_paused = true)]
-    async fn the_first_of_two_rewinds_takes_the_prompts_it_cut() {
+    async fn the_first_of_two_rewinds_takes_the_prompts_it_cut(hangs: bool) {
         let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.answered();
@@ -3684,9 +3265,10 @@ mod tests {
         assert!(rig.history.rewind(Some(&through), gauge));
         let cut = rig.spoken.try_recv().unwrap().event;
         rig.recorder.record(&cut, None, &rig.view);
-        rig.recorder.save_now();
-        assert_eq!(rig.stored().await.meta.queued_messages, [OBSERVATION]);
-        rig.recorder.checkpoint(&rig.view, rig.cutting);
+        match hangs {
+            true => drop(rig.recorder.let_go()),
+            false => rig.recorder.checkpoint(&rig.view, rig.cutting),
+        }
         assert_eq!(rig.stored().await.meta.queued_messages, [OBSERVATION]);
     }
 
@@ -4012,7 +3594,7 @@ mod tests {
         assert_eq!(texts(&rig.stored().await), [PROMPT]);
     }
 
-    /// A reload can take the session back while its old driver still runs.
+    /// A host can be shut down while the driver of the session still runs.
     #[tokio::test(start_paused = true)]
     async fn a_sealed_recorder_never_writes() {
         let mut rig = rig(Whose::Tab);
@@ -4020,45 +3602,42 @@ mod tests {
         rig.settle().await;
         let before = std::fs::read(rig.log()).unwrap();
 
-        let Taken { session, claim, .. } = rig.recorder.clone().take().expect(SEALED);
-        assert_eq!(texts(&session), [PROMPT]);
+        let (id, _) = rig.recorder.clone().let_go().expect(SEALED);
+        assert_eq!(id, rig.id);
         rig.prompt(SECOND_PROMPT);
         rig.rewind(None);
         rig.recorder.delete_emptied();
         rig.recorder.finish(&rig.view, true);
         rig.settle().await;
 
-        assert!(rig.recorder.take().is_none(), "{SEALED}");
+        assert!(rig.recorder.let_go().is_none(), "{SEALED}");
         assert!(rig.recorder.session().is_none(), "{SEALED}");
         assert_eq!(std::fs::read(rig.log()).unwrap(), before, "{SEALED}");
-        assert_eq!(claim.id(), rig.id);
     }
 
-    /// A reload takes the session from whoever still has a clone, and the driver
-    /// lets go of its own as the session ends.
+    /// The driver lets go of its clone as the session ends, and the shutdown of the host
+    /// asks its own for the box. By then the session is free.
     #[tokio::test(start_paused = true)]
-    async fn a_session_that_ended_is_there_to_take_once() {
+    async fn a_session_that_ended_gives_its_box_once() {
         let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.answered();
         rig.end();
+        rig.draft(DRAFT, None);
         let recorder = rig.recorder.clone();
-        rig.recorder.close();
+        rig.recorder.finish(&rig.view, false);
         rig.writer.flush().await;
+        let (stored, _claim) = StoredSession::claim_and_load(rig.id, &rig.dir).expect(FREE);
+        assert_eq!(stored.meta.input_draft.as_deref(), Some(DRAFT));
         let before = std::fs::read(rig.log()).unwrap();
 
         rig.prompt(SECOND_PROMPT);
-        recorder.save_now();
         rig.settle().await;
+        let (id, draft) = recorder.let_go().expect(LEFT_ONCE);
+        rig.settle().await;
+        assert_eq!((id, &*draft.text), (rig.id, DRAFT));
         assert_eq!(std::fs::read(rig.log()).unwrap(), before, "{SEALED}");
-        assert_eq!(recorder.context_size(), Some(CONTEXT));
-        let kept = recorder.session().expect(TAKEN_ONCE);
-
-        let Taken { session, claim, .. } = recorder.take().expect(TAKEN_ONCE);
-        assert!(Arc::ptr_eq(&session, &kept), "{TAKEN_LATE}");
-        assert_eq!(claim.id(), rig.id);
-        assert!(rig.recorder.take().is_none(), "{TAKEN_ONCE}");
-        assert_eq!(rig.recorder.context_size(), None, "{SEALED}");
+        assert!(rig.recorder.let_go().is_none(), "{LEFT_ONCE}");
     }
 
     /// One forked in memory, and one ahead of its file. Somebody opens it, only
@@ -4083,104 +3662,12 @@ mod tests {
         assert_eq!(std::fs::read(rig.log()).unwrap(), before, "{UNTOUCHED}");
     }
 
-    #[derive(Clone, Copy, PartialEq)]
-    enum LastWrite {
-        Landed,
-        Pending,
-        Failed,
-    }
-
-    /// A reload opens the session from memory again, so the next recorder has to
-    /// know what the last one never got to the disk.
-    #[test_case(LastWrite::Landed ; "landed")]
-    #[test_case(LastWrite::Pending ; "on_its_way")]
-    #[test_case(LastWrite::Failed ; "failed")]
-    #[tokio::test(start_paused = true)]
-    async fn a_session_taken_back_says_whether_its_file_has_it(last_write: LastWrite) {
-        let mut rig = rig(Whose::Tab);
-        rig.prompt(PROMPT);
-        rig.settle().await;
-        let blocker = (last_write == LastWrite::Failed).then(|| sicken(&rig, Sick::Once));
-        rig.answered();
-        rig.recorder.close();
-        if last_write != LastWrite::Pending {
-            rig.writer.flush().await;
-        }
-
-        let taken = rig.recorder.take().expect(TAKEN_ONCE);
-        assert_eq!(taken.is_on_disk, last_write == LastWrite::Landed);
-        let Rig {
-            writer, dir, _tmp, ..
-        } = rig;
-        let writer = Arc::into_inner(writer).unwrap();
-        let _ = writer.shutdown(MAX_RETRY_DELAY).await;
-        if let Some(blocker) = blocker {
-            std::fs::remove_dir(blocker).unwrap();
-        }
-        let Taken {
-            session,
-            claim,
-            is_on_disk,
-        } = taken;
-        let stored = StoredSession::clone(&session);
-        let mut rig = rig_on(Whose::Tab, _tmp, dir, claim, Some(stored), is_on_disk);
-        let looked_at = rig.stored().await;
-        assert_eq!(looked_at.messages(), session.messages(), "{NOT_WRITTEN}");
-    }
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum Until {
-        Open,
-        Closed,
-        Taken,
-    }
-
-    #[test_case(Until::Open ; "open")]
-    #[test_case(Until::Closed ; "closed")]
-    #[test_case(Until::Taken ; "taken")]
-    #[tokio::test(start_paused = true)]
-    async fn a_deleted_session_stays_deleted(until: Until) {
-        let mut rig = rig(Whose::Tab);
-        rig.prompt(PROMPT);
-        rig.settle().await;
-        let taken = match until {
-            Until::Open => None,
-            Until::Closed => {
-                rig.recorder.close();
-                None
-            }
-            Until::Taken => rig.recorder.take(),
-        };
-        let (done, deleted) = oneshot::channel();
-        rig.recorder.delete(move |result| {
-            let _ = done.send(result.is_ok());
-        });
-        rig.answered();
-        rig.recorder.finish(&rig.view, true);
-        rig.settle().await;
-
-        let is_deleted = until != Until::Taken;
-        assert_eq!(deleted.await, Ok(is_deleted), "{ANSWERED}");
-        assert_eq!(rig.is_stored(), !is_deleted, "{GONE_FOR_GOOD}");
-        assert_eq!(taken.is_some(), !is_deleted);
-    }
-
-    /// Who asks no driver, since that one hangs.
-    #[derive(Clone, Copy)]
-    enum Asked {
-        SaveNow,
-        Take,
-        Close,
-    }
-
     /// The agent goes on without its driver, and its prompt is in the transcript
     /// by then and in no queue any more. A cut stays for the driver to tell.
-    #[test_case(Asked::SaveNow, false ; "a_quit")]
-    #[test_case(Asked::Take, false ; "a_reload")]
-    #[test_case(Asked::Close, false ; "a_driver_that_died")]
-    #[test_case(Asked::Take, true ; "a_cut_nobody_told_of")]
+    #[test_case(false ; "a_prompt")]
+    #[test_case(true ; "a_cut_nobody_told_of")]
     #[tokio::test(start_paused = true)]
-    async fn what_a_driver_never_heard_is_saved_without_it(asked: Asked, is_cut: bool) {
+    async fn what_a_driver_never_heard_is_saved_without_it(is_cut: bool) {
         let mut rig = rig(Whose::Tab);
         rig.prompt(PROMPT);
         rig.answered();
@@ -4197,11 +3684,7 @@ mod tests {
             assert!(rig.history.rewind(None, gauge));
         }
 
-        match asked {
-            Asked::SaveNow => rig.recorder.save_now(),
-            Asked::Take => drop(rig.recorder.take()),
-            Asked::Close => rig.recorder.close(),
-        }
+        rig.recorder.let_go().unwrap();
         rig.writer.flush().await;
 
         let stored = rig.load();
@@ -4214,175 +3697,13 @@ mod tests {
         assert_eq!(stored.meta.pending_background, owed, "{OWED}");
     }
 
-    /// What the frontend would send again goes in with what the host has queued, in the
-    /// order it was typed, but for what the session has already. A host that ended by itself knows of all that was
-    /// sent. One that hangs may not, and then the last prompt counts too.
-    #[test_case(true, &[OBSERVATION, SECOND_PROMPT] ; "the_host_ended")]
-    #[test_case(false, &[OBSERVATION, SECOND_PROMPT, UNHEARD] ; "the_host_hangs")]
-    #[tokio::test(start_paused = true)]
-    async fn a_session_ends_with_what_its_frontend_still_wants(ended: bool, queue: &[&str]) {
-        let mut rig = rig(Whose::Tab);
-        rig.prompt(PROMPT);
-        let task = subagent(TASK_CALL, None, Some(HELPER));
-        work_as(&mut rig, &task, INNER_CALL);
-        rig.publish(SessionEvent::Queue {
-            items: vec![queued(TAKEN_BACK), queued(OBSERVATION)],
-        });
-        rig.publish(SessionEvent::Draft {
-            text: DRAFT.into(),
-            writers: Some(DraftWriters::Unvouched),
-        });
-        let draft = Draft {
-            text: LAST_DRAFT.into(),
-            writers: None,
-        };
-        let waiting = |texts: &[&str]| {
-            let items = texts.iter().map(|text| queued(text));
-            items.filter_map(|item| super::waiting(&item)).collect()
-        };
-        rig.recorder.leave(Leaving {
-            draft: Some(draft),
-            waiting: waiting(&[PROMPT, SECOND_PROMPT, OBSERVATION]),
-            sent: waiting(&[OBSERVATION, UNHEARD]),
-            taken_back: HashSet::from([QueueItemId(TAKEN_BACK.into())]),
-            forgotten: vec![TASK_CALL.into()],
-            plan: Some(Some(plan_file())),
-            changes: changes(),
-        });
-        rig.recorder.checkpoint(&rig.view, false);
-        if ended {
-            rig.recorder.finish(&rig.view, false);
-        }
-        drop(rig.recorder.take());
-
-        let stored = rig.stored().await;
-        assert_eq!(stored.meta.queued_messages, queue, "{ONCE}");
-        assert_eq!(stored.meta.input_draft.as_deref(), Some(LAST_DRAFT));
-        assert_eq!(stored.meta.input_draft_writers, None);
-        assert!(stored.subagents().is_empty(), "{NOT_FORGOTTEN}");
-        assert!(stored.subagent_messages().is_empty(), "{NOT_FORGOTTEN}");
-        assert!(stored.tool_outputs().is_empty(), "{NOT_FORGOTTEN}");
-        check_changed(&stored);
-    }
-
-    fn plan_file() -> PlanFile {
-        PlanFile {
-            path: PLAN.into(),
-            shown: true,
-        }
-    }
-
-    const LAST_LEVEL: StoredThinking = StoredThinking::Effort {
-        level: Effort::High,
-    };
-
-    fn changes() -> Vec<ConfigChange> {
-        vec![
-            ConfigChange::Model {
-                model: OTHER_MODEL.into(),
-            },
-            ConfigChange::Mode {
-                mode: Mode::Plan {
-                    path: Some(PLAN.into()),
-                },
-            },
-            ConfigChange::Workflow { on: true },
-            ConfigChange::ContextWindow {
-                tokens: Some(CONTEXT),
-            },
-            ConfigChange::Thinking {
-                thinking: Some(LAST_LEVEL.to_string()),
-            },
-            ConfigChange::Fast { on: false },
-        ]
-    }
-
-    /// The file has [`changes`] and [`plan_file`].
-    #[track_caller]
-    fn check_changed(stored: &StoredSession) {
-        let meta = &stored.meta;
-        assert_eq!(stored.model, OTHER_MODEL, "{UNHEARD_CHANGE}");
-        assert_eq!(meta.mode, Some(StoredMode::Plan), "{UNHEARD_CHANGE}");
-        assert_eq!(meta.plan_path.as_deref(), Some(PLAN), "{UNHEARD_CHANGE}");
-        assert!(meta.plan_written && meta.workflow, "{UNHEARD_CHANGE}");
-        assert_eq!(meta.context_window, Some(CONTEXT), "{UNHEARD_CHANGE}");
-        assert_eq!(meta.thinking, Some(LAST_LEVEL), "{UNHEARD_CHANGE}");
-        assert!(meta.thinking_explicit && !meta.fast, "{UNHEARD_CHANGE}");
-    }
-
-    /// Its user still reads it, and names it, and types. He changes its settings, takes a
-    /// rule back and deletes a task.
-    #[tokio::test(start_paused = true)]
-    async fn a_session_whose_agent_died_is_still_its_users() {
-        let mut rig = rig(Whose::Tab);
-        let rule = PermissionRule {
-            tool: ToolKey::native(HELPER),
-            scope: None,
-            effect: Effect::Allow,
-        };
-        rig.permissions.add_session_rule(rule.clone());
-        rig.prompt(PROMPT);
-        let task = subagent(TASK_CALL, None, Some(HELPER));
-        work_as(&mut rig, &task, INNER_CALL);
-        rig.recorder.checkpoint(&rig.view, false);
-        rig.recorder.close();
-        assert_eq!(rig.stored().await.meta.session_rules.len(), 1);
-        rig.permissions.remove_session_rule(&rule);
-        rig.recorder.save_now();
-        assert!(rig.stored().await.meta.session_rules.is_empty());
-
-        rig.permissions.set_session_yolo(Some(true));
-        rig.recorder.rename(LAST_DRAFT.into());
-        rig.recorder.leave(Leaving {
-            draft: Some(Draft {
-                text: DRAFT.into(),
-                writers: None,
-            }),
-            plan: Some(Some(plan_file())),
-            changes: changes(),
-            forgotten: vec![TASK_CALL.into()],
-            ..Leaving::default()
-        });
-
-        let stored = rig.stored().await;
-        check_changed(&stored);
-        assert_eq!(stored.meta.yolo, Some(true));
-        assert!(stored.subagents().is_empty(), "{NOT_FORGOTTEN}");
-        assert_eq!(stored.title, LAST_DRAFT);
-        assert_eq!(stored.meta.input_draft.as_deref(), Some(DRAFT));
-        assert!(rig.recorder.take().unwrap().is_on_disk);
-    }
-
-    /// The host is behind and gets to the names one by one. Then other clients are heard
-    /// again.
-    #[tokio::test(start_paused = true)]
-    async fn a_host_that_is_behind_undoes_no_newer_name() {
-        let mut rig = rig(Whose::Tab);
-        rig.prompt(PROMPT);
-        for (title, cwd) in [(TITLE, CWD), (LAST_DRAFT, OTHER_CWD)] {
-            rig.recorder.rename(title.into());
-            rig.recorder.move_to(cwd.into());
-        }
-        for (title, cwd) in [(TITLE, CWD), (LAST_DRAFT, OTHER_CWD)] {
-            rig.recorder.set_title(title.into());
-            rig.recorder.set_cwd(cwd.into());
-            let stored = rig.recorder.session().unwrap();
-            assert_eq!((&*stored.title, &*stored.cwd), (LAST_DRAFT, OTHER_CWD));
-        }
-        rig.recorder.set_title(TITLE.into());
-        assert_eq!(rig.recorder.session().unwrap().title, TITLE);
-    }
-
-    /// The tab may not have heard that a run took the prompt. The end of the session cuts
-    /// that run, and nobody else would send the prompt again. So does the end of its agent.
-    /// What a client dropped stays gone.
-    #[test_case(leave, true, false, &[SECOND_PROMPT] ; "its_run_told_its_end")]
-    #[test_case(leave, false, false, &[SECOND_PROMPT] ; "its_run_told_nothing")]
-    #[test_case(leave, true, true, &[] ; "another_client_dropped_it")]
-    #[test_case(Recorder::ending, true, false, &[SECOND_PROMPT] ; "its_agent_is_gone")]
+    /// The end of the session cuts its run, or the end of its agent, and nobody else would
+    /// send the prompt again. What a client dropped stays gone.
+    #[test_case(true, false, &[SECOND_PROMPT] ; "its_run_told_its_end")]
+    #[test_case(false, false, &[SECOND_PROMPT] ; "its_run_told_nothing")]
+    #[test_case(true, true, &[] ; "a_client_dropped_it")]
     #[tokio::test(start_paused = true)]
     async fn a_prompt_cut_by_the_end_of_its_session_stays_queued(
-        end: fn(&Recorder),
         is_told: bool,
         is_dropped: bool,
         queue: &[&str],
@@ -4392,7 +3713,7 @@ mod tests {
         rig.end();
         rig.queue(&[SECOND_PROMPT]);
         rig.start_on(&[SECOND_PROMPT]);
-        end(&rig.recorder);
+        rig.recorder.ending();
         if is_told {
             rig.end();
         }
@@ -4401,24 +3722,17 @@ mod tests {
         }
         rig.recorder.checkpoint(&rig.view, false);
         rig.recorder.finish(&rig.view, !is_told);
-        let stored = rig.recorder.take().unwrap().session;
+        let stored = rig.recorder.session().unwrap();
         assert_eq!(stored.meta.queued_messages, queue, "{ONCE}");
-    }
-
-    fn leave(recorder: &Recorder) {
-        recorder.leave(Leaving {
-            sent: vec![(queued(SECOND_PROMPT).id, SECOND_PROMPT.into())],
-            ..Leaving::default()
-        });
     }
 
     /// The agent tells of the drop in place of a message. It never runs, however the
     /// session goes on. What it judged before landed, and what it had yet to judge still
     /// waits.
-    #[test_case(false ; "while_the_tab_is_there")]
-    #[test_case(true ; "as_the_tab_leaves")]
+    #[test_case(false ; "while_the_session_goes_on")]
+    #[test_case(true ; "as_the_session_ends")]
     #[tokio::test(start_paused = true)]
-    async fn a_prompt_a_plugin_dropped_is_not_sent_again(leaves: bool) {
+    async fn a_prompt_a_plugin_dropped_is_not_sent_again(ends: bool) {
         let mut rig = rig(Whose::Tab);
         let mut pictured = queued(PICTURED);
         pictured.work = prompt_of(PromptInput {
@@ -4440,17 +3754,14 @@ mod tests {
         rig.recorder.checkpoint(&rig.view, false);
         assert_eq!(rig.stored().await.meta.queued_messages, [OBSERVATION]);
 
-        if leaves {
-            rig.recorder.leave(Leaving {
-                waiting: vec![(queued(SECOND_PROMPT).id, SECOND_PROMPT.into())],
-                ..Leaving::default()
-            });
+        if ends {
+            rig.recorder.ending();
         }
         rig.end();
         rig.recorder.checkpoint(&rig.view, false);
         rig.recorder.finish(&rig.view, false);
         let queue = &rig.stored().await.meta.queued_messages;
-        let left: &[&str] = if leaves { &[OBSERVATION] } else { &[] };
+        let left: &[&str] = if ends { &[OBSERVATION] } else { &[] };
         assert_eq!(queue, left, "{ONCE}");
     }
 
@@ -4462,131 +3773,7 @@ mod tests {
         }
     }
 
-    /// A rewind took the first of the two before the host heard of the drop.
-    #[tokio::test(start_paused = true)]
-    async fn a_plugin_drops_the_prompt_it_judged_and_no_other() {
-        let mut rig = rig(Whose::Tab);
-        rig.prompt(PROMPT);
-        rig.end();
-        let through = rig.last_id();
-        rig.queue(&[SECOND_PROMPT, OBSERVATION]);
-        rig.start_on(&[SECOND_PROMPT, OBSERVATION]);
-        rig.cutting = true;
-        rig.push(named(SECOND_PROMPT, Message::user(SECOND_PROMPT.into())));
-        let gauge = &mut ContextGauge::restored(CONTEXT);
-        assert!(rig.history.rewind(Some(&through), gauge));
-        rig.say(message_dropped(OBSERVATION));
-        rig.hear();
-        rig.cutting = false;
-        let both = [SECOND_PROMPT, OBSERVATION];
-        rig.recorder.leave(Leaving {
-            waiting: both.map(|text| (queued(text).id, text.into())).into(),
-            ..Leaving::default()
-        });
-
-        let stored = rig.stored().await;
-        assert_eq!(texts(&stored), [PROMPT]);
-        assert_eq!(stored.meta.queued_messages, [SECOND_PROMPT], "{ONCE}");
-    }
-
-    /// The tab forgets what a run took, and never knew what another client sent.
-    #[test_case(false, &[SECOND_PROMPT] ; "nobody_took_it_back")]
-    #[test_case(true, &[] ; "its_user_took_it_back")]
-    #[tokio::test(start_paused = true)]
-    async fn a_prompt_a_dead_agent_had_stays_queued(is_taken_back: bool, queue: &[&str]) {
-        let mut rig = rig(Whose::Tab);
-        rig.prompt(PROMPT);
-        rig.end();
-        rig.queue(&[SECOND_PROMPT]);
-        rig.start_on(&[SECOND_PROMPT]);
-        rig.recorder.finish(&rig.view, true);
-        let taken_back = is_taken_back.then(|| queued(SECOND_PROMPT).id);
-        rig.recorder.leave(Leaving {
-            taken_back: taken_back.into_iter().collect(),
-            ..Leaving::default()
-        });
-        assert_eq!(rig.stored().await.meta.queued_messages, queue, "{ONCE}");
-    }
-
-    /// Its text was the whole queue. The host hears of the draft a moment later, and no write
-    /// in between has it nowhere.
-    #[tokio::test(start_paused = true)]
-    async fn a_restored_prompt_back_in_the_input_is_the_draft() {
-        let mut stored = stored_as_a_tab();
-        stored.meta.queued_messages = vec![SECOND_PROMPT.into()];
-        let mut rig = reopened(Whose::Tab, stored);
-        rig.recorder.queue_to_draft(Draft {
-            text: SECOND_PROMPT.into(),
-            writers: None,
-        });
-        rig.recorder.save_now();
-        let meta = &rig.stored().await.meta;
-        assert!(meta.queued_messages.is_empty());
-        assert_eq!(meta.input_draft.as_deref(), Some(SECOND_PROMPT));
-        for heard in [None, Some(SECOND_PROMPT), Some(LAST_DRAFT)] {
-            if let Some(text) = heard {
-                rig.draft(text, None);
-            }
-            rig.recorder.checkpoint(&rig.view, false);
-            let meta = &rig.stored().await.meta;
-            assert!(meta.queued_messages.is_empty());
-            assert_eq!(meta.input_draft.as_deref(), heard.or(Some(SECOND_PROMPT)));
-        }
-    }
-
-    /// The host never got to a step, so it does not know that there was a queue.
-    #[tokio::test(start_paused = true)]
-    async fn a_restored_prompt_the_user_took_back_is_gone() {
-        let mut stored = stored_as_a_tab();
-        stored.meta.queued_messages = vec![SECOND_PROMPT.into()];
-        let mut rig = reopened(Whose::Tab, stored);
-        rig.recorder.leave(Leaving {
-            taken_back: HashSet::from([queued(SECOND_PROMPT).id]),
-            ..Leaving::default()
-        });
-        assert!(rig.stored().await.meta.queued_messages.is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_refused_folder_hides_no_later_one() {
-        let mut rig = rig(Whose::Tab);
-        rig.prompt(PROMPT);
-        rig.recorder.move_to(OTHER_CWD.into());
-        rig.recorder.folder_refused();
-        rig.recorder.set_cwd(PLAN.into());
-        assert_eq!(rig.recorder.session().unwrap().cwd, PLAN);
-    }
-
-    /// Else the session is filed under a folder that may not exist, and nobody finds it in
-    /// its own. `taken` is what the host still got to of what was set before.
-    #[test_case(&[OTHER_CWD], None, false, CWD ; "at_once")]
-    #[test_case(&[OTHER_CWD, PLAN], None, false, CWD ; "with_one_set_before")]
-    #[test_case(&[OTHER_CWD, PLAN], Some(OTHER_CWD), false, OTHER_CWD ; "after_one_it_took")]
-    #[test_case(&[OTHER_CWD], None, true, OTHER_CWD ; "as_the_session_ends")]
-    #[tokio::test(start_paused = true)]
-    async fn a_refused_folder_leaves_the_file(
-        set: &[&str],
-        taken: Option<&str>,
-        ends: bool,
-        expected: &str,
-    ) {
-        let mut rig = rig(Whose::Tab);
-        rig.prompt(PROMPT);
-        for &cwd in set {
-            rig.recorder.move_to(cwd.into());
-        }
-        if let Some(cwd) = taken {
-            rig.recorder.set_cwd(cwd.into());
-        }
-        if ends {
-            rig.recorder.ending();
-        }
-        rig.recorder.folder_refused();
-        rig.recorder.checkpoint(&rig.view, false);
-        assert_eq!(rig.stored().await.cwd, expected);
-    }
-
-    /// The driver says nothing of it, and may be idle for hours.
+    /// No event tells of it.
     #[tokio::test(start_paused = true)]
     async fn a_rule_that_is_gone_is_gone_from_the_file() {
         let mut rig = rig(Whose::Tab);
@@ -4599,7 +3786,7 @@ mod tests {
         rig.prompt(PROMPT);
         assert_eq!(rig.stored().await.meta.session_rules.len(), 1);
         rig.permissions.remove_session_rule(&rule);
-        rig.recorder.save_now();
+        rig.recorder.checkpoint(&rig.view, false);
         assert!(rig.stored().await.meta.session_rules.is_empty());
     }
 

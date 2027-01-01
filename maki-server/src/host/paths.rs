@@ -3,7 +3,7 @@
 //! would keep the whole session waiting.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use maki_protocol::{ApiError, Command, ConfigChange, Mode, RejectCode};
 use maki_storage::StateDir;
@@ -31,9 +31,8 @@ pub(super) type Found = Result<PathBuf, ApiError>;
 /// The plan files a client of one session may name.
 pub(super) struct Plans {
     storage: StateDir,
-    /// Those that are not where the host keeps plans: the one the session was
-    /// stored with, and each its own frontend named.
-    known: Mutex<Vec<Arc<KnownPlan>>>,
+    /// The one the session was stored with, which need not be where the host keeps plans.
+    known: Option<KnownPlan>,
 }
 
 struct KnownPlan {
@@ -56,38 +55,21 @@ impl KnownPlan {
 
 impl Plans {
     pub(super) fn new(storage: StateDir, known: Option<PathBuf>) -> Arc<Self> {
-        let plans = Self {
-            storage,
-            known: Mutex::default(),
-        };
-        if let Some(known) = known {
-            plans.trust(&known);
-        }
-        Arc::new(plans)
-    }
-
-    fn known(&self) -> MutexGuard<'_, Vec<Arc<KnownPlan>>> {
-        self.known.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn trust(&self, plan: &Path) {
-        let mut known = self.known();
-        if known.iter().all(|known| known.path != plan) {
-            known.push(Arc::new(KnownPlan {
-                path: plan.to_path_buf(),
-                lands_at: OnceCell::new(),
-            }));
-        }
+        let known = known.map(|path| KnownPlan {
+            path,
+            lands_at: OnceCell::new(),
+        });
+        Arc::new(Self { storage, known })
     }
 
     /// The plan file `named` by a client, as this host spells it. In plan mode
-    /// the agent writes that file unasked, so a client may name only a known one,
+    /// the agent writes that file unasked, so a client may name only the known one,
     /// or one inside the folder plans are kept in. Compared as a write would
     /// land, with links and `..` followed. No link of the client's is in what
     /// this returns, so nobody can point the path elsewhere later.
     pub(super) async fn check(&self, named: &Path) -> Found {
-        let known = self.known().clone();
-        if let Some(known) = known.iter().find(|known| known.path == named) {
+        let known = self.known.as_ref();
+        if let Some(known) = known.filter(|known| known.path == named) {
             return Ok(known.path.clone());
         }
         let (named, folder) = (named.to_path_buf(), plans_dir(&self.storage));
@@ -99,10 +81,10 @@ impl Plans {
             (lands_at, inside)
         })
         .await?;
-        for known in &known {
-            if known.lands_at().await == lands_at {
-                return Ok(known.path.clone());
-            }
+        if let Some(known) = known
+            && known.lands_at().await == lands_at
+        {
+            return Ok(known.path.clone());
         }
         inside
             .filter(|plan| plan.to_str().is_some())
@@ -118,20 +100,6 @@ impl Plans {
                 Some(on_disk(move || find_folder(&folder)).await.flatten())
             }
         }
-    }
-
-    /// [`Self::look_up`] for the frontend that attached the session. It is this
-    /// process, so it may plan in any file. It waits for no other thread, or its
-    /// commands would lose their order, so a folder is looked up right here. The
-    /// frontend changes to that folder on its own thread anyway.
-    pub(super) fn look_up_own(&self, command: &Command) -> Option<Found> {
-        Some(match named_by(command)? {
-            Named::Plan(plan) => {
-                self.trust(plan);
-                Ok(plan.to_path_buf())
-            }
-            Named::Folder(folder) => find_folder(folder),
-        })
     }
 }
 

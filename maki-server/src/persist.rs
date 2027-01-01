@@ -39,7 +39,7 @@ use std::process;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use maki_agent::session::{StoreError, StoredSession, save_new, tool_use_ids};
+use maki_agent::session::{StoredSession, tool_use_ids};
 use maki_agent::{AgentEvent, HistorySnapshot};
 use maki_config::{Effect, PermissionRule, ToolKey};
 use maki_storage::id::MakiId;
@@ -54,11 +54,12 @@ use tracing::{error, warn};
 
 use crate::clock::until;
 
+#[cfg(any(test, feature = "testing"))]
 pub use held::{hold_queued_prompts, runs_on_enter};
 #[cfg(any(test, feature = "testing"))]
 pub use recorder::GAP;
 pub(crate) use recorder::WeakRecorder;
-pub use recorder::{Draft, Leaving, Recorder, Recording, Taken, Unpriced, Waiting};
+pub use recorder::{Draft, Recorder, Recording, Unpriced, Waiting};
 
 pub(crate) const SAVE_FAILED_PREFIX: &str = "Session save failed";
 pub(crate) const SAVE_RECOVERED: &str = "Session save recovered";
@@ -682,16 +683,6 @@ fn spared_tasks(
         spared.retain(|id| ownerless.contains(id));
     }
     spared
-}
-
-/// Stores a session no owner keeps open. The write lands before this
-/// returns, so a caller told the id already finds it in a listing.
-pub fn store_unopened(
-    session: StoredSession,
-    claim: &SessionClaim,
-    dir: &StateDir,
-) -> Result<MakiId, StoreError> {
-    save_new(session, claim, dir)
 }
 
 /// Renames a session no owner keeps open. The claim taken here is its only
