@@ -143,7 +143,6 @@ struct FloatWindow {
     viewport_h: u16,
     last_content: Rect,
     cursor: usize,
-    visible: bool,
     /// Whether the window asked for focus when it opened. A window that did
     /// not is never handed focus later either: it is up while the user types
     /// somewhere else, and focusing it would turn it into a key sink.
@@ -152,7 +151,7 @@ struct FloatWindow {
     /// rect with cells in it, and moved to `on_screen` when the frame ends.
     painting: bool,
     /// Whether the last frame really put this window on screen, `None` until
-    /// a frame has ended since it opened or was last shown. `visible` is the
+    /// a frame has ended since it opened or was last shown. `config.visible` is the
     /// plugin's own switch and says nothing about geometry: a plugin-supplied
     /// width or height of zero paints nothing, and a claim on a window nobody
     /// can see is a key taken from the user with no footer to tell them where
@@ -162,7 +161,7 @@ struct FloatWindow {
 
 impl FloatWindow {
     fn needs_input(&self) -> bool {
-        self.visible && self.config.needs_input
+        self.config.visible && self.config.needs_input
     }
 
     /// In rows.
@@ -316,7 +315,10 @@ impl FloatManager {
     /// Every layout pass should use this. When each pass checked `visible` on
     /// its own, two of them forgot and a hidden split kept its cells.
     fn laid_out(&self) -> impl Iterator<Item = (usize, &FloatWindow)> {
-        self.windows.iter().enumerate().filter(|(_, w)| w.visible)
+        self.windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.config.visible)
     }
 
     fn split_window_idx(&self, dir: Split) -> Option<usize> {
@@ -380,7 +382,6 @@ impl FloatManager {
             self.remove_windows(|w| w.config.split == dir);
         }
 
-        let visible = config.visible;
         let win = FloatWindow {
             id,
             config,
@@ -393,7 +394,6 @@ impl FloatManager {
             viewport_h: 1,
             last_content: Rect::default(),
             cursor: 0,
-            visible,
             opened_focused: focus,
             painting: false,
             on_screen: None,
@@ -445,10 +445,9 @@ impl FloatManager {
             return;
         };
         let needed_input = win.needs_input();
-        if config.visible && !win.visible {
+        if config.visible && !win.config.visible {
             win.on_screen = None;
         }
-        win.visible = config.visible;
         win.config = FloatConfig {
             stack: win.config.stack,
             reserved_bottom: win.config.reserved_bottom,
@@ -522,7 +521,7 @@ impl FloatManager {
     /// nobody can see eat the keys meant for a prompt on screen.
     pub fn focused_on_screen(&self) -> bool {
         self.focused()
-            .is_some_and(|w| w.visible && w.on_screen != Some(false))
+            .is_some_and(|w| w.config.visible && w.on_screen != Some(false))
     }
 
     /// Hands {pressed} to the front window that takes {key} in {mode}, and
@@ -2233,7 +2232,7 @@ mod tests {
         assert_eq!(mgr.cadence(), Cadence::SPINNER);
 
         set_visible(&mut mgr, id, false);
-        assert!(!mgr.windows[0].visible);
+        assert!(!mgr.windows[0].config.visible);
         assert_eq!(mgr.cadence(), Cadence::SPINNER);
 
         mgr.close_all();
@@ -2269,7 +2268,6 @@ mod tests {
             viewport_h: 1,
             last_content: Rect::default(),
             cursor: 0,
-            visible: true,
             opened_focused: true,
             painting: false,
             on_screen: None,
@@ -3162,7 +3160,7 @@ mod tests {
             "{EXPECT_CARET}"
         );
 
-        mgr.windows[0].visible = false;
+        mgr.windows[0].config.visible = false;
         assert_eq!(paint_caret_window(&mut mgr), None, "{EXPECT_NO_CARET}");
     }
 }
