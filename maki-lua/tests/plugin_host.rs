@@ -34,6 +34,7 @@ use maki_config::{
     AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, Permission, PluginsConfig,
     ThinkingDisplay, ThinkingLines, ToolKey, ToolOutputLines,
 };
+use maki_lua::docs_render::guide_page;
 use maki_lua::test_support::{BundledLoad, fire_autocmd, load_source_as_bundled, runtime};
 use maki_lua::{
     INERT_WITH_MUTABLE_PATH_ERR, INERT_WITH_SCOPES_ERR, InitFiles, Interaction, KEY_WARNING,
@@ -363,6 +364,7 @@ const STRING_FIELD_SCHEMA: &str = r#"{
 const INVALID_PERMISSION_SCOPE_ERR: &str = "not in schema properties or not type 'string'";
 const BAD_NAME_SRC: &str = r#"name = "bad name!", description = "test""#;
 const EMPTY_DESC_SRC: &str = r#"name = "valid_name", description = """#;
+const NO_SCHEMA_SRC: &str = r#"name = "no_schema", description = "test""#;
 const EMPTY_AUD_SRC: &str = r#"name = "no_aud", description = "test", audiences = {}"#;
 const UNKNOWN_AUD_SRC: &str =
     r#"name = "bad_aud", description = "test", audiences = { "wurkflow" }"#;
@@ -840,6 +842,7 @@ fn permission_rule_validation_rejects(spec: &str, expected_err: &str) {
 
 #[test_case::test_case(BAD_NAME_SRC, MINIMAL_SCHEMA, "invalid name" ; "invalid_tool_name")]
 #[test_case::test_case(EMPTY_DESC_SRC, MINIMAL_SCHEMA, "description must be non-empty" ; "empty_description")]
+#[test_case::test_case(NO_SCHEMA_SRC, "nil", "missing 'schema'" ; "missing_schema")]
 #[test_case::test_case(EMPTY_AUD_SRC, MINIMAL_SCHEMA, "audiences" ; "empty_audiences")]
 #[test_case::test_case(UNKNOWN_AUD_SRC, MINIMAL_SCHEMA, "unknown audience" ; "unknown_audience")]
 #[test_case::test_case(STRING_EXAMPLES_SRC, MINIMAL_SCHEMA, "'examples' must be a table" ; "string_examples")]
@@ -870,6 +873,20 @@ fn registration_validation_rejects(fields: &str, schema: &str, expected_err: &st
         .expect_err("expected validation error");
     assert!(matches!(err, PluginError::Lua { .. }));
     assert!(err.to_string().contains(expected_err), "got: {err}");
+}
+
+#[test]
+fn first_example_in_the_plugin_guide_registers_and_runs() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let guide = guide_page();
+    let (_, rest) = guide.split_once("```lua\n").unwrap();
+    let (example, _) = rest.split_once("```").unwrap();
+    host.load_source("guide_example", example).unwrap();
+    assert_eq!(
+        exec_tool(&reg, "hello", serde_json::json!({ "name": "maki" })).unwrap(),
+        "hello maki"
+    );
 }
 
 /// `permission` alone is the read-only shape: it names what the tool reaches

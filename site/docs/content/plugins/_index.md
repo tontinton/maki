@@ -53,7 +53,7 @@ the module.
 maki.api.register_tool({
   name = "hello",
   description = "Say hello to a name.",
-  parameters = { type = "object", properties = { name = { type = "string" } }, required = { "name" } },
+  schema = { type = "object", properties = { name = { type = "string" } }, required = { "name" } },
   handler = function(args)
     return { llm_output = "hello " .. args.name }
   end,
