@@ -977,7 +977,8 @@ left. `"FileIndexReady"` and `"ModeChanged"` have none.
   it. Elsewhere `maki.session.read` has the title a client set.
 - `"SessionCwdChanged"`: `data.cwd`, the session's new working
   directory, when `/cd` changes it.
-- `"SessionReset"`: `/new` in the TUI, together with `"SessionEnd"`.
+- `"SessionReset"`: `/new` in the TUI, when it replaces the session. `"SessionEnd"`
+  follows.
 - `"SessionRewound"`: a rewind cut the transcript. `maki.session.messages`
   returns what is left of it.
 - `"SessionEnd"`: `data.reason` and `data.deadline_ms`, see below.

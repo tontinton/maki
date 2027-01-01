@@ -183,7 +183,10 @@ impl App {
                     SessionEvent::ItemDropped { .. } => self.settle_status(),
                     SessionEvent::Models(_) => self.show_models(),
                     SessionEvent::Cwd { cwd } => self.state.cwd.clone_from(cwd),
-                    SessionEvent::PlanFile { .. } => self.follow_plan_file(),
+                    // Plan mode names the file too.
+                    SessionEvent::PlanFile { .. } | SessionEvent::Config { .. } => {
+                        self.follow_plan_file();
+                    }
                     SessionEvent::PlanOffer { .. } => self.follow_plan_offer(),
                     SessionEvent::RunEnded { run, .. } => {
                         let mut newest_first = self.view.root.runs.iter().rev();
@@ -760,6 +763,9 @@ impl App {
         let before = mem::replace(&mut self.view, *view);
         if let Some(cwd) = &self.view.cwd {
             self.state.cwd.clone_from(cwd);
+        }
+        for (call, part) in self.view.forgotten.clone() {
+            self.drop_forgotten(&call, part.as_deref());
         }
         #[cfg(test)]
         self.refresh();
