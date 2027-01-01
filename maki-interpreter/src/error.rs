@@ -4,6 +4,9 @@ pub enum InterpreterError {
     Parse(String),
     #[error("runtime error: {0}")]
     Runtime(String),
+    /// Reads like any runtime error, but the session lost its globals to it.
+    #[error("runtime error: {0}")]
+    OutOfMemory(String),
     #[error("tool call failed: {tool}: {message}")]
     ToolCall { tool: String, message: String },
     #[error("file write failed: {0}")]
