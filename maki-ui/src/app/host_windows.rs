@@ -23,7 +23,7 @@ use maki_protocol::{
 use maki_protocol::{Seq, Sequenced, SessionEvent};
 
 use super::plugin_calls::EditedCopy;
-use super::typeahead::{Hold, Holder, Pressed, Sight};
+use super::typeahead::{Ahead, Hold, Holder, Pressed, Sight};
 use super::{Action, App, HELD_KEYS_ABANDONED, HELD_KEYS_DROPPED};
 use crate::agent::{NotTaken, TabQueue};
 use crate::components::Overlay;
@@ -509,8 +509,8 @@ impl App {
 
     pub(super) fn hold_for_host(&mut self, command: CommandKey, keys: Vec<UiKey>) {
         if !self.typeahead.holding() {
-            let mode = self.sync_input_mode();
-            let hold = Hold::for_host(command, keys, self.keyboard_focus(), mode, self.input_at());
+            let ahead = Ahead::Window { keys };
+            let hold = Hold::new(Holder::Command(command), ahead, self.keyboard_focus());
             self.typeahead.hold(hold);
         } else if !keys.is_empty() {
             self.flash(HELD_KEYS_ABANDONED.to_owned());
@@ -527,23 +527,19 @@ impl App {
             self.flash(why.into());
             return true;
         }
-        let input = UiInput::Press {
+        // Read ahead of the key, as its handler may switch it at once.
+        let mode = self.sync_input_mode();
+        let command = self.queue.tab.tell_ui(UiInput::Press {
             key: bound.notation(),
-            normal: self.is_normal_mode(),
-        };
-        let command = self.queue.tab.tell_ui(input);
-        self.hold_for_key(command, Pressed::Key(key, sight));
+            normal: mode != InputMode::Insert,
+        });
+        self.hold_for_key(Holder::Command(command), mode, Pressed::Key(key, sight));
         true
-    }
-
-    /// What is typed does not go into the box.
-    fn is_normal_mode(&self) -> bool {
-        self.sync_input_mode() != InputMode::Insert
     }
 
     /// Letters are never bound, whatever a host says.
     pub(super) fn is_bound_there(&self, key: Key) -> bool {
-        let is_normal = self.is_normal_mode();
+        let is_normal = self.sync_input_mode() != InputMode::Insert;
         let mut told = self.view.ui_lists.keys.iter();
         !key.types_text()
             && !key.is_reserved()
@@ -570,25 +566,22 @@ impl App {
         }
         let _ = self.tell_plugins();
         if let Some(command) = self.host_windows.on_its_way(id).cloned() {
-            self.hold_for_key(command, pressed.clone());
+            self.hold_for_key(Holder::Command(command), mode, pressed.clone());
         }
         true
     }
 
-    /// `pressed` is what the key does if the plugin passes it on.
-    fn hold_for_key(&mut self, command: CommandKey, pressed: Pressed) {
-        if self.typeahead.holding() {
-            return;
+    /// `pressed` is what the key does in `mode` if the plugin passes it on.
+    pub(super) fn hold_for_key(&mut self, by: Holder, mode: InputMode, pressed: Pressed) {
+        if !self.typeahead.holding() {
+            let ahead = Ahead::Key {
+                mode,
+                pressed: Some(pressed),
+                input: self.input_at(),
+            };
+            let hold = Hold::new(by, ahead, self.keyboard_focus());
+            self.typeahead.hold(hold);
         }
-        let mode = self.sync_input_mode();
-        let hold = Hold::for_key(
-            command,
-            self.keyboard_focus(),
-            mode,
-            pressed,
-            self.input_at(),
-        );
-        self.typeahead.hold(hold);
     }
 
     /// The host answered `command`, after all it told that came of it. `took` is how many
@@ -598,7 +591,7 @@ impl App {
         self.plugin_picker.answered(command);
         // Nobody binds the key any more, or its handler passed it on.
         if took == Ok(0) {
-            let actions = self.fall_back(Holder::Command(command));
+            let actions = self.fall_back(&Holder::Command(command.clone()));
             self.pending_actions.extend(actions);
         }
         let count = match &took {

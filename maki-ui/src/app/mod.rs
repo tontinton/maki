@@ -120,7 +120,7 @@ pub(crate) use queue::MessageQueue;
 pub(crate) use queue::SubmitOutcome;
 use session_state::SessionState;
 use shell::{SentLine, ShellPrefix, typed_as};
-use typeahead::{Hold, Holder, InputAt, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
+use typeahead::{Holder, InputAt, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
 
 const CANCEL_MSG: &str = "Cancelled.";
 const MAIN_CHAT: usize = 0;
@@ -2132,25 +2132,19 @@ impl App {
         };
         debug_assert!(!self.typeahead.holding(), "a bound press got past the wait");
         let mode = self.sync_input_mode();
-        let mut hold = None;
+        let mut held = None;
         let claimed = self.keymap_reader.dispatch(key, mode, None, |ticket| {
             let mut ticket = ticket.with_input(self.snapshot_input());
             if let Pressed::Paste(text) = pressed {
                 ticket = ticket.with_text(sanitize(text));
             }
-            let pending = Hold::new(
-                &ticket,
-                self.keyboard_focus(),
-                mode,
-                pressed.clone(),
-                self.input_at(),
-            );
+            let id = ticket.id();
             let sent = self.lua_event_handle.run_keybind_callback(ticket);
-            hold = sent.then_some(pending);
+            held = sent.then_some(id);
             sent
         });
-        if let Some(hold) = hold {
-            self.typeahead.hold(hold);
+        if let Some(ticket) = held {
+            self.hold_for_key(Holder::Ticket(ticket), mode, pressed.clone());
         }
         claimed
     }
@@ -2158,7 +2152,7 @@ impl App {
     /// Everything the handler of {ticket} asked of the UI arrived before this,
     /// so the keys typed after it can go now.
     pub(crate) fn keybind_done(&mut self, ticket: u64) -> Vec<Action> {
-        if !self.typeahead.held_by(Holder::Ticket(ticket)) {
+        if !self.typeahead.held_by(&Holder::Ticket(ticket)) {
             return vec![];
         }
         self.release_typeahead()
@@ -2166,7 +2160,7 @@ impl App {
 
     /// `ev.fallback()` from the handler of {ticket}.
     pub(crate) fn keybind_fallback(&mut self, ticket: u64) -> Vec<Action> {
-        self.fall_back(Holder::Ticket(ticket))
+        self.fall_back(&Holder::Ticket(ticket))
     }
 
     /// The handler that {holder} waits for passed its key on.
@@ -2175,7 +2169,7 @@ impl App {
     /// and neither the keyboard nor the caret has moved. Any later and the
     /// key would land behind those keys, or somewhere the user never aimed
     /// it, like a `!` put in front of the draft.
-    fn fall_back(&mut self, holder: Holder<'_>) -> Vec<Action> {
+    fn fall_back(&mut self, holder: &Holder) -> Vec<Action> {
         let focus = self.keyboard_focus();
         let input = self.input_at();
         let mode = self.sync_input_mode();
