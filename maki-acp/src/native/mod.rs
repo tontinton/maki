@@ -31,7 +31,7 @@ const CAPABILITY: &str = "sh.maki/session_api";
 /// What this build speaks: the hash of all that crosses between two makis, so
 /// nobody can forget to raise it. Two builds of one wire understand each other,
 /// and no others try. `the_wire_is_the_hash_of_its_schema` says what to set.
-pub(crate) const WIRE: u64 = 0x1230_868f_2476_efa6;
+pub(crate) const WIRE: u64 = 0x9905_6d24_9ca9_0057;
 /// The ACP version a maki peer's `initialize` names, so a host that only
 /// speaks ACP still answers it, and says which version it picked.
 const ACP_VERSION: u64 = 2;
@@ -59,6 +59,7 @@ pub(crate) const DETACH: &str = "maki/detach";
 pub(crate) const CLOSE: &str = "maki/close";
 pub(crate) const DELETE: &str = "maki/delete";
 pub(crate) const FILES: &str = "maki/files";
+pub(crate) const TRUST: &str = "maki/trust";
 /// The notification of the client.
 pub(crate) const DROP: &str = "maki/drop";
 /// Notifications of the host.
@@ -99,7 +100,7 @@ pub(crate) struct Detach {
     pub(crate) subscription: SubscriptionId,
 }
 
-/// `close` and `delete`.
+/// `close`, `delete` and `trust`.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Session {
     pub(crate) session: SessionId,
@@ -428,7 +429,8 @@ mod tests {
         let schema = SCHEMA.lines().skip(1);
         let schema = schema.skip_while(|line| *line != END_OF_HEADER);
         let methods = [
-            INFO, OPEN, LIST, SEND, SUBSCRIBE, DETACH, CLOSE, DELETE, FILES, DROP, EVENT, END,
+            INFO, OPEN, LIST, SEND, SUBSCRIBE, DETACH, CLOSE, DELETE, FILES, TRUST, DROP, EVENT,
+            END,
         ];
         let samples: Vec<String> = samples().into_iter().map(Result::unwrap).collect();
         let numbers = format!("{API_ERROR} {LOG_FORMAT_VERSION}");

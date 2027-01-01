@@ -1,7 +1,7 @@
 //! What `-c`, `-r`, `--fork-session` and `--session-id` mean. One definition,
 //! so the TUI, the SDK and `--print` cannot disagree about a flag again. Each
 //! asks its host for the session ([`open`]), which claims, reads and forks. And how
-//! a tab gets its session again after a `/reload` ([`reopen`]).
+//! a tab gets its session again after a `/reload` or another dial ([`reopen`]).
 
 use std::fmt::Display;
 use std::path::Path;
@@ -33,7 +33,7 @@ const LATEST_UNREADABLE: &str = "failed to load latest session, starting new";
 /// Between them the id, and why behind them.
 const LAST_SESSION: &str = "The last session here";
 const STARTS_OVER: &str = "cannot be opened, so this is a new one:";
-/// The same for a tab of a `/reload`.
+/// The same for a tab that is opened again.
 const LOST_SESSION: &str = "A tab could not go on with its session";
 const INPUT_STAYS: &str = "so it has a new one, with what was in its input:";
 const PICKER_NEEDS_ID: &str = "-r/--resume needs a session id with --print or --fork-session";
@@ -256,19 +256,22 @@ async fn why_here(refused: Report, storage: &StateDir) -> Report {
     eyre!(ways_out(&why, there.as_deref()))
 }
 
-/// Opens a tab again that the UI before a `/reload` left. Its session comes from the writer
-/// of the process if no disk has all of it yet, else from its file. Without either it never
-/// had a message, and starts anew under its id.
+/// Opens a tab again that the last UI left to `host`, which was asked for its session by
+/// [`TabLeft::resume`]. That comes from the writer of the process if no disk has all of it yet,
+/// else from its file. Without either it never had a message, and starts anew under its id.
 ///
-/// Nobody held the session meanwhile, so another maki can have it by now. Then the tab gets a
+/// If nobody held the session meanwhile, another maki can have it by now. Then the tab gets a
 /// new one. Returns what the user has to hear of that, and of a setting that is gone.
-pub async fn reopen(host: &LocalHost, left: &TabLeft) -> Result<(OpenedTab, Option<String>)> {
-    let resumed = host.open_again(left.resume()).await;
-    let error = match left.reopened(host, resumed).await {
+pub async fn reopen(
+    host: &dyn SessionApi,
+    left: &TabLeft,
+    resuming: impl Future<Output = Result<SessionInfo, ApiError>>,
+) -> Result<(OpenedTab, Option<String>)> {
+    let error = match left.reopened(host, resuming.await).await {
         Ok(opened) => return Ok(opened),
         Err(error) => error,
     };
-    warn!(%error, session_id = %left.id, "a tab lost its session over a reload");
+    warn!(%error, session_id = %left.id, "a tab lost its session between two UIs");
     let notice = plain_line(&format!(
         "{LOST_SESSION}, {}, {INPUT_STAYS} {error}",
         left.id
@@ -710,11 +713,14 @@ mod tests {
             cwd: cwd.into(),
             config: StartConfig::default(),
             draft: Draft::default(),
+            input: None,
             has_messages,
             is_worth_a_return: has_messages,
         };
 
-        let (tab, notice) = reopen(&host(&storage), &left).await.expect(OPENS);
+        let host = host(&storage);
+        let reopened = reopen(&host, &left, host.open_again(left.resume())).await;
+        let (tab, notice) = reopened.expect(OPENS);
 
         assert_eq!(tab.session.id.0 != left.id.to_string(), has_messages);
         assert_eq!(notice.is_some(), has_messages);

@@ -301,6 +301,8 @@ struct Entries {
     /// The last run that ended, until the tab hears the queue drained or the
     /// next run starts.
     ended: Option<Drain>,
+    /// The prompts that never got to the host, as the way there is gone.
+    undelivered: Vec<(QueueItemId, QueuedMessage)>,
 }
 
 /// The end of a run that left nothing to run. `run_id` is the tab's own id of
@@ -646,6 +648,17 @@ impl TabQueue {
             Work::Compact(_) => None,
         });
         prompts.collect()
+    }
+
+    /// Whether [`Self::take_undelivered`] has `item`.
+    pub(crate) fn is_undelivered(&self, item: &QueueItemId) -> bool {
+        let entries = self.shared.entries();
+        entries.undelivered.iter().any(|(lost, _)| lost == item)
+    }
+
+    /// The way to the host is gone. Hands over the prompts that never got there, oldest first.
+    pub(crate) fn take_undelivered(&self) -> Vec<(QueueItemId, QueuedMessage)> {
+        mem::take(&mut self.shared.entries().undelivered)
     }
 
     /// Hands back what it took out, all that was sent under run `through` or
@@ -1107,6 +1120,20 @@ impl QueueFeed {
             _ => DropReason::Removed,
         };
         self.dropped(item, &reason)
+    }
+
+    /// The way to the host refused `item`, which never got there. The tab keeps a prompt the
+    /// user still wants, see [`TabQueue::take_undelivered`].
+    pub(super) fn undelivered(&self, item: &QueueItemId) -> Option<Drain> {
+        {
+            let mut entries = self.shared.entries();
+            let lost = entries.waiting().find(|entry| entry.item == *item);
+            let lost = lost.and_then(|entry| entry.queued.message()).cloned();
+            entries
+                .undelivered
+                .extend(lost.map(|message| (item.clone(), message)));
+        }
+        self.dropped(item, &DropReason::Removed)
     }
 
     /// The host took `item`, or may have, which what it tells next says.

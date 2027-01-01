@@ -344,6 +344,32 @@ async fn a_host_is_renewed_unless_it_works(turn: Turn, ends: bool) {
     assert_eq!(connect(place.socket()).await.is_err(), ends);
 }
 
+/// As a `/reload` in a TUI there asks it. That one then dials the next host.
+#[test_case(Turn::Text(REPLY), true ; "one_without_work_ends")]
+#[test_case(Turn::Stall(REPLY), false ; "one_at_work_stays")]
+#[tokio::test]
+async fn a_client_has_its_host_end_unless_it_works(turn: Turn, ends: bool) {
+    let rig = Rig::new();
+    let served = rig.serve(vec![turn]).await;
+    let (client, _bridged) = rig.attach().await;
+    let session = rig.open(&client).await.unwrap();
+    let mut watch = Watch::attach(&client, &session, subscriber()).await;
+    send(&client, &watch.id, "k-1", prompt()).await;
+    if ends {
+        watch.run_ended().await;
+    }
+
+    assert_eq!(client.end_if_idle().await, Ok(ends));
+
+    match ends {
+        true => timeout(HANG_GUARD, served.ended)
+            .await
+            .expect(HUNG)
+            .unwrap(),
+        false => assert!(status(&rig.place()).await.unwrap().is_busy, "{ENDED_EARLY}"),
+    }
+}
+
 /// It ignores SIGTERM, and its child is in its group.
 #[tokio::test(start_paused = true)]
 async fn a_host_that_hangs_is_killed_with_its_group() {

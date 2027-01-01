@@ -108,7 +108,14 @@ impl App {
                 self.login_picker.open(self.storage.clone());
                 vec![]
             }
-            "/cd" => self.cmd_cd(&cmd.args),
+            name @ ("/cd" | "/reload" | "/trust") => match (name, self.own_host.clone()) {
+                (_, None) => self.run_there(name, &cmd),
+                ("/cd", Some(_)) => self.cmd_cd(&cmd.args),
+                ("/reload", Some(_)) => self.reload(cmd.bang),
+                // Typing `/trust` is the consent, exactly like `maki trust add
+                // --yes`, so there is no second question to ask here.
+                (_, Some(own)) => self.trust_folder(&own.trust),
+            },
             "/yolo" => {
                 let on = !self.permissions.is_yolo();
                 self.change(ConfigChange::Yolo { on });
@@ -148,10 +155,6 @@ impl App {
                 vec![]
             }
             EXIT_COMMAND => self.quit(),
-            "/reload" => self.reload(cmd.bang),
-            // Typing `/trust` is the consent, exactly like `maki trust add
-            // --yes`, so there is no second question to ask here.
-            "/trust" => self.trust_folder(),
             name @ ("/packupdate" | "/packdel") => {
                 match PackCommand::parse(name, &cmd.args, cmd.bang) {
                     Ok(command) => vec![Action::PreparePack(command)],

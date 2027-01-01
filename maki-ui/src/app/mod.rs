@@ -527,6 +527,14 @@ fn notification_preview<'a>(chunks: impl Iterator<Item = &'a str>) -> Option<Str
     (!preview.is_empty()).then_some(preview)
 }
 
+/// What a yes for the folder is told as, which covers these `files` of the project.
+pub(crate) fn trusted_words(files: &[String]) -> String {
+    match files.is_empty() {
+        true => TRUSTED_VACANT_MSG.to_owned(),
+        false => format!("{TRUSTED_PREFIX}{}", files.join(", ")),
+    }
+}
+
 pub(crate) fn normalize_preview(text: &str) -> Option<String> {
     notification_preview(std::iter::once(text))
 }
@@ -2333,6 +2341,9 @@ impl App {
             return self.handle_esc(working);
         }
         match self.input_box.handle_key(key, mode) {
+            InputAction::Submit if self.connects_again() => {
+                self.quit_with(ExitRequest::Redial(None))
+            }
             InputAction::Submit => self
                 .send_input(self.input_sending(), sight, None)
                 .unwrap_or_else(|refusal| {
@@ -2517,26 +2528,21 @@ impl App {
 
     /// `maki trust` lives outside the TUI, so without this a "not now" or a
     /// `.maki/` created mid-session is unrecoverable without quitting.
-    fn trust_folder(&mut self) -> Vec<Action> {
-        let trust = self.own_host.as_ref().map(|own| &own.trust);
-        let Some(question) = trust.and_then(TrustState::grantable).cloned() else {
+    fn trust_folder(&mut self, trust: &TrustState) -> Vec<Action> {
+        let Some(question) = trust.grantable() else {
             let reason = match trust {
-                Some(TrustState::Trusted) => ALREADY_TRUSTED_MSG,
+                TrustState::Trusted => ALREADY_TRUSTED_MSG,
                 _ => NOTHING_TO_TRUST_MSG,
             };
             self.flash(reason.into());
             return Vec::new();
         };
-        if let Err(error) = project::grant(&self.storage, &question) {
+        if let Err(error) = project::grant(&self.storage, question) {
             self.flash(error);
             return Vec::new();
         }
-        if question.present.is_empty() {
-            self.flash(TRUSTED_VACANT_MSG.into());
-        } else {
-            let covered: Vec<String> = question.present.iter().map(GatedFile::to_string).collect();
-            self.flash(format!("{TRUSTED_PREFIX}{}", covered.join(", ")));
-        }
+        let covered: Vec<String> = question.present.iter().map(GatedFile::to_string).collect();
+        self.flash(trusted_words(&covered));
         self.quit_with(ExitRequest::Reload)
     }
 

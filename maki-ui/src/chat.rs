@@ -577,11 +577,6 @@ impl Chat {
         self.messages_panel.set_accent(color);
     }
 
-    /// Leaves out the tips a session of another host cannot follow.
-    pub(crate) fn show_tips_for_another_host(&mut self) {
-        self.messages_panel.idle_splash.is_of_another_host = true;
-    }
-
     pub fn tick(&mut self) -> Dirty {
         self.messages_panel.tick()
     }

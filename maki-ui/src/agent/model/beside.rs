@@ -59,6 +59,7 @@ use crate::app::{App, Attention, Mode, Msg};
 use crate::components::keybindings::key::{FORK, POP_QUEUE};
 use crate::components::{Action, Status, key};
 use crate::event_loop::{RunNotificationState, follow_host, open_again};
+use crate::reopen::Lives;
 
 const CASES: u32 = 30;
 const SEED: u64 = 19;
@@ -340,7 +341,7 @@ impl Seat {
             ..self.app.tab_left()
         };
         let (host, way) = (Arc::clone(&self.api), Arc::clone(&self.link));
-        let (first, _) = open_again(host, way, left).await?;
+        let (first, _) = open_again(host, way, left, Lives::default()).await?;
         let client = self.laptop.client(self.link.state());
         (self.app, self.tab) = first.take_over(client, &mut self.app, &self.tab);
         self.catch_up().await;

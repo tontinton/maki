@@ -82,6 +82,15 @@ const OLDER_VERSION: &str = "0.0.7";
 /// Nobody has it, so nothing that stops the hosts hits a process.
 const NO_PID: u32 = u32::MAX;
 const HOST_STATUS: &str = "maki/host/status";
+const RELOAD_LINE: &str = "/reload\r";
+const FORCED_RELOAD_LINE: &str = "/reload!\r";
+const STOPS_A_HOST: &str = "maki serve stop";
+const NOT_RELOADED: &str = "Not reloaded, as the host still works";
+const CONNECT_AGAIN: &str = "Enter: connect again";
+const UNSENT: &str = "Not sent, still in the input: ";
+const CTRL_C: &str = "\u{3}";
+/// 128 and the number of SIGINT.
+const INTERRUPTED: i32 = 130;
 
 const NO_TERMINAL: &str = "cannot open a terminal";
 const NO_PROJECT: &str = "the test ships a gated file";
@@ -104,6 +113,8 @@ const NO_LAST_TARGET: &str = "no session was opened with --remote yet";
 /// The maki of a host, as a person types it for the shell there.
 const MAKI_THERE: &str = r#"env PATH="$PATH"":$HOME/.local/bin:$HOME/.cargo/bin" maki"#;
 const THERE_PLACEHOLDER: &str = "{maki}";
+const ENDED_FOR_ONE: &str = "a reload ended the host of somebody else's run";
+const LEAKED: &str = "what was typed for a password got to the chat";
 const NOT_ONE_HOST: &str = "the folder does not have exactly one host";
 
 /// What a terminal shows, as far as the text goes.
@@ -862,6 +873,175 @@ fn a_host_comes_back(signal: Signal) {
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
     assert_append_only(&requests);
+}
+
+/// A session on a host, once its first answer is on disk.
+fn answered(mut command: Command) -> Tui {
+    command.args([REMOTE_FLAG, HOST, "-m", MODEL]);
+    let mut far = Tui::start(command);
+    far.shows(READY);
+    far.types(&format!("{FIRST}{ENTER}"));
+    far.shows(FIRST_ANSWER);
+    far
+}
+
+fn until_on_disk(sandbox: &Sandbox) {
+    let is_saved = poll(HANG_GUARD, || sandbox.has_saved(FIRST_ANSWER));
+    assert!(is_saved, "{NOT_SAVED}");
+}
+
+/// The next host reads the config and the plugins anew.
+#[test]
+fn a_remote_reload_gets_a_new_host_and_the_same_session() {
+    let sandbox = Sandbox::new();
+    let provider =
+        ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER), Turn::Text(SECOND_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut far = answered(remote.command(&sandbox, &provider));
+    until_on_disk(&sandbox);
+    let hosts = remote.hosts();
+
+    far.types(RELOAD_LINE);
+
+    far.shows(CUT_OFF);
+    remote.outlives(&hosts);
+    assert_eq!(remote.hosts().len(), 1, "{NOT_ONE_HOST}");
+    far.types(&format!("{SECOND}{ENTER}"));
+    far.shows(SECOND_ANSWER);
+    far.types(EXIT_LINE);
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_append_only(&requests);
+}
+
+/// Another terminal has a run there, which goes on.
+#[test]
+fn a_remote_reload_waits_for_no_work_of_others() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Stall(CUT_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let maki = |target: &str| {
+        let mut command = remote.command(&sandbox, &provider);
+        command.args([REMOTE_FLAG, target, "-m", MODEL]);
+        let tui = Tui::start(command);
+        tui.shows(READY);
+        tui
+    };
+    let mut near = maki(LOCAL);
+    near.types(&format!("{FIRST}{ENTER}"));
+    near.shows(CUT_ANSWER);
+    let mut far = maki(HOST);
+    let hosts = remote.hosts();
+
+    far.types(RELOAD_LINE);
+
+    far.shows(&format!("{NOT_RELOADED} on: {FIRST}"));
+    far.types(FORCED_RELOAD_LINE);
+    far.shows(STOPS_A_HOST);
+    assert_eq!(remote.hosts(), hosts, "{ENDED_FOR_ONE}");
+}
+
+/// The link drops while the user types, and ssh takes no login without a password any more.
+fn refused(remote: &Remote, far: &mut Tui) {
+    far.types(SECOND);
+    far.shows(SECOND);
+    remote.refuses_each_login();
+    for link in remote.links() {
+        link.signal(Signal::TERM);
+    }
+    far.shows(CONNECT_AGAIN);
+    remote.takes_a_password(PASSWORD);
+    far.types(ENTER);
+    far.shows(PASSWORD);
+}
+
+/// The password goes to ssh alone, and the prompt runs once the user says so.
+#[test]
+fn a_refused_redial_asks_on_the_plain_terminal_and_keeps_the_box() {
+    let sandbox = Sandbox::new();
+    let provider =
+        ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER), Turn::Text(SECOND_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut far = answered(remote.command(&sandbox, &provider));
+    let hosts = remote.hosts();
+    refused(&remote, &mut far);
+
+    far.types(&format!("{TYPED_AHEAD}{ENTER}"));
+
+    far.lacks(PASSWORD);
+    far.shows(SECOND);
+    far.shows(FIRST_ANSWER);
+    // The bar comes last in a frame.
+    let text = far.shows(READY);
+    assert!(!text.contains(TYPED_AHEAD), "{LEAKED}: {text}");
+    assert_eq!(text.matches(SECOND).count(), 1, "{text}");
+    assert_eq!(provider.requests().len(), 1, "{RAN_UNASKED}");
+    assert_eq!(remote.hosts(), hosts, "{NOT_ONE_HOST}");
+    far.types(ENTER);
+    far.shows(SECOND_ANSWER);
+    far.types(EXIT_LINE);
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let asked = requests[1].to_string();
+    assert!(!asked.contains(TYPED_AHEAD), "{LEAKED}: {asked}");
+}
+
+/// Nobody opens the session again for him then, so the terminal says what it takes.
+#[test]
+fn a_login_given_up_says_what_waited() {
+    let sandbox = Sandbox::new();
+    let provider = ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let mut far = answered(remote.command(&sandbox, &provider));
+    let terminal = far.terminal.try_clone().expect(NO_TERMINAL);
+    refused(&remote, &mut far);
+
+    far.types(CTRL_C);
+
+    let (left, status) = far.exits();
+    assert_eq!(status.code(), Some(INTERRUPTED), "{left}");
+    assert!(left.contains(&format!("{UNSENT}{SECOND}")), "{left}");
+    assert!(left.contains(RESUMES), "{left}");
+    let modes = tcgetattr(&terminal).expect(NO_TERMINAL);
+    assert!(modes.local_modes.contains(LocalModes::ECHO), "{left}");
+}
+
+/// A folder that is not there changes nothing, and the next one is from the home there.
+#[test]
+fn cd_moves_the_session_to_the_host_of_the_other_folder() {
+    let sandbox = Sandbox::new();
+    let provider =
+        ScriptedProvider::start(vec![Turn::Text(FIRST_ANSWER), Turn::Text(SECOND_ANSWER)]);
+    let remote = Remote::new(&sandbox, &provider);
+    let other = sandbox.home().join(OTHER_FOLDER);
+    fs::create_dir(&other).expect(NO_PROJECT);
+    let mut far = answered(remote.command(&sandbox, &provider));
+    until_on_disk(&sandbox);
+
+    let wrong = format!("/cd {NO_TITLE}");
+    far.types(&format!("{wrong}{ENTER}"));
+    far.shows(&format!("{wrong}: "));
+    far.types(&ESCAPE.to_string());
+    far.lacks(&format!("{wrong}: "));
+    far.shows(FIRST_ANSWER);
+    far.types(&format!("/cd ~/{OTHER_FOLDER}{ENTER}"));
+
+    far.shows(&format!("{HOST}:~/{OTHER_FOLDER}"));
+    far.types(&format!("{SECOND}{ENTER}"));
+    far.shows(SECOND_ANSWER);
+    far.types(EXIT_LINE);
+    let (left, status) = far.exits();
+    assert!(status.success(), "{status}: {left}");
+    let resumes = format!(":{} -r ", other.display());
+    assert!(left.contains(&resumes), "{left}");
+    let requests = provider.requests();
+    let asked = requests.last().map(ToString::to_string).unwrap_or_default();
+    assert!(asked.contains(FIRST_ANSWER), "{asked}");
+    assert!(sandbox.session().is_some(), "{NOT_SAVED}");
 }
 
 /// The host dies in a run, with a prompt behind it. The next one has the prompt of that run in

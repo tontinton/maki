@@ -14,10 +14,10 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use maki_lua::MoveOutcome;
 use maki_protocol::{
-    ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, Command, CommandAck, CommandKey,
-    DropReason, Mode, Origin, PermissionAsk, PlanAct, QueueItemId, RejectCode, ResumePoint,
-    RunRecord, Seq, Sequenced, SessionConfig, SessionEvent, SessionId, SessionView, ShellId,
-    Subscription, SubscriptionId, ToolBodyPatch, is_unanswered, splice_lines,
+    ApiError, Ask, AskId, AskResolver, BtwId, BtwUpdate, CommandAck, CommandKey, DropReason, Mode,
+    Origin, PermissionAsk, PlanAct, QueueItemId, RejectCode, ResumePoint, RunRecord, Seq,
+    Sequenced, SessionConfig, SessionEvent, SessionId, SessionView, ShellId, Subscription,
+    SubscriptionId, ToolBodyPatch, is_unanswered, splice_lines,
 };
 use maki_providers::provider::BoxFuture;
 use maki_server::persist::Waiting;
@@ -188,12 +188,12 @@ impl HostUpdate {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum End {
     /// The user left. The session goes on, and runs it.
-    OfTab,
+    Tab,
     /// It never runs any more.
-    OfSession,
+    Session,
     /// The session goes on in another tab. That one gets the prompts, see
     /// [`TabQueue::take_unrun`](super::shared_queue::TabQueue::take_unrun).
-    OfHost,
+    Host,
 }
 
 /// What live bodies gained since the tab last heard of any. A chatty tool
@@ -464,14 +464,14 @@ impl TabHost {
             self.early.push(answer);
         }
         for (asked, acked) in mem::take(&mut self.early) {
-            if end != End::OfHost || !matches!(asked, Asked::Item(_)) {
+            if end != End::Host || !matches!(asked, Asked::Item(_)) {
                 self.answered(asked, acked);
             }
         }
         let gone = match end {
-            End::OfTab => Vec::new(),
-            End::OfSession => self.queue.unrun().into_iter().map(unrun_note).collect(),
-            End::OfHost => self
+            End::Tab => Vec::new(),
+            End::Session => self.queue.unrun().into_iter().map(unrun_note).collect(),
+            End::Host => self
                 .queue
                 .compactions()
                 .into_iter()
@@ -864,7 +864,10 @@ impl TabHost {
                     ApiError::Ended { .. } => None,
                     _ => self.drop_note(&item, Some(&message)),
                 };
-                let drain = drained(self.queue.refused(&item, error));
+                let drain = drained(match is_lost {
+                    true => self.queue.undelivered(&item),
+                    false => self.queue.refused(&item, error),
+                });
                 self.tell(HostUpdate::ItemGone { item, note });
                 drain
             }
@@ -1701,7 +1704,7 @@ mod tests {
             told.host.early.push((asked, unanswered()));
         }
 
-        told.host.settle(End::OfHost).await;
+        told.host.settle(End::Host).await;
 
         let updates = iter::from_fn(|| told.updates.try_recv().ok());
         let notes = updates.filter_map(|update| update.note().map(str::to_owned));

@@ -3057,6 +3057,20 @@ expression: catalog()
     "cancelled",
     "lost"
   ],
+  "TrustGrant": [
+    {
+      "files": [
+        "/work/src/main.rs"
+      ],
+      "type": "granted"
+    },
+    {
+      "type": "already_trusted"
+    },
+    {
+      "type": "nothing_to_trust"
+    }
+  ],
   "UiAnswer": [
     "done",
     {

@@ -23,18 +23,23 @@ use maki_storage::paths::project_root;
 use tokio::sync::watch;
 
 use super::mode::unknown_model;
-use super::{AUTH_EXPIRED_MSG, App, Status};
+use super::{AUTH_EXPIRED_MSG, App, Sending, Status};
 use crate::AppSession;
 use crate::agent::{Resync, Unanswered};
 use crate::chat::ChatEventResult;
+use crate::components::command::ParsedCommand;
 use crate::components::model_picker::PickerMemory;
-use crate::components::{DisplayMessage, DisplayRole, Needs};
+use crate::components::{Action, DisplayMessage, DisplayRole, Needs};
 use crate::storage_writer::StorageWriter;
 
 pub(crate) const NOT_HERE_MSG: &str = "not on a remote session yet";
 const OVER_MSG: &str = "this session is over, /new starts another";
 const REOPENING_MSG: &str = "the host ended, opening the session again";
-const GONE_MSG: &str = "the host is gone for good, quit and start maki again";
+const GONE_MSG: &str = "the way to the host is gone, press Enter to connect again";
+const CONNECT_AGAIN: &str = "Enter: connect again";
+const NO_FORCE_MSG: &str =
+    "others may work on that host. `maki serve stop` there ends it whatever it does";
+const CD_BUSY_MSG: &str = "the session still works, so it cannot go to another folder yet";
 const OFFLINE_MSG: &str = "offline, try again once the host is back";
 /// A link that went quiet reads as up until a probe of it failed, like after the machine
 /// slept. No host in reach is this slow to take a command.
@@ -213,7 +218,6 @@ impl App {
             app.mcp_picker.name_host(host);
         }
         if own.is_none() {
-            app.main_chat().show_tips_for_another_host();
             // Nobody here knows the flags of the host, and the next session would go by those
             // if this one did not say that its yolo is off.
             app.permissions.set_session_yolo(Some(false));
@@ -270,7 +274,7 @@ impl App {
             return over;
         };
         match &*state.borrow() {
-            LinkState::Gone(_) => Some(format!("{host} is gone for good")),
+            LinkState::Gone(_) => Some(format!("{host} is gone. {CONNECT_AGAIN}")),
             _ if over.is_some() => over,
             LinkState::Down { since, why } => {
                 let away = for_how_long(since.elapsed());
@@ -318,6 +322,36 @@ impl App {
     pub(crate) fn show_lost(&mut self, note: &str) {
         let row = DisplayMessage::new(DisplayRole::Error, note.to_owned());
         self.main_chat().push(row);
+    }
+
+    /// Whether Enter dials the host anew, with the plain terminal. Commands go ahead of that.
+    pub(super) fn connects_again(&self) -> bool {
+        let is_gone = matches!(*self.link.state.borrow(), LinkState::Gone(_));
+        is_gone && !matches!(self.input_sending(), Sending::Exit)
+    }
+
+    /// `/cd`, `/reload` or `/trust` on a host of another process. It has one folder, and reads
+    /// the config of that as it starts.
+    pub(super) fn run_there(&mut self, name: &str, cmd: &ParsedCommand) -> Vec<Action> {
+        let is_cd = name == "/cd";
+        let is_at_work = self.is_working() || self.attention().is_some();
+        let refusal = match self.cannot_open() {
+            Some(why) => Some(why),
+            None if cmd.bang => Some(NO_FORCE_MSG),
+            None if is_cd && self.is_over() => Some(self.why_over()),
+            None if is_cd && is_at_work => Some(CD_BUSY_MSG),
+            None => None,
+        };
+        if let Some(why) = refusal {
+            self.flash(why.into());
+            return vec![];
+        }
+        vec![match is_cd {
+            true => Action::MoveThere(cmd.args.clone()),
+            false => Action::RenewHost {
+                trusts: name == "/trust",
+            },
+        }]
     }
 
     /// Why the session takes nothing any more.
@@ -376,7 +410,7 @@ impl App {
         }
     }
 
-    pub(super) fn show_notice(&mut self, told: String) {
+    pub(crate) fn show_notice(&mut self, told: String) {
         let row = DisplayMessage::new(DisplayRole::Notice, told);
         self.main_chat().push(row);
     }

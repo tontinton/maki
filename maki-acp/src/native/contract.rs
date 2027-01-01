@@ -12,6 +12,7 @@ mod outbox;
 mod rtt;
 mod stay;
 mod stop;
+mod trust;
 
 use std::array;
 use std::collections::VecDeque;

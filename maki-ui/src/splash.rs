@@ -84,9 +84,6 @@ const TIPS: &[Tip] = &[
     ("/reload", "to apply plugin and config changes", None),
 ];
 
-/// The tips a session of another host cannot follow yet.
-const NOT_ELSEWHERE: [&str; 2] = ["/cd", "/reload"];
-
 const COLOR_TRANSITION_SECS: f32 = 0.4;
 
 /// Seconds for the initial fade-in animation (ease-out cubic).
@@ -189,7 +186,6 @@ pub struct Splash {
     animate: bool,
     tip_seed: usize,
     latest_version: Option<&'static str>,
-    pub is_of_another_host: bool,
 }
 
 impl Default for Splash {
@@ -209,7 +205,6 @@ impl Splash {
             animate,
             tip_seed,
             latest_version: None,
-            is_of_another_host: false,
         }
     }
 
@@ -456,7 +451,7 @@ impl Splash {
         if tip_y >= area.y + area.height {
             return;
         }
-        let tip = pick_tip(self.tip_seed, plugin_commands, self.is_of_another_host);
+        let tip = pick_tip(self.tip_seed, plugin_commands);
         let Some(&(label, desc, _)) = tip else {
             return;
         };
@@ -486,15 +481,10 @@ fn centred_x(area: Rect, width: u16) -> u16 {
 }
 
 /// Without the slash, as the host names the commands of its plugins.
-fn pick_tip(
-    seed: usize,
-    plugin_commands: &[&str],
-    is_of_another_host: bool,
-) -> Option<&'static Tip> {
-    let is_true = |(label, _, needs): &&'static Tip| {
+fn pick_tip(seed: usize, plugin_commands: &[&str]) -> Option<&'static Tip> {
+    let is_true = |(_, _, needs): &&'static Tip| {
         let bare = needs.map(|name| name.trim_start_matches('/'));
         bare.is_none_or(|name| plugin_commands.contains(&name))
-            && !(is_of_another_host && NOT_ELSEWHERE.contains(label))
     };
     let available = || TIPS.iter().filter(&is_true);
     available().nth(seed % available().count().max(1))
@@ -639,31 +629,21 @@ mod tests {
         insta::assert_snapshot!(snapshot, rows.join("\n"));
     }
 
-    fn is_shown(tip: &str, commands: &[&str], is_of_another_host: bool) -> bool {
+    fn is_shown(tip: &str, commands: &[&str]) -> bool {
         (0..TIPS.len()).any(|seed| {
-            let picked = pick_tip(seed, commands, is_of_another_host);
+            let picked = pick_tip(seed, commands);
             picked.is_some_and(|(label, ..)| *label == tip)
         })
     }
 
     /// The commands are those of the host, wherever that is.
-    #[test_case(false, false ; "hidden_while_its_plugin_is_disabled")]
-    #[test_case(true, false ; "shown_once_its_plugin_registered_the_command")]
-    #[test_case(false, true ; "hidden_while_another_host_has_no_such_plugin")]
-    #[test_case(true, true ; "shown_if_another_host_has_the_plugin")]
-    fn plugin_tip_follows_its_command(loaded: bool, is_of_another_host: bool) {
+    #[test_case(false ; "hidden_while_its_plugin_is_disabled")]
+    #[test_case(true ; "shown_once_its_plugin_registered_the_command")]
+    fn plugin_tip_follows_its_command(loaded: bool) {
         let thinking = [THINKING_COMMAND.trim_start_matches('/')];
         let commands: &[&str] = if loaded { &thinking } else { &[] };
-        let shown = is_shown(THINKING_COMMAND, commands, is_of_another_host);
+        let shown = is_shown(THINKING_COMMAND, commands);
         assert_eq!(shown, loaded);
-    }
-
-    #[test]
-    fn no_tip_names_what_another_host_refuses() {
-        for tip in NOT_ELSEWHERE {
-            assert!(is_shown(tip, &[], false), "{tip}");
-            assert!(!is_shown(tip, &[], true), "{tip}");
-        }
     }
 
     /// The check answers on its own, so the notice only reaches the screen

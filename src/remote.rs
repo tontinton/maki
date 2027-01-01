@@ -149,15 +149,36 @@ impl Target {
 
     /// The same machine, at the full path `folder`.
     pub fn at(&self, folder: &Path) -> Self {
-        let mut target = self.clone();
-        if folder.is_absolute() {
-            let (Self::Ssh { folder: named, .. }
-            | Self::Container { folder: named, .. }
-            | Self::Port { folder: named, .. }
-            | Self::Local { folder: named }) = &mut target;
-            *named = Some(folder.to_owned());
+        match folder.is_absolute() {
+            true => self.in_folder(folder.to_owned()),
+            false => self.clone(),
         }
+    }
+
+    fn in_folder(&self, folder: PathBuf) -> Self {
+        let mut target = self.clone();
+        let (Self::Ssh { folder: named, .. }
+        | Self::Container { folder: named, .. }
+        | Self::Port { folder: named, .. }
+        | Self::Local { folder: named }) = &mut target;
+        *named = Some(folder);
         target
+    }
+
+    /// The same machine, in the folder that `cd` gets to from `here` there, which is a full
+    /// path. `None` for the home of a container, which nobody here knows.
+    #[cfg(any(unix, test))]
+    pub fn moved(&self, here: &Path, to: &str) -> Option<Self> {
+        let to = Path::new(if to.is_empty() { HOME_MARK } else { to });
+        if !to.starts_with(HOME_MARK) {
+            return Some(self.in_folder(here.join(to)));
+        }
+        let folder = match self {
+            Self::Container { .. } => return None,
+            Self::Local { .. } => expand_tilde(to),
+            Self::Ssh { .. } | Self::Port { .. } => relative_to(Path::new(HOME_MARK), to),
+        };
+        Some(self.in_folder(folder))
     }
 
     /// The command that opens `session` in the TUI again, which it prints as
@@ -506,6 +527,19 @@ mod tests {
     fn the_session_works_in(target: Target, here: &str, expected: &str) {
         let folder = target.folder(Path::new(here), Some(Path::new(HOME)));
         assert_eq!(folder, Path::new(expected));
+    }
+
+    #[test_case("box:/srv/app", "../lib", Some("box:/srv/app/../lib") ; "a_relative_folder_from_the_one_there")]
+    #[test_case("box:/srv/app", "/srv/lib", Some("box:/srv/lib") ; "a_full_path")]
+    #[test_case("box:/srv/app", "~/src", Some("box:src") ; "the_home_there_and_not_here")]
+    #[test_case("box:/srv/app", "", Some("box:.") ; "nothing_is_the_home_there")]
+    #[test_case("maki://box/srv/app", "~", Some("maki://box/~/.") ; "the_home_at_a_port")]
+    #[test_case("docker://box/srv/app", "lib", Some("docker://box/srv/app/lib") ; "in_a_container")]
+    #[test_case("docker://box/srv/app", "~/lib", None ; "a_home_nobody_here_knows")]
+    fn cd_goes_from_the_folder_there(target: &str, to: &str, expected: Option<&str>) {
+        let moved = target.parse::<Target>().unwrap();
+        let moved = moved.moved(Path::new("/srv/app"), to);
+        assert_eq!(moved.map(|it| it.to_string()).as_deref(), expected);
     }
 
     #[test_case("box", "/srv/app", "maki --remote box:/srv/app -r 01965087-4c71-7f00-8000-000000000000" ; "a_host")]

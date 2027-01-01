@@ -852,7 +852,7 @@ async fn the_answer_of_the_host_comes_back_to_the_tab() {
     type_text(&mut there.app, "ab");
     let (updates, mut heard) = unbounded_channel();
     let mut tab = TabHost::new((there.feed, there.posted), updates);
-    tab.settle(End::OfTab).await;
+    tab.settle(End::Tab).await;
     let Ok(HostUpdate::UiAnswered { command, took }) = heard.try_recv() else {
         panic!("{NOTHING_TYPED}");
     };

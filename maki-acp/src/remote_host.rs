@@ -19,6 +19,7 @@ use maki_protocol::{
     ApiError, Command, CommandAck, CommandKey, FileSearch, FoundFiles, HostInfo, HostLink,
     LinkState, ListFilter, OpenSession, RejectCode, Sequenced, SessionApi, SessionId, SessionInfo,
     SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscription, SubscriptionId,
+    TrustGrant,
 };
 use maki_storage::id::MakiId;
 use serde::Serialize;
@@ -40,7 +41,7 @@ use crate::front::INITIALIZE;
 use crate::native::{
     self, API_ERROR, CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, FILES, INFO,
     LIST, Listed, OPEN, SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed,
-    Tagged, api_error,
+    TRUST, Tagged, api_error,
 };
 
 pub(crate) const PEER: &str = "the maki host";
@@ -641,6 +642,17 @@ impl SessionApi for RemoteHost {
 
     async fn files(&self, search: FileSearch) -> Result<FoundFiles, ApiError> {
         self.call(FILES, search).await
+    }
+
+    async fn trust(&self, id: SessionId) -> Result<TrustGrant, ApiError> {
+        call(&self.shared.up()?, TRUST, Session { session: id }).await
+    }
+
+    /// The word of `maki serve` and `maki trust add`.
+    #[cfg(unix)]
+    async fn end_if_idle(&self) -> Result<bool, ApiError> {
+        let status: Status = call(&self.shared.up()?, STATUS, Wants::EndIfIdle).await?;
+        Ok(!status.is_busy)
     }
 
     fn info(&self) -> HostInfo {

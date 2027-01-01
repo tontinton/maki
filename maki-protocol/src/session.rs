@@ -14,6 +14,8 @@ use crate::ids::{CommandKey, LogEpoch, QueueItemId, Seq, SessionId, Subscription
 
 pub const NOT_SUPPORTED_BY_HOST: &str = "is not supported by host";
 const FILES: &str = "files";
+const TRUST: &str = "trust";
+const END_IF_IDLE: &str = "end_if_idle";
 
 /// The logged events. Ends after `SessionEnded`, on `detach`, or when a rebind
 /// takes the subscription over. Ending otherwise means the connection or the
@@ -61,6 +63,21 @@ pub trait SessionApi: Send + Sync {
     async fn files(&self, _search: FileSearch) -> Result<FoundFiles, ApiError> {
         Err(ApiError::Unsupported {
             feature: FILES.into(),
+        })
+    }
+    /// Trusts the folder of the live session `id` with the files the host left out of it, as
+    /// it told its user. What the project added since is not in the yes. It counts from the
+    /// next start of the host on. Only for a user who typed it.
+    async fn trust(&self, _id: SessionId) -> Result<TrustGrant, ApiError> {
+        Err(ApiError::Unsupported {
+            feature: TRUST.into(),
+        })
+    }
+    /// Ends the process of the host unless anything works there, and says whether it does. Its
+    /// clients dial the next one. Out of reach this fails at once, as it must not act late.
+    async fn end_if_idle(&self) -> Result<bool, ApiError> {
+        Err(ApiError::Unsupported {
+            feature: END_IF_IDLE.into(),
         })
     }
     /// What the host does before any session opens, as every
@@ -295,6 +312,19 @@ pub struct FoundFiles {
     pub paths: Vec<String>,
     /// `false` while the host still reads the folder, so the same search finds more later.
     pub complete: bool,
+}
+
+/// What [`SessionApi::trust`] did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TrustGrant {
+    /// Of a folder that has no such file the answers for the project are saved from now on.
+    Granted {
+        files: Vec<String>,
+    },
+    AlreadyTrusted,
+    /// The home directory is no project, and some folders cannot be read.
+    NothingToTrust,
 }
 
 /// A summary of what the stream says, for a session nobody is subscribed to.

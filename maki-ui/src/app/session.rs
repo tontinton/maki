@@ -172,6 +172,7 @@ impl App {
             cwd: self.state.cwd.clone(),
             config: self.own_config(),
             draft: self.kept().draft,
+            input: None,
             has_messages: self.has_content(),
             is_worth_a_return: self.has_content() || self.is_working(),
         }

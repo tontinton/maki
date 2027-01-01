@@ -382,6 +382,13 @@ pub enum Action {
     EditInputInEditor,
     Btw(String),
     PreparePack(PackCommand),
+    /// `/reload` on another host, or `/trust` if it `trusts`. That ends unless anything works
+    /// there, and the next one reads the config anew.
+    RenewHost {
+        trusts: bool,
+    },
+    /// `/cd` to this folder of another host, as the user typed it.
+    MoveThere(String),
     Suspend,
 }
 
@@ -408,6 +415,8 @@ impl Action {
             | Self::Flash(_)
             | Self::EditForPlugin { .. }
             | Self::EditInputInEditor
+            | Self::RenewHost { .. }
+            | Self::MoveThere(_)
             | Self::Suspend => Needs::Nothing,
             Self::SendMessage(_)
             | Self::ShellCommand { .. }
@@ -440,12 +449,14 @@ pub enum ExitRequest {
     Error,
     Reload,
     Pack(PackPlan),
+    /// See [`Exit::Redial`](crate::Exit::Redial).
+    Redial(Option<String>),
 }
 
 impl ExitRequest {
     pub fn code(&self) -> i32 {
         match self {
-            Self::None | Self::Success | Self::Reload | Self::Pack(_) => 0,
+            Self::None | Self::Success | Self::Reload | Self::Pack(_) | Self::Redial(_) => 0,
             Self::Error => 1,
         }
     }

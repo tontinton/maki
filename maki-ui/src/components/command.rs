@@ -159,7 +159,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 1,
         bang: false,
         plugin_access: CHANGES_SETTINGS,
-        needs: Needs::OwnHost,
+        needs: Needs::Nothing,
     },
     BuiltinCommand {
         name: "/btw",
@@ -215,7 +215,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: true,
         plugin_access: PluginAccess::Open,
-        needs: Needs::OwnHost,
+        needs: Needs::Nothing,
     },
     BuiltinCommand {
         name: "/trust",
@@ -223,7 +223,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,
-        needs: Needs::OwnHost,
+        needs: Needs::Nothing,
     },
     BuiltinCommand {
         name: "/permissions",

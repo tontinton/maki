@@ -15,6 +15,7 @@ mod driver;
 mod earlier;
 mod files;
 mod folder;
+mod grant;
 mod inboxes;
 mod lists;
 mod log;
@@ -47,6 +48,7 @@ use maki_agent::headless::{Connector, SessionSetup};
 use maki_agent::session::{Resumed, StoredSession, tool_use_ids};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME};
 use maki_agent::{AgentMode, History, SessionEndReason, cut_size, owe_cut_answers};
+use maki_config::project::TrustState;
 use maki_config::{ModelPolicy, UnattendedAsks};
 use maki_lua::{UiAction, sanitize_message};
 use maki_protocol::{
@@ -54,7 +56,7 @@ use maki_protocol::{
     EndReason, FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig, Mode,
     OpenSession, Policy, QuestionMode, RejectCode, ResumePoint, SessionApi, SessionId, SessionInfo,
     SessionSummary, SessionTotals, StartConfig, SubscribeRequest, Subscriber, Subscription,
-    SubscriptionId, UiAnswer, UiAsk, UiCallId,
+    SubscriptionId, TrustGrant, UiAnswer, UiAsk, UiCallId,
 };
 use maki_providers::Message;
 use maki_providers::model::Model;
@@ -411,6 +413,8 @@ struct Hosted {
     /// warming the catalog can take a while.
     model_policy: Arc<ModelPolicy>,
     plans: Arc<Plans>,
+    /// Of its folder as the session opened, which is what its user was told.
+    trust: Arc<TrustState>,
     /// Held by one `send` from resolving its command until the driver has it,
     /// so the session applies commands in the order they were sent.
     sends: Arc<AsyncMutex<()>>,
@@ -1042,6 +1046,7 @@ impl LocalHost {
             requests,
             model_policy,
             plans,
+            trust: Arc::new(trust),
             sends: Arc::default(),
             recorder: weak_recorder,
         };
@@ -1346,6 +1351,10 @@ impl SessionApi for LocalHost {
 
     async fn files(&self, search: FileSearch) -> Result<FoundFiles, ApiError> {
         self.find_files(search).await
+    }
+
+    async fn trust(&self, id: SessionId) -> Result<TrustGrant, ApiError> {
+        self.grant_trust(&id).await
     }
 
     fn info(&self) -> HostInfo {

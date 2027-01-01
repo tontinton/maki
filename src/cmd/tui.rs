@@ -91,7 +91,9 @@ async fn reopen_tabs(
     left: &[TabLeft],
     exit_on_done: bool,
 ) -> Result<(Vec<OpenedTab>, Vec<String>)> {
-    let opening = left.iter().map(|tab| resume::reopen(host, tab));
+    let opening = left
+        .iter()
+        .map(|tab| resume::reopen(host, tab, host.open_again(tab.resume())));
     let mut tabs = Vec::with_capacity(left.len());
     let mut lost = Vec::new();
     for (left, (tab, notice)) in left.iter().zip(try_join_all(opening).await?) {
@@ -331,7 +333,7 @@ async fn run_rounds(
             Err(refused) => Err(refused),
         };
 
-        let goes_on = matches!(&left, Ok(left) if matches!(left.exit, Ok(Exit::Reload(_))));
+        let goes_on = matches!(&left, Ok(left) if !matches!(left.exit, Ok(Exit::Quit(_)) | Err(_)));
         let Shutdown {
             mailboxes,
             mut drafts,
@@ -354,6 +356,8 @@ async fn run_rounds(
         }
         let pack = match exit.context("run UI")? {
             Exit::Reload(pack) => pack,
+            // No tab asks for it here. This would be how its host is made anew.
+            Exit::Redial(_) => None,
             Exit::Quit(code) => {
                 if let Some(session) = resumable(tabs.get(focused), &launch.storage) {
                     let argv0 = env::args_os().next().unwrap_or_default();
@@ -560,6 +564,7 @@ mod tests {
                 cwd: self.dir.path().to_path_buf(),
                 config: StartConfig::default(),
                 draft: Draft::default(),
+                input: None,
                 has_messages: false,
                 is_worth_a_return: false,
             }

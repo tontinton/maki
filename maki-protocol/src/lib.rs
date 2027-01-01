@@ -50,7 +50,7 @@ pub use session::{
     FileSearch, FoundFiles, HostInfo, ListFilter, LiveState, McpServerConfig,
     NOT_SUPPORTED_BY_HOST, NameValue, OpenSession, Policy, QuestionMode, RejectCode, ResumePoint,
     SessionApi, SessionInfo, SessionSummary, SessionTotals, StartConfig, SubscribeRequest,
-    Subscriber, Subscription, TokenUsage, feature,
+    Subscriber, Subscription, TokenUsage, TrustGrant, feature,
 };
 pub use tasks::{Task, TaskOwner, TaskStatus, is_wrapper, moves_tasks, part_task_id};
 pub use ui::{UiAnswer, UiAsk, UiBinding, UiEvent, UiInput, UiKey, UiLists};
@@ -1465,6 +1465,11 @@ mod tests {
                 EndReason::Failed,
             ],
             FailureKind as "failure_kind" => [FailureKind::Auth, FailureKind::Other],
+            TrustGrant as "trust_grant" => [
+                TrustGrant::Granted { files: vec![PATH.into()] },
+                TrustGrant::AlreadyTrusted,
+                TrustGrant::NothingToTrust,
+            ],
         }
         structs {
             PermissionAsk => [

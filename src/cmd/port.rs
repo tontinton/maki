@@ -48,7 +48,7 @@ const NO_ADDRESS: &str = "the name has no address";
 const KEPT_IS_NO_GOOD: &str = "use the secret kept here. Make a new one on the other machine with \
     `maki serve secret --new`, and delete the file here. Then maki asks for it";
 const NOT_KEPT: &str = "maki: the secret is not kept, so the next start asks for it again";
-const START_AGAIN: &str = "Start maki again, which asks for the secret";
+const START_AGAIN: &str = "Connect again, which asks for the secret";
 
 type Opened<S> = BufReader<TlsStream<S>>;
 

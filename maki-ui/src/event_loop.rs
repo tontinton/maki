@@ -50,7 +50,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
 use crate::agent::{HostUpdate, Left, RemoteTab, TabQueue, is_refused};
-use crate::app::next::STAYED_MSG;
+use crate::app::next::{STAYED_MSG, UNSENT_DRAFT};
 use crate::app::plugin_calls::EditedCopy;
 use crate::app::session::policy;
 use crate::app::{
@@ -68,8 +68,9 @@ use crate::components::{Action, ExitRequest, Reply};
 use crate::decor_worker;
 use crate::input::InputReader;
 use crate::present::{Caret, present};
+use crate::reopen::{Lives, renew};
 use crate::repaint::{Dirty, FRAME_BUDGET, IDLE_POLL};
-use crate::{Exit, LeftUi, OpenedTab, TabLeft};
+use crate::{Exit, InputLeft, LeftUi, OpenedTab, TabLeft};
 
 use crate::storage_writer::{Draft, StorageWriter};
 use crate::terminal::{
@@ -90,7 +91,9 @@ const FORKED_MSG: &str = "Forked, {key} to switch back";
 const OPENING_MSG: &str = "Opening a session...";
 const BACK_ON: &str = "Back on";
 const NO_NEXT: &str = "no other session";
-const GOES_ON: &str = "The session goes on there. Quit, and maki says how to come back to it";
+const GOES_ON: &str = "The session goes on there. Press Enter to connect again";
+const RENEWING: &str = "Asking the host to start anew...";
+const ONE_TAB_MSG: &str = "all tabs share the host of this folder, so /cd works with one tab only";
 const IS_OVER: &str = "The session is over";
 const STARTS_ANOTHER: &str = "/new starts another";
 /// How often the next host is asked for the session of one that ended. The process before may
@@ -99,7 +102,6 @@ const REOPEN_TRIES: u32 = 10;
 const REOPEN_PAUSE: Duration = Duration::from_secs(1);
 const NOT_REOPENED: &str = "the host could not open it again";
 const LEAVING_OFFLINE: &str = "Leaving, waiting up to 3s for";
-const UNSENT_DRAFT: &str = "Not sent, still in the input";
 const MODEL_POLICY_ERR: &str = "Model is not allowed by policy";
 const INVALID_MODEL_ERR: &str = "Invalid model";
 const SUSPEND_UNAVAILABLE_MSG: &str = "Ctrl+Z needs a job control shell";
@@ -450,6 +452,19 @@ struct Tab {
     login: Option<AbortOnDropHandle<Result<String, ModelError>>>,
     /// The next host is asked for the session, as its own ended.
     reopening: Option<AbortOnDropHandle<Reopened>>,
+    lives: Lives,
+}
+
+/// What comes behind a tab that goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Behind {
+    /// Nothing that would open its session again.
+    Nobody,
+    /// The next host of this process, or the end of that. Results wait for it, or the end of
+    /// this one would cut the runs they start.
+    NextHost,
+    /// The next UI, see [`Exit::Redial`].
+    NextUi,
 }
 
 impl Tab {
@@ -461,6 +476,7 @@ impl Tab {
             notifications: RunNotificationState::default(),
             login: None,
             reopening: None,
+            lives: Lives::default(),
         }
     }
 
@@ -488,15 +504,21 @@ impl Tab {
     }
 
     fn follow(&mut self, update: HostUpdate) -> Vec<Action> {
-        let is_gone = matches!(update, HostUpdate::ItemGone { .. });
+        let gone = match &update {
+            HostUpdate::ItemGone { item, .. } => Some(item),
+            _ => None,
+        };
         // The chat of a tab whose host ended goes with it.
         if let Some(note) = update.note()
-            && (is_gone || self.end.starts_over())
+            && (gone.is_some() || self.end.starts_over())
         {
-            if is_gone {
+            if gone.is_some() {
                 self.app.show_lost(note);
             }
-            self.unsent.push(note.to_owned());
+            // One that the box gets is told with that.
+            if !gone.is_some_and(|item| self.end.queue.is_undelivered(item)) {
+                self.unsent.push(note.to_owned());
+            }
         }
         let queue = &self.end.queue;
         follow_host(&mut self.app, queue, &mut self.notifications, update)
@@ -532,8 +554,16 @@ impl Tab {
             draft: Draft::default(),
             ..self.app.tab_left()
         };
-        let reopening = tokio::spawn(open_again(host, way, left));
+        let reopening = tokio::spawn(open_again(host, way, left, self.lives));
         self.reopening = Some(AbortOnDropHandle::new(reopening));
+    }
+
+    /// The way to the host is gone, and the box gets the prompts that never went it.
+    fn take_undelivered(&mut self) {
+        let undelivered = self.end.queue.take_undelivered();
+        if !undelivered.is_empty() {
+            self.app.take_back(undelivered);
+        }
     }
 
     /// What went with the host before, each thing once.
@@ -546,24 +576,32 @@ impl Tab {
     }
 
     /// The tab goes, and its session goes on. Returns what opens it again, and once its host
-    /// heard all the tab had to say, what the user has to hear. If the host `ends` next,
-    /// results wait for the one after it, or the end would cut the runs they start.
-    fn leave(self, ends: bool) -> (TabLeft, impl Future<Output = Vec<String>>) {
+    /// heard all the tab had to say, what the user has to hear. What is `behind` has to tell him
+    /// of the rest.
+    fn leave(mut self, behind: Behind) -> (TabLeft, impl Future<Output = Vec<String>>) {
+        self.app.stay();
+        self.take_undelivered();
         let Self {
             mut app,
             end,
             unsent,
             ..
         } = self;
-        if ends {
+        if behind == Behind::NextHost {
             end.host_ends();
             end.queue.sync_hold(true);
         }
         let is_over = app.is_over() || end.starts_over();
-        app.stay();
-        let tab = app.tab_left();
+        let mut tab = app.tab_left();
         app.leave();
-        let draft = tab.draft.text.clone();
+        let draft = match behind {
+            Behind::NextUi => {
+                let unrun = end.queue.take_unrun(!tab.has_messages);
+                tab.input = Some(app.input_left(unrun));
+                String::new()
+            }
+            Behind::Nobody | Behind::NextHost => tab.draft.text.clone(),
+        };
         let heard = async move {
             let Left { notes, is_told } = end.leave().await;
             let shown = unsent.into_iter().filter(|_| is_over);
@@ -683,6 +721,8 @@ impl SpawnCtx {
             on_host,
             draft: None,
             waiting: Vec::new(),
+            input: None,
+            lives: Lives::default(),
         })
     }
 
@@ -699,8 +739,12 @@ impl SpawnCtx {
                 // The next app recalls it.
                 tab.app.save_input_history();
                 let client = self.client.clone();
+                let lives = first.lives;
                 let (app, end) = first.take_over(client, &mut tab.app, &tab.end);
-                let next = Tab::new(app, end);
+                let next = Tab {
+                    lives,
+                    ..Tab::new(app, end)
+                };
                 let before = mem::replace(tab, next);
                 return tab.tell_lost(notice.into_iter().chain(before.unsent));
             }
@@ -768,6 +812,8 @@ pub(crate) struct EventLoop<'t> {
     /// The sessions the host opens for the tabs. They come up in the order they were asked
     /// for.
     openings: VecDeque<Opening>,
+    /// The other host is asked to end, see [`renew`].
+    renewal: Option<AbortOnDropHandle<Renewal>>,
     /// Whether the cwd was gone last frame, so the flash shows once per loss.
     cwd_lost: bool,
     /// The sessions the tabs left, each until its host heard of that. They end with what the
@@ -782,12 +828,16 @@ type OnHost = (RemoteTab, SessionView, SessionInfo);
 type OpenedThere = Result<OnHost, ApiError>;
 /// The tab on a session that the next host has, and what the user has to hear of that.
 type Reopened = Result<(FirstTab, Option<String>), ApiError>;
+/// What the user has to hear of a `/reload` or `/trust` on another host.
+type Renewal = Result<Option<String>, ApiError>;
 
 /// A tab the UI starts with, or that takes the place of one whose host ended.
 pub(crate) struct FirstTab {
     on_host: OnHost,
     draft: Option<Draft>,
     waiting: Vec<String>,
+    input: Option<InputLeft>,
+    lives: Lives,
 }
 
 impl FirstTab {
@@ -800,11 +850,14 @@ impl FirstTab {
             session,
             draft,
             waiting,
+            input,
         } = opened;
         Ok(Self {
             on_host: subscribe(host, way, session).await?,
             draft,
             waiting,
+            input,
+            lives: Lives::default(),
         })
     }
 
@@ -815,6 +868,9 @@ impl FirstTab {
         tab.queue.read_permission_rules();
         if let Some(Draft { text, writers }) = self.draft {
             app.restore_input(&text, writers);
+        }
+        if let Some(input) = self.input {
+            app.go_on_from(input);
         }
         app.send_waiting(&self.waiting);
         (app, tab)
@@ -904,6 +960,8 @@ enum Wake {
     /// The next host has the session of this tab, or does not give it back. `None` when the
     /// task panicked.
     Reopened(usize, Box<Option<Reopened>>),
+    /// `None` when the task panicked.
+    Renewed(Option<Renewal>),
     /// The way to the other host changed.
     Link,
     /// `None` when the task panicked.
@@ -984,23 +1042,31 @@ async fn subscribe(
     Ok((tab, view, info))
 }
 
-/// The session of `left` on the next host, as its own ended. Fails with what ends the tab.
+/// The session of `left` on the next host, as its own ended, the last of those with these
+/// `lives`. Fails with what ends the tab.
 pub(crate) async fn open_again(
     host: Arc<dyn SessionApi>,
     way: Arc<dyn HostLink>,
     left: TabLeft,
+    mut lives: Lives,
 ) -> Reopened {
+    lives.end()?;
     let mut tries = 0;
     loop {
+        lives.begin();
         let error = match try_again(&host, &way, &left).await {
-            Ok(opened) => return Ok(opened),
+            Ok((first, notice)) => return Ok((FirstTab { lives, ..first }, notice)),
             Err(error) => error,
         };
-        // One of the link, and of a host on its way down, passes.
-        if !matches!(error, ApiError::Transport { .. }) {
-            tries += 1;
+        if is_refused(&*way, &error) {
+            return Err(error);
         }
-        if tries == REOPEN_TRIES || is_refused(&*way, &error) {
+        match &error {
+            // One of the link, and of a host on its way down, passes.
+            ApiError::Transport { .. } => lives.end()?,
+            _ => tries += 1,
+        }
+        if tries == REOPEN_TRIES {
             return Err(error);
         }
         debug!(%error, "the host did not open the session again yet");
@@ -1194,6 +1260,7 @@ impl<'t> EventLoop<'t> {
             ui_waker: waker,
             pack: None,
             openings: VecDeque::new(),
+            renewal: None,
             cwd_lost: false,
             left: Vec::new(),
             stop,
@@ -1254,9 +1321,13 @@ impl<'t> EventLoop<'t> {
         // Nobody reads it any more, and a handler that asks for something would wait in vain.
         self.ui_action_rx.close();
         self.openings.clear();
-        let ends = self.ctx.client.own_host.is_some();
+        let behind = match &exit {
+            _ if self.ctx.client.own_host.is_some() => Behind::NextHost,
+            ExitRequest::Redial(_) if result.is_ok() => Behind::NextUi,
+            _ => Behind::Nobody,
+        };
         let tabs = mem::take(&mut self.sessions).into_iter();
-        let (tabs, leaving): (Vec<_>, Vec<_>) = tabs.map(|tab| tab.leave(ends)).unzip();
+        let (tabs, leaving): (Vec<_>, Vec<_>) = tabs.map(|tab| tab.leave(behind)).unzip();
         let behind = join_all(mem::take(&mut self.left));
         let (notes, behind) = join(join_all(leaving), behind).await;
         info!(
@@ -1268,6 +1339,7 @@ impl<'t> EventLoop<'t> {
         let exit = match exit {
             ExitRequest::Reload => Exit::Reload(None),
             ExitRequest::Pack(plan) => Exit::Reload(Some(plan)),
+            ExitRequest::Redial(folder) => Exit::Redial(folder),
             exit => Exit::Quit(exit.code()),
         };
         LeftUi {
@@ -1405,6 +1477,7 @@ impl<'t> EventLoop<'t> {
             preparation = pack_done(&mut self.pack) => Wake::Pack(Box::new(preparation)),
             () = link_changed(&mut self.ctx.client.link) => Wake::Link,
             opened = opened_there(&mut self.openings) => Wake::OpenedThere(Box::new(opened)),
+            renewed = answered(&mut self.renewal) => Wake::Renewed(renewed),
             () = self.stop.cancelled() => Wake::Stop,
             wake = session_wake(&mut self.sessions) => wake,
         }
@@ -1424,6 +1497,7 @@ impl<'t> EventLoop<'t> {
             Wake::Reopened(i, reopened) => {
                 self.ctx.finish_reopening(&mut self.sessions[i], *reopened);
             }
+            Wake::Renewed(renewed) => self.finish_renewal(renewed),
             Wake::Link => self.note_link(),
             Wake::OpenedThere(opened) => self.finish_open_there(*opened),
             Wake::Stop => {
@@ -2102,6 +2176,8 @@ impl<'t> EventLoop<'t> {
                 rt.app.open_btw(id, &question);
             }
             Action::PreparePack(command) => self.start_pack(idx, command),
+            Action::RenewHost { trusts } => self.renew_host(idx, trusts),
+            Action::MoveThere(folder) => self.move_there(idx, folder),
             Action::Suspend if !terminal::can_suspend() => {
                 self.sessions[idx].app.flash(SUSPEND_UNAVAILABLE_MSG.into())
             }
@@ -2309,7 +2385,7 @@ impl EventLoop<'_> {
 
     /// The user goes on, and hears once the host does what never got there.
     fn leave_tab(&mut self, rt: Tab) {
-        let (_, leaving) = rt.leave(false);
+        let (_, leaving) = rt.leave(Behind::Nobody);
         let tell = self.warn_tx.clone();
         self.left.push(tokio::spawn(async move {
             let notes = leaving.await;
@@ -2318,6 +2394,41 @@ impl EventLoop<'_> {
             }
             notes
         }));
+    }
+
+    /// Each tab has its session opened again once the host is gone, as if that had crashed.
+    fn renew_host(&mut self, idx: usize, trusts: bool) {
+        for rt in &mut self.sessions {
+            rt.lives = Lives::default();
+        }
+        let app = &mut self.sessions[idx].app;
+        let session = trusts.then(|| SessionId(app.state.id.to_string()));
+        app.flash(RENEWING.into());
+        let renewal = tokio::spawn(renew(Arc::clone(&self.ctx.api), session));
+        self.renewal = Some(AbortOnDropHandle::new(renewal));
+    }
+
+    /// In the chat, as it can be long and a flash is gone too soon.
+    fn finish_renewal(&mut self, renewed: Option<Renewal>) {
+        let said = match renewed {
+            Some(Ok(said)) => said,
+            Some(Err(error)) => Some(error.describe(&self.ctx.api.info())),
+            None => None,
+        };
+        if let Some(said) = said {
+            self.focused_app().show_notice(said);
+        }
+    }
+
+    /// Any other tab would be left without a host, or keep one that the next dial lets go of.
+    fn move_there(&mut self, idx: usize, folder: String) {
+        let is_alone = self.sessions.len() == 1 && self.openings.is_empty();
+        let app = &mut self.sessions[idx].app;
+        if !is_alone {
+            return app.flash(ONE_TAB_MSG.into());
+        }
+        let actions = app.quit_with(ExitRequest::Redial(Some(folder)));
+        self.dispatch(idx, actions);
     }
 
     /// Until the picker that waits for the answer drops the question.
@@ -2365,6 +2476,7 @@ impl EventLoop<'_> {
             if !rt.end.starts_over() {
                 rt.notifications.reset();
                 let why = why_over(host.as_deref(), &link.borrow(), rt.end.why_over());
+                rt.take_undelivered();
                 rt.app.lose_session(why);
             } else if !rt.app.is_awaiting_next() {
                 // The user may be on his way to another one, which takes the tab or leaves it.
@@ -2432,6 +2544,7 @@ mod tests {
     };
 
     use crate::components::{Status, input};
+    use crate::reopen::SHORT_LIVES_MAX;
     use crossterm::event::KeyCode;
     use maki_agent::channel::try_recv;
     use maki_agent::{ImageSource, TaskEnd};
@@ -2439,7 +2552,7 @@ mod tests {
     use maki_lua::{EventHandle, SessionEndReason};
     use maki_protocol::{
         CommittedMessage, DoneReason, EndReason, Failure, FailureKind, ListFilter, MessageId,
-        RunId, SameProcess, Seq, Sequenced, SessionTotals,
+        RunId, SameProcess, Seq, Sequenced, SessionTotals, SubscriptionId,
     };
     use maki_providers::{ImageMediaType, Message};
     use maki_server::persist::TEXT_GAP;
@@ -3122,13 +3235,93 @@ mod tests {
             tab.app.input_box.set_input(TYPED);
             rig.lose_host(&mut tab).await;
 
-            let (_, heard) = tab.leave(false);
+            let (_, heard) = tab.leave(Behind::Nobody);
 
             let notes = heard.await;
             for text in [WAITING, TYPED] {
                 let told = notes.iter().filter(|note| note.contains(text));
                 assert_eq!(told.count(), 1, "{LOST} {text}: {notes:?}");
             }
+        });
+    }
+
+    /// Each one gives the session back, and is gone before the user can go on.
+    #[test]
+    fn a_host_that_dies_behind_each_open_is_given_up_too() {
+        runtime().block_on(async {
+            let rig = Rig::new();
+            let mut tab = rig.first().await;
+            rig.prompt(&mut tab, USER_TEXT).await;
+            for _ in 0..SHORT_LIVES_MAX {
+                rig.end_host().await;
+                rig.come_back(&mut tab).await;
+                assert!(!tab.app.is_over());
+            }
+            tab.app.input_box.set_input(TYPED);
+
+            rig.end_host().await;
+            rig.come_back(&mut tab).await;
+
+            assert!(tab.app.is_over());
+            assert_eq!(tab.app.input_box.buffer.value(), TYPED);
+        });
+    }
+
+    /// A way to a host that a test cuts.
+    struct Way(watch::Sender<LinkState>);
+
+    impl HostLink for Way {
+        fn state(&self) -> watch::Receiver<LinkState> {
+            self.0.subscribe()
+        }
+
+        fn stream(&self, _: &SubscriptionId) -> Option<u64> {
+            (*self.0.borrow() == LinkState::Up).then_some(0)
+        }
+    }
+
+    /// Nobody can tell the host of it, and the next UI has the session with all of it in the
+    /// box. It is not told as lost then, and runs once he presses Enter.
+    #[test]
+    fn what_never_got_to_a_host_goes_along_to_the_next_ui() {
+        runtime().block_on(async {
+            let mut rig = Rig::new();
+            let way = Arc::new(Way(watch::channel(LinkState::Up).0));
+            rig.ctx.way = Arc::clone(&way) as _;
+            let mut tab = rig.first().await;
+            rig.prompt(&mut tab, USER_TEXT).await;
+            way.0.send_replace(LinkState::Down {
+                since: tokio::time::Instant::now(),
+                why: None,
+            });
+            submit(&mut tab, WAITING, Vec::new());
+            tab.app.input_box.set_input(TYPED);
+            let message = LOST.to_owned();
+            let gone = LinkState::Gone(ApiError::Transport { message });
+            way.0.send_replace(gone);
+            let is_told = |row: &String| row.contains(WAITING) && row.contains(LOST);
+            while !rows(&mut tab).iter().any(is_told) {
+                rig.hear(&mut tab).await;
+            }
+            let asked = rig.provider.requests();
+
+            let (left, heard) = tab.leave(Behind::NextUi);
+
+            let notes = heard.await;
+            assert!(
+                !notes.iter().any(|note| note.contains(WAITING)),
+                "{notes:?}"
+            );
+            let waits = [WAITING, TYPED].join(TEXT_GAP);
+            let told = left.input.as_ref().and_then(InputLeft::note);
+            assert!(told.is_some_and(|told| told.ends_with(&waits)));
+            let (api, way) = (Arc::clone(&rig.ctx.api), Arc::new(SameProcess));
+            let resumed = api.open(left.resume()).await;
+            let (opened, _) = left.reopened(&*api, resumed).await.unwrap();
+            let first = FirstTab::open(Arc::clone(&api), way, opened).await.unwrap();
+            let next = rig.ctx.first_tab(first);
+            assert_eq!(next.app.input_box.buffer.value(), waits);
+            assert_eq!(rig.provider.requests(), asked);
         });
     }
 
@@ -3186,7 +3379,7 @@ mod tests {
             let id = tab.id();
             tab.app.input_box.set_input(TYPED);
 
-            let (left, heard) = tab.leave(true);
+            let (left, heard) = tab.leave(Behind::NextHost);
 
             assert!(heard.await.is_empty());
             assert_eq!((left.id, &*left.draft.text), (id, TYPED));
@@ -3285,7 +3478,7 @@ mod tests {
             let (next, ..) = rig.follow(actions).await;
             let before = rig.live().await;
 
-            let (_, heard) = next.leave(false);
+            let (_, heard) = next.leave(Behind::Nobody);
             assert!(heard.await.is_empty());
 
             let ends = async {

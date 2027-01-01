@@ -5,6 +5,7 @@
 use std::env;
 use std::fs::File;
 use std::io::{self, IsTerminal as _, Write as _};
+use std::mem;
 use std::path::{self, Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::process::Stdio;
@@ -15,20 +16,23 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use color_eyre::Result;
-use color_eyre::eyre::{Context, Report, bail};
+use color_eyre::eyre::{Context, Report, bail, eyre};
 use futures::FutureExt;
-use futures::future::{BoxFuture, Shared};
+use futures::future::{BoxFuture, Shared, try_join_all};
 use maki_acp::daemon::{self, HostDialer, Launcher, Place, canonical};
 use maki_acp::remote_host::{DialedReader, DialedWriter};
 use maki_acp::router::{plain_line, plain_text, quoted};
 use maki_acp::{AttachParams, Dialer, RELAYED_ENV, RemoteHost};
 use maki_agent::child_guard::sigkill_process_group;
 use maki_agent::{CancelToken, UiWaker};
-use maki_protocol::{ApiError, StartConfig};
+use maki_protocol::{
+    ApiError, LinkState, ListFilter, LiveState, SessionApi, SessionId, StartConfig,
+};
 use maki_server::persist::StorageWriter;
+use maki_storage::id::MakiId;
 use maki_storage::last_remote::{persist_last_remote, read_last_remote};
 use maki_storage::{StateDir, paths};
-use maki_ui::{EventLoopParams, LeftUi, TypedAhead};
+use maki_ui::{EventLoopParams, Exit, LeftUi, TypedAhead};
 use rustix::process::{Pid, Signal, kill_process, setsid};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 use tokio::io::{
@@ -129,7 +133,7 @@ const PARTING_WORDS: [&str; 2] = ["Transferred: ", "Bytes per second: "];
 /// For the last lines of a command that ended, in case something it left behind
 /// holds its stderr open.
 const LAST_WORDS_TIMEOUT: Duration = Duration::from_secs(1);
-const LOGIN_REFUSED: &str = "and reconnecting never asks for a password or a host key. Start maki again to log in. ssh said";
+const LOGIN_REFUSED: &str = "and by itself maki never asks for a password or a host key. ssh said";
 /// A login the host takes and then refuses, as for a locked account, reads like a lost
 /// link. This many in a row are no bad luck, and a host may ban who goes on knocking. A
 /// host that just started can refuse a few, and the dials are seconds apart by then.
@@ -185,6 +189,8 @@ const NO_EXECUTABLE: &str = "find the maki executable";
 const NO_FOLDER: &str =
     "the session has no folder to work in. Name one behind the host, like `box:src/app`";
 const NO_STATE_DIR: &str = "resolve state directory";
+const NO_HOME: &str = "maki does not know the home of a container, name the folder in full";
+const WORKS_AGAIN: &str = "the session works again, so it stays in its folder";
 const CWD_GONE: &str = "read the current directory";
 /// The process group of a redial the host did not answer yet, 0 for none.
 static LOGGING_IN: AtomicI32 = AtomicI32::new(0);
@@ -560,7 +566,8 @@ pub async fn bridge(folder: &Path, asks: bool, redial: bool, no_jit: bool) -> Re
 }
 
 /// `--remote`: the TUI on a session of `target`, or of the last one. However it ends, the
-/// session and its run go on there.
+/// session and its run go on there. It comes up again as often as the user dials anew from it
+/// or moves it to another folder.
 pub async fn tui(mut cli: Cli, target: Option<Target>) -> Result<()> {
     let target = match target {
         Some(target) => target,
@@ -568,37 +575,209 @@ pub async fn tui(mut cli: Cli, target: Option<Target>) -> Result<()> {
     };
     // A refused open names it.
     cli.remote = Some(Some(target.clone()));
-    let prompt = read_initial_prompt(cli.initial_prompt.take())?;
+    let mut prompt = read_initial_prompt(cli.initial_prompt.take())?;
     let client = Client::load(cli.no_jit).await?;
     let here = env::current_dir().context(CWD_GONE)?;
     client.log_to(&here);
     let interrupt = Interrupt::for_tui();
     let modes = TerminalModes::now();
-    // ssh ignores Ctrl+C, so a stop during its login ends the dial here.
-    let opening = open_tui(&client, &cli, &target, &here, interrupt.stop());
-    let left = match interrupt.stop().race(opening).await {
-        Ok(opened) => {
-            let params = opened?;
-            let writer = Arc::clone(&params.storage_writer);
-            let left = maki_ui::run(params, prompt, typed_ahead(&target)).await;
-            // Of no session, which it would return.
-            let _ = writer.shutdown(QUIT_WAIT).await;
-            left
-        }
-        Err(_) => {
-            hang_up();
-            modes.restore();
-            interrupt.exit_if_caught().await;
-            return Ok(());
+    let mut rounds = Rounds {
+        target,
+        host: None,
+        moves: None,
+        left: None,
+    };
+    let result = loop {
+        // ssh ignores Ctrl+C, so a stop during its login ends the dial here.
+        let opening = rounds.open(&client, &cli, &here, interrupt.stop());
+        let params = match interrupt.stop().race(opening).await {
+            Ok(Ok(params)) => params,
+            Ok(Err(error)) => break Err(error),
+            Err(_) => {
+                rounds.hang_up();
+                modes.restore();
+                break Ok(());
+            }
+        };
+        let writer = Arc::clone(&params.storage_writer);
+        let left = maki_ui::run(params, prompt.take(), typed_ahead(&rounds.target)).await;
+        // Of no session, which it would return.
+        let _ = writer.shutdown(QUIT_WAIT).await;
+        match left.map(|left| rounds.follow(left)) {
+            Ok(Ok(Exit::Redial(_))) => {}
+            Ok(exit) => break exit.map(drop),
+            Err(error) => break Err(error),
         }
     };
-    hang_up();
-    let result = left.and_then(|left| {
-        say(&farewell(&target, &left));
-        left.exit.map(drop)
-    });
+    rounds.hang_up();
+    if let Some(left) = &rounds.left {
+        say(&farewell(&rounds.target, left));
+    }
     interrupt.exit_if_caught().await;
     result
+}
+
+/// What goes on from one TUI of this process to the next.
+struct Rounds {
+    target: Target,
+    /// The way to the host of `target`. `None` if it takes a dial with the plain terminal.
+    host: Option<Arc<RemoteHost>>,
+    /// Where `/cd` goes next, as the user typed it.
+    moves: Option<String>,
+    /// The last TUI, which still has all that the user has to hear if no other one comes up.
+    left: Option<LeftUi>,
+}
+
+impl Rounds {
+    /// The client goes first, or it would dial again as its command ends.
+    fn hang_up(&mut self) {
+        self.host = None;
+        hang_up();
+    }
+
+    /// Takes in how a TUI `left`, and returns why. One that never came up changes nothing.
+    fn follow(&mut self, mut left: LeftUi) -> Result<Exit> {
+        let mut exit = mem::replace(&mut left.exit, Ok(Exit::Quit(0)));
+        if !left.tabs.is_empty() {
+            self.left = Some(left);
+        }
+        if let Ok(Exit::Redial(folder)) = &mut exit {
+            self.moves = folder.take();
+        }
+        exit
+    }
+
+    async fn open(
+        &mut self,
+        client: &Client,
+        cli: &Cli,
+        here: &Path,
+        stop: CancelToken,
+    ) -> Result<EventLoopParams> {
+        let is_first = self.left.is_none();
+        let mut alerts = Vec::new();
+        if let Some(folder) = self.moves.take()
+            && let Err(error) = self.move_to(client, &folder).await
+        {
+            alerts.push(plain_line(&format!("/cd {folder}: {error:#}")));
+        }
+        // One that is gone is for good. Any other one is kept over a `/cd` that failed.
+        let is_gone = |host: &Arc<RemoteHost>| matches!(*host.link().borrow(), LinkState::Gone(_));
+        let host = match self.host.take().filter(|host| !is_gone(host)) {
+            Some(host) => host,
+            None => self.dial(client, here).await?,
+        };
+        self.host = Some(Arc::clone(&host));
+        let host_name = self.target.host().to_owned();
+        let failed = || format!("{OPEN_FAILED} {host_name}");
+        let cwd = host.folder().await.with_context(failed)?;
+        let (tabs, focused) = match &self.left {
+            Some(left) => {
+                let tabs = left.tabs.iter();
+                let opening = tabs.map(|tab| resume::reopen(&*host, tab, host.open(tab.resume())));
+                let opened = try_join_all(opening).await.with_context(failed)?;
+                let (tabs, lost): (Vec<_>, Vec<_>) = opened.into_iter().unzip();
+                alerts.extend(left.unsent.iter().cloned());
+                alerts.extend(lost.into_iter().flatten());
+                (tabs, left.focused)
+            }
+            None => {
+                let config = StartConfig {
+                    model: cli.model.clone(),
+                    yolo: cli.yolo.then_some(true),
+                    ..StartConfig::default()
+                };
+                let opened = resume::open(&*host, cli, &cwd, maki_ui::tab_policy(), config);
+                let opened = opened.await.with_context(failed)?;
+                alerts.extend(opened.notice);
+                (vec![opened.info.into()], 0)
+            }
+        };
+        self.target = self.target.at(&cwd);
+        let state = StateDir::resolve().context(NO_STATE_DIR)?;
+        persist_last_remote(&state, &self.target.to_string());
+        let ClientSettings { storage, ui, .. } = &client.settings;
+        // For what is of no session, as no file of one is here.
+        let writer = StorageWriter::new(state.clone(), unbounded_channel().0);
+        Ok(EventLoopParams {
+            link: Arc::clone(&host) as _,
+            host,
+            host_name: Some(host_name),
+            own_host: None,
+            asks: unbounded_channel().1,
+            waker: UiWaker::default(),
+            tabs,
+            focused,
+            needs_login: false,
+            pick_session: is_first && matches!(cli.resume, Some(None)),
+            exit_on_done: false,
+            background_wait: None,
+            asked_yolo: is_first && cli.yolo,
+            asked_model: cli.model.clone().filter(|_| is_first),
+            startup_warnings: Vec::new(),
+            startup_notice: None,
+            startup_alert: alerts
+                .into_iter()
+                .reduce(|shown, next| format!("{shown}\n\n{next}")),
+            storage: state,
+            storage_writer: Arc::new(writer),
+            ui_config: ui.clone(),
+            input_history_size: storage.input_history_size,
+            max_log_bytes: storage.max_log_bytes,
+            stop,
+        })
+    }
+
+    async fn dial(&self, client: &Client, here: &Path) -> Result<Arc<RemoteHost>> {
+        if self.left.is_some() {
+            let target = plain_line(&self.target.to_string());
+            say(&format!("{MAKI}: connecting to {target} again\n"));
+        }
+        // `here` has its links resolved, so the home needs that too.
+        let home = paths::home().and_then(|home| canonical(&home).ok());
+        let folder = self.target.folder(here, home.as_deref());
+        let host = client.connect_to_stay(&self.target, &folder, can_answer());
+        Ok(Arc::new(host.await?))
+    }
+
+    /// `/cd`, which the UI lets through with one tab only. The host of the other folder has to
+    /// answer before the one here lets go of the session, so on an error nothing changed.
+    async fn move_to(&mut self, client: &Client, folder: &str) -> Result<()> {
+        let tab = self.left.as_mut().and_then(|left| left.tabs.first_mut());
+        let (Some(tab), Some(host)) = (tab, &self.host) else {
+            return Ok(());
+        };
+        let there = self.target.moved(&tab.cwd, folder);
+        let there = there.ok_or_else(|| eyre!(NO_HOME))?;
+        let named = there.folder(&tab.cwd, None);
+        let next = client.connect_to_stay(&there, &named, can_answer()).await?;
+        let cwd = next.folder().await?;
+        if cwd == tab.cwd {
+            return Ok(());
+        }
+        let live = ListFilter {
+            live_only: true,
+            ..ListFilter::default()
+        };
+        let mut live = host.list(live).await?.into_iter();
+        let is_it = |id: &SessionId| id.0.parse::<MakiId>().is_ok_and(|id| id == tab.id);
+        if let Some(session) = live.find(|session| is_it(&session.id)) {
+            // Another client had the time for it, as the login can take long.
+            if session.state.is_some_and(|state| state != LiveState::Idle) {
+                bail!(WORKS_AGAIN);
+            }
+            host.close(session.id).await?;
+        }
+        tab.cwd.clone_from(&cwd);
+        self.target = there.at(&cwd);
+        self.host = Some(Arc::new(next));
+        Ok(())
+    }
+}
+
+/// Whether the trust question can be asked, where a local start would ask it.
+fn can_answer() -> bool {
+    io::stdin().is_terminal() && io::stderr().is_terminal()
 }
 
 /// A host of this machine has no word on the plain terminal. Any other one can ask for a
@@ -624,69 +803,9 @@ fn last_target() -> Result<Target> {
     Ok(target)
 }
 
-async fn open_tui(
-    client: &Client,
-    cli: &Cli,
-    target: &Target,
-    here: &Path,
-    stop: CancelToken,
-) -> Result<EventLoopParams> {
-    // `here` has its links resolved, so the home needs that too.
-    let home = paths::home().and_then(|home| canonical(&home).ok());
-    let folder = target.folder(here, home.as_deref());
-    // Where a local start would ask.
-    let can_answer = io::stdin().is_terminal() && io::stderr().is_terminal();
-    let host = client.connect_to_stay(target, &folder, can_answer).await?;
-    let failed = || format!("{OPEN_FAILED} {}", target.host());
-    let cwd = host.folder().await.with_context(failed)?;
-    let config = StartConfig {
-        model: cli.model.clone(),
-        yolo: cli.yolo.then_some(true),
-        ..StartConfig::default()
-    };
-    let opened = resume::open(&host, cli, &cwd, maki_ui::tab_policy(), config);
-    let opened = opened.await;
-    let session = opened.with_context(failed)?;
-    let state = StateDir::resolve().context(NO_STATE_DIR)?;
-    persist_last_remote(&state, &target.at(&cwd).to_string());
-    let ClientSettings { storage, ui, .. } = &client.settings;
-    let host = Arc::new(host);
-    // For what is of no session, as no file of one is here.
-    let writer = StorageWriter::new(state.clone(), unbounded_channel().0);
-    Ok(EventLoopParams {
-        link: Arc::clone(&host) as _,
-        host,
-        host_name: Some(target.host().to_owned()),
-        own_host: None,
-        asks: unbounded_channel().1,
-        waker: UiWaker::default(),
-        tabs: vec![session.info.into()],
-        focused: 0,
-        needs_login: false,
-        pick_session: matches!(cli.resume, Some(None)),
-        exit_on_done: false,
-        background_wait: None,
-        asked_yolo: cli.yolo,
-        asked_model: cli.model.clone(),
-        startup_warnings: Vec::new(),
-        startup_notice: None,
-        startup_alert: session.notice,
-        storage: state,
-        storage_writer: Arc::new(writer),
-        ui_config: ui.clone(),
-        input_history_size: storage.input_history_size,
-        max_log_bytes: storage.max_log_bytes,
-        stop,
-    })
-}
-
 /// What the user reads once the screen is his again.
 fn farewell(target: &Target, left: &LeftUi) -> String {
-    let mut said: String = left
-        .unsent
-        .iter()
-        .map(|unsent| said_by(MAKI, unsent))
-        .collect();
+    let mut said: String = left.untold().map(|untold| said_by(MAKI, &untold)).collect();
     let commands = left.worth_a_return().map(|tab| {
         let command = target.resume_command(&tab.id.to_string(), &tab.cwd);
         format!("  {command}\n")
@@ -1123,10 +1242,10 @@ mod tests {
     use std::process::Command as StdCommand;
     use std::thread;
 
-    use maki_protocol::{HostInfo, LinkState};
+    use maki_protocol::HostInfo;
     use maki_providers::test_support::isolated_home;
     use maki_server::persist::Draft;
-    use maki_ui::{Exit, TabLeft};
+    use maki_ui::TabLeft;
     use rustix::process::getsid;
     use rustix::stdio::dup2_stderr;
     use tempfile::TempDir;
@@ -1425,6 +1544,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":@INFO@}'"#;
                 cwd: PathBuf::from("/srv/\x1b'; reboot #"),
                 config: StartConfig::default(),
                 draft: Draft::default(),
+                input: None,
                 has_messages: is_worth_a_return,
                 is_worth_a_return,
             }],

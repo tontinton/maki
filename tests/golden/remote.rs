@@ -94,6 +94,14 @@ echo "@ASKS@" >/dev/tty
 exec sleep 1000
 "#;
 const ASKS_PLACEHOLDER: &str = "@ASKS@";
+/// What [`FAKE_SSH`] does at its gate to log in by a password, and to refuse a login that
+/// nobody is there for.
+const TAKES_A_PASSWORD: &str = r#"stty -echo </dev/tty
+echo "@ASKS@" >/dev/tty
+read -r _ </dev/tty
+stty echo </dev/tty"#;
+const REFUSES: &str = "echo 'me@box: Permission denied (publickey,password).' >&2; exit 255";
+const NEW_EXTENSION: &str = "new";
 const LINKS_PLACEHOLDER: &str = "@LINKS@";
 const BANNER_PLACEHOLDER: &str = "@BANNER@";
 const GATE_PLACEHOLDER: &str = "#GATE#";
@@ -168,12 +176,7 @@ impl Remote {
         for path in [&bin, &links] {
             fs::create_dir(path).expect(SETUP_FAILED);
         }
-        let ssh = bin.join(SSH);
-        let script = FAKE_SSH
-            .replace(LINKS_PLACEHOLDER, &links.display().to_string())
-            .replace(BANNER_PLACEHOLDER, BANNER);
-        fs::write(&ssh, script).expect(SETUP_FAILED);
-        fs::set_permissions(&ssh, Permissions::from_mode(EXECUTABLE_MODE)).expect(SETUP_FAILED);
+        put_ssh(dir.path(), GATE_PLACEHOLDER);
         symlink(BINARY, bin.join(MAKI)).expect(SETUP_FAILED);
         let inherited = env::var_os(PATH_VAR).unwrap_or_default();
         let path = env::join_paths(iter::once(bin).chain(env::split_paths(&inherited)))
@@ -226,6 +229,17 @@ impl Remote {
         fs::write(ssh, ASKING_SSH.replace(ASKS_PLACEHOLDER, asks)).expect(SETUP_FAILED);
     }
 
+    /// From the next dial on, as for a key that is gone while the link was up.
+    pub fn refuses_each_login(&self) {
+        put_ssh(self.dir.path(), REFUSES);
+    }
+
+    /// The next ssh `asks` on the terminal, and takes whatever is typed.
+    pub fn takes_a_password(&self, asks: &str) {
+        let gate = TAKES_A_PASSWORD.replace(ASKS_PLACEHOLDER, asks);
+        put_ssh(self.dir.path(), &gate);
+    }
+
     /// ssh goes no further than its banner until somebody writes a line to what this returns.
     pub fn waits_at_the_banner(&self) -> PathBuf {
         let gate = self.dir.path().join(GATE_FILE);
@@ -276,6 +290,23 @@ impl Drop for Remote {
             let _ = kill_process(pid, Signal::KILL);
         }
     }
+}
+
+/// The fake ssh, with what it does ahead of its login. In place of the one before in one step,
+/// as the shell of a link that is up still reads that.
+fn put_ssh(dir: &Path, gate: &str) {
+    let script = FAKE_SSH
+        .replace(
+            LINKS_PLACEHOLDER,
+            &dir.join(LINKS_DIR).display().to_string(),
+        )
+        .replace(BANNER_PLACEHOLDER, BANNER)
+        .replace(GATE_PLACEHOLDER, gate);
+    let ssh = dir.join(BIN_DIR).join(SSH);
+    let new = ssh.with_extension(NEW_EXTENSION);
+    fs::write(&new, script).expect(SETUP_FAILED);
+    fs::set_permissions(&new, Permissions::from_mode(EXECUTABLE_MODE)).expect(SETUP_FAILED);
+    fs::rename(new, ssh).expect(SETUP_FAILED);
 }
 
 fn shell_quoted(value: &str) -> String {

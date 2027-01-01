@@ -1,5 +1,6 @@
 //! What the user types while the host opens the session the tab goes to, as for `/new` and
-//! `/fork`, and what the tab of a session gets that takes the place of one whose host ended.
+//! `/fork`, and what the tab of a session gets that takes the place of one whose host ended or
+//! was dialed anew.
 
 use std::mem;
 
@@ -18,6 +19,25 @@ const STILL_OPENING_MSG: &str = "the new session is still on its way";
 pub(crate) const STAYED_MSG: &str = "stayed in this session";
 pub(crate) const HOST_ENDED_MSG: &str =
     "The host ended, and with it all that ran. What waited stands in the input";
+pub(crate) const UNSENT_DRAFT: &str = "Not sent, still in the input";
+
+/// What a tab hands to the one that opens its session again, and no host has for sure.
+#[derive(Clone)]
+pub struct InputLeft {
+    typed: Draft,
+    /// The prompts it sent and heard of no run with.
+    unrun: Vec<(QueueItemId, QueuedMessage)>,
+}
+
+impl InputLeft {
+    /// For the user, if no tab comes that has it in its box.
+    pub(crate) fn note(&self) -> Option<String> {
+        let sent = self.unrun.iter().map(|(_, message)| &*message.text);
+        let texts = sent.chain([&*self.typed.text]);
+        let texts: Vec<&str> = texts.filter(|text| !text.is_empty()).collect();
+        (!texts.is_empty()).then(|| format!("{UNSENT_DRAFT}: {}", texts.join(TEXT_GAP)))
+    }
+}
 
 /// The host opens the session this tab goes to, which takes a round trip at least. What
 /// the user types until then is for that one.
@@ -66,8 +86,18 @@ impl App {
         self.show_notice(HOST_ENDED_MSG.into());
         self.host_windows.copies = mem::take(&mut before.host_windows.copies);
         self.lose_copies();
-        before.set_active_chat(MAIN_CHAT);
-        let typed = before.input_box.swap_draft(Draft::default());
+        self.go_on_from(before.input_left(unrun));
+    }
+
+    /// The input of a tab that goes, with the `unrun` prompts it sent.
+    pub(crate) fn input_left(&mut self, unrun: Vec<(QueueItemId, QueuedMessage)>) -> InputLeft {
+        self.set_active_chat(MAIN_CHAT);
+        let typed = self.input_box.swap_draft(Draft::default());
+        InputLeft { typed, unrun }
+    }
+
+    /// The input goes on as the tab before on this session left it. None of it is sent.
+    pub(crate) fn go_on_from(&mut self, InputLeft { typed, unrun }: InputLeft) {
         // He went on with the draft after the host had stored it.
         if typed.text.contains(self.input_box.buffer.value()) {
             drop(self.input_box.swap_draft(Draft::default()));
@@ -79,18 +109,25 @@ impl App {
     pub(crate) fn take_back(&mut self, unrun: Vec<(QueueItemId, QueuedMessage)>) {
         let items: Vec<QueueItemId> = unrun.iter().map(|(item, _)| item.clone()).collect();
         self.queue.settled(&items);
-        self.set_active_chat(MAIN_CHAT);
-        let typed = self.input_box.swap_draft(Draft::default());
+        let InputLeft { typed, unrun } = self.input_left(unrun);
         self.keep_unrun(unrun, typed);
     }
 
-    /// Puts `unrun` behind what the box holds, less what stands in there or ran after all, and
-    /// `typed` behind that.
-    fn keep_unrun(&mut self, unrun: Vec<(QueueItemId, QueuedMessage)>, typed: Draft) {
+    /// Whether the host has the prompt in its queue, in a run or behind one.
+    fn is_known_there(&self, item: &QueueItemId) -> bool {
+        let mut runs = self.view.root.runs.iter();
+        let mut transcript = self.view.root.transcript.iter();
+        self.view.queue.iter().any(|queued| queued.id == *item)
+            || runs.any(|record| record.cause.items().contains(item))
+            || transcript.any(|told| told.id.0 == item.0)
+    }
+
+    /// Puts `unrun` behind what the box holds, less what stands in there or what the host has
+    /// after all, and `typed` behind that.
+    fn keep_unrun(&mut self, unrun: Vec<(QueueItemId, QueuedMessage)>, mut typed: Draft) {
         let held = self.input_box.buffer.value().to_owned();
         for (item, QueuedMessage { text, images }) in unrun {
-            let mut transcript = self.view.root.transcript.iter();
-            if transcript.any(|told| told.id.0 == item.0) {
+            if self.is_known_there(&item) {
                 continue;
             }
             // The file has none.
@@ -109,17 +146,25 @@ impl App {
         if self.input_box.is_empty() {
             drop(self.input_box.swap_draft(typed));
         } else {
-            if !typed.text.is_empty() && !stands_in(&held, &typed.text) {
-                self.hold(&typed.text);
-                for writer in typed.writers().iter() {
-                    self.input_box.buffer.add_writer(writer);
-                }
+            if stands_in(&held, &typed.text) {
+                typed.text.clear();
             }
-            for image in typed.images {
-                self.input_box.attach_image(image);
-            }
+            self.add_below(typed, Self::hold);
         }
         self.input_box.buffer.move_to_end();
+    }
+
+    /// Joins all of `typed` to what the box holds, its text by `put`.
+    fn add_below(&mut self, typed: Draft, put: fn(&mut Self, &str)) {
+        if !typed.text.is_empty() {
+            put(self, &typed.text);
+            for writer in typed.writers().iter() {
+                self.input_box.buffer.add_writer(writer);
+            }
+        }
+        for image in typed.images {
+            self.input_box.attach_image(image);
+        }
     }
 
     /// Puts `text` behind what the box holds, apart from it.
@@ -150,9 +195,7 @@ impl App {
         };
         if !(left.text.is_empty() && left.images.is_empty()) {
             let typed = self.input_box.swap_draft(left);
-            if !typed.text.is_empty() {
-                self.keep_draft(&typed.text);
-            }
+            self.add_below(typed, Self::keep_draft);
         }
         // The host let go of the plan already, so only this has it carried out.
         if let Some(first) = first {
@@ -210,8 +253,8 @@ impl App {
         }
         if self.input_box.is_empty() {
             drop(self.input_box.swap_draft(typed));
-        } else if !typed.text.is_empty() {
-            self.keep_draft(&typed.text);
+        } else {
+            self.add_below(typed, Self::keep_draft);
         }
         self.input_box.buffer.move_to_end();
         if submits {

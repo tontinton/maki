@@ -22,8 +22,8 @@ use tracing::{debug, warn};
 
 use super::{
     CLOSE, DELETE, DETACH, DROP, Detach, Done, END, EVENT, Event, FILES, INFO, LIST, Listed, OPEN,
-    SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, Tagged, initialize,
-    rpc_error,
+    SEND, SUBSCRIBE, SendParams, Session, StreamTag, Subscribe, Subscribed, TRUST, Tagged,
+    initialize, rpc_error,
 };
 use crate::connection::{
     Connection, Handler, METHOD_NOT_FOUND, Notification, Request, Responder, RpcError, lock,
@@ -180,7 +180,7 @@ impl Handler for Native {
             INFO => request.respond(encode(self.host.info())),
             SEND => self.send(request),
             SUBSCRIBE => self.subscribe(request),
-            OPEN | LIST | DETACH | CLOSE | DELETE | FILES => self.call(request),
+            OPEN | LIST | DETACH | CLOSE | DELETE | FILES | TRUST => self.call(request),
             _ => return Some(request),
         }
         None
@@ -450,6 +450,10 @@ async fn serve(
             Ok((deleted, Drain::Session(session)))
         }
         FILES => Ok((answer(host.files(parse(params)?).await)?, Drain::Nothing)),
+        TRUST => {
+            let Session { session } = parse(params)?;
+            Ok((answer(host.trust(session).await)?, Drain::Nothing))
+        }
         _ => Err(RpcError::new(METHOD_NOT_FOUND, method)),
     }
 }

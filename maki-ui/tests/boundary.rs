@@ -32,7 +32,7 @@ const WHERE_THE_HOST_IS: &[(&str, usize)] = &[
     (".own_host", 22),
     (".client.host", 2),
     (".link.host", 2),
-    ("Needs::OwnHost", 12),
+    ("Needs::OwnHost", 9),
     (".meets(", 4),
 ];
 

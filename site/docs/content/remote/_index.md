@@ -120,7 +120,11 @@ Prompts that wait behind a run show in both too, in the order they run. The queu
 
 If the folder has a `.maki` config and no [trust decision](/docs/folder-trust/) on the host, Maki asks about that before the session starts, on the plain terminal. Over ssh it opens a second connection for the question and a third for the session. So with a password login you type the password up to three times, once per folder. A key in your ssh agent or a `ControlMaster` connection avoids that. After "Not now" or "Never" the session starts without the project config. Without a terminal to ask on, like behind a pipe, it does the same. A [port](#a-port-preview) never asks.
 
-A session never asks about trust once it runs, and neither does a reconnect. When the host leaves project files out because nobody decided yet, the chat names the files. Run `maki trust add` in the folder on the host to load them.
+A session never asks about trust once it runs, and neither does a reconnect. When the host leaves project files out because nobody decided yet, the chat names the files. Type `/trust` to load them. It covers the files the chat named, and not what the project added since. Then the host starts anew, as with `/reload`.
+
+`/reload` has the host end, and your TUI starts the next one, which reads config, plugins and `.env` anew and opens the session again. What you were typing stays in the input. If anything works on the host, also in the session of another client, nothing happens and the chat names what it is. `/reload!` is refused, since others may work there. `maki serve stop` on that machine ends the host whatever it does.
+
+`/cd ../lib` moves the session to another folder. A relative folder starts from the one of the session, and `~` is your home on the host. Each folder has a host of its own, so the TUI steps aside, reaches that host and opens the session there. You can be asked for a login or about trust, as at the start. If the folder does not open, the session stays where it was. All tabs of a TUI share one host, so `/cd` is refused with more than one tab, and while the session works.
 
 `/new` and `/fork` open another session over the same connection. A new session takes the place of the one on screen, which stays on the host. If that one still works, it keeps its tab behind the new one. A fork opens beside it.
 
@@ -142,7 +146,7 @@ A `!` or `!!` command runs on the host, as the user of the host, in the folder o
 
 When the host was stopped or crashed, the TUI starts it again and opens the session by itself. The chat says so. A run that was going is cut off. Prompts that waited are in the input, above what you were typing, and so are those you sent while the host was away. They keep their images. None of them runs until you press `Enter`. If several terminals are on the session, each of them has the prompts that waited, so send them from one.
 
-A queued `/compact` is dropped, and the chat names it, like a `!` command that may have run. `/yolo` and the permission rules of the session are gone with the host. If the next host cannot open the session after ten tries, the chat says why and the input keeps its text.
+A queued `/compact` is dropped, and the chat names it, like a `!` command that may have run. `/yolo` and the permission rules of the session are gone with the host. If the next host cannot open the session after ten tries, or five hosts in a row end within a minute of being asked for it, the chat says why and the input keeps its text.
 
 ### When the link drops
 
@@ -150,9 +154,9 @@ The run goes on in the host. The status bar, which names the host before the fol
 
 A link can also go silent while it stays open, like when ssh stalls. So Maki asks the host for a sign of life every 10 seconds. If no answer comes and nothing arrives from the host for 10 seconds, Maki treats the link as dropped. While a large prompt uploads, for example one with images, Maki waits longer: 1 second more for each 10 kB. An upload needs a link of at least 10 kB per second.
 
-Maki dials again for as long as the TUI runs. Only the first dial can ask you for a password, a second factor or a new host key. Later ones have no terminal and skip `SSH_ASKPASS`, so they need a key that logs in by itself, like one in your ssh agent, or a `ControlMaster` connection that already runs.
+Maki dials again for as long as the TUI runs. Only the first dial can ask you for a password, a second factor or a new host key. The ones it makes by itself have no terminal and skip `SSH_ASKPASS`, so they need a key that logs in by itself, like one in your ssh agent, or a `ControlMaster` connection that already runs.
 
-Maki gives up when ssh refuses the login, when the host takes the login and hangs up five times in a row, or when the host now speaks [another wire](#versions). Then quit, and open the session again.
+Maki gives up when ssh refuses the login, when the host takes the login and hangs up five times in a row, or when the host now speaks [another wire](#versions). The status bar then says `Enter: connect again`. Press `Enter`, and the TUI steps aside and dials as at the start, so ssh can ask for a password. All tabs come back, and what you typed or what was never sent stands in the input. None of it runs until you press `Enter` again. If you stop at the login with `Ctrl+C`, Maki prints what waited and how to come back.
 
 A container has no login, so Maki dials until it is back. On a port Maki gives up when the secret is refused, or when the host fails to start five times in a row.
 
@@ -162,8 +166,7 @@ Maki says so when you try something that does not work on a remote session yet:
 
 | Missing | Instead |
 |---------|---------|
-| `/login`, `/trust`, `/packupdate`, `/packdel` | Run Maki on the host |
-| `/cd`, `/reload` | Quit and open the other folder, or run `maki serve stop` on the host |
+| `/login`, `/packupdate`, `/packdel` | Run Maki on the host |
 | Tiers in `/model`, `/context model` | Run Maki on the host |
 
 The host's plugins run there, and your TUI draws their windows, lists, keymaps, hint lines and commands. Plugins of this machine do not run in a remote session. `@` opens the file picker, without the sources of plugins.
@@ -210,7 +213,7 @@ maki serve secret         # show the secret again
 maki serve secret --new   # make a new one, which revokes the old one
 ```
 
-After `--new` everybody who is connected is out within 2 seconds. Hosts and what runs in them go on, and `maki serve stop` ends those. An open TUI says that the key is another one, and its next start asks for the new secret. Replace the secret on every client at once, because somebody who copied the old key can still pose as this machine to a client that keeps the old secret.
+After `--new` everybody who is connected is out within 2 seconds. Hosts and what runs in them go on, and `maki serve stop` ends those. An open TUI says that the key is another one, and asks for the new secret once you press `Enter` to connect again. Replace the secret on every client at once, because somebody who copied the old key can still pose as this machine to a client that keeps the old secret.
 
 `--new` prints the file it wrote, and the listener prints the file it uses when it starts. If the two differ, the old secret stays valid. This happens under `sudo`, or when your shell sets `XDG_STATE_HOME` and the systemd unit of the listener does not.
 

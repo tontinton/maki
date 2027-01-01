@@ -233,9 +233,11 @@ and `!` of the session until somebody answered, and an editor could not even sho
 **Consequences.**
 - A live host never calls `set_var`.
 - **Nobody asked is a no.** Project files, plugins and `.env` load after a yes in the store,
-  a match of `trust.paths` or `--trust`, and on nothing else. No client can say yes for a
-  host over the wire: the answer lands in the store of the machine, by the card, `/trust` or
-  `maki trust add` there.
+  a match of `trust.paths` or `--trust`, and on nothing else. The answer lands in the store of the
+  machine, by the card, `/trust` or `maki trust add`. Over the wire only `SessionApi::trust` says
+  yes, for a `/trust` that a person typed in a TUI. No plugin, tool or link gets there. It covers
+  the files the session was opened without and no later ones, and counts from the next host on.
+  It gives no new right, as the same person may type `!`.
 - **A host with an open question** runs restricted, and each session it opens says so once to
   the first client with a user, as a `Notice` with the files it left out and `maki trust add`
   (`TrustState::open_notice`). An editor shows it in the chat. A `Never` is not repeated.
@@ -431,7 +433,9 @@ resent after a lost ack, so the key sits on the envelope, not on a few variants.
   (`TabLeft`): by `Resume`, which names no setting and no yolo, or anew under its id with the
   settings of the tab if it never had a message. A yolo goes along then only if the tab heard the
   rules and none of them is a deny of the session. It tries ten times, as the last process may
-  still hold the session for a moment, and then says so and keeps its chat and its input.
+  still hold the session for a moment, and then says so and keeps its chat and its input. So it
+  does after five hosts in a row that were gone within a minute of being asked for the session,
+  which may be what ends them.
 - **What waited stands in the input then.** First what the host tells as the draft (decision 36),
   then each prompt of the tab that never ran, in the order typed, then what the user was typing.
   A prompt never ran if the tab heard of no run with it, the transcript of the next host lacks its
@@ -1134,8 +1138,15 @@ listener in front of the same bridge.
   nobody is banned for knocking. It counts only when ssh exits with 255, one of its own
   lines says so before it was logged in or as its last word, and the host sent nothing.
   Whatever cannot be told apart from a lost link is dialed again. So a run whose login
-  needs a password, from a person, `SSH_ASKPASS` or `sshpass`, does not outlive a drop:
-  the client ends with exit code 1 and the run goes on on the host.
+  needs a password, from a person, `SSH_ASKPASS` or `sshpass`, does not outlive a drop by itself.
+  The run goes on on the host.
+- **Connecting again.** On a link that is gone Enter ends the TUI, and the same process dials with
+  the plain terminal as at its start and opens all tabs again (`Exit::Redial`, `Rounds` in
+  `src/cmd/attach.rs`). A link never asks for anything itself. The next tab puts into its input
+  what the last one had typed or sent, less what the host has by the ids of its queue, its runs and
+  its transcript. Nothing is sent. `/cd` is the same with another target: the host of that folder
+  has to answer before the session is closed on the one before, so an error changes nothing. A
+  host has one folder and a TUI one host, so `/cd` takes a TUI with one tab.
 - **Editors.** `maki acp --attach` serves the sessions of its own folder from that folder's host, and
   relays each other folder to a child of its own, as `maki acp` does. It takes the folders the
   editor sends as they are, so it only reaches this machine. A project on another machine runs its
@@ -2152,9 +2163,9 @@ server for every change of the protocol. maki processes speak the native wire.
 - Once an editor ships v2, port it back from the tag in one go, against the schema of then.
 - A client that asks for v2 or later at `initialize` is answered with v1, and decides whether
   it speaks that.
-- `/reload` and `/login` in the TUI of a remote session say that they are not there.
-  `maki serve stop <folder>` on the host reads config and plugins anew, as the TUI starts the next
-  host of the folder by itself.
+- `/login` in the TUI of a remote session says that it is not there. `/reload` has the host end
+  (`SessionApi::end_if_idle`, by the `EndIfIdle` of `maki/host/status`), and the TUI starts the next
+  one of the folder by its redial. A host with work of anybody stays, and no client can force it.
 - The todo list is in the last `todo_write` call (`ToolOutput::TodoList`).
 
 ## 42. Plugin UI stays in the process of its plugins

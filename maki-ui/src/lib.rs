@@ -39,6 +39,7 @@ pub mod wrap;
 
 mod agent;
 pub use app::host::{OwnHost, PluginEnds};
+pub use app::next::InputLeft;
 pub use app::session::policy as tab_policy;
 mod backend;
 mod event_loop;
@@ -75,6 +76,8 @@ pub struct OpenedTab {
     pub draft: Option<Draft>,
     /// Prompts to send at once.
     pub waiting: Vec<String>,
+    /// See [`TabLeft::input`].
+    pub input: Option<InputLeft>,
 }
 
 impl From<SessionInfo> for OpenedTab {
@@ -84,19 +87,22 @@ impl From<SessionInfo> for OpenedTab {
             session,
             draft: None,
             waiting: Vec::new(),
+            input: None,
         }
     }
 }
 
 /// What opens a tab again once the host of its session went, as at a `/reload` or if another
-/// host ends, see [`TabLeft::reopened`]. A session with messages comes back from its file. One
-/// without has none, so this is all there is.
+/// host ends, or after an [`Exit::Redial`], see [`TabLeft::reopened`]. A session with messages
+/// comes back from its file. One without has none, so this is all there is.
 pub struct TabLeft {
     pub id: MakiId,
     pub cwd: PathBuf,
     pub config: StartConfig,
     /// The input box.
     pub draft: Draft,
+    /// Only of an [`Exit::Redial`]. The session can be live, and its host have some of this.
+    pub input: Option<InputLeft>,
     /// It had one, so its session has a file, unless somebody deleted that.
     pub has_messages: bool,
     /// The user has a reason to open it again. A run may have started with no message told
@@ -127,6 +133,13 @@ pub struct LeftUi {
 }
 
 impl LeftUi {
+    /// What the user has to hear if no UI comes behind this one.
+    pub fn untold(&self) -> impl Iterator<Item = String> {
+        let inputs = self.tabs.iter().filter_map(|tab| tab.input.as_ref());
+        let inputs = inputs.filter_map(InputLeft::note);
+        self.unsent.iter().cloned().chain(inputs)
+    }
+
     /// The tabs the user has a reason to open again, the one on screen first.
     pub fn worth_a_return(&self) -> impl Iterator<Item = &TabLeft> {
         let on_screen = self.focused.min(self.tabs.len());
@@ -143,6 +156,9 @@ pub enum Exit {
     Quit(i32),
     /// The same tabs on a new host and plugins, with these packages if he changed any.
     Reload(Option<PackPlan>),
+    /// The same tabs by a new way to their host, which can ask for a login on the plain
+    /// terminal. With a folder, as he typed it for `/cd`, the only tab goes on in that one.
+    Redial(Option<String>),
 }
 
 /// Width of the controlling terminal, if any. Answers even when stdout is

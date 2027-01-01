@@ -77,6 +77,7 @@ use crate::agent::tui_subscriber;
 use crate::app::tests::enter_runtime;
 use crate::app::{App, Client, QueuedMessage, session};
 use crate::event_loop::open_again;
+use crate::reopen::Lives;
 use crate::storage_writer::StorageWriter;
 use crate::{AppSession, TabLeft};
 
@@ -381,7 +382,13 @@ impl Wire {
             ..app.tab_left()
         };
         let remote = &self.remote;
-        let opened = open_again(Arc::clone(remote) as _, Arc::clone(remote) as _, left).await;
+        let opened = open_again(
+            Arc::clone(remote) as _,
+            Arc::clone(remote) as _,
+            left,
+            Lives::default(),
+        );
+        let opened = opened.await;
         let (first, _) = opened.map_err(|error| error.to_string())?;
         let client = self.laptop.client(self.remote.link());
         let (app, tab) = first.take_over(client, app, &before);

@@ -102,6 +102,18 @@ pub struct Draft {
     writers: Writers,
 }
 
+/// Without its marks, which are a cache that the plugins fill again.
+impl Clone for Draft {
+    fn clone(&self) -> Self {
+        Self {
+            text: self.text.clone(),
+            images: self.images.clone(),
+            marks: Marks::default(),
+            writers: self.writers.clone(),
+        }
+    }
+}
+
 impl Draft {
     pub fn clear_plugin_marks(&mut self, plugin: &str) {
         self.marks.clear_plugin(plugin);

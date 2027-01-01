@@ -292,9 +292,9 @@ async fn serve(mut tab: TabHost, port: Arc<RemotePort>, subscription: Subscripti
     // The draft too is gone with a host that took it.
     let is_lost = port.lost_its_queue();
     let end = match is_lost {
-        _ if starts_over => End::OfHost,
-        true => End::OfSession,
-        false => End::OfTab,
+        _ if starts_over => End::Host,
+        true => End::Session,
+        false => End::Tab,
     };
     tab.settle(end).await;
     if !port.host_ends.load(Ordering::Relaxed) {
@@ -555,7 +555,7 @@ mod tests {
     use maki_config::{
         DEFAULT_INPUT_HISTORY_SIZE, ModelDefaults, UiConfig, install_model_settings,
     };
-    use maki_lua::PackCommand;
+    use maki_lua::{PackCommand, PluginPermissions, PluginReach};
     use maki_protocol::{
         Ask, AskAnswer, AskId, BackgroundTask, CallState, CancelTarget, CommandInfo,
         CommittedMessage, ConfigChange, ContextFill, Cursor, CursorSide, FileSearch, Location,
@@ -591,7 +591,7 @@ mod tests {
     use crate::components::command::BUILTIN_COMMANDS;
     use crate::components::rewind_picker::RewindEntry;
     use crate::components::{
-        Action, ActionDiscriminants, DisplayRole, Needs, Status, buffer_text, key,
+        Action, ActionDiscriminants, DisplayRole, ExitRequest, Needs, Status, buffer_text, key,
     };
     use crate::storage_writer::StorageWriter;
 
@@ -949,6 +949,8 @@ mod tests {
             | Action::ListFiles { .. }
             | Action::Compact(_)
             | Action::Btw(_)
+            | Action::RenewHost { .. }
+            | Action::MoveThere(_)
             | Action::Suspend => false,
         }
     }
@@ -1275,7 +1277,7 @@ mod tests {
                 if command.needs == Needs::OwnHost && is_run && (command.bang || !bang) {
                     assert_eq!(there.flash(), NOT_HERE_MSG, "{name}");
                     assert!(actions.is_empty(), "{name}");
-                    assert_eq!(there.app.exit_request, crate::components::ExitRequest::None);
+                    assert_eq!(there.app.exit_request, ExitRequest::None);
                 }
                 assert_eq!(there.files(), 0, "{name} {args} {WRONG_MACHINE}");
             }
@@ -1810,7 +1812,7 @@ mod tests {
         assert_eq!(there.posts(), [Command::Background { call }]);
         let (updates, _heard) = unbounded_channel();
         let mut tab = TabHost::new((there.feed, there.posted), updates);
-        tab.settle(End::OfTab).await;
+        tab.settle(End::Tab).await;
         let _ = there.app.tick();
         assert_eq!(there.app.flash_text(), Some(told));
     }
@@ -1963,6 +1965,8 @@ mod tests {
             Action::EditInputInEditor,
             Action::Btw(name()),
             Action::PreparePack(PackCommand::parse("/packupdate", "", false).unwrap()),
+            Action::RenewHost { trusts: true },
+            Action::MoveThere(name()),
             Action::Suspend,
         ]
     }
@@ -2048,12 +2052,126 @@ mod tests {
         let gone = LinkState::Gone(refused(REASON));
         there.link.send_replace(gone);
         let screen = there.screen();
-        assert!(screen.contains("box is gone for good"), "{screen}");
+        assert!(
+            screen.contains("box is gone. Enter: connect again"),
+            "{screen}"
+        );
         assert!(there.run("/new", "").is_empty());
-        assert!(there.flash().contains("quit"), "{}", there.flash());
+        assert!(there.flash().contains("Enter"), "{}", there.flash());
         there.app.lose_session(REASON.into());
         assert!(there.run("/compact", "").is_empty());
-        assert!(there.flash().contains("quit"), "{}", there.flash());
+        assert!(there.flash().contains("Enter"), "{}", there.flash());
+    }
+
+    /// It takes the plain terminal, so nothing of it happens by itself. What he typed stays.
+    #[test_case("", ExitRequest::Redial(None) ; "with_nothing_typed")]
+    #[test_case(PROMPT, ExitRequest::Redial(None) ; "with_a_prompt")]
+    #[test_case(SHOWN_LINE, ExitRequest::Redial(None) ; "with_a_shell_line")]
+    #[test_case("exit", ExitRequest::Success ; "a_quit_is_one")]
+    fn enter_dials_a_host_that_is_gone(typed: &str, asked: ExitRequest) {
+        let mut there = There::open(view_with(config()));
+        let gone = LinkState::Gone(refused(REASON));
+        there.link.send_replace(gone);
+        there.app.input_box.set_input(typed);
+        assert_eq!(there.app.exit_request, ExitRequest::None);
+
+        let actions = there.app.update(Msg::Key(key(KeyCode::Enter)));
+
+        assert!(matches!(&actions[..], [Action::ManualExit]));
+        let is_kept = asked != ExitRequest::Success;
+        assert_eq!(there.app.exit_request, asked);
+        let boxed = there.app.input_box.buffer.value();
+        assert_eq!(boxed, if is_kept { typed } else { "" });
+    }
+
+    #[test]
+    fn a_reload_a_trust_and_a_cd_go_to_the_host() {
+        let mut there = There::open(view_with(config()));
+        let reload = there.run("/reload", "");
+        assert!(matches!(&reload[..], [Action::RenewHost { trusts: false }]));
+        let trust = there.run("/trust", "");
+        assert!(matches!(&trust[..], [Action::RenewHost { trusts: true }]));
+        let cd = there.run("/cd", "../lib");
+        assert!(matches!(&cd[..], [Action::MoveThere(folder)] if folder == "../lib"));
+
+        assert!(there.run("/reload!", "").is_empty());
+        let said = there.flash();
+        assert!(said.contains("maki serve stop"), "{said}");
+        assert_eq!(there.app.exit_request, ExitRequest::None);
+    }
+
+    /// The host would cut the run, or do late what he asked for long ago.
+    #[test_case(running_call(), LinkState::Up, &["/cd"] ; "at_work")]
+    #[test_case(view_with(config()), LinkState::Down { since: Instant::now(), why: None }, &["/cd", "/reload", "/trust"] ; "out_of_reach")]
+    fn no_host_is_let_go_of_at_a_bad_time(view: SessionView, link: LinkState, commands: &[&str]) {
+        let mut there = There::open(view);
+        there.link.send_replace(link);
+        for command in commands {
+            assert!(there.run(command, "").is_empty(), "{command}");
+            assert!(!there.flash().is_empty(), "{command}");
+        }
+    }
+
+    /// Only the user may say yes, and he may not have read what stands in his input.
+    #[test]
+    fn no_plugin_has_a_folder_trusted_there() {
+        let mut there = There::open(view_with(config()));
+        plugin_writes(&mut there.app, "/trust");
+        assert!(there.app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
+        let reach = PluginReach::new(PluginPermissions::trusted());
+        assert!(there.app.run_cmdline("/trust", 1, &reach).is_err());
+    }
+
+    fn picture() -> ImageSource {
+        ImageSource::new(ImageMediaType::Png, Arc::from(PROMPT))
+    }
+
+    /// Below the draft that the box gets or has by then.
+    #[test_case(true ; "if_he_stays")]
+    #[test_case(false ; "if_he_goes_on")]
+    fn pictures_for_the_next_session_are_not_lost(stays: bool) {
+        let view = SessionView {
+            draft: DRAFT.into(),
+            ..view_with(config())
+        };
+        let mut there = There::open(view.clone());
+        there.app.awaits_next();
+        there.app.input_box.set_input(PROMPT);
+        there.app.input_box.attach_image(picture());
+
+        if stays {
+            there.app.no_next(REASON.into());
+        } else {
+            let typed = there.app.take_typed();
+            there = There::open(view);
+            drop(there.app.go_on_with(None, typed));
+        }
+
+        let boxed = there.app.input_box.swap_draft(Default::default());
+        assert_eq!(boxed.text, format!("{DRAFT}\n{PROMPT}"));
+        assert_eq!(boxed.images.len(), 1);
+    }
+
+    /// The way there was gone, and the session went on. The next tab finds it live.
+    #[test]
+    fn a_prompt_the_host_has_queued_is_not_in_the_box() {
+        let mut before = There::open(view_with(config()));
+        let item = QueueItemId(PROMPT.into());
+        let queued = QueueItem {
+            id: item.clone(),
+            by: None,
+            work: QueuedWork::Compact { instructions: None },
+            steer: false,
+        };
+        let mut next = There::open(SessionView {
+            queue: vec![queued],
+            ..view_with(config())
+        });
+        let unrun = [unrun(PROMPT), unrun(NEXT_PROMPT)].concat();
+
+        next.app.go_on_from(before.app.input_left(unrun));
+
+        assert_eq!(next.app.input_box.buffer.value().trim_end(), NEXT_PROMPT);
     }
 
     /// What ssh or the host says can be of any length.
