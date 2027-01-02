@@ -670,6 +670,141 @@ fn tick_drains_the_highlight_worker() {
     );
 }
 
+const FLUSHED_MARKDOWN: &str =
+    "## Plan\n\nSome **bold** and `code`.\n\n```rust\nfn run() {}\n```\n\n- one\n- two\n";
+const FLUSHED_SEEDED: &str = "a flushed reply keeps the lines its stream painted";
+const FLUSHED_USED: &str = "the segment takes the flushed lines once";
+const FLUSHED_MATCHES: &str = "the streamed lines must match the finished render";
+const FLUSHED_FALLBACK: &str = "a reply with a runaway line does not seed a segment";
+const FLUSHED_FULL_LINE: &str = "a finished reply draws a runaway line in full";
+const FLUSHED_UNREVEALED: &str =
+    "a flush before the typewriter caught up still hands its lines over";
+const SEEK_MISMATCH: &str = "a live segment's checkpoints must land where a straight measure lands";
+
+const LIVE_WIDTH: u16 = 79;
+
+fn assistant_panel() -> MessagesPanel {
+    MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test())
+}
+
+fn last_segment_lines(panel: &MessagesPanel) -> Vec<String> {
+    let seg = panel
+        .cache
+        .get(panel.cache.len() - 1)
+        .expect("the message drew a segment");
+    lines_text(seg.lines())
+}
+
+fn lines_text(lines: &[Line<'_>]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect()
+}
+
+/// A reply the typewriter finished revealing hands its streamed lines to the
+/// message, and they are what the finished message would have rendered.
+#[test]
+fn flushed_reply_reuses_the_streamed_render() {
+    let mut streamed = assistant_panel();
+    streamed.streaming_text.set_buffer(FLUSHED_MARKDOWN);
+    render(&mut streamed, 80, 24);
+    streamed.flush();
+    assert_eq!(streamed.flushed_renders.len(), 1, "{FLUSHED_SEEDED}");
+    render(&mut streamed, 80, 24);
+    assert!(streamed.flushed_renders.is_empty(), "{FLUSHED_USED}");
+
+    let mut finished = assistant_panel();
+    finished.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        FLUSHED_MARKDOWN.into(),
+    ));
+    render(&mut finished, 80, 24);
+
+    assert_eq!(
+        last_segment_lines(&streamed),
+        last_segment_lines(&finished),
+        "{FLUSHED_MATCHES}"
+    );
+}
+
+/// Flush usually fires before the typewriter catches up. The stream paints
+/// what it had not shown yet itself, so the message still reuses its lines
+/// and draws the whole reply.
+#[test]
+fn flush_renders_what_the_typewriter_had_not_shown() {
+    let mut panel = assistant_panel();
+    panel.text_delta(FLUSHED_MARKDOWN);
+    panel.flush();
+    assert_eq!(panel.flushed_renders.len(), 1, "{FLUSHED_UNREVEALED}");
+    render(&mut panel, 80, 24);
+    assert!(panel.flushed_renders.is_empty(), "{FLUSHED_USED}");
+
+    let mut finished = assistant_panel();
+    finished.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        FLUSHED_MARKDOWN.into(),
+    ));
+    render(&mut finished, 80, 24);
+    assert_eq!(
+        last_segment_lines(&panel),
+        last_segment_lines(&finished),
+        "{FLUSHED_MATCHES}"
+    );
+}
+
+/// The stream truncates runaway lines, so a reply with one does not reuse the
+/// streamed render: its message draws the whole line.
+#[test]
+fn flushed_reply_with_a_runaway_line_renders_in_full() {
+    let long = "x".repeat(maki_markdown::render::STREAM_MAX_LINE_BYTES + 100);
+    let text = format!("{long}\n");
+    let mut panel = assistant_panel();
+    panel.streaming_text.set_buffer(&text);
+    render(&mut panel, 80, 24);
+    panel.flush();
+    assert!(panel.flushed_renders.is_empty(), "{FLUSHED_FALLBACK}");
+
+    render(&mut panel, 80, 24);
+    let seg = panel.cache.get(panel.cache.len() - 1).expect("a segment");
+    let widest = seg
+        .lines()
+        .iter()
+        .flat_map(|l| l.spans.iter())
+        .map(|s| s.content.len())
+        .max()
+        .unwrap_or_default();
+    assert_eq!(widest, long.len(), "{FLUSHED_FULL_LINE}");
+}
+
+/// A live segment seeks through the rows and checkpoints the stream cache
+/// counted while painting, so those must land where a straight measure lands.
+#[test]
+fn live_segment_seeks_with_the_painted_checkpoints() {
+    let mut text = String::new();
+    for i in 0..300 {
+        text.push_str(&format!("line {i} {}\n", "w".repeat(i % 13)));
+    }
+    let mut panel = assistant_panel();
+    panel.streaming_text.set_buffer(&text);
+    render(&mut panel, 80, 24);
+
+    let seg = panel
+        .cache
+        .get(panel.cache.len() - 1)
+        .expect("the live body drew a segment");
+    let lines: Vec<Line<'static>> = seg.lines().to_vec();
+    let height = seg.height(LIVE_WIDTH);
+    for target in 0..=height {
+        let mut walk = seg.rows_from(target, LIVE_WIDTH);
+        let (want_line, want_row) = straight_row_start(&lines, LIVE_WIDTH, target);
+        assert_eq!(walk.line(), want_line, "{SEEK_MISMATCH} at row {target}");
+        if let Some((_, rows)) = walk.next_chunk(0) {
+            assert_eq!(rows.start, want_row, "{SEEK_MISMATCH} at row {target}");
+        }
+    }
+}
+
 #[test]
 fn new_tool_after_in_place_update() {
     let mut panel = panel_with_tools(&[("t1", "bash")]);
@@ -2568,7 +2703,7 @@ fn row_seek_matches_a_straight_measure_at_every_row() {
 
     for target in 0..=height {
         let mut walk = seg.rows_from(target, ROW_WALK_WIDTH);
-        let (want_line, want_row) = straight_row_start(&lines, target);
+        let (want_line, want_row) = straight_row_start(&lines, ROW_WALK_WIDTH, target);
         assert_eq!(walk.line(), want_line, "line covering row {target}");
         assert_eq!(
             want_line.is_none(),
@@ -2585,8 +2720,8 @@ fn row_seek_matches_a_straight_measure_at_every_row() {
 }
 
 /// The line covering {target} and the rows above it, measured from the top.
-fn straight_row_start(lines: &[Line], target: u16) -> (Option<usize>, u16) {
-    let mut measure = wrap::Measure::new(ROW_WALK_WIDTH);
+fn straight_row_start(lines: &[Line], width: u16, target: u16) -> (Option<usize>, u16) {
+    let mut measure = wrap::Measure::new(width);
     let mut row = 0u16;
     for (i, line) in lines.iter().enumerate() {
         let rows = measure.rows(line);

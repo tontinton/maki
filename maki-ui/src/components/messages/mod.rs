@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::scrollbar::{self, ScrollOwner, render_vertical_scrollbar};
-use super::streaming_content::StreamingContent;
+use super::streaming_content::{Painted, StreamingContent};
 use super::thinking;
 use maki_agent::{
     BufWatch, BufferSnapshot, EventSender, ImageSource, InstructionBlock, NO_FILES_FOUND,
@@ -82,6 +82,17 @@ pub struct PromptProgress {
     pub processed: u32,
     pub total: u32,
     pub cache: u32,
+}
+
+/// Lines a stream already painted for the message it flushed into, so that
+/// message's segment starts from them instead of rendering the reply again.
+struct FlushedRender {
+    msg_index: usize,
+    painted: Painted,
+    /// What the lines were painted at, and with: a resize or a theme change
+    /// before the segment is built drops them.
+    width: u16,
+    theme_gen: u64,
 }
 
 pub struct MessagesPanel {
@@ -137,6 +148,9 @@ pub struct MessagesPanel {
     /// Where the streaming segments start. `view` drops and rebuilds them
     /// every frame, so they always sit at the end of the cache.
     live_start: usize,
+    /// Renders left by flushes whose messages have not had their segment
+    /// built yet, oldest first.
+    flushed_renders: VecDeque<FlushedRender>,
 }
 
 impl MessagesPanel {
@@ -188,6 +202,7 @@ impl MessagesPanel {
             session_id: None,
             task_id: None,
             live_start: 0,
+            flushed_renders: VecDeque::new(),
         }
     }
 
@@ -268,11 +283,13 @@ impl MessagesPanel {
         };
         *slot = msg;
         self.cache.clear();
+        self.flushed_renders.clear();
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
         self.messages = msgs;
         self.cache.clear();
+        self.flushed_renders.clear();
         self.expanded_tools.clear();
         self.lua_clicks.clear();
         self.live_bufs.clear();
@@ -749,11 +766,45 @@ impl MessagesPanel {
         self.flush_thinking();
         self.prompt_progress = None;
         if !self.streaming_text.is_empty() {
-            self.messages.push(DisplayMessage::new(
-                DisplayRole::Assistant,
-                self.streaming_text.take_all(),
-            ));
+            let painted = self.streaming_text.flushed_lines(self.viewport_width);
+            let text = self.streaming_text.take_all();
+            let index = self.push(DisplayMessage::new(DisplayRole::Assistant, text));
+            self.seed_flushed_render(index, painted);
         }
+    }
+
+    /// Hands the message at {index} the lines the stream painted for it, so
+    /// its segment does not render the reply a second time.
+    fn seed_flushed_render(&mut self, index: usize, painted: Option<Painted>) {
+        let Some(painted) = painted else {
+            return;
+        };
+        self.flushed_renders.push_back(FlushedRender {
+            msg_index: index,
+            painted,
+            width: self.viewport_width,
+            theme_gen: theme::generation(),
+        });
+    }
+
+    /// The painted lines a flush left for message {index}, when the width and
+    /// palette still match what they were painted for.
+    fn take_flushed_render(&mut self, index: usize) -> Option<FlushedRender> {
+        while self
+            .flushed_renders
+            .front()
+            .is_some_and(|render| render.msg_index < index)
+        {
+            self.flushed_renders.pop_front();
+        }
+        let ready = self.flushed_renders.front()?;
+        if ready.msg_index != index
+            || ready.width != self.viewport_width
+            || ready.theme_gen != theme::generation()
+        {
+            return None;
+        }
+        self.flushed_renders.pop_front()
     }
 
     fn layout(&self) -> Layout<'_> {
@@ -1206,14 +1257,17 @@ impl MessagesPanel {
                         .map(<[_]>::to_vec)
                 },
             );
-            let drawn_collapsed = collapsed.is_some();
-            let lines =
-                collapsed.unwrap_or_else(|| self.streaming_thinking.render_lines(width).to_vec());
-            self.push_live_segment(lines, drawn_collapsed);
+            match collapsed {
+                Some(lines) => self.push_live_segment(lines, true),
+                None => {
+                    let painted = self.streaming_thinking.render_shared(width);
+                    self.push_shared_live_segment(painted, width);
+                }
+            }
         }
         if !self.streaming_text.is_empty() {
-            let lines = self.streaming_text.render_lines(width).to_vec();
-            self.push_live_segment(lines, false);
+            let painted = self.streaming_text.render_shared(width);
+            self.push_shared_live_segment(painted, width);
         }
     }
 
@@ -1221,6 +1275,16 @@ impl MessagesPanel {
         self.cache.push_spacer_if_needed();
         let mut seg = Segment::with_lines(lines, None);
         seg.truncation.output = collapsed;
+        self.cache.push(seg);
+    }
+
+    /// A live body the stream cache painted: the lines stay shared with it and
+    /// its rows and checkpoints come along, so a frame copies and measures
+    /// nothing.
+    fn push_shared_live_segment(&mut self, painted: Painted, width: u16) {
+        self.cache.push_spacer_if_needed();
+        let mut seg = Segment::with_shared_lines(painted.lines, None);
+        seg.set_measured(width, painted.rows, painted.samples);
         self.cache.push(seg);
     }
 
@@ -1537,10 +1601,18 @@ impl MessagesPanel {
         if self.streaming_thinking.is_empty() {
             return;
         }
+        let expanded = mem::take(&mut self.live_thinking_expanded);
+        // A collapsed view draws a header and a tail, not the streamed body,
+        // so only thinking drawn in full hands its lines over.
+        let painted = thinking::tail_rows(self.thinking_lines, expanded)
+            .is_none()
+            .then(|| self.streaming_thinking.flushed_lines(self.viewport_width))
+            .flatten();
         let mut msg =
             DisplayMessage::new(DisplayRole::Thinking, self.streaming_thinking.take_all());
-        msg.thinking_expanded = mem::take(&mut self.live_thinking_expanded);
-        self.messages.push(msg);
+        msg.thinking_expanded = expanded;
+        let index = self.push(msg);
+        self.seed_flushed_render(index, painted);
     }
 
     fn try_toggle_live_thinking(&mut self, pos: ScrollPos) -> bool {
@@ -1670,6 +1742,13 @@ impl MessagesPanel {
             return;
         }
         for i in self.cache.msg_count()..self.messages.len() {
+            if let Some(flushed) = self.take_flushed_render(i) {
+                self.cache.push_spacer_if_needed();
+                let mut seg = Segment::with_shared_lines(flushed.painted.lines, Some(i));
+                seg.set_measured(flushed.width, flushed.painted.rows, flushed.painted.samples);
+                self.cache.push(seg);
+                continue;
+            }
             let msg = &self.messages[i];
 
             if let DisplayRole::Tool(t) = &msg.role {
