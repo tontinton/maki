@@ -11,7 +11,7 @@ use super::super::code_view::SectionFlags;
 use super::super::tool_display::{ElapsedSpan, HighlightRequest, RevealSpan, ToolLines};
 use ratatui::text::{Line, Span};
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
 use std::mem;
 use std::ops::Range;
@@ -44,10 +44,35 @@ pub fn instruction_parent(id: &str) -> Option<&str> {
     id.strip_suffix(INST_SUFFIX)
 }
 
-#[derive(Clone, Copy, Default)]
-struct CachedHeight {
-    at_width: u16,
-    height: u16,
+/// Display rows a segment's lines take at one width, with the row each block
+/// of [`wrap::ROW_SAMPLE_LINES`] lines starts on. Both are built in one pass,
+/// so a total or a seek measures at most one block instead of the whole
+/// segment.
+#[derive(Default)]
+struct Metrics {
+    width: u16,
+    rows: u32,
+    /// `samples[i]` is the row line `i * wrap::ROW_SAMPLE_LINES` starts at.
+    samples: Vec<u32>,
+}
+
+impl Metrics {
+    fn measure(lines: &[Line<'_>], width: u16, body_width: u16) -> Self {
+        let mut measure = wrap::Measure::new(body_width);
+        let mut samples = Vec::with_capacity(lines.len() / wrap::ROW_SAMPLE_LINES + 1);
+        let mut rows = 0u32;
+        for (i, line) in lines.iter().enumerate() {
+            if i.is_multiple_of(wrap::ROW_SAMPLE_LINES) {
+                samples.push(rows);
+            }
+            rows = rows.saturating_add(u32::from(measure.rows(line)));
+        }
+        Self {
+            width,
+            rows,
+            samples,
+        }
+    }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -85,7 +110,7 @@ pub(super) struct Segment {
     /// What a click can expand. On thinking, `output` means it is drawn
     /// collapsed: the click answers what the reader sees, not the config.
     pub truncation: SectionFlags,
-    cached_height: Cell<Option<CachedHeight>>,
+    metrics: RefCell<Option<Metrics>>,
     pending_highlight: Option<u64>,
     highlight_range: Option<(usize, usize)>,
     highlight_key: HighlightKey,
@@ -186,17 +211,24 @@ impl Segment {
     }
 
     pub fn text_height(&self, width: u16) -> u16 {
-        if let Some(c) = self.cached_height.get()
-            && c.at_width == width
-        {
-            return c.height;
+        self.ensure_metrics(width).rows.min(u32::from(u16::MAX)) as u16
+    }
+
+    /// The measured rows at `width`, built on the first ask and kept until the
+    /// lines change or the width does.
+    fn ensure_metrics(&self, width: u16) -> Ref<'_, Metrics> {
+        let current = self
+            .metrics
+            .borrow()
+            .as_ref()
+            .is_some_and(|m| m.width == width);
+        if !current {
+            let fresh = Metrics::measure(&self.lines, width, self.body_width(width));
+            *self.metrics.borrow_mut() = Some(fresh);
         }
-        let h = wrap::total_rows(&self.lines, self.body_width(width));
-        self.cached_height.set(Some(CachedHeight {
-            at_width: width,
-            height: h,
-        }));
-        h
+        Ref::map(self.metrics.borrow(), |slot| {
+            slot.as_ref().expect("metrics were just measured")
+        })
     }
 
     /// Maps a display row (after wrapping) back to the source line index.
@@ -206,14 +238,44 @@ impl Segment {
 
     /// A cursor parked on the source line that covers display row `start_row`.
     pub fn rows_from(&self, start_row: u16, width: u16) -> RowWalk<'_> {
-        let mut walk = RowWalk {
+        let mut measure = wrap::Measure::new(self.body_width(width));
+        let (next_line, row) = self.locate(start_row, width, &mut measure);
+        RowWalk {
             lines: &self.lines,
-            measure: wrap::Measure::new(self.body_width(width)),
-            next_line: 0,
-            row: 0,
+            measure,
+            next_line,
+            row,
+        }
+    }
+
+    /// The line covering {target} and the rows above it, started from the last
+    /// checkpoint before it, so at most one block of lines is measured.
+    fn locate(&self, target: u16, width: u16, measure: &mut wrap::Measure) -> (usize, u16) {
+        let metrics = self.ensure_metrics(width);
+        let target = u32::from(target);
+        if target >= metrics.rows {
+            return (
+                self.lines.len(),
+                metrics.rows.min(u32::from(u16::MAX)) as u16,
+            );
+        }
+        let (mut line, mut row) = match metrics
+            .samples
+            .partition_point(|&r| r <= target)
+            .checked_sub(1)
+        {
+            Some(block) => (block * wrap::ROW_SAMPLE_LINES, metrics.samples[block]),
+            None => (0, 0),
         };
-        walk.seek(start_row);
-        walk
+        while let Some(l) = self.lines.get(line) {
+            let rows = u32::from(measure.rows(l));
+            if row + rows > target {
+                break;
+            }
+            row += rows;
+            line += 1;
+        }
+        (line, row.min(u32::from(u16::MAX)) as u16)
     }
 
     /// Maps a source line to a 1-based row in the tool's live buffer, or 0
@@ -228,7 +290,7 @@ impl Segment {
     }
 
     fn invalidate_height(&self) {
-        self.cached_height.set(None);
+        *self.metrics.borrow_mut() = None;
     }
 
     pub fn update_spinners(&mut self, span: &Span<'static>) {
@@ -294,6 +356,11 @@ impl Segment {
 
     pub fn reveals_animating(&self) -> bool {
         self.typewriters.values().any(Typewriter::is_animating)
+    }
+
+    /// Whether a highlight the render worker owns has not landed yet.
+    pub fn awaiting_highlight(&self) -> bool {
+        self.pending_highlight.is_some()
     }
 
     /// How long until the elapsed time shown here goes stale: zero once it
@@ -455,18 +522,6 @@ impl<'a> RowWalk<'a> {
             }
         }
         (self.next_line > start).then(|| (&self.lines[start..self.next_line], top..self.row))
-    }
-
-    /// Backs up to the start of the line covering `target`, or off the end.
-    fn seek(&mut self, target: u16) {
-        while let Some(line) = self.lines.get(self.next_line) {
-            let end = self.row.saturating_add(self.measure.rows(line));
-            if end > target {
-                break;
-            }
-            self.next_line += 1;
-            self.row = end;
-        }
     }
 }
 

@@ -7,7 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use maki_agent::permissions::PermissionManager;
-use maki_agent::{McpConfigErrors, McpSnapshotReader, SnapshotSpan, SpanStyle};
+use maki_agent::{
+    AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, SnapshotSpan, SpanStyle,
+};
 use maki_config::{PermissionsConfig, ProjectConfig, SessionDefaults, UiConfig};
 use maki_lua::{
     EventHandle, HintReader, InputEdit, InputRule, InputRulesReader, KeymapReader,
@@ -19,11 +21,21 @@ use ratatui::layout::Rect;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::OpenSession;
-use crate::app::App;
+use crate::app::{App, Msg};
 use crate::components::streaming_content::StreamingContent;
 use crate::components::tool_display::{RoleStyle, assistant_style, thinking_style};
+use crate::components::{DisplayMessage, DisplayRole};
+use crate::repaint::Dirty;
 use crate::storage_writer::StorageWriter;
 use crate::text_buffer::{Decoration, Mark, RuleSet, VirtTextPos};
+
+/// Which side of the transcript a seeded row stands for.
+#[derive(Clone, Copy)]
+pub enum SeedRole {
+    User,
+    Assistant,
+    Thinking,
+}
 
 const CWD: &str = "/tmp";
 const INPUT_HISTORY_SIZE: usize = 100;
@@ -57,6 +69,10 @@ const INSTANT_REVEAL: u64 = 0;
 /// building after the catalogue drops a model. {storage} should be a scratch
 /// dir, because the fresh session takes a claim in it.
 pub fn app(storage: StateDir) -> App {
+    app_with_config(storage, UiConfig::default())
+}
+
+pub fn app_with_config(storage: StateDir, ui_config: UiConfig) -> App {
     let model = Model::from_tier(PROVIDER, ModelTier::Medium).expect("provider has a default");
     let tab = OpenSession::fresh(&model.spec(), CWD, &storage);
     let writer = Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0));
@@ -79,7 +95,7 @@ pub fn app(storage: StateDir) -> App {
         HintReader::empty(),
         InputRulesReader::empty(),
         writer,
-        UiConfig::default(),
+        ui_config,
         SessionDefaults::default(),
         INPUT_HISTORY_SIZE,
         permissions,
@@ -90,6 +106,45 @@ pub fn app(storage: StateDir) -> App {
 
 pub fn input_value(app: &App) -> &str {
     app.input_box.buffer.value()
+}
+
+/// Lands {rows} in the main chat the way a resumed session restores them.
+pub fn seed_history(app: &mut App, rows: Vec<(SeedRole, String)>) {
+    let messages = rows
+        .into_iter()
+        .map(|(role, text)| {
+            let role = match role {
+                SeedRole::User => DisplayRole::User,
+                SeedRole::Assistant => DisplayRole::Assistant,
+                SeedRole::Thinking => DisplayRole::Thinking,
+            };
+            DisplayMessage::new(role, text)
+        })
+        .collect();
+    app.chats[0].load_messages(messages);
+}
+
+/// Rows still waiting on the render worker, so a bench settles them before it
+/// measures steady state.
+pub fn pending_text_renders(app: &App) -> usize {
+    app.chats[0].pending_text_renders()
+}
+
+/// One agent event through the same `Msg` the event loop dispatches.
+pub fn agent_event(app: &mut App, event: AgentEvent) -> Dirty {
+    let envelope = Envelope {
+        event,
+        subagent: None,
+        run_id: app.run_id,
+    };
+    dispatch_msg(app, Msg::Agent(Box::new(envelope)))
+}
+
+/// Every message the loop reads owes a frame: the loop paints after any event
+/// it woke for.
+pub fn dispatch_msg(app: &mut App, msg: Msg) -> Dirty {
+    let _ = app.update(msg);
+    Dirty::YES
 }
 
 /// Lands the text the way history recall does, with the cursor parked at

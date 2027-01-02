@@ -12,6 +12,10 @@ use ratatui::buffer::CellWidth;
 use ratatui::style::Style;
 use ratatui::text::Line;
 
+/// Every how many lines a row index keeps a checkpoint. A seek measures at
+/// most this many lines, and the index costs one `u32` per block.
+pub(crate) const ROW_SAMPLE_LINES: usize = 32;
+
 /// Why a row ended: `Word` when the renderer swallowed whitespace at the
 /// boundary, `Char` when the break cut through a word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

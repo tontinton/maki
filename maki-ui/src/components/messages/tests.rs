@@ -2551,6 +2551,53 @@ fn row_walk_seeks_to_the_line_covering_a_row(row: u16) -> Option<(usize, Range<u
     Some((line, walk.next_chunk(1)?.1))
 }
 
+/// A seek starts from the checkpoint before its row; it must land where a
+/// straight measure from the top lands, at every addressable row.
+#[test]
+fn row_seek_matches_a_straight_measure_at_every_row() {
+    const TALL_LINES: usize = 400;
+    let lines: Vec<Line> = (0..TALL_LINES)
+        .map(|i| Line::from(format!("l{i} {}", "w".repeat(i % 17))))
+        .collect();
+    let seg = Segment::with_lines(lines.clone(), None);
+    let height = seg.height(ROW_WALK_WIDTH);
+    assert!(
+        height as usize > wrap::ROW_SAMPLE_LINES * 4,
+        "fixture must span several checkpoints, height {height}"
+    );
+
+    for target in 0..=height {
+        let mut walk = seg.rows_from(target, ROW_WALK_WIDTH);
+        let (want_line, want_row) = straight_row_start(&lines, target);
+        assert_eq!(walk.line(), want_line, "line covering row {target}");
+        assert_eq!(
+            want_line.is_none(),
+            target == height,
+            "only past the last row is off the end"
+        );
+        if let Some((_, rows)) = walk.next_chunk(0) {
+            assert_eq!(
+                rows.start, want_row,
+                "start row of the line covering {target}"
+            );
+        }
+    }
+}
+
+/// The line covering {target} and the rows above it, measured from the top.
+fn straight_row_start(lines: &[Line], target: u16) -> (Option<usize>, u16) {
+    let mut measure = wrap::Measure::new(ROW_WALK_WIDTH);
+    let mut row = 0u16;
+    for (i, line) in lines.iter().enumerate() {
+        let rows = measure.rows(line);
+        if row.saturating_add(rows) > target {
+            return (Some(i), row);
+        }
+        row = row.saturating_add(rows);
+    }
+    (None, row)
+}
+
 /// Chunking is only invisible to the copy path if the pieces tile the segment:
 /// contiguous rows, each source line in exactly one piece, every row down to
 /// the last covered. No row budget may change that, not even one too small to
