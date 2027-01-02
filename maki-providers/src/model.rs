@@ -1262,9 +1262,9 @@ impl Model {
             return Self::from_tier(slug, tier);
         }
         // One providers.toml read, three answers: a model declared at this tier,
-        // the provider exists but declares nothing here (inherit the base
-        // protocol default under the custom slug, keeping its tier and pricing),
-        // or no such provider.
+        // the provider exists but declares no model of its own (inherit the
+        // base protocol default under the custom slug, keeping its tier and
+        // pricing), or no such provider.
         match custom::resolve_tier(slug, tier) {
             custom::TierLookup::Model(model) => return Ok(model),
             custom::TierLookup::NoModelForTier(base) => {
