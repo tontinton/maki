@@ -2531,6 +2531,9 @@ mod tests {
         assert!(!assemble(PromptId::Research, &slots, "").contains("never lands"));
     }
 
+    const HINTS_GUARD: Duration = Duration::from_secs(30);
+    const HINTS_NEVER_CAME: &str = "a hint that parks holds up the start of a run";
+
     /// Content callbacks receive the session whose prompt is built, not the
     /// focused tab.
     #[tokio::test]
@@ -2561,6 +2564,33 @@ mod tests {
             contents(&unnamed, PromptId::System, Slot::ToolUsage),
             ["no session"]
         );
+    }
+
+    /// The run of the user waits for all of them. The loop that serves the plugins has to
+    /// start the timer meanwhile.
+    #[test_case("maki.async.sleep(3600000)", &["sound"] ; "one_that_hangs_costs_its_own_words")]
+    #[test_case("maki.async.await(1, function(done) maki.defer_fn(done, 1) end)", &["late", "sound"] ; "one_that_waits_for_a_timer")]
+    fn a_hint_callback_that_parks_holds_up_no_run(park: &str, expected: &[&str]) {
+        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        for (plugin, first, words) in [("a_parks", park, "late"), ("b_sound", "", "sound")] {
+            let hint = format!(
+                r#"
+                maki.api.register_prompt_hint({{
+                    slot = "tool_usage",
+                    content = function()
+                        {first}
+                        return "{words}"
+                    end,
+                }})
+                "#
+            );
+            host.load_source(plugin, &hint).unwrap();
+        }
+        let handle = host.event_handle();
+        let collected = async { timeout(HINTS_GUARD, handle.collect_prompt_slots(None)).await };
+        let slots = runtime().block_on(collected).expect(HINTS_NEVER_CAME);
+        let words = contents(&slots, PromptId::System, Slot::ToolUsage);
+        assert_eq!(words, expected);
     }
 
     #[test]

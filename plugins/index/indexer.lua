@@ -1,11 +1,11 @@
 local FIELD_TRUNCATE_THRESHOLD = 8
 local LINE_WRAP_THRESHOLD = 120
 local MAX_INT = math.maxinteger or (2 ^ 53)
-local PARSE_ERROR_NOTE = "[no entries: file has syntax errors - use the read tool instead]"
-local NO_ENTRIES_NOTE = "[no entries: nothing to index in this file - use the read tool instead]"
+local PARSE_ERROR_NOTE = "[no entries: file has syntax errors - read the file instead]"
+local NO_ENTRIES_NOTE = "[no entries: nothing to index in this file - read the file instead]"
 local LANGUAGES_SLOT = "index.languages"
 local UNSUPPORTED_FMT =
-  "Unsupported file type: %s. Use the read tool instead. More types: https://maki.sh/docs/language-packs/"
+  "Unsupported file type: %s. Read the file instead. More types: https://maki.sh/docs/language-packs/"
 local NO_EXTENSION = "(no extension)"
 local SPEC_VERSION = 1
 local BAD_VERSION_FMT = LANGUAGES_SLOT .. ": unsupported spec version %s (supported: %d)"

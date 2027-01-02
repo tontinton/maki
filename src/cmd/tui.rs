@@ -17,7 +17,7 @@ use maki_config::{
 };
 use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
 use maki_providers::model::Model;
-use maki_storage::StateDir;
+use maki_storage::{StateDir, eprintln};
 use maki_ui::{OpenSession, RunOutcome};
 
 use crate::cli::Cli;

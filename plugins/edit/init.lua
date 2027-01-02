@@ -23,23 +23,23 @@ local DIFF_OLD = { style = "diff_old", prefix = "- ", sign = "diff_old_sign", nr
 local DIFF_NEW = { style = "diff_new", prefix = "+ ", sign = "diff_new_sign", nr = "diff_new_line_nr" }
 
 local EDIT_LINES_DESCRIPTION =
-  [[Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new_string`. Use empty `new_string` to delete a range. `expect` is the current text of line `start`: line numbers from before your last edit of the file are stale, and a mismatch refuses the edit. Do not use with the batch tool.]]
+  [[Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new_string`. Use empty `new_string` to delete a range. `expect` is the current text of line `start`: line numbers from before your last edit of the file are stale, and a mismatch refuses the edit. Make these calls one at a time.]]
 
 local INSERT_LINES_DESCRIPTION =
-  [[Insert `new_string` after line `line`, or at the top with 0. Only include new lines, never lines already in the file. Do not use with the batch tool.]]
+  [[Insert `new_string` after line `line`, or at the top with 0. Only include new lines, never lines already in the file. Make these calls one at a time.]]
 
 local EDIT_DESCRIPTION = [[Replace an exact string match in a file.
 
 - The old_string must appear exactly once unless replace_all is true.
 - Read the file first to get exact content.
-- When copying text from read output, do NOT include the line number prefix (e.g. `42: `) - only the content after it.
-- Prefer this over write for targeted changes - it uses far fewer tokens.
+- When copying text from numbered output, do NOT include the line number prefix (e.g. `42: `) - only the content after it.
+- Prefer this over a full file write for targeted changes - it uses far fewer tokens.
 - Use this instead of sed or Python for targeted replacements.
 - Use replace_all for renaming across a file.
 ]]
 
 local MULTIEDIT_DESCRIPTION = [[Make multiple find-and-replace edits to a single file atomically.
-Prefer this over edit when making multiple changes to the same file.
+Prefer this over separate edits when making multiple changes to the same file.
 
 - Read the file first to get exact content.
 - old_string must match the file contents exactly, including all whitespace and indentation.

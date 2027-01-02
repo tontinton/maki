@@ -1,4 +1,4 @@
-use maki_storage::stdin;
+use maki_storage::{eprintln, stdin};
 
 use super::callback::{CallbackResult, param, parse_query};
 
