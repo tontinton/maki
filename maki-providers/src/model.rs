@@ -1063,18 +1063,33 @@ impl Model {
 
     /// A provider that knows its own plan speaks through the override: a Codex
     /// subscription bills a flat rate, so there is no fast per-token price to
-    /// read. Everyone else falls back to fast-tier pricing, so capability and
-    /// billing can never disagree. The provider gate keeps that path to
-    /// Anthropic-based providers, resolved through the base spec so oauth
-    /// scripts keep it; Bedrock separately ignores `opts.fast` at request time.
+    /// read. A provider can also declare fast mode for its models, with optional
+    /// id-prefix exclusions and the request hook applying the wire change.
+    /// Everyone else falls back to fast-tier pricing, so capability and billing
+    /// can never disagree. The pricing gate stays on Anthropic-based providers,
+    /// resolved through the base spec so oauth scripts keep it; Bedrock
+    /// separately ignores `opts.fast` at request time.
     pub fn supports_fast(&self) -> bool {
+        let declared = ProviderRegistry::get(&self.provider);
+        if let Some(spec) = declared
+            && spec.supports_fast
+            && spec
+                .fast_exclude_prefixes
+                .iter()
+                .any(|prefix| self.id.starts_with(prefix))
+        {
+            return false;
+        }
         match self.supports_fast_override {
             Some(support) => support == FastSupport::Supported,
             None => {
+                if declared.is_some_and(|spec| spec.supports_fast) {
+                    return true;
+                }
                 self.pricing.fast.is_some()
                     && plugin::native_spec(&self.provider)
                         .or_else(|| ProviderRegistry::for_slug(&self.provider))
-                        .is_some_and(|m| m.slug == FAST_PROVIDER)
+                        .is_some_and(|spec| spec.slug == FAST_PROVIDER)
             }
         }
     }

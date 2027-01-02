@@ -776,6 +776,11 @@ pub fn fetch_provider_usage<'a>(
 ///           out and models without a row. `false` sends no cap.
 ///   `context_window` (integer) Context window for rows that leave it out
 ///           and models without a row.
+///   `supports_fast` (boolean) Let `/fast` select this provider's fast mode
+///           for its models. Requires a `build_body` hook to apply the wire
+///           change. Defaults to `false`.
+///   `fast_exclude_prefixes` (table) Model id prefixes that cannot use fast
+///           mode even when `supports_fast` is true.
 ///   `pricing_schedule` (table) Peak-hour pricing, as
 ///           `{ windows = { { 1, 4 }, ... }, multiplier = 2,
 ///           weekdays_only = true }`. Windows are `{ start, end }` UTC
@@ -853,7 +858,8 @@ pub fn fetch_provider_usage<'a>(
 ///            nothing.
 ///   `build_body` (function) `function(ctx, body, model, opts)` returning
 ///            the body to send. `opts.thinking` is the rendered effort level,
-///            nil when thinking is off. `openai` codecs only.
+///            nil when thinking is off. `opts.fast` is the effective fast
+///            mode. `openai` codecs only.
 ///   `map_error` (function) `function(ctx, status, message)` returning
 ///            `{ status = ..., message = ... }`, or nil to keep the error.
 ///            Retryability follows the returned status.
@@ -1304,7 +1310,12 @@ mod tests {
     #[test]
     fn body_input_is_split_into_the_documented_arguments() {
         let lua = Lua::new();
-        let payload = json!({ "body": { "stream": true }, "model": "m-1", "thinking": "high" });
+        let payload = json!({
+            "body": { "stream": true },
+            "model": "m-1",
+            "thinking": "high",
+            "fast": true,
+        });
         let args = args_for(&lua, HookSlot::BuildBody, payload);
 
         assert_eq!(args.len(), 4);
@@ -1314,6 +1325,7 @@ mod tests {
         assert_eq!(args[2].as_string().unwrap().to_string_lossy(), "m-1");
         let opts = args[3].as_table().unwrap();
         assert_eq!(opts.get::<String>("thinking").unwrap(), "high");
+        assert!(opts.get::<bool>("fast").unwrap());
     }
 
     /// Every hook gets the same `ctx`, and only the two the cli runs can talk

@@ -1918,6 +1918,7 @@ impl From<ThinkingConfig> for StoredThinking {
 pub struct RequestOptions {
     pub thinking: ThinkingConfig,
     /// Raw user preference, reconciled by [`RequestOptions::clamped`] before use.
+    /// Provider `build_body` hooks see the effective value.
     pub fast: bool,
     /// Raw user preference like `fast`. Only the Anthropic codec reads it.
     pub display: ThinkingDisplay,

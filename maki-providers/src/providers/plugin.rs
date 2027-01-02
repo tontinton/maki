@@ -40,6 +40,8 @@ use super::{
 mod spec;
 
 const BUILD_BODY_OPTION: &str = "build_body hook";
+const BUILD_BODY_HOOK: &str = "build_body";
+const SUPPORTS_FAST_OPTION: &str = "supports_fast";
 const SYSTEM_PREFIX_OPTION: &str = "system_prefix";
 const OPENAI_OPTION: &str = "openai";
 const SESSION_ID_OPTION: &str = "session_id";
@@ -84,13 +86,15 @@ pub enum AuthPurpose {
 /// The request as it goes on the wire, plus the things a plugin branches on.
 /// `thinking` is rendered text and not structure, because the hook is a
 /// wire-level escape hatch and not a second place to model effort. `None`
-/// when thinking is off.
+/// when thinking is off. `fast` is the effective mode after the model's
+/// capability gate.
 #[derive(Serialize)]
 pub struct BodyInput {
     pub body: Value,
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    pub fast: bool,
     /// The [`ModelInfo::extra`] this slug's `list_models` attached to the
     /// model, absent when discovery said nothing about it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -214,6 +218,13 @@ pub struct ProviderDecl {
     )]
     pub max_output_tokens: Option<Option<u32>>,
     pub context_window: Option<u32>,
+    /// Whether this provider's models can use fast mode. Requires a `build_body`
+    /// hook to apply the wire-level change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_fast: bool,
+    /// Model id prefixes that cannot use fast mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fast_exclude_prefixes: Vec<String>,
     /// For a provider whose rates move with the clock. The model rows quote
     /// the rates outside its windows.
     pub pricing_schedule: Option<PricingSchedule>,
@@ -358,6 +369,12 @@ pub enum RegisterError {
         slug: String,
         option: &'static str,
         target: String,
+    },
+    #[error("provider '{slug}': {option} requires a {hook} hook")]
+    RequiresHook {
+        slug: String,
+        option: &'static str,
+        hook: &'static str,
     },
 }
 
@@ -742,6 +759,16 @@ fn target_of(decl: &ProviderDecl, hooks: &ProviderHooks) -> Result<Target, Regis
     };
     if hooks.build_body.is_some() && !honours_build_body(target) {
         return Err(unsupported(BUILD_BODY_OPTION));
+    }
+    if decl.supports_fast && !honours_build_body(target) {
+        return Err(unsupported(SUPPORTS_FAST_OPTION));
+    }
+    if decl.supports_fast && hooks.build_body.is_none() {
+        return Err(RegisterError::RequiresHook {
+            slug: decl.slug.clone(),
+            option: SUPPORTS_FAST_OPTION,
+            hook: BUILD_BODY_HOOK,
+        });
     }
     if decl.system_prefix.is_some() && !honours_system_prefix(target) {
         return Err(unsupported(SYSTEM_PREFIX_OPTION));
@@ -1211,6 +1238,7 @@ impl BodyHook for BodyAdapter {
                 .thinking
                 .is_enabled()
                 .then(|| ctx.opts.thinking.to_string()),
+            fast: ctx.opts.fast && ctx.model.supports_fast(),
             model_info: ctx.discovered.as_ref().and_then(|info| info.extra.clone()),
         })
     }
@@ -1726,7 +1754,7 @@ mod tests {
 
     use super::spec::{UNKNOWN_MODEL_CONTEXT_WINDOW, UNKNOWN_MODEL_MAX_OUTPUT};
     use super::*;
-    use crate::model::{FactSource, ModelTier};
+    use crate::model::{FactSource, FastSupport, ModelTier};
     use crate::model_registry;
     use crate::retry::RetryKind;
     use crate::test_support::{Canned, isolated_home, serve};
@@ -2385,6 +2413,29 @@ mod tests {
             .unwrap();
         let model = Model::from_spec(&format!("{SLUG}/{fast_id}")).unwrap();
         assert!(model.supports_fast());
+    }
+
+    #[test_case(MODEL_ID, true ; "ordinary_model")]
+    #[test_case("infinite:small", false ; "infinite_alias")]
+    #[test_case("fast:infinite:small", false ; "fast_prefixed_infinite_alias")]
+    fn a_declaration_fast_support_and_exclusions(id: &str, supported: bool) {
+        const SLUG: &str = "fast-declared";
+        let mut reg = registration(SLUG);
+        reg.decl.supports_fast = true;
+        reg.decl.fast_exclude_prefixes = vec!["infinite:".into(), "fast:infinite:".into()];
+        reg.hooks.build_body = Some(Arc::new(PanicHook));
+        register_loaded(reg).unwrap();
+
+        let mut model = Model::from_spec(&format!("{SLUG}/{id}")).unwrap();
+        assert_eq!(model.supports_fast(), supported);
+        assert!(model.pricing.fast.is_none());
+        if !supported {
+            model.supports_fast_override = Some(FastSupport::Supported);
+            assert!(
+                !model.supports_fast(),
+                "an override must not bypass the exclusion"
+            );
+        }
     }
 
     /// Listing one model under a `base` overrides that model alone. Every
@@ -3271,6 +3322,11 @@ mod tests {
         reg.decl.openai = Some(OpenAiWire::default());
     }
 
+    fn fast_on_anthropic(reg: &mut Registration) {
+        reg.decl.codec = Some(Protocol::Anthropic);
+        reg.decl.supports_fast = true;
+    }
+
     /// A chat-only field of the `openai` table, on the responses codec, which
     /// honours only `thinking` and `thinking_overrides`.
     fn openai_wire_chat_field_on_responses(reg: &mut Registration) {
@@ -3354,6 +3410,7 @@ mod tests {
     #[test_case(no_net_hosts, |e| matches!(e, RegisterError::NoNetHosts(_)) ; "net_hosts_empty")]
     #[test_case(outside_a_load, |e| matches!(e, RegisterError::Closed(_)) ; "registration_outside_a_load")]
     #[test_case(body_hook_on_anthropic, |e| matches!(e, RegisterError::Unsupported { .. }) ; "build_body_needs_an_openai_codec")]
+    #[test_case(fast_on_anthropic, |e| matches!(e, RegisterError::Unsupported { option, .. } if *option == SUPPORTS_FAST_OPTION) ; "supports_fast_needs_an_openai_codec")]
     #[test_case(openai_wire_on_anthropic, |e| matches!(e, RegisterError::Unsupported { option, .. } if *option == OPENAI_OPTION) ; "openai_table_needs_the_openai_codec")]
     #[test_case(openai_wire_chat_field_on_responses, |e| matches!(e, RegisterError::Unsupported { option, .. } if *option == OPENAI_OPTION) ; "responses_codec_refuses_chat_only_fields")]
     #[test_case(openai_wire_custom_effort_field_on_responses, |e| matches!(e, RegisterError::Unsupported { option, .. } if *option == OPENAI_OPTION) ; "responses_codec_refuses_a_custom_effort_field")]
@@ -3373,6 +3430,24 @@ mod tests {
         mutate(&mut reg);
         let error = register(reg, DeclAuthority::Bundled, &[]).unwrap_err();
         assert!(expected(&error), "{error}");
+        commit_load();
+    }
+
+    #[test]
+    fn supports_fast_without_a_body_hook_names_the_missing_hook() {
+        const SLUG: &str = "fast-without-body";
+        begin_load();
+        let mut reg = registration(SLUG);
+        reg.decl.supports_fast = true;
+        let error = register(reg, DeclAuthority::Bundled, &[]).unwrap_err();
+        assert!(
+            matches!(error, RegisterError::RequiresHook { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("provider '{SLUG}': supports_fast requires a build_body hook")
+        );
         commit_load();
     }
 

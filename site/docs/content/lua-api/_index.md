@@ -4807,7 +4807,7 @@ Requires the `session_settings` [plugin permission](#plugin-permissions).
   - `spec` (`string`) `"provider/id"`, as listed by `available()`.
   - `thinking` (`string|number`) `"off"`, `"adaptive"`, an effort level
     (`"minimal"` to `"max"`), a token budget, or `""` to toggle it on and off.
-  - `fast` (`boolean`) Anthropic fast mode.
+  - `fast` (`boolean`) Provider fast mode where supported.
   - `context_window_override` (`integer|false`) caps this session's context
     window in tokens, so it compacts earlier. `false` or `0` lifts the cap.
     A cap can only lower the window. It is separate from the
@@ -5342,6 +5342,11 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
   out and models without a row. `false` sends no cap.
 - `context_window` (`integer`) Context window for rows that leave it out
   and models without a row.
+- `supports_fast` (`boolean`) Let `/fast` select this provider's fast mode
+  for its models. Requires a `build_body` hook to apply the wire
+  change. Defaults to `false`.
+- `fast_exclude_prefixes` (`table`) Model id prefixes that cannot use fast
+  mode even when `supports_fast` is true.
 - `pricing_schedule` (`table`) Peak-hour pricing, as
   `{ windows = { { 1, 4 }, ... }, multiplier = 2,
   weekdays_only = true }`. Windows are `{ start, end }` UTC
@@ -5419,7 +5424,8 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
   nothing.
 - `build_body` (`function`) `function(ctx, body, model, opts)` returning
   the body to send. `opts.thinking` is the rendered effort level,
-  nil when thinking is off. `openai` codecs only.
+  nil when thinking is off. `opts.fast` is the effective fast
+  mode. `openai` codecs only.
 - `map_error` (`function`) `function(ctx, status, message)` returning
   `{ status = ..., message = ... }`, or nil to keep the error.
   Retryability follows the returned status.

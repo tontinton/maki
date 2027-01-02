@@ -168,7 +168,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     },
     BuiltinCommand {
         name: "/fast",
-        description: "Toggle fast mode (Anthropic Opus or Codex subscription models)",
+        description: "Toggle fast mode (Anthropic Opus API, Codex ChatGPT subscription, or eligible Synthetic plan)",
         max_args: 0,
         bang: false,
         plugin_access: CHANGES_SETTINGS,

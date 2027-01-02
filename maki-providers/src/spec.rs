@@ -55,6 +55,12 @@ pub struct ProviderSpec {
 
     pub family: ModelFamily,
     pub supports_thinking: bool,
+    /// Provider-wide fast mode, independent of per-model fast pricing. A
+    /// plugin declaration also needs a `build_body` hook to apply the wire
+    /// change.
+    pub supports_fast: bool,
+    /// Model id prefixes that cannot use the provider's fast mode.
+    pub fast_exclude_prefixes: &'static [&'static str],
     /// The endpoint honours `defer_loading` and expands `tool_reference`
     /// blocks. A property of the backend, not the protocol, so a slug that
     /// borrows this row's protocol does not inherit it; see

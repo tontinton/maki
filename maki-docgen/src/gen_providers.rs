@@ -438,7 +438,7 @@ Set exactly one of the two. `codec` picks the wire format the API speaks:
 
 Without a `list_models` hook, the provider lists what its codec or base lists, such as `GET /models` for `codec = "openai"`. A `base` also lends its model rows, so a model your `models` table leaves out keeps the base's price, limits and tier.
 
-`family`, `accepts_arbitrary_models`, `max_output_tokens` and `context_window` apply to models without a row, and default to the provider behind the codec or base. `codec = "openai"` defaults to the `gpt` family, so set `family = "generic"` unless the API serves GPT models. Rows that leave out a limit take the provider's.
+`family`, `accepts_arbitrary_models`, `max_output_tokens` and `context_window` apply to models without a row, and default to the provider behind the codec or base. `codec = "openai"` defaults to the `gpt` family, so set `family = "generic"` unless the API serves GPT models. Rows that leave out a limit take the provider's. `supports_fast` declares provider-wide fast mode and requires a `build_body` hook to apply it. `fast_exclude_prefixes` lists model id prefixes that cannot use it.
 
 ### Model rows
 
@@ -480,7 +480,7 @@ Every hook is optional. Without any, the provider reads its key from `api_key_en
 | `login(ctx)` | `maki auth login <slug>` |
 | `logout(ctx)` | `maki auth logout <slug>` |
 
-Each hook gets a [`ctx`](/docs/lua-api/#maki-provider-register) table first, with the slug, the current origin and headers, and a `ctx.get_json` helper. Build URLs from `ctx.base_url`, so they follow a user who points the slug at a gateway.
+Each hook gets a [`ctx`](/docs/lua-api/#maki-provider-register) table first, with the slug, the current origin and headers, and a `ctx.get_json` helper. Build URLs from `ctx.base_url`, so they follow a user who points the slug at a gateway. `build_body` also gets `opts.thinking`, `opts.fast` and `opts.model_info`.
 
 To fail, return `nil, err` with an error from `ctx.get_json` or `maki.provider.http_error`. Maki retries as it would for a built-in provider. If an `auth` hook fails with a 400 or 401, Maki asks the user to log in again.
 

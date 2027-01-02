@@ -27,6 +27,8 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     family: ModelFamily::Generic,
     supports_thinking: true,
     supports_deferred_tools: false,
+    supports_fast: false,
+    fast_exclude_prefixes: &[],
     sends_thinking: |model, choice| LLAMACPP.sends_thinking(model, choice),
     thinking_fields_fallback: |_| LLAMACPP.fields_fallback(),
     accepts_arbitrary_models: true,
