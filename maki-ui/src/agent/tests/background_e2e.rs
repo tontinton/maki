@@ -26,7 +26,7 @@ use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
     StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
-use maki_storage::id::SessionRef;
+use maki_storage::id::{MakiId, SessionRef};
 use serde_json::{Value, json};
 use tokio::runtime::EnterGuard;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -372,25 +372,29 @@ impl World {
         }
     }
 
+    fn chat(&self) -> MakiId {
+        self.handles.mailbox().session_id()
+    }
+
     fn prompt(&self, run_id: u64, text: &str) {
         push_prompt(&self.handles, run_id, text);
     }
 
     /// What the event loop does for an idle chat whose mailbox holds a wake:
-    /// claim it and start a run with the notices as its preamble.
-    fn claim_wake(&self) -> Vec<Message> {
+    /// claim it and start a run without a prompt, which reads the notices.
+    fn claim_wake(&self) -> bool {
         self.handles.mailbox().claim_wake()
     }
 
-    fn start_wake_run(&self, run_id: u64, preamble: Vec<Message>) {
-        assert!(!preamble.is_empty(), "{NO_WAKE}");
+    fn start_wake_run(&self, run_id: u64) {
+        assert!(self.claim_wake(), "{NO_WAKE}");
         self.handles.queue.push(QueueItem::Message(QueuedInput {
             text: String::new(),
             input: AgentInput {
                 message: String::new(),
                 mode: AgentMode::default(),
                 images: Vec::new(),
-                preamble,
+                preamble: Vec::new(),
                 earlier: Vec::new(),
                 thinking: ThinkingConfig::default(),
                 fast: false,
@@ -429,7 +433,10 @@ impl World {
         self.wait_for(
             |event| matches!(event, AgentEvent::ToolMovable { id: movable, movable: true } if movable == id),
         );
-        let answer = self.host.event_handle().request_background(id.to_owned());
+        let answer = self
+            .host
+            .event_handle()
+            .request_background(self.chat(), id.to_owned());
         let outcome = wait_reply(answer, WAIT).expect(NO_OUTCOME);
         assert_eq!(outcome, MoveOutcome::Moved);
     }
@@ -455,7 +462,7 @@ impl World {
     fn finish_moved_call(&self) {
         self.host
             .event_handle()
-            .request_click(PARK_ID.to_owned(), 0);
+            .request_click(self.chat(), PARK_ID.to_owned(), 0);
     }
 
     /// The final reply of the moved call, as its task tab gets it. The chat
@@ -540,7 +547,7 @@ impl World {
 
     #[track_caller]
     fn assert_no_wake_left(&self) {
-        assert!(self.claim_wake().is_empty());
+        assert!(!self.claim_wake());
     }
 }
 
@@ -563,21 +570,20 @@ fn a_moved_call_whose_turn_ends_wakes_the_chat_with_its_result() {
 
     world.finish_moved_call();
     assert_eq!(world.task_done().output.as_text(), FINAL_REPLY);
-    let preamble = world.claim_wake();
-    assert_eq!(preamble.len(), 1);
-    let notice = &preamble[0];
     let text = expected_text(FINAL_REPLY);
     let display = expected_display(FINISHED);
-    assert_eq!(notice.first_text_content(), Some(text.as_str()));
-    assert_eq!(notice.display_text.as_deref(), Some(display.as_str()));
 
-    world.start_wake_run(SECOND_RUN, preamble);
+    world.start_wake_run(SECOND_RUN);
     let wake_request = world.next_request();
     world.wait_idle();
 
     let observations = wake_request.observations();
     assert_eq!(observations.len(), 1);
     assert_eq!(observations[0].first_text_content(), Some(text.as_str()));
+    assert_eq!(
+        observations[0].display_text.as_deref(),
+        Some(display.as_str())
+    );
     assert_append_only(&first, &receipt_request);
     assert_append_only(&receipt_request, &wake_request);
     assert_eq!(
@@ -659,7 +665,10 @@ fn a_task_stopped_by_the_user_is_a_quiet_notice_that_waits_for_the_next_prompt()
     world.wait_idle();
     world.assert_row_moved();
 
-    world.host.event_handle().cancel_plugin_session(PARK_ID);
+    world
+        .host
+        .event_handle()
+        .cancel_plugin_session(world.chat(), PARK_ID);
     assert_eq!(world.task_done().output.as_text(), PARTIAL_OUTPUT);
     world.assert_no_wake_left();
 
@@ -738,9 +747,10 @@ fn esc_leaves_moved_work_running() {
 
     world.finish_moved_call();
     assert_eq!(world.task_done().output.as_text(), FINAL_REPLY);
-    let preamble = world.claim_wake();
-    assert_eq!(preamble.len(), 1);
+    assert!(world.claim_wake(), "{NO_WAKE}");
+    let notices = world.handles.mailbox().drain();
+    assert_eq!(notices.len(), 1);
     let text = expected_text(FINAL_REPLY);
-    assert_eq!(preamble[0].first_text_content(), Some(text.as_str()));
+    assert_eq!(notices[0].first_text_content(), Some(text.as_str()));
     world.assert_no_more_requests();
 }

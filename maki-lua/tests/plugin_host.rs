@@ -4,7 +4,7 @@ mod common;
 
 use maki_lua::test_support::wait_next;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::iter;
 use std::net::TcpListener;
@@ -15,6 +15,7 @@ use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use common::{end_session, poll_until};
+use futures::FutureExt;
 use maki_agent::agent::tool_dispatch;
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
 use maki_agent::prompt::PromptId;
@@ -183,6 +184,72 @@ fn builtin_plugins_prompt(id: PromptId, name: &str) {
     );
 }
 
+/// Names that are also plain words or shell commands (`read`, `task`, `grep`)
+/// only count when the text marks them as a tool.
+fn names_tool(text: &str, tool: &str) -> bool {
+    let only_a_tool = tool.contains('_') || TOOL_ONLY_WORDS.contains(&tool);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let marked = [
+        format!("**{tool}**"),
+        format!("`{tool}` tool"),
+        format!("{tool} tool"),
+    ];
+    let mut listed = text
+        .lines()
+        .filter_map(|line| line.strip_prefix(EFFICIENT_TOOLS_PREFIX))
+        .flat_map(|list| list.trim_end_matches('.').split(", "));
+    listed.any(|name| name == tool)
+        || (only_a_tool && text.split(|c| !is_word(c)).any(|word| word == tool))
+        || marked
+            .iter()
+            .any(|mark| text.to_lowercase().contains(mark.as_str()))
+}
+
+/// Turns each built-in tool off in turn. Neither the prompt nor the other
+/// tools may name one the model does not get.
+#[test_case::test_case(ToolAudience::MAIN, &[PromptId::System, PromptId::Plan] ; "main")]
+#[test_case::test_case(ToolAudience::RESEARCH_SUB, &[PromptId::Research] ; "research")]
+#[test_case::test_case(ToolAudience::GENERAL_SUB, &[PromptId::General] ; "general")]
+fn the_model_only_reads_about_tools_it_gets(audience: ToolAudience, prompts: &[PromptId]) {
+    let (reg, host) = builtins_host();
+    let slots = runtime().block_on(host.event_handle().collect_prompt_slots(None));
+    let registered = reg.names();
+    let mut stray = BTreeSet::new();
+    for off in &registered {
+        let filter = ToolFilter::AllExcept(vec![off.to_string()]);
+        let ctx = DescriptionContext {
+            filter: &filter,
+            audience,
+            workflow: false,
+            mcp: false,
+        };
+        let defs = runtime().block_on(reg.described_definitions(&Vars::new(), &ctx, true, true));
+        let defs = defs.as_array().unwrap();
+        let sent: Vec<String> = defs
+            .iter()
+            .map(|def| def["name"].as_str().unwrap().to_owned())
+            .collect();
+        let slots = slots.for_tools(&reg, &ToolFilter::Only(sent.clone()));
+        let mut texts: Vec<(String, String)> = prompts
+            .iter()
+            .map(|&id| (id.to_string(), slots.render(id, &Vars::new(), "")))
+            .collect();
+        for (name, def) in sent.iter().zip(defs) {
+            let text = format!("{}\n{}", def["description"], def["input_schema"]);
+            texts.push((name.clone(), text));
+        }
+        for missing in registered
+            .iter()
+            .filter(|t| !sent.iter().any(|s| **s == ***t))
+        {
+            for (source, _) in texts.iter().filter(|(_, text)| names_tool(text, missing)) {
+                stray.insert(format!("{source} names {missing}"));
+            }
+        }
+    }
+    assert!(stray.is_empty(), "{stray:#?}");
+}
+
 /// A tool can be registered and still stay invisible to the model, so this
 /// reads the array under a request's filter. No describe fn is asked here.
 fn tool_description(reg: &ToolRegistry, agent: &maki_config::AgentConfig, name: &str) -> String {
@@ -283,6 +350,8 @@ maki.api.register_tool({
 })
 "#;
 
+const EFFICIENT_TOOLS_PREFIX: &str = "Most efficient tools: ";
+const TOOL_ONLY_WORDS: &[&str] = &["bash", "batch", "multiedit", "webfetch", "websearch"];
 const MINIMAL_SCHEMA: &str =
     r#"{ type = "object", properties = {}, additionalProperties = false }"#;
 
@@ -1730,7 +1799,7 @@ fn require_sandbox_escape_blocked() {
     let lua_dir = tmp.path().join("lua");
     std::fs::create_dir_all(&lua_dir).unwrap();
 
-    std::fs::write(tmp.path().join("init.lua"), "require(\"../../escape\")\n").unwrap();
+    std::fs::write(tmp.path().join("init.lua"), "require(\"/etc/escape\")\n").unwrap();
 
     let init_path = tmp.path().join("init.lua");
     let reg = fresh_registry();
@@ -2113,6 +2182,159 @@ assert(g.ok == true)
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_plugin_file(&init_path).unwrap();
+}
+
+fn plugin_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let tmp = tempfile::TempDir::new().unwrap();
+    for (path, source) in files {
+        let path = tmp.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+    tmp
+}
+
+const HELPERS_MODULE: (&str, &str) = ("lua/helpers.lua", "return { name = 'helpers' }\n");
+const SHOUT_MODULE: (&str, &str) = ("lua/tools/shout.lua", "return { name = 'shout' }\n");
+
+/// `late` and `in_comparator` run from `init.lua`, long after `tools.greet`
+/// finished loading, so the caller has to come from the Lua stack and not
+/// from the load in progress. The comparator cannot yield either.
+#[test]
+fn string_require_resolves_from_the_file_that_wrote_it() {
+    let tmp = plugin_tree(&[
+        HELPERS_MODULE,
+        SHOUT_MODULE,
+        (
+            "lua/tools/greet.lua",
+            r#"
+local M = { shout = require("./shout"), helpers = require("../helpers") }
+function M.late()
+    return select(2, pcall(require, "./shout"))
+end
+function M.in_comparator()
+    local seen
+    table.sort({ 2, 1 }, function(a, b)
+        seen = require("./shout")
+        return a < b
+    end)
+    return seen
+end
+return M
+"#,
+        ),
+        (
+            "init.lua",
+            r#"
+local greet = require("@self/lua/tools/greet")
+assert(greet == require("tools.greet"), "the dot name loaded a second copy")
+assert(greet == require("tools/greet"), "the slashed name loaded a second copy")
+assert(greet.shout == require("tools.shout"))
+assert(greet.helpers == require("@self/lua/helpers"))
+assert(greet.late() == greet.shout, tostring(greet.late()))
+assert(greet.in_comparator() == greet.shout)
+"#,
+        ),
+    ]);
+
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_plugin_file(&tmp.path().join("init.lua")).unwrap();
+}
+
+/// A closure outlives the module that made it even when the module's body
+/// then fails, and its requires still belong to that module's file.
+#[test]
+fn string_require_in_a_closure_of_a_failed_module_resolves_from_that_module() {
+    let tmp = plugin_tree(&[
+        SHOUT_MODULE,
+        ("lua/sink.lua", "return {}\n"),
+        (
+            "lua/tools/broken.lua",
+            r#"
+require("../sink").late = function()
+    return require("./shout")
+end
+error("deliberate")
+"#,
+        ),
+        (
+            "init.lua",
+            r#"
+assert(not pcall(require, "tools.broken"))
+assert(require("sink").late() == require("tools.shout"))
+"#,
+        ),
+    ]);
+
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_plugin_file(&tmp.path().join("init.lua")).unwrap();
+}
+
+#[test]
+fn require_cycle_through_both_spellings_returns_the_sentinel() {
+    let tmp = plugin_tree(&[
+        ("lua/cycle/a.lua", "return { b = require('./b') }\n"),
+        ("lua/cycle/b.lua", "return { a = require('cycle.a') }\n"),
+        (
+            "init.lua",
+            "assert(require('@self/lua/cycle/a').b.a == true)\n",
+        ),
+    ]);
+
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_plugin_file(&tmp.path().join("init.lua")).unwrap();
+}
+
+/// `maki.dir_listing` requires its own neighbours by path, so this also
+/// covers a bundled module resolving `./` inside a plugin loaded from disk.
+#[test]
+fn maki_alias_and_dot_name_share_one_module() {
+    let tmp = plugin_tree(&[(
+        "init.lua",
+        r#"
+local color = require("@maki/color")
+assert(type(color) == "table", type(color))
+assert(color == require("maki.color"), "the alias loaded a second copy")
+assert(require("@maki/dir_listing") == require("maki.dir_listing"))
+"#,
+    )]);
+
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_plugin_file(&tmp.path().join("init.lua")).unwrap();
+}
+
+#[test]
+fn package_entrypoint_reaches_its_modules_by_path() {
+    let pkg = plugin_tree(&[
+        HELPERS_MODULE,
+        (
+            "plugin/main.lua",
+            r#"assert(require("../lua/helpers") == require("helpers"))"#,
+        ),
+    ]);
+
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_package(
+        "pathy",
+        pkg.path(),
+        maki_lua::PluginPermissions::trusted(),
+        Default::default(),
+    )
+    .unwrap();
+}
+
+#[test_case::test_case("./lua/helpers", "use '@self/'" ; "dot_slash_in_an_init")]
+#[test_case::test_case("@self/helpers", "resolves outside" ; "beside_the_entry_file")]
+#[test_case::test_case("@std/helpers", "unknown alias" ; "undefined_alias")]
+fn string_require_out_of_reach_is_refused(path: &str, expected: &str) {
+    let init = format!("require(\"{path}\")\n");
+    let tmp = plugin_tree(&[HELPERS_MODULE, ("init.lua", &init)]);
+
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    let err = host
+        .load_plugin_file(&tmp.path().join("init.lua"))
+        .expect_err("the require must fail");
+    assert!(err.to_string().contains(expected), "got: {err}");
 }
 
 #[test]
@@ -2588,22 +2810,24 @@ fn click_until_finished(
     tool: &str,
     click_id: &'static str,
 ) -> String {
+    let chat = MakiId::generate();
     let eh = host.event_handle();
     let entry = reg.get(tool).expect("tool registered");
     let inv = entry.tool.parse(&serde_json::json!({})).expect("parse");
     let worker = std::thread::spawn(move || {
-        let ctx = maki_agent::tools::test_support::stub_ctx_with(
+        let mut ctx = maki_agent::tools::test_support::stub_ctx_with(
             &maki_agent::AgentMode::Build,
             None,
             Some(click_id),
         );
+        ctx.session_id = Some(chat.into());
         runtime().block_on(inv.execute(&ctx)).output
     });
     for _ in 0..500 {
         if worker.is_finished() {
             break;
         }
-        eh.request_click(click_id.to_owned(), 0);
+        eh.request_click(chat, click_id.to_owned(), 0);
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let out = worker.join().expect("worker thread").expect("tool output");
@@ -2733,7 +2957,7 @@ fn barrier(host: &PluginHost) {
     host.load_source("barrier", "").unwrap();
 }
 
-fn warm_restore_item(id: &str, clicks: Vec<usize>) -> maki_lua::RestoreItem {
+fn warm_restore_item(chat: MakiId, id: &str, clicks: Vec<usize>) -> maki_lua::RestoreItem {
     maki_lua::RestoreItem {
         tool: Arc::from(WARM_TOOL_NAME),
         tool_use_id: id.to_owned(),
@@ -2745,7 +2969,7 @@ fn warm_restore_item(id: &str, clicks: Vec<usize>) -> maki_lua::RestoreItem {
         clicks,
         state: None,
         task_id: None,
-        session_id: None,
+        session_id: Some(chat.into()),
         reason: maki_lua::RestoreReason::default(),
     }
 }
@@ -2768,6 +2992,7 @@ fn snapshot_texts(rx: &mut UnboundedReceiver<maki_agent::Envelope>, id: &str) ->
 }
 
 fn warm_ctx(
+    chat: MakiId,
     id: &str,
 ) -> (
     maki_agent::tools::ToolContext,
@@ -2775,11 +3000,12 @@ fn warm_ctx(
 ) {
     let (tx, rx) = unbounded_channel::<maki_agent::Envelope>();
     let event_tx = maki_agent::EventSender::new(tx, 0);
-    let ctx = maki_agent::tools::test_support::stub_ctx_with(
+    let mut ctx = maki_agent::tools::test_support::stub_ctx_with(
         &maki_agent::AgentMode::Build,
         Some(&event_tx),
         Some(id),
     );
+    ctx.session_id = Some(chat.into());
     (ctx, rx)
 }
 
@@ -2804,8 +3030,9 @@ fn exec_warm_tool(
 #[test_case::test_case(true ; "error_finish")]
 fn warm_click_reaches_finished_tool(is_error: bool) {
     const WARM_ID: &str = "warm-click-1";
+    let chat = MakiId::generate();
     let (reg, host) = warm_host(is_error, true);
-    let (ctx, mut rx) = warm_ctx(WARM_ID);
+    let (ctx, mut rx) = warm_ctx(chat, WARM_ID);
     let res = exec_warm_tool(&reg, WARM_TOOL_NAME, &ctx);
     assert_eq!(res.err(), is_error.then(|| WARM_ERROR_OUTPUT.to_owned()));
     let body = recv_live_buf(&mut rx, WARM_ID).expect("live buf published");
@@ -2813,9 +3040,10 @@ fn warm_click_reaches_finished_tool(is_error: bool) {
     let (fb_tx, mut fb_rx) = unbounded_channel();
     let eh = host.event_handle();
     eh.request_click_with_fallback(
+        chat,
         WARM_ID.to_owned(),
         0,
-        warm_restore_item(WARM_ID, vec![0]),
+        warm_restore_item(chat, WARM_ID, vec![0]),
         maki_agent::EventSender::new(fb_tx, 0),
     );
     barrier(&host);
@@ -2827,20 +3055,110 @@ fn warm_click_reaches_finished_tool(is_error: bool) {
     );
 }
 
+/// The reply waits for its dispatcher while the task a handler left behind
+/// repaints the body, like the highlight of a quick bash command. The row keeps
+/// what it is told last, so that has to be the repaint.
+#[test]
+fn a_late_repaint_stands_over_the_body_of_the_reply() {
+    const REPAINT_ID: &str = "repaint-1";
+    const REPAINT_TOOL: &str = "repaint_probe";
+    const PLAIN_LINE: &str = "plain";
+    const COLORED_LINE: &str = "colored";
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "{REPAINT_TOOL}",
+            description = "repaints after its reply",
+            schema = {MINIMAL_SCHEMA},
+            handler = function(input, ctx)
+                local buf = maki.ui.buf()
+                buf:set_lines({{ "{PLAIN_LINE}" }})
+                maki.async.run(function()
+                    buf:set_lines({{ "{COLORED_LINE}" }})
+                end)
+                return {{ llm_output = "done", body = buf }}
+            end
+        }})"#,
+    );
+    host.load_source("repaint_probe_plugin", &src).unwrap();
+    let (ctx, mut rx) = warm_ctx(MakiId::generate(), REPAINT_ID);
+    let tool = &reg.get(REPAINT_TOOL).expect("tool registered").tool;
+    let inv = tool.parse(&json!({})).expect("parse failed");
+
+    let mut call = inv.execute(&ctx);
+    let early = runtime().block_on(async { (&mut call).now_or_never() });
+    barrier(&host);
+    if early.is_none() {
+        runtime().block_on(call).output.expect("the call succeeds");
+    }
+
+    let shown = snapshot_texts(&mut rx, REPAINT_ID);
+    assert_eq!(
+        shown.last().map(String::as_str),
+        Some(COLORED_LINE),
+        "{shown:?}"
+    );
+}
+
+/// The row reads a live buf when it gets to it, and a click can have repainted it
+/// by then. A copy of the body sent after the buf would undo that.
+#[test]
+fn a_click_right_after_the_reply_stands_over_its_body() {
+    const BODY_ID: &str = "body-click-1";
+    const BODY_TOOL: &str = "body_probe";
+    let chat = MakiId::generate();
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "{BODY_TOOL}",
+            description = "replies with a clickable body",
+            schema = {MINIMAL_SCHEMA},
+            handler = function(input, ctx)
+                local buf = maki.ui.buf()
+                buf:set_lines({{ "{WARM_INITIAL_LINE}" }})
+                buf:on("click", function()
+                    buf:set_lines({{ "{WARM_CLICK_LINE}" }})
+                end)
+                return {{ llm_output = "done", body = buf }}
+            end
+        }})"#,
+    );
+    host.load_source("body_probe_plugin", &src).unwrap();
+    let (ctx, mut rx) = warm_ctx(chat, BODY_ID);
+    exec_warm_tool(&reg, BODY_TOOL, &ctx).expect("tool output");
+
+    host.event_handle()
+        .request_click(chat, BODY_ID.to_owned(), 0);
+    barrier(&host);
+
+    let shown = iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|env| match env.event {
+            maki_agent::AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot.text()),
+            maki_agent::AgentEvent::LiveToolBuf { body, .. } => Some(body.take().text()),
+            _ => None,
+        })
+        .last();
+    assert_eq!(shown.as_deref(), Some(WARM_CLICK_LINE));
+}
+
 /// A click that misses both the live and warm maps restores from the
 /// fallback item (replaying its recorded clicks), so an evicted or
 /// desynced warm cache costs latency, never a dropped click.
 #[test]
 fn click_fallback_restores_when_warm_missing() {
     const GONE_ID: &str = "warm-gone-1";
+    let chat = MakiId::generate();
     let (_reg, host) = warm_host(false, true);
     let (tx, mut rx) = unbounded_channel();
 
     let eh = host.event_handle();
     eh.request_click_with_fallback(
+        chat,
         GONE_ID.to_owned(),
         0,
-        warm_restore_item(GONE_ID, vec![0]),
+        warm_restore_item(chat, GONE_ID, vec![0]),
         maki_agent::EventSender::new(tx, 0),
     );
     barrier(&host);
@@ -2857,17 +3175,19 @@ fn click_fallback_restores_when_warm_missing() {
 #[test]
 fn click_fallback_restores_when_warm_buf_has_no_handler() {
     const WARM_ID: &str = "warm-nohandler-1";
+    let chat = MakiId::generate();
     let (reg, host) = warm_host(false, false);
-    let (ctx, mut rx) = warm_ctx(WARM_ID);
+    let (ctx, mut rx) = warm_ctx(chat, WARM_ID);
     exec_warm_tool(&reg, WARM_TOOL_NAME, &ctx).expect("tool output");
     recv_live_buf(&mut rx, WARM_ID).expect("live buf published");
 
     let (fb_tx, mut fb_rx) = unbounded_channel();
     let eh = host.event_handle();
     eh.request_click_with_fallback(
+        chat,
         WARM_ID.to_owned(),
         0,
-        warm_restore_item(WARM_ID, vec![0]),
+        warm_restore_item(chat, WARM_ID, vec![0]),
         maki_agent::EventSender::new(fb_tx, 0),
     );
     barrier(&host);
@@ -2885,18 +3205,19 @@ fn click_fallback_restores_when_warm_buf_has_no_handler() {
 #[test]
 fn restore_evicts_warm_handle() {
     const WARM_ID: &str = "warm-rebaked-1";
+    let chat = MakiId::generate();
     let (reg, host) = warm_host(false, true);
-    let (ctx, mut rx) = warm_ctx(WARM_ID);
+    let (ctx, mut rx) = warm_ctx(chat, WARM_ID);
     exec_warm_tool(&reg, WARM_TOOL_NAME, &ctx).expect("tool output");
     let body = recv_live_buf(&mut rx, WARM_ID).expect("live buf published");
 
     let (tx, _rx) = unbounded_channel();
     let eh = host.event_handle();
     eh.request_restore(
-        warm_restore_item(WARM_ID, Vec::new()),
+        warm_restore_item(chat, WARM_ID, Vec::new()),
         maki_agent::EventSender::new(tx, 0),
     );
-    eh.request_click(WARM_ID.to_owned(), 0);
+    eh.request_click(chat, WARM_ID.to_owned(), 0);
     barrier(&host);
 
     assert_eq!(
@@ -2906,23 +3227,53 @@ fn restore_evicts_warm_handle() {
     );
 }
 
+/// Another chat can have a finished call of the same id.
+#[test]
+fn restore_evicts_the_warm_handle_of_its_own_chat_alone() {
+    const WARM_ID: &str = "call_0";
+    let (reg, host) = warm_host(false, true);
+    let chats = [MakiId::generate(), MakiId::generate()];
+    let bodies = chats.map(|chat| {
+        let (ctx, mut rx) = warm_ctx(chat, WARM_ID);
+        exec_warm_tool(&reg, WARM_TOOL_NAME, &ctx).expect("tool output");
+        recv_live_buf(&mut rx, WARM_ID).expect("live buf published")
+    });
+
+    let (tx, _rx) = unbounded_channel();
+    let eh = host.event_handle();
+    eh.request_restore(
+        warm_restore_item(chats[0], WARM_ID, Vec::new()),
+        maki_agent::EventSender::new(tx, 0),
+    );
+    for chat in chats {
+        eh.request_click(chat, WARM_ID.to_owned(), 0);
+    }
+    barrier(&host);
+
+    assert_eq!(
+        bodies.map(|body| body.read()[0].spans[0].text.clone()),
+        [WARM_INITIAL_LINE, WARM_CLICK_LINE]
+    );
+}
+
 /// Overfilling the cache evicts the oldest entry. Bare clicks (no
 /// fallback) make eviction observable: the evicted tool's click is
 /// dropped while a still-warm one lands.
 #[test]
 fn warm_fifo_evicts_oldest_runtime_side() {
+    let chat = MakiId::generate();
     let (reg, host) = warm_host(false, true);
     let mut bufs = Vec::with_capacity(WARM_TOOL_CAP + 1);
     for i in 0..=WARM_TOOL_CAP {
         let id = format!("t{i}");
-        let (ctx, mut rx) = warm_ctx(&id);
+        let (ctx, mut rx) = warm_ctx(chat, &id);
         exec_warm_tool(&reg, WARM_TOOL_NAME, &ctx).expect("tool output");
         bufs.push(recv_live_buf(&mut rx, &id).expect("live buf published"));
     }
 
     let eh = host.event_handle();
-    eh.request_click("t1".to_owned(), 0);
-    eh.request_click("t0".to_owned(), 0);
+    eh.request_click(chat, "t1".to_owned(), 0);
+    eh.request_click(chat, "t0".to_owned(), 0);
     barrier(&host);
 
     assert_eq!(
@@ -2942,14 +3293,15 @@ fn warm_fifo_evicts_oldest_runtime_side() {
 #[test]
 fn warm_map_cleared_by_load_source() {
     const WARM_ID: &str = "warm-cleared-1";
+    let chat = MakiId::generate();
     let (reg, host) = warm_host(false, true);
-    let (ctx, mut rx) = warm_ctx(WARM_ID);
+    let (ctx, mut rx) = warm_ctx(chat, WARM_ID);
     exec_warm_tool(&reg, WARM_TOOL_NAME, &ctx).expect("tool output");
     let body = recv_live_buf(&mut rx, WARM_ID).expect("live buf published");
 
     barrier(&host);
     let eh = host.event_handle();
-    eh.request_click(WARM_ID.to_owned(), 0);
+    eh.request_click(chat, WARM_ID.to_owned(), 0);
     barrier(&host);
 
     assert_eq!(body.read()[0].spans[0].text, WARM_INITIAL_LINE);
@@ -2961,6 +3313,7 @@ fn warm_map_cleared_by_load_source() {
 fn warm_click_runs_async_jobs() {
     const WARM_ID: &str = "warm-async-1";
     const ASYNC_LINE: &str = "async_appended";
+    let chat = MakiId::generate();
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let src = format!(
@@ -2984,12 +3337,12 @@ fn warm_click_runs_async_jobs() {
     );
     host.load_source("warm_async_plugin", &src).unwrap();
 
-    let (ctx, mut rx) = warm_ctx(WARM_ID);
+    let (ctx, mut rx) = warm_ctx(chat, WARM_ID);
     exec_warm_tool(&reg, "warm_async", &ctx).expect("tool output");
     let body = recv_live_buf(&mut rx, WARM_ID).expect("live buf published");
 
     let eh = host.event_handle();
-    eh.request_click(WARM_ID.to_owned(), 0);
+    eh.request_click(chat, WARM_ID.to_owned(), 0);
     barrier(&host);
 
     let text = body.take().text();
@@ -3003,6 +3356,7 @@ fn warm_click_runs_async_jobs() {
 fn async_run_from_a_handler_outlives_the_call() {
     const CALL_ID: &str = "outlives-1";
     const LATE_LINE: &str = "after_the_reply";
+    let chat = MakiId::generate();
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let src = format!(
@@ -3037,7 +3391,7 @@ fn async_run_from_a_handler_outlives_the_call() {
     );
     host.load_source("late_async_plugin", &src).unwrap();
 
-    let (mut ctx, mut rx) = warm_ctx(CALL_ID);
+    let (mut ctx, mut rx) = warm_ctx(chat, CALL_ID);
     let (_run_trigger, run) = CancelToken::new();
     let call = Arc::new(CallScope::new(CALL_ID.to_owned(), &run));
     ctx.cancel = call.cancel().clone();
@@ -3057,8 +3411,9 @@ fn async_run_from_a_handler_outlives_the_call() {
 #[test]
 fn warm_click_survives_post_completion_cancel() {
     const WARM_ID: &str = "warm-cancel-1";
+    let chat = MakiId::generate();
     let (reg, host) = warm_host(false, true);
-    let (mut ctx, mut rx) = warm_ctx(WARM_ID);
+    let (mut ctx, mut rx) = warm_ctx(chat, WARM_ID);
     let (trigger, token) = maki_agent::CancelToken::new();
     ctx.cancel = token;
     exec_warm_tool(&reg, WARM_TOOL_NAME, &ctx).expect("tool output");
@@ -3066,7 +3421,7 @@ fn warm_click_survives_post_completion_cancel() {
     trigger.cancel();
 
     let eh = host.event_handle();
-    eh.request_click(WARM_ID.to_owned(), 0);
+    eh.request_click(chat, WARM_ID.to_owned(), 0);
     barrier(&host);
 
     assert_eq!(body.read()[0].spans[0].text, WARM_CLICK_LINE);
@@ -9043,7 +9398,7 @@ fn stopping_a_plugin_task_from_the_tab_ends_its_prompt_as_stopped_by_user() {
         .recv_timeout(CANCEL_TEST_TIMEOUT)
         .expect("the prompt must reach its second turn");
 
-    host.event_handle().cancel_plugin_session(&id);
+    host.event_handle().cancel_plugin_session(session, &id);
 
     let ended = call_on_thread(&reg, "await_prompt", CancelToken::none())
         .recv_timeout(CANCEL_TEST_TIMEOUT)

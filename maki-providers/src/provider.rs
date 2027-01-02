@@ -15,7 +15,7 @@ use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::SessionRef;
 
-use crate::model::{Model, ModelInfo};
+use crate::model::{Model, ModelError, ModelInfo, ModelTier};
 use crate::model_registry::{discovery_complete, set_known_models};
 use crate::providers::catalog::{
     ProviderData, available_if_warm, catalog_providers_if_available, shared_catalog, try_create,
@@ -447,6 +447,21 @@ pub fn refresh_model(model: &mut Model, provider: &dyn Provider) {
     }
 }
 
+/// The model a login lands on when its provider names none. It comes out of the
+/// live listing, so a model the provider retired is never picked. Without an
+/// answer the curated default has to do.
+pub async fn login_model(slug: &str, policy: &ModelPolicy) -> Result<String, ModelError> {
+    let owned = slug.to_owned();
+    let listed = match blocking(move || provider_for_slug(&owned, Timeouts::default())).await {
+        Ok(provider) => remember_models(slug, provider.as_ref(), DISCOVERY_WAIT).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = listed {
+        warn!(provider = slug, error = %e, "failed to list models, using static fallback");
+    }
+    Model::from_tier_with_policy(slug, ModelTier::Medium, policy).map(|model| model.spec())
+}
+
 async fn remember_models(
     slug: &str,
     provider: &dyn Provider,
@@ -469,13 +484,20 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::providers::aperture::DEFAULT_PATH_PREFIX;
     use crate::providers::catalog::schema::CatalogProvider as CatalogEntry;
     use crate::providers::catalog::{catalog_provider_if_available, seed_catalog_for_tests};
     use crate::providers::opencode::GO_SLUG;
-    use crate::test_support::isolated_home;
+    use crate::test_support::{Canned, isolated_home, serve};
 
     const SPEC_WITHOUT_THINKING: &str = "copilot";
     const LANDED_SLUG: &str = "ollama";
+    const GATEWAY_SLUG: &str = "aperture";
+    const GATEWAY_MEDIUM: &str = "aperture/acme/middle";
+    const GATEWAY_LISTING: &[Canned] = &[Canned::json(
+        200,
+        r#"{"data":[{"id":"acme/big"},{"id":"acme/middle"},{"id":"acme/small"}]}"#,
+    )];
     const CURATED_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
     const CURATED_SLUG: &str = "zai";
     const UNREGISTERED_SLUG: &str = "no-such-provider";
@@ -597,6 +619,23 @@ mod tests {
                 .unwrap_err();
             assert!(resolve().supports_thinking(), "{NO_ANSWER_KEEPS_LISTING}");
         }
+    }
+
+    #[tokio::test]
+    async fn login_takes_its_model_from_the_listing() {
+        let _home = isolated_home();
+        let (base_url, _requests) = serve(GATEWAY_LISTING);
+        declare(
+            GATEWAY_SLUG,
+            ProviderDef {
+                base_url: base_url.strip_suffix(DEFAULT_PATH_PREFIX).map(Into::into),
+                ..ProviderDef::default()
+            },
+        );
+
+        let spec = login_model(GATEWAY_SLUG, &ModelPolicy::default()).await;
+
+        assert_eq!(spec.unwrap(), GATEWAY_MEDIUM);
     }
 
     #[tokio::test]

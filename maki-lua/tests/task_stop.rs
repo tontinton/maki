@@ -147,7 +147,8 @@ fn park_and_move(
     });
 
     wait_movable(&mut events, id);
-    assert_eq!(request_move(&host.event_handle(), id), MoveOutcome::Moved);
+    let moved = request_move(&host.event_handle(), chat.id, id);
+    assert_eq!(moved, MoveOutcome::Moved);
 
     let receipt = wait_next(&mut receipt_rx, WAIT).unwrap();
     assert!(receipt.backgrounded);
@@ -158,11 +159,8 @@ fn park_and_move(
 /// before the task tab's final reply, so that reply is the signal to look.
 fn next_notice(chat: &Chat, ui: &mut UnboundedReceiver<UiAction>) -> (String, bool) {
     next_task_done(ui);
-    let mut woken = chat.mailbox.claim_wake();
-    let woke = !woken.is_empty();
-    if !woke {
-        woken = chat.mailbox.drain();
-    }
+    let woke = chat.mailbox.claim_wake();
+    let woken = chat.mailbox.drain();
     let notice = woken.first().expect("the notice precedes the final reply");
     (notice.first_text_content().unwrap().to_owned(), woke)
 }
@@ -206,7 +204,7 @@ fn a_user_stop_reaches_the_cancel_hook_as_a_cancel() {
     let chat = chat();
     park_and_move(&reg, &host, &chat, FIRST_ID, true);
 
-    host.event_handle().cancel_plugin_session(FIRST_ID);
+    host.event_handle().cancel_plugin_session(chat.id, FIRST_ID);
 
     let (notice, _) = next_notice(&chat, &mut ui);
     assert!(

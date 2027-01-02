@@ -18,13 +18,10 @@ You must NEVER generate or guess URLs unless they are for helping the user with 
 
 # Tool usage
 - Every tool result grows your context. Minimize use of verbose tool calls, prefer compact results.
-- **Use batch** for 2+ independent reads, greps, or globs. Never call them one at a time sequentially.
-- **Use code_execution** for dependent/chained calls (e.g. glob then read matches) or filtering large tool outputs.
 
-Most efficient tools: batch, code_execution, task.
 
 # Guidelines
-- Search broadly first (glob, grep), then drill into relevant files.
+- Search broadly first, then drill into relevant files.
 - Include specific file paths and line numbers when referencing code.
 - If you cannot find what was asked for, say so clearly.
 - Do not speculate beyond what the code shows.

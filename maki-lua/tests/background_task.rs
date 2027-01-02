@@ -367,7 +367,9 @@ fn a_subagent_asks_for_permission_only_where_the_answer_comes_back(nested: bool)
     } else {
         assert!(result.backgrounded);
         host.wait_permission_request();
-        host.host.event_handle().cancel_plugin_session(CALL_ID);
+        host.host
+            .event_handle()
+            .cancel_plugin_session(chat.id, CALL_ID);
         host.task_done();
     }
 }
@@ -582,7 +584,9 @@ fn a_message_is_refused_by_a_task_the_user_just_stopped() {
     assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
     parked.wait_started();
 
-    host.host.event_handle().cancel_plugin_session(CALL_ID);
+    host.host
+        .event_handle()
+        .cancel_plugin_session(chat.id, CALL_ID);
     assert_refused(&host, chat.id, CALL_ID);
     host.task_done();
 }
@@ -632,7 +636,7 @@ fn a_task_moved_without_allow_background_has_no_message_tool_and_still_reports()
     });
     parked.wait_started();
     assert_eq!(
-        request_move(&host.host.event_handle(), CALL_ID),
+        request_move(&host.host.event_handle(), chat.id, CALL_ID),
         MoveOutcome::Moved
     );
     let result = call.join().expect("task call");
@@ -693,7 +697,7 @@ fn the_tasks_of_a_moved_batch_are_reached_by_the_batchs_id_or_their_own() {
     );
     assert_refused(&host, chat.id, second);
     let notices = poll_until("the stopped subagent never reported", || {
-        Some(chat.mailbox.claim_wake()).filter(|notices| !notices.is_empty())
+        chat.mailbox.claim_wake().then(|| chat.mailbox.drain())
     });
     let [notice] = &notices[..] else {
         panic!("one part notice: {notices:?}");
@@ -775,7 +779,7 @@ fn a_headless_background_task_reports_to_its_chats_stream(background: bool) {
     parked.wait_started();
     if !background {
         assert_eq!(
-            request_move(&host.host.event_handle(), CALL_ID),
+            request_move(&host.host.event_handle(), chat.id, CALL_ID),
             MoveOutcome::Moved
         );
     }
@@ -885,5 +889,7 @@ fn a_headless_background_task_asks_on_its_chats_stream(answerable: bool) {
     let info = asked.expect("the ask names its task");
     assert_eq!(info.parent_tool_use_id, CALL_ID);
     assert!(info.answer_tx.is_some(), "the driver can answer it");
-    host.host.event_handle().cancel_plugin_session(CALL_ID);
+    host.host
+        .event_handle()
+        .cancel_plugin_session(chat.id, CALL_ID);
 }

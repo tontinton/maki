@@ -14,11 +14,11 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::cli::UsagePeriod;
 use maki_providers::{Model, model_cost, settle_session};
-use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::paths::canonicalize_strict;
 use maki_storage::sessions::{SESSIONS_DIR, SessionUsage, StoredTokenUsage, usage_all};
 use maki_storage::usage::{TurnUsage, usage_scan};
+use maki_storage::{StateDir, println};
 
 const HEADERS: [&str; 8] = [
     "PERIOD",

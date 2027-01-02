@@ -51,10 +51,9 @@ use color_eyre::Result;
 use maki_agent::SessionMailbox;
 use maki_agent::session::{StoreError, save_new};
 use maki_lua::PackPlan;
-use maki_storage::StateDir;
-use maki_storage::blocking;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SAVE_FAILED, SessionClaim, SessionError};
+use maki_storage::{StateDir, blocking, eprintln};
 
 /// The tabs keep their own name, but the type is the same one the drivers
 /// persist, by construction rather than by coincidence.

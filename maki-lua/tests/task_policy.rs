@@ -1263,7 +1263,7 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
     });
     assert!(!showed_waiting_row, "a free slot needs no waiting row");
     assert_eq!(
-        request_move(&host.event_handle(), FIRST_CALL_ID),
+        request_move(&host.event_handle(), chat.id, FIRST_CALL_ID),
         MoveOutcome::Moved
     );
     let receipt = first.finish();
@@ -1282,7 +1282,7 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
     assert_eq!(buf_text(&waiting), WAITING_FOR_SLOT);
     wait(&reg, json!({ "acquires": 2 }));
     assert_eq!(
-        request_move(&host.event_handle(), SECOND_CALL_ID),
+        request_move(&host.event_handle(), chat.id, SECOND_CALL_ID),
         MoveOutcome::NoHook
     );
     assert!(second.result.try_recv().is_err());
@@ -1751,7 +1751,8 @@ fn a_stopped_task_leaves_no_files_and_no_hint() {
     let (_trigger, run) = CancelToken::new();
     let _running = hang_in_background(&reg, &chat, &run);
 
-    host.event_handle().cancel_plugin_session(LIVE_CALL_ID);
+    host.event_handle()
+        .cancel_plugin_session(chat.id, LIVE_CALL_ID);
     let (reply, _) = done_text(&task_done(&mut ui, LIVE_CALL_ID));
     assert_eq!(reply.lines().next(), Some(STOPPED_REPLY));
     let left = saved_files(chat.id);

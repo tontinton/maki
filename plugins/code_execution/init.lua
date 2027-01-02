@@ -3,9 +3,9 @@
 -- dispatch live in Rust, which exposes primitives only (`maki.api.get_tools`,
 -- `maki.agent.call_tool`); orchestration policy is here.
 
-local ToolView = require("maki.tool_view")
-local output_limits = require("maki.output_limits")
-local partial = require("maki.partial")
+local ToolView = require("@maki/tool_view")
+local output_limits = require("@maki/output_limits")
+local partial = require("@maki/partial")
 
 local MAX_SCRIPT_LINES = 2000
 local OPEN_READ_CHECK_LINES = 1
@@ -13,7 +13,7 @@ local READ_INPUT_SLOTS = { "tool.read.input", "tool.*.input" }
 local LIST_INPUT_SLOTS = { "tool.list.input", "tool.*.input" }
 local OPEN_READ_HOOKED_ERR = "open() cannot read while a plugin hooks the read tool, call read() instead"
 local INSPECT_HOOKED_ERR = "os and pathlib cannot look at files while a plugin hooks the list tool, call list() instead"
-local MKDIR_BASH_HINT = ", create the directory with the bash tool instead"
+local MKDIR_HINT = ", create the directory with a shell command instead"
 local OPEN_APPEND_UNSUPPORTED_ERR = "open() cannot append because the write tool has no append option"
 local NO_OUTPUT = "(no output)"
 local CANCELLED_ERR = "cancelled"
@@ -35,7 +35,7 @@ local EXCEPTION_LINE = "\n(%S[^\n]*)"
 local TOOLS_MODULE_HINT = "\n\nHint: tools are globals, call them directly. There is no `tools` module."
 local ASYNCIO_HINT = "\n\nHint: asyncio here has only `gather`, `run` and `sleep`."
 local MISSING_MODULE_HINT =
-  "\n\nHint: the sandbox has only part of the stdlib, and what is there can lack arguments. For more, run Python through bash."
+  "\n\nHint: the sandbox has only part of the stdlib, and what is there can lack arguments. For more, run Python in a shell."
 -- Monty only knows a built-in method as part of a call (pydantic/monty#1107),
 -- so `key=d.get` fails as if the method were missing. A method the script does
 -- call is a real mistake, like `.get()` on a tool result, which is a string.
@@ -191,7 +191,7 @@ Use for chained/dependent tool calls and filtering/processing results, e.g. filt
 - All tools are async and return strings: `result = await read(path='file.txt', offset=1, limit=0)`. Parse output yourself.
 - Tool results are complete. Only what you print/return is capped.
 - Concurrency: `a, b = await gather(read(path='a.py', offset=1, limit=0), grep(pattern='x'))`. Pass calls directly, never wrapped in `async def`. A failed call returns `[ERROR] ...` in its slot.
-- Available libs: re, asyncio, sys, os, json, pathlib, base64, collections, csv, dataclasses, datetime, decimal, functools, hashlib, itertools, math, random, statistics, time, tomllib. No other imports, no network access. `open()` works on text files, without `errors=`, and `os`/`pathlib` can stat, list, walk, glob and mkdir.
+- Available libs: re, asyncio, sys, os, json, pathlib, base64, collections, csv, dataclasses, datetime, decimal, functools, hashlib, itertools, math, random, statistics, time, tomllib. No other imports, no network access. `re` has no `subn`. `open()` works on text files, without `errors=`, and `os`/`pathlib` can stat, list, walk, glob and mkdir.
 - Fresh sandbox each run: no state persists between executions.
 - 30s script timeout (`timeout` param); time awaiting tool calls doesn't count.
 - Skip it when a single tool call needs no transformation.
@@ -378,7 +378,7 @@ local function file_access(tools, schemas, ctx)
     files.mkdir = function(path, parents)
       local _, err = ctx:can_write(path)
       if err then
-        return nil, err .. MKDIR_BASH_HINT
+        return nil, err .. MKDIR_HINT
       end
       return maki.fs.mkdir(path, { parents = parents })
     end
@@ -530,6 +530,16 @@ local function restore(input, output, is_error, ctx)
   highlight()
   return buf
 end
+
+maki.api.register_prompt_hint({
+  slot = "tool_usage",
+  content = "- Use **code_execution** for dependent/chained calls or filtering large tool outputs.",
+})
+
+maki.api.register_prompt_hint({
+  slot = "efficient_tools",
+  content = "code_execution",
+})
 
 maki.api.register_tool({
   name = "code_execution",

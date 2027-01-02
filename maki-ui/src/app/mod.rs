@@ -2479,12 +2479,16 @@ impl App {
     /// prompt means the user goes first. A woken run would also wipe two
     /// things the user still needs: the text kept for recovery after an agent
     /// error (`start_run` clears it), and the error a failed `--exit-on-done`
-    /// turn exits with.
+    /// turn exits with. `start_run` would also forget a quit or a `/reload` the
+    /// user just asked for, so that goes first, and the reloaded tab starts the
+    /// run. Only an `--exit-on-done` waits for it.
     fn takes_wake(&self) -> bool {
-        !self.runs_turn()
-            && !self.awaiting_input()
-            && self.recoverable_queue.is_empty()
-            && self.exit_request != ExitRequest::Error
+        let goes_on = match self.exit_request {
+            ExitRequest::None => true,
+            ExitRequest::Success => self.exits_on_done(),
+            ExitRequest::Error | ExitRequest::Reload | ExitRequest::Pack(_) => false,
+        };
+        goes_on && !self.runs_turn() && !self.awaiting_input() && self.recoverable_queue.is_empty()
     }
 
     fn status_motion(&self) -> Motion<'_> {

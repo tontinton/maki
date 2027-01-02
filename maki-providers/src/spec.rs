@@ -8,6 +8,7 @@ use crate::manifest;
 use crate::model::{Model, ModelEntry, ModelFamily, ModelTier};
 use crate::pricing::PricingSchedule;
 use crate::provider::Provider;
+use crate::providers::catalog::catalog_provider_if_available;
 use crate::providers::{
     ResolvedAuth, Timeouts, anthropic, aperture, copilot, custom, google, llama_cpp, ollama,
     openai, opencode, plugin, xai, zai,
@@ -148,7 +149,9 @@ pub struct ApertureRoute {
 pub struct LoginConfig {
     pub protocol: Protocol,
     pub default_base_url: &'static str,
-    pub default_model: &'static str,
+    /// `None` lands a login on the medium tier default, see
+    /// [`crate::provider::login_model`].
+    pub default_model: Option<&'static str>,
     pub plans: Option<&'static [(&'static str, ProviderPlan)]>,
     pub login_url: Option<&'static str>,
     /// Prompt for a base url during login, as local inference servers need.
@@ -211,7 +214,7 @@ impl ProviderSpec {
                 default_api_key_env: self.api_key_env,
                 protocol: login.protocol,
                 default_base_url: login.default_base_url,
-                default_model: Some(login.default_model),
+                default_model: login.default_model,
                 plans: login.plans,
                 login_url: login.login_url,
                 needs_url: login.needs_url,
@@ -252,13 +255,41 @@ impl ProviderRegistry {
     }
 
     /// Like [`Self::get`], but a `providers.toml` slug resolves to its base
-    /// provider's spec, so thinking support, display name and tier defaults
-    /// still answer for a stub that declares no models.
+    /// provider's spec, so thinking support and tier defaults still answer for
+    /// a stub that declares no models. A name shown to the user comes from the
+    /// entry itself, see [`Self::display_name`].
     ///
     /// The fallback resolves through [`Self::compiled`], never back through
     /// here, so the lookup cannot recurse.
     pub fn for_slug(slug: &str) -> Option<&'static ProviderSpec> {
         Self::get(slug).or_else(|| custom::base_spec(slug))
+    }
+
+    /// The name another surface shows for `slug`: its entry's `display_name`,
+    /// the compiled or plugin spec's, models.dev's for a row like opencode-go
+    /// that maki ships without a spec of its own, or the entry's slug - a
+    /// display_name is optional, so a configured entry that names nothing
+    /// reads its slug. None for a slug that nothing at all speaks for - no
+    /// entry, no compiled or plugin spec, no models.dev row - which the model
+    /// picker drops rather than listing. The base spec a custom entry borrows
+    /// never carries the name.
+    pub fn display_name(slug: &str) -> Option<String> {
+        let config = maki_config::providers::ProvidersConfig::load_or_default();
+        if let Some(name) = config.get(slug).and_then(|def| def.display_name.as_ref()) {
+            return Some(name.clone());
+        }
+        Self::get(slug)
+            .filter(|spec| !matches!(spec.build, Build::Catalog))
+            .map(|spec| spec.display_name.to_owned())
+            .or_else(|| catalog_provider_if_available(slug).map(|data| data.display_name.clone()))
+            .or_else(|| config.get(slug).map(|_| slug.to_owned()))
+    }
+
+    /// [`Self::display_name`], falling back to the slug itself for a slug
+    /// nothing names, so every slug keeps a section in surfaces that show
+    /// whatever they billed.
+    pub fn display_name_or_slug(slug: &str) -> String {
+        Self::display_name(slug).unwrap_or_else(|| slug.to_owned())
     }
 
     /// Every row [`Self::get`] answers for: the compiled-in ones in their
@@ -344,7 +375,16 @@ impl Owner {
 mod tests {
     use super::*;
     use crate::providers::catalog::CATALOG_BACKED_BUILTINS;
-    use std::collections::HashSet;
+    use crate::providers::catalog::{
+        ALLOWED_NPM, schema::CatalogProvider as CatalogEntry, seed_catalog_for_tests,
+    };
+    use crate::providers::opencode::GO_SLUG;
+    use crate::test_support::{isolated_home, register_bundled};
+    use maki_config::providers::{ProviderDef, ProvidersConfig};
+    use maki_storage::StateDir;
+    use serde_json::json;
+    use std::collections::{HashMap, HashSet};
+    use test_case::test_case;
 
     /// `provider.rs` skips a catalog row for any slug the registry knows. That
     /// is only the right filter while the registry is exactly what maki builds
@@ -455,5 +495,74 @@ mod tests {
         assert!(matches!(Owner::of(CATALOG_SLUG), Owner::Plugin));
         plugin::release_granted("broken-package");
         assert!(matches!(Owner::of(CATALOG_SLUG), Owner::Unknown));
+    }
+
+    const GATEWAY_SLUG: &str = "rail-gateway";
+    const GATEWAY_LABEL: &str = "Rail Gateway";
+    const GATEWAY_HOST: &str = "rail-gateway.example";
+
+    fn write_display_name(slug: &str, label: Option<&str>) {
+        let def = ProviderDef {
+            display_name: label.map(str::to_owned),
+            ..ProviderDef::default()
+        };
+        let mut config = ProvidersConfig::load_or_default();
+        config.upsert(slug.to_owned(), def);
+        config.save().expect("save providers.toml");
+    }
+
+    /// The name shown for a slug follows its own entry label, then the
+    /// compiled or plugin spec's, then models.dev's, then the entry's slug - a
+    /// display_name is optional, so an unnamed configured entry reads itself.
+    /// A slug that nothing at all speaks for reads None, and the base spec a
+    /// custom entry borrows never steps in, since it names the wire protocol.
+    #[test_case(GATEWAY_SLUG, Some(GATEWAY_LABEL) => Some(GATEWAY_LABEL.to_owned()) ; "entry_label_wins")]
+    #[test_case(GATEWAY_SLUG, None => Some(GATEWAY_SLUG.to_owned()) ; "unnamed_custom_slug_reads_itself")]
+    #[test_case("anthropic", None => Some("Anthropic".to_owned()) ; "builtin_reads_its_spec")]
+    #[test_case("unknown", None => None ; "unknown_slug_names_nothing")]
+    fn display_name_tests(slug: &str, label: Option<&str>) -> Option<String> {
+        let _home = isolated_home();
+        write_display_name(GATEWAY_SLUG, label);
+        ProviderRegistry::display_name(slug)
+    }
+
+    /// A compiled catalog-backed row takes its name from models.dev when the
+    /// catalog is warm, never from its own spec.
+    #[test]
+    fn a_catalog_backed_row_names_itself_from_models_dev() {
+        let _home = isolated_home();
+        let state_dir = StateDir::from_path(_home.path().to_path_buf());
+        let entry = CatalogEntry {
+            name: GATEWAY_LABEL.to_owned(),
+            env: Vec::new(),
+            npm: ALLOWED_NPM[0].to_owned(),
+            api: Some(GATEWAY_HOST.to_owned()),
+            models: HashMap::new(),
+        };
+        seed_catalog_for_tests(HashMap::from([(GO_SLUG.to_owned(), entry)]), state_dir);
+        assert_eq!(
+            ProviderRegistry::display_name(GO_SLUG),
+            Some(GATEWAY_LABEL.to_owned())
+        );
+    }
+
+    /// A plugin provider without an `api_key_env` keeps its declaration name.
+    /// No login row for it reaches the builtin table, so the chain has to read
+    /// the spec out of the registry itself.
+    #[test]
+    fn a_plugin_names_itself_out_of_its_declaration_without_a_key() {
+        let _home = isolated_home();
+        register_bundled(
+            json!({
+                "slug": GATEWAY_SLUG,
+                "display_name": GATEWAY_LABEL,
+                "codec": "openai",
+            }),
+            GATEWAY_HOST,
+        );
+        assert_eq!(
+            ProviderRegistry::display_name_or_slug(GATEWAY_SLUG),
+            GATEWAY_LABEL
+        );
     }
 }

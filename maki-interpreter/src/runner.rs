@@ -33,7 +33,7 @@ const OS_CALLS_DENIED: &str = "OS calls are not permitted";
 const BINARY_FILES_UNSUPPORTED: &str = "binary files are not supported, open in text mode";
 const EXCLUSIVE_CREATE_UNSUPPORTED: &str = "exclusive creation is not supported, open with 'w'";
 const REMOVAL_UNSUPPORTED: &str =
-    "removing or renaming files is not supported in the sandbox, use the bash tool";
+    "removing or renaming files is not supported in the sandbox, use a shell command";
 const HOST_TIME_EXCEEDED: &str =
     "time limit exceeded: sleeps and filesystem queries may add up to the script timeout at most";
 const MAX_URANDOM_BYTES: usize = 1024 * 1024;

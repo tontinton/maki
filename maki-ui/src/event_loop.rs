@@ -46,8 +46,8 @@ use maki_lua::{
 use maki_providers::Timeouts;
 use maki_providers::model_registry;
 use maki_providers::models_cache::{ModelList, fetch_all_models_cached};
-use maki_providers::provider::{Provider, from_model};
-use maki_providers::{Message, Model, ModelTier};
+use maki_providers::provider::{Provider, from_model, login_model};
+use maki_providers::{Message, Model, ModelError, ModelTier};
 use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, MakiIdParseError, SessionRef};
@@ -717,6 +717,7 @@ pub(crate) struct EventLoop<'t> {
     /// `queued_focus`, so they land in the order they were made, as they did
     /// when each one read inline.
     opening: Option<AbortOnDropHandle<Box<OpenedSession>>>,
+    login: Option<PendingLogin>,
     queued_focus: VecDeque<(MakiId, oneshot::Sender<UiReply>)>,
     /// Picks and sessions waiting for a slot [`ModelSlots`] is building.
     waiting: SlotWaiters,
@@ -745,6 +746,14 @@ struct Pick {
     /// another session while the build is out.
     tab: Weak<ArcSwap<ModelSlot>>,
     origin: PickOrigin,
+}
+
+/// Looks up the model a login lands on. A pick made meanwhile in the same tab
+/// drops it.
+struct PendingLogin {
+    /// The tab the login was made in, like [`Pick::tab`].
+    tab: Weak<ArcSwap<ModelSlot>>,
+    model: AbortOnDropHandle<Result<String, ModelError>>,
 }
 
 /// Who hears how a pick went.
@@ -867,6 +876,7 @@ enum Wake {
     Pack(Box<PackPreparation>),
     /// `None` when the read panicked, which dropped its reply.
     SessionOpened(Option<Box<OpenedSession>>),
+    LoggedIn(Pick, Result<String, ModelError>),
     ModelsDiscovered,
     SlotBuilt(Landed),
 }
@@ -908,6 +918,18 @@ async fn answered<T>(task: &mut Option<AbortOnDropHandle<T>>) -> Option<T> {
     let answer = handle.await.ok();
     *task = None;
     answer
+}
+
+/// The model a login found and the tab it goes to. Like [`answered`], but the
+/// tab stays with the login until then, so a pick can tell whose it replaces.
+async fn logged_in(login: &mut Option<PendingLogin>) -> Option<(Pick, Result<String, ModelError>)> {
+    let answer = match login {
+        Some(login) => (&mut login.model).await.ok(),
+        None => pending().await,
+    };
+    let PendingLogin { tab, .. } = login.take()?;
+    let origin = PickOrigin::Picker;
+    answer.map(|spec| (Pick { tab, origin }, spec))
 }
 
 /// The first agent envelope or shell event from any session.
@@ -1155,6 +1177,7 @@ impl<'t> EventLoop<'t> {
             ui_waker,
             pack: None,
             opening: None,
+            login: None,
             queued_focus: VecDeque::new(),
             waiting: SlotWaiters::default(),
             stored_writes: TaskTracker::new(),
@@ -1310,6 +1333,7 @@ impl<'t> EventLoop<'t> {
             Some(warning) = self.warn_rx.recv() => Wake::Warn(warning),
             preparation = pack_done(&mut self.pack) => Wake::Pack(Box::new(preparation)),
             answer = answered(&mut self.opening) => Wake::SessionOpened(answer),
+            Some((pick, spec)) = logged_in(&mut self.login) => Wake::LoggedIn(pick, spec),
             Some(landed) = self.slots.next_built() => Wake::SlotBuilt(landed),
             () = self.models_fetched.notified() => Wake::ModelsDiscovered,
             wake = session_wake(&mut self.sessions) => wake,
@@ -1327,6 +1351,8 @@ impl<'t> EventLoop<'t> {
             Wake::Warn(warning) => self.focused_app().flash(warning),
             Wake::Pack(preparation) => self.finish_pack(*preparation),
             Wake::SessionOpened(answer) => self.finish_open(answer),
+            Wake::LoggedIn(pick, Ok(spec)) => self.wait_for_slot(spec, Wanted::Pick(pick)),
+            Wake::LoggedIn(pick, Err(error)) => self.refuse_pick(pick.origin, error.to_string()),
             Wake::ModelsDiscovered => self.rebuild_models(),
             Wake::SlotBuilt(landed) => self.land_slot(landed),
         }
@@ -2635,7 +2661,8 @@ impl<'t> EventLoop<'t> {
                 self.emit_task_stopped(idx, &tool_use_id, None);
             }
             Action::CancelPluginTask { id, plugin } => {
-                self.ctx.lua_event_handle.cancel_plugin_session(&id);
+                let chat = self.sessions[idx].app.state.session.id;
+                self.ctx.lua_event_handle.cancel_plugin_session(chat, &id);
                 self.emit_task_stopped(idx, &id, Some(&plugin));
             }
             Action::RestartAgent(history) => self.respawn_agent(idx, history, Respawn::Restart),
@@ -2743,6 +2770,7 @@ impl<'t> EventLoop<'t> {
 
     fn change_model(&mut self, spec: String, origin: PickOrigin) {
         let tab = Arc::downgrade(&self.sessions[self.focused].slot);
+        self.login.take_if(|login| login.tab.ptr_eq(&tab));
         self.wait_for_slot(spec, Wanted::Pick(Pick { tab, origin }));
     }
 
@@ -2871,16 +2899,28 @@ impl<'t> EventLoop<'t> {
     /// one. A tab the user has not looked at would otherwise keep using the
     /// credentials that just failed.
     fn refresh_provider(&mut self, slug: String) {
-        if self
-            .sessions
-            .iter()
-            .any(|rt| *rt.app.state.model.provider == *slug)
-        {
+        let on_provider = |rt: &SessionRuntime| *rt.app.state.model.provider == *slug;
+        let focused_stays = on_provider(&self.sessions[self.focused]);
+        if self.sessions.iter().any(on_provider) {
             self.rebuild_models();
-        } else if let Some(default_model) =
-            maki_config::providers::builtin_provider(&slug).and_then(|b| b.default_model)
-        {
-            self.change_model(default_model.to_owned(), PickOrigin::Picker);
+        }
+        if focused_stays {
+            return;
+        }
+        let Some(builtin) = maki_config::providers::builtin_provider(&slug) else {
+            return;
+        };
+        match builtin.default_model {
+            Some(spec) => self.change_model(spec.to_owned(), PickOrigin::Picker),
+            None => {
+                let policy = Arc::clone(&self.ctx.model_policy);
+                self.login = Some(PendingLogin {
+                    tab: Arc::downgrade(&self.sessions[self.focused].slot),
+                    model: AbortOnDropHandle::new(tokio::spawn(async move {
+                        login_model(&slug, &policy).await
+                    })),
+                });
+            }
         }
     }
 
@@ -2961,6 +3001,7 @@ impl<'t> EventLoop<'t> {
             let SessionRuntime {
                 mut app, handles, ..
             } = rt;
+            app.give_back_wake();
             app.checkpoint_now();
             // `app` drops at the end of this iteration, closing the
             // channels the agent loop waits on, so `join_all` can finish.

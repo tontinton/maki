@@ -58,7 +58,7 @@ the result last. `stream-json` always has them, and `text` ignores the flag.
 | Code | Meaning |
 |------|---------|
 | 0 | The run finished |
-| 1 | The run failed, was cut by `--max-budget-usd`, or could not start |
+| 1 | The run failed, was cut by `--max-budget-usd`, or could not start. Also when the output cannot be written, or when the reader of `stream-json` goes away during the run |
 | 130, 143 | [Stopped by a signal](#stopping-a-run) |
 
 A run cut by `--max-turns` also exits with 0. To notice it, check the JSON output

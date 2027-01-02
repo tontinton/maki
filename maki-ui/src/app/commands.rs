@@ -2,6 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use maki_agent::permissions::is_same_rule;
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{BuiltinAction, PackCommand, PackPreparation, PluginReach};
 use maki_storage::input_history::InputHistory;
@@ -302,15 +303,7 @@ impl App {
 
     fn delete_permission_rule(&mut self, entry: PermissionEntry) -> Vec<Action> {
         match entry.layer {
-            RuleLayer::Session => {
-                if self.permissions.remove_session_rule(&entry.rule) {
-                    self.checkpoint_now();
-                    self.refresh_permissions_picker();
-                } else {
-                    self.flash(PERMISSION_RULE_GONE_MSG.into());
-                }
-                vec![]
-            }
+            RuleLayer::Session => self.remove_session_permission(&entry.rule),
             RuleLayer::Global => {
                 self.remove_saved_permission(&entry.rule, PermissionTarget::Global)
             }
@@ -319,6 +312,16 @@ impl App {
                 self.remove_saved_permission(&entry.rule, target)
             }
         }
+    }
+
+    fn remove_session_permission(&mut self, rule: &PermissionRule) -> Vec<Action> {
+        if self.permissions.remove_session_rule(rule) {
+            self.checkpoint_now();
+            self.refresh_permissions_picker();
+        } else {
+            self.flash(PERMISSION_RULE_GONE_MSG.into());
+        }
+        vec![]
     }
 
     fn remove_saved_permission(
@@ -340,10 +343,8 @@ impl App {
                 self.saved_rule_removals.push(rule.clone());
                 self.quit_with(ExitRequest::Reload)
             }
-            Ok(false) => {
-                self.flash(PERMISSION_RULE_GONE_MSG.into());
-                vec![]
-            }
+            // Someone took it out of the file by hand, but it may still count here.
+            Ok(false) => self.remove_session_permission(rule),
             Err(e) => {
                 self.flash(e);
                 vec![]
@@ -351,26 +352,31 @@ impl App {
         }
     }
 
-    fn permission_entries(&self) -> (Vec<PermissionEntry>, Option<String>) {
-        let mut entries: Vec<PermissionEntry> = self
-            .permissions
-            .session_rules_snapshot()
-            .into_iter()
+    pub(super) fn permission_entries(&self) -> (Vec<PermissionEntry>, Option<String>) {
+        let (views, error) = match maki_config::config_rule_views(self.permissions.project_config())
+        {
+            Ok(views) => (views, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        let mut session_rules = self.permissions.session_rules_snapshot();
+        for saved in self.permissions.saved_allows_of(self.state.session.id) {
+            let in_files = views.iter().map(|view| &view.rule);
+            let mut listed = session_rules.iter().chain(in_files);
+            if !listed.any(|rule| is_same_rule(rule, &saved)) {
+                session_rules.push(saved);
+            }
+        }
+        let session_rules = session_rules.into_iter();
+        let mut entries: Vec<_> = session_rules
             .map(|rule| PermissionEntry::new(rule, RuleLayer::Session))
             .collect();
-        let error = match maki_config::config_rule_views(self.permissions.project_config()) {
-            Ok(views) => {
-                entries.extend(views.into_iter().map(|view| {
-                    let layer = match view.origin {
-                        RuleOrigin::Global => RuleLayer::Global,
-                        RuleOrigin::Project => RuleLayer::Project,
-                    };
-                    PermissionEntry::new(view.rule, layer)
-                }));
-                None
-            }
-            Err(e) => Some(e),
-        };
+        entries.extend(views.into_iter().map(|view| {
+            let layer = match view.origin {
+                RuleOrigin::Global => RuleLayer::Global,
+                RuleOrigin::Project => RuleLayer::Project,
+            };
+            PermissionEntry::new(view.rule, layer)
+        }));
         (entries, error)
     }
 

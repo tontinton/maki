@@ -11,7 +11,7 @@
 --      host: a broken child degrades to plain rendering, never sinks the
 --      batch.
 
-local ToolView = require("maki.tool_view")
+local ToolView = require("@maki/tool_view")
 
 local MAX_BATCH_SIZE = 25
 local BODY_INDENT = "  "
@@ -90,7 +90,7 @@ Rules:
 - All calls run in parallel; order NOT guaranteed
 - Partial failures do not stop other calls
 - Do NOT nest batch inside batch
-- Do NOT use for dependent operations or when filtering results (use code_execution)]],
+- Do NOT use for dependent operations or when filtering results]],
   MAX_BATCH_SIZE
 )
 
@@ -1000,6 +1000,23 @@ local function restore(input, output, _is_error, rctx)
   end
   return fallback_restore(children, output, tol)
 end
+
+maki.api.register_prompt_hint({
+  slot = "tool_usage",
+  content = "- Use **batch** for 2+ independent calls. Never make them one at a time.",
+})
+
+maki.api.register_prompt_hint({
+  prompt = "system",
+  tools = { "batch", "task" },
+  slot = "tool_usage",
+  content = "- Combine **batch** and **task**: launch multiple tasks in a batch to parallelize research or implementation.",
+})
+
+maki.api.register_prompt_hint({
+  slot = "efficient_tools",
+  content = "batch",
+})
 
 maki.api.register_tool({
   name = "batch",

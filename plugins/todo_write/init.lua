@@ -1,4 +1,4 @@
-local ToolView = require("maki.tool_view")
+local ToolView = require("@maki/tool_view")
 
 local MAIN_TASK = "main"
 -- The panel already shows the live list, so the chat keeps each call folded to
@@ -9,7 +9,7 @@ local BODY_VIEW = { max_lines = 0, keep = "head" }
 --   lists[task_id]  the latest list of each task. A subagent shares its
 --                   session id with the parent, only the task id tells them apart
 --   task            the task whose chat the session's tab shows
---   hidden          Ctrl+T hid the panel, until the turn ends
+--   hidden          Ctrl+T hid the panel, until toggled again
 --   buf, win        the session's own panel, which lives in its tab
 local sessions = {}
 -- The session on screen, the one Ctrl+T acts on. It stays nil until the
@@ -56,6 +56,20 @@ local function count_done(items)
     end
   end
   return n
+end
+
+-- A list is finished when no item is pending or in progress, so completed and
+-- cancelled items count as done. An empty list is not finished.
+local function is_finished(items)
+  if #items == 0 then
+    return false
+  end
+  for _, item in ipairs(items) do
+    if item.status == "pending" or item.status == "in_progress" then
+      return false
+    end
+  end
+  return true
 end
 
 local function build_lines(items)
@@ -188,7 +202,7 @@ maki.api.register_tool({
     return string.format("%d todos", #(input.todos or {}))
   end,
 
-  -- The panel is live-only, filled by handler calls during a turn. Replaying
+  -- The panel is filled by live handler calls. Replaying
   -- a transcript here would resurrect a finished list — and pop the panel —
   -- every time a session is reopened, so this only draws the call's list into
   -- the chat. A failed call renders the same, since the input is intact.
@@ -236,15 +250,25 @@ maki.keymap.set({ "n", "i" }, "<C-t>", toggle, { desc = "Toggle todo panel" })
 -- way to bind the panel to another key.
 maki.api.register_action("toggle", toggle, { capability = {} })
 
--- Subagents run inside the parent's turn, so its end clears their lists too.
+-- A turn ending does not mean the plan is done. The model may stop mid-plan to
+-- report and wait for input, and cancelling, interrupting or moving to the
+-- background ends the turn too. So every list is retired only on a normally
+-- finished turn, and only once nothing is left to do on it.
 maki.api.create_autocmd("TurnEnd", {
   callback = function(ev)
-    local sid = ev.data.session_id
-    local s = sessions[sid]
-    if s then
-      s.lists, s.hidden = {}, nil
-      sync(sid)
+    if ev.data.reason ~= "finished" then
+      return
     end
+    local s = sessions[ev.data.session_id]
+    if not s then
+      return
+    end
+    for task, items in pairs(s.lists) do
+      if is_finished(items) then
+        s.lists[task] = nil
+      end
+    end
+    sync(ev.data.session_id)
   end,
 })
 

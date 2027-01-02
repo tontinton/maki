@@ -365,7 +365,7 @@ mod tests {
     use maki_agent::{AgentEvent, AgentInput, AgentMode, AgentSeed, InputSource};
     use maki_config::PermissionsConfig;
     use maki_config::project::{self, TrustMode};
-    use maki_lua::test_support::wait_next;
+    use maki_lua::test_support::{runtime, wait_next};
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
         AgentError, Model, ModelInfo, ProviderEvent, RequestOptions, StreamResponse, TaskEnd,
@@ -381,6 +381,7 @@ mod tests {
     use super::*;
     use crate::app::Mode;
     use crate::app::tests::enter_runtime;
+    use crate::components::Action;
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
@@ -397,6 +398,7 @@ mod tests {
     const NO_TURN_END: &str = "the run never reported that it was over";
     const GATE_CLOSED: &str = "the in-flight call is no longer waiting to be released";
     const SEED_NOT_LIVE: &str = "the respawned loop publishes a seed for the app's session";
+    const RESULT_TEXT: &str = "the build passed";
     const LOST_ID: &str = "toolu_lost_on_exit";
     const AGENT_PANIC: &str = "agent loop panicked";
     const START_PROJECT: &str = "/tmp/start-project";
@@ -854,6 +856,47 @@ mod tests {
             }
         }
         assert_eq!(observed, restored);
+    }
+
+    /// What a `/reload` does to the run of a result that came in as the loop still
+    /// started up: the loop ends with that run in its queue. The mailbox is all
+    /// the next generation gets, so the result has to be in there.
+    #[test]
+    fn a_loop_cut_before_a_woken_run_leaves_the_result_in_the_mailbox() {
+        let _runtime = enter_runtime();
+        let (open_auth, auth_gate) = unbounded_channel::<()>();
+        let (mut handles, model_slot) = stub_spawn_on(
+            StubProvider {
+                auth_gate: Some(AsyncMutex::new(auth_gate)),
+            },
+            Vec::new(),
+        );
+        let mut app = crate::app::tests::test_app();
+        respawn(&mut handles, &model_slot, &mut app);
+        let mailbox = handles.mailbox().clone();
+        SessionMailbox::notify(mailbox.session_id(), RESULT_TEXT.into(), None, true).unwrap();
+
+        for action in app.start_woken_run() {
+            let Action::SendMessage(input) = action else {
+                continue;
+            };
+            handles.queue.push(QueueItem::Message(QueuedInput {
+                text: String::new(),
+                input: *input,
+                run_id: app.run_id,
+                displayed: true,
+            }));
+        }
+        assert_eq!(handles.queue.len(), 1);
+        handles.cancel_all();
+        app.give_back_wake();
+        drop(open_auth);
+        runtime().block_on(join_all(vec![handles.into_task()], LONG_TIMEOUT));
+
+        assert!(mailbox.claim_wake());
+        let left = mailbox.drain();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].first_text_content(), Some(RESULT_TEXT));
     }
 
     /// A monitor can prompt before the user sends anything, so the seed has to

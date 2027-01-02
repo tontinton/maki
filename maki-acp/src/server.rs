@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::io::{Write, stderr};
 use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -690,6 +691,10 @@ async fn start_session(
     };
     let project_trusted = project_config.is_trusted();
     let permissions_config = maki_config::load_permissions(&project_config);
+    for fault in &permissions_config.faults {
+        // Not `eprintln`, which panics if the client closed our stderr.
+        let _ = writeln!(stderr(), "warning: {fault}");
+    }
     let (session_stop, stop) = SessionStop::new(resumed.id.id());
     let stack = &srv.stack;
     let (handle, events) = headless::spawn_interactive(InteractiveParams {

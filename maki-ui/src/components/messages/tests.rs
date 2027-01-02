@@ -1650,6 +1650,7 @@ fn only_the_collapsed_view_expands_streaming_thinking(click_row: fn(u32, u32) ->
 #[test]
 fn handle_click_on_done_tool_records_click_row() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.set_chat(MakiId::generate(), None);
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
         call: None,
@@ -1675,6 +1676,7 @@ fn handle_click_on_done_tool_records_click_row() {
 #[test]
 fn handle_click_on_running_tool_forwards_live_without_recording() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.set_chat(MakiId::generate(), None);
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_snapshot(
         "t1",
@@ -1763,6 +1765,7 @@ fn handle_click_on_watched_tool_sends_click_with_fallback(is_error: bool) {
     let (eh, probe) = maki_lua::test_support::probed_event_handle();
     let (tx, _rx) = unbounded_channel();
     let mut panel = MessagesPanel::new(UiConfig::default(), eh);
+    panel.set_chat(MakiId::generate(), None);
     panel.set_restore_channel(Some(EventSender::new(tx, 0)));
     finish_with_live_buf(&mut panel, "t1", "body", is_error);
     assert!(panel.watching("t1"));
@@ -1801,6 +1804,7 @@ fn watched_fifo_evicts_oldest_which_stops_polling_and_restores_with_recorded_cli
     let (eh, probe) = maki_lua::test_support::probed_event_handle();
     let (tx, _rx) = unbounded_channel();
     let mut panel = MessagesPanel::new(UiConfig::default(), eh);
+    panel.set_chat(MakiId::generate(), None);
     panel.set_restore_channel(Some(EventSender::new(tx, 0)));
     let buf = finish_with_live_buf(&mut panel, "t0", "before", false);
 
@@ -1846,6 +1850,7 @@ fn tool_done_without_live_buf_is_not_watched_and_click_restores() {
     let (eh, probe) = maki_lua::test_support::probed_event_handle();
     let (tx, _rx) = unbounded_channel();
     let mut panel = MessagesPanel::new(UiConfig::default(), eh);
+    panel.set_chat(MakiId::generate(), None);
     panel.set_restore_channel(Some(EventSender::new(tx, 0)));
     let mut ev = start("t1", BASH_TOOL_NAME);
     ev.raw_input = Some(serde_json::json!({ "command": "true" }));
@@ -1876,6 +1881,7 @@ fn cancel_in_progress_retires_live_buf_to_watched() {
     let (eh, probe) = maki_lua::test_support::probed_event_handle();
     let (tx, _rx) = unbounded_channel();
     let mut panel = MessagesPanel::new(UiConfig::default(), eh);
+    panel.set_chat(MakiId::generate(), None);
     panel.set_restore_channel(Some(EventSender::new(tx, 0)));
     let buf = Arc::new(maki_agent::SharedBuf::new());
     buf.set_lines(vec![snap_line("body")]);
@@ -1919,6 +1925,7 @@ fn restore_reply_stops_watching_buf() {
     let (eh, probe) = maki_lua::test_support::probed_event_handle();
     let (tx, _rx) = unbounded_channel();
     let mut panel = MessagesPanel::new(UiConfig::default(), eh);
+    panel.set_chat(MakiId::generate(), None);
     panel.set_restore_channel(Some(EventSender::new(tx, 0)));
     let buf = finish_with_live_buf(&mut panel, "t1", "old-theme", false);
     assert!(panel.watching("t1"));
@@ -1962,6 +1969,7 @@ fn rebake_request_stops_watching_buf() {
     let (eh, probe) = maki_lua::test_support::probed_event_handle();
     let (tx, _rx) = unbounded_channel();
     let mut panel = MessagesPanel::new(UiConfig::default(), eh);
+    panel.set_chat(MakiId::generate(), None);
     panel.set_restore_channel(Some(EventSender::new(tx, 0)));
     finish_with_live_buf(&mut panel, "t1", "old-theme", false);
     assert!(panel.watching("t1"));
@@ -2160,6 +2168,7 @@ fn loaded_restores_wait_until_their_call_nears_the_viewport() {
 
     let (eh, probe) = maki_lua::test_support::probed_event_handle();
     let mut panel = MessagesPanel::new(UiConfig::default(), eh);
+    panel.set_chat(MakiId::generate(), None);
     panel.set_restore_channel(Some(test_event_sender()));
     let ids: Vec<String> = (0..CALLS).map(|i| format!("t{i}")).collect();
     for id in &ids {
@@ -3134,6 +3143,7 @@ fn scroll_position_survives_a_flush() {
 
 fn panel_with_snapshot_tools(count: usize) -> MessagesPanel {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.set_chat(MakiId::generate(), None);
     for i in 0..count {
         let id = format!("t{i}");
         panel.tool_start(start(&id, BASH_TOOL_NAME));

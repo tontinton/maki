@@ -91,8 +91,8 @@ impl Host {
         Self { reg, host, ui }
     }
 
-    fn request(&self) -> MoveOutcome {
-        request_move(&self.host.event_handle(), CALL_ID)
+    fn request(&self, chat: &Chat) -> MoveOutcome {
+        request_move(&self.host.event_handle(), chat.id, CALL_ID)
     }
 
     /// The `ui_id` of every session the plugin opened so far.
@@ -162,7 +162,7 @@ fn a_moved_subagent_outlives_its_run_and_reports_to_the_chat() {
     let parked = Parked::new(RESULT);
     let running = Running::start(&host, chat.id, SUB, &parked);
     parked.wait_started();
-    assert_eq!(host.request(), MoveOutcome::Moved);
+    assert_eq!(host.request(&chat), MoveOutcome::Moved);
     let Running {
         mut events,
         call,
@@ -218,7 +218,7 @@ fn a_move_opens_the_tab_of_a_nested_subagent_mid_turn() {
     let parked = Parked::new(RESULT);
     let running = Running::start(&host, chat.id, OUTER, &parked);
     parked.wait_started();
-    assert_eq!(host.request(), MoveOutcome::Moved);
+    assert_eq!(host.request(&chat), MoveOutcome::Moved);
     assert!(running.call.join().expect("call thread").backgrounded);
 
     let id = host.opened();
@@ -250,14 +250,14 @@ fn stopping_an_adopted_subagent_by_its_id_stops_it(tool: &str, reply: Option<&st
     let parked = Parked::new(RESULT);
     let running = Running::start(&host, chat.id, tool, &parked);
     parked.wait_started();
-    assert_eq!(host.request(), MoveOutcome::Moved);
+    assert_eq!(host.request(&chat), MoveOutcome::Moved);
     assert!(running.call.join().expect("call thread").backgrounded);
 
     let id = host.opened();
     if reply.is_none() {
         assert_eq!(id, CALL_ID);
     }
-    host.host.event_handle().cancel_plugin_session(&id);
+    host.host.event_handle().cancel_plugin_session(chat.id, &id);
 
     let (_, done) = host.until_task_done();
     if let Some(reply) = reply {

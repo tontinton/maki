@@ -109,7 +109,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     login: Some(LoginConfig {
         protocol: Protocol::Anthropic,
         default_base_url: API_ORIGIN,
-        default_model: DEFAULT_MODEL,
+        default_model: Some(DEFAULT_MODEL),
         plans: None,
         login_url: Some(LOGIN_URL),
         needs_url: false,

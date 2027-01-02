@@ -26,6 +26,7 @@ use maki_config::{
 };
 use maki_lua::test_support::runtime;
 use maki_lua::{PluginHost, set_allowed_private_hosts};
+use maki_providers::test_support::isolated_home;
 use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
@@ -43,7 +44,7 @@ const TOOLS: &[&str] = &[
 const NO_OUTPUT: &str = "(no output)";
 const GREP_NOTE_TWO_LEFT: &str = "[limit of 1 reached, 2 more match groups from 2 files not shown]";
 const GREP_NOTE_ONE_LEFT: &str = "[limit of 1 reached, 1 more match group from 1 file not shown]";
-const GREP_NOTE_ONE_CUT: &str = "[1 line cut at 500 bytes, the `...` at the end is not in the file. Use read with limit=1 on a line for more of it]";
+const GREP_NOTE_ONE_CUT: &str = "[1 line cut at 500 bytes, the `...` at the end is not in the file. Read a line alone (limit=1) for more of it]";
 const GREP_COUNT_TOTAL: &str = "2 matching lines in 1 file";
 const GREP_COUNT_FILE: &str = "a.rs: 2";
 const GREP_COUNT_EXCLUDED_TOTAL: &str = "1 matching line in 1 file";
@@ -78,8 +79,8 @@ const READ_LINE_BYTES: usize = 500;
 const OUTLINE_HEADINGS: usize = 100;
 const HEADING_ENTRY: &str = ": #";
 const TOP_HEADING_ENTRY: &str = ": # ";
-const GREP_HINT: &str = "Search it with grep";
-const LEFT_OUT_NOTE: &str = " more headings, grep for '^#' to list them]";
+const GREP_HINT: &str = "Search it, or read";
+const LEFT_OUT_NOTE: &str = " more headings, search for '^#' to list them]";
 const LATIN1_E_ACUTE: u8 = 0xe9;
 const BINARY_TYPE: &str = "application/pdf";
 const BINARY_PAYLOAD: &[u8] = b"%PDF-1.7\n\0\x01\x02";
@@ -340,6 +341,22 @@ fn grep_count_shortens_paths_under_the_cwd() {
     let path = env::current_dir().unwrap().join("Cargo.toml");
     let input = json!({ "pattern": r"^\[package\]", "path": path, "count": true });
     assert_eq!(run(&ctx, "grep", input).unwrap(), GREP_COUNT_IN_CWD);
+}
+
+/// A script that joins or opens a `~/` path gets a file that does not exist.
+#[test]
+fn glob_and_grep_count_spell_out_the_home_directory() {
+    let home = isolated_home();
+    let (_registry, _host, ctx) = setup();
+    let file = home.path().join(GREP_FILES[0]).display().to_string();
+    fs::write(&file, "needle\n").unwrap();
+
+    let input = json!({ "pattern": GREP_FILES[0], "path": home.path() });
+    assert_eq!(run(&ctx, "glob", input).unwrap(), file);
+
+    let input = json!({ "pattern": "needle", "path": home.path(), "count": true });
+    let counted = run(&ctx, "grep", input).unwrap();
+    assert_eq!(counted.lines().last(), Some(&*format!("{file}: 1")));
 }
 
 #[test]

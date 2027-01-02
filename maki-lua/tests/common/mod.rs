@@ -131,8 +131,9 @@ pub fn wait_live_buf(events: &mut UnboundedReceiver<Envelope>, call_id: &str) ->
 }
 
 /// What Ctrl+B on the call's row gets back.
-pub fn request_move(handle: &EventHandle, call_id: &str) -> MoveOutcome {
-    wait_reply(handle.request_background(call_id.to_owned()), WAIT).expect("move outcome")
+pub fn request_move(handle: &EventHandle, chat: MakiId, call_id: &str) -> MoveOutcome {
+    let asked = handle.request_background(chat, call_id.to_owned());
+    wait_reply(asked, WAIT).expect("move outcome")
 }
 
 /// The next event a task tab was sent.

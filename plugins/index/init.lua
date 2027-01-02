@@ -1,7 +1,7 @@
-local dir_listing = require("maki.dir_listing")
+local dir_listing = require("@maki/dir_listing")
 local indexer = require("indexer")
-local ToolView = require("maki.tool_view")
-local shorten_path = require("maki.shorten_path")
+local ToolView = require("@maki/tool_view")
+local shorten_path = require("@maki/shorten_path")
 
 local TRUNCATED_SUFFIX = indexer.TRUNCATED_SUFFIX
 local TRUNCATED_INFIX = " more truncated]"
@@ -134,7 +134,7 @@ end
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = "- Use the **index** tool first on individual files to get their skeleton, then use the **read** tool with offset/limit for the specific section you need.",
+  content = "- Use the **index** tool first on individual files to get their skeleton, then read only the specific section you need with offset/limit.",
 })
 
 maki.api.register_prompt_hint({
@@ -149,9 +149,9 @@ maki.api.register_tool({
   description = [[
 Return a compact overview of a source file: imports, type definitions, function signatures, and structure with their line numbers surrounded by []. ~70-90% more efficient than reading the full file.
 
-- Use this FIRST to understand file structure before using read with offset/limit.
+- Use this FIRST to understand file structure before reading parts of it with offset/limit.
 - Supports source files in different programming languages and markdown.
-- Falls back with an error on unsupported languages. Use read instead.]],
+- Falls back with an error on unsupported languages. Read the file instead.]],
 
   schema = {
     type = "object",
@@ -203,7 +203,7 @@ Return a compact overview of a source file: imports, type definitions, function 
           .. meta.size
           .. " bytes, max "
           .. max_file_size
-          .. "). Use read with offset/limit instead.",
+          .. "). Read it with offset/limit instead.",
         is_error = true,
       }
     end

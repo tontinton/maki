@@ -8,9 +8,9 @@ local providers = require("providers")
 local searxng = require("searxng")
 local kagi = require("kagi")
 local NOT_AN_OBJECT_MSG = require("constants").NOT_AN_OBJECT_MSG
-local truncate = require("maki.truncate")
-local ToolView = require("maki.tool_view")
-local output_limits = require("maki.output_limits")
+local truncate = require("@maki/truncate")
+local ToolView = require("@maki/tool_view")
+local output_limits = require("@maki/output_limits")
 
 local opts = maki.api.register_options(output_limits.extend({
   provider = {

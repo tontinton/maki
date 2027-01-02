@@ -38,7 +38,7 @@ use crate::plugin_permissions::{
 };
 use crate::runtime::{
     self, ClickFallback, ConfigScope, EndSession, LoadChunk, LoadContext, LuaThread, MoveOutcome,
-    MoveRequest, Request, RestoreItem,
+    MoveRequest, MoveTrigger, Request, RestoreItem,
 };
 use maki_agent::prompt::ResolvedPrompts;
 use maki_storage::id::MakiId;
@@ -1082,7 +1082,7 @@ pub struct EventHandle {
     pub(crate) tx: UnboundedSender<Request>,
     /// User-initiated requests bypass queued bulk work (session restores).
     prio_tx: UnboundedSender<Request>,
-    moves: UnboundedSender<MoveRequest>,
+    pub(crate) moves: UnboundedSender<MoveRequest>,
     /// Published by the Lua thread and read without touching it: whether
     /// asking a chain can change the answer at all.
     layered: Arc<LayeredTools>,
@@ -1104,8 +1104,8 @@ impl EventHandle {
     /// so the plugin's pending `:prompt()` returns "stopped by user".
     /// Synchronous on purpose: the registry is a mutex the Lua thread shares,
     /// so a busy Lua thread cannot delay the stop.
-    pub fn cancel_plugin_session(&self, id: &str) {
-        self.background.stop(id, Cutter::User);
+    pub fn cancel_plugin_session(&self, chat: MakiId, id: &str) {
+        self.background.stop(chat, id, Cutter::User);
     }
 
     #[doc(hidden)]
@@ -1243,8 +1243,9 @@ impl EventHandle {
 
     /// `row` is the 1-based line in the tool's live buffer, 0 for clicks
     /// outside it (header line etc.).
-    pub fn request_click(&self, tool_use_id: String, row: usize) {
+    pub fn request_click(&self, chat: MakiId, tool_use_id: String, row: usize) {
         let _ = self.tx.send(Request::ClickTool {
+            chat,
             tool_use_id,
             row,
             fallback: None,
@@ -1257,22 +1258,28 @@ impl EventHandle {
     /// `event_tx`. Callers need no knowledge of the runtime's warm cache.
     pub fn request_click_with_fallback(
         &self,
+        chat: MakiId,
         tool_use_id: String,
         row: usize,
         item: RestoreItem,
         event_tx: maki_agent::EventSender,
     ) {
         let _ = self.tx.send(Request::ClickTool {
+            chat,
             tool_use_id,
             row,
             fallback: Some(Box::new(ClickFallback { item, event_tx })),
         });
     }
 
-    /// Asks the call to move to the background. The answer arrives once its
-    /// `ctx:on_background` hook ran.
-    pub fn request_background(&self, tool_use_id: String) -> oneshot::Receiver<MoveOutcome> {
-        let (request, rx) = MoveRequest::by_user(tool_use_id);
+    /// Asks a call of {chat} to move to the background. The answer arrives once
+    /// its `ctx:on_background` hook ran.
+    pub fn request_background(
+        &self,
+        chat: MakiId,
+        tool_use_id: String,
+    ) -> oneshot::Receiver<MoveOutcome> {
+        let (request, rx) = MoveRequest::new(chat, tool_use_id, MoveTrigger::User);
         let _ = self.moves.send(request);
         rx
     }
@@ -2524,6 +2531,9 @@ mod tests {
         assert!(!assemble(PromptId::Research, &slots, "").contains("never lands"));
     }
 
+    const HINTS_GUARD: Duration = Duration::from_secs(30);
+    const HINTS_NEVER_CAME: &str = "a hint that parks holds up the start of a run";
+
     /// Content callbacks receive the session whose prompt is built, not the
     /// focused tab.
     #[tokio::test]
@@ -2554,6 +2564,33 @@ mod tests {
             contents(&unnamed, PromptId::System, Slot::ToolUsage),
             ["no session"]
         );
+    }
+
+    /// The run of the user waits for all of them. The loop that serves the plugins has to
+    /// start the timer meanwhile.
+    #[test_case("maki.async.sleep(3600000)", &["sound"] ; "one_that_hangs_costs_its_own_words")]
+    #[test_case("maki.async.await(1, function(done) maki.defer_fn(done, 1) end)", &["late", "sound"] ; "one_that_waits_for_a_timer")]
+    fn a_hint_callback_that_parks_holds_up_no_run(park: &str, expected: &[&str]) {
+        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        for (plugin, first, words) in [("a_parks", park, "late"), ("b_sound", "", "sound")] {
+            let hint = format!(
+                r#"
+                maki.api.register_prompt_hint({{
+                    slot = "tool_usage",
+                    content = function()
+                        {first}
+                        return "{words}"
+                    end,
+                }})
+                "#
+            );
+            host.load_source(plugin, &hint).unwrap();
+        }
+        let handle = host.event_handle();
+        let collected = async { timeout(HINTS_GUARD, handle.collect_prompt_slots(None)).await };
+        let slots = runtime().block_on(collected).expect(HINTS_NEVER_CAME);
+        let words = contents(&slots, PromptId::System, Slot::ToolUsage);
+        assert_eq!(words, expected);
     }
 
     #[test]
@@ -3204,6 +3241,9 @@ mod bundled_manifests {
     });
     const LUA_EXT: &str = "lua";
     const REQUIRE_CALL: &str = "require(";
+    const MAKI_ALIAS_PREFIX: &str = "@maki/";
+    const SIBLING_PREFIX: &str = "./";
+    const LIB_MAKI_DIR: &str = "maki";
     const PROVIDER_REGISTER: &str = "maki.provider.register";
     const TOOL_REGISTER: &str = "maki.api.register_tool";
     const API_KEY_ENV_FIELD: &str = "api_key_env";
@@ -3319,6 +3359,19 @@ mod bundled_manifests {
         })
     }
 
+    /// Where a require would be in `lib`. Only `lib/maki` files require a
+    /// sibling by path, so `./x` is read as one of them.
+    fn lib_path(require: &str) -> String {
+        let module = require
+            .strip_prefix(MAKI_ALIAS_PREFIX)
+            .or_else(|| require.strip_prefix(SIBLING_PREFIX))
+            .map_or_else(
+                || require.replace('.', "/"),
+                |rest| format!("{LIB_MAKI_DIR}/{rest}"),
+            );
+        format!("{module}.{LUA_EXT}")
+    }
+
     /// A guard resolves against the calling plugin, so a `lib` helper spends
     /// the caller's permissions and counts as the caller's usage. `lib` is the
     /// only plugin another one reaches into: anything else a `require` names is
@@ -3334,10 +3387,9 @@ mod bundled_manifests {
         while let Some(source) = sources.get(next).copied() {
             next += 1;
             let reached: Vec<&'static str> = required_module_names(source)
-                .filter(|modname| seen.insert(*modname))
-                .filter_map(|modname| {
-                    lib_dir().get_file(format!("{}.{LUA_EXT}", modname.replace('.', "/")))
-                })
+                .map(lib_path)
+                .filter(|path| seen.insert(path.clone()))
+                .filter_map(|path| lib_dir().get_file(path))
                 .filter_map(runtime_lua)
                 .collect();
             sources.extend(reached);

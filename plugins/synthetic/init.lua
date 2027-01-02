@@ -1,10 +1,10 @@
 -- Synthetic: a provider declaration, its model listing hook, and web search.
 
-local parse = require("maki.provider_parse")
+local parse = require("@maki/provider_parse")
 local synthetic_search = require("synthetic_search")
-local truncate = require("maki.truncate")
-local ToolView = require("maki.tool_view")
-local output_limits = require("maki.output_limits")
+local truncate = require("@maki/truncate")
+local ToolView = require("@maki/tool_view")
+local output_limits = require("@maki/output_limits")
 
 local SLUG = "synthetic"
 local MODELS_PATH = "/models"

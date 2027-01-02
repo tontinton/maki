@@ -334,7 +334,7 @@ default.
 **Example:**
 
 ```lua
-local Toast = require("maki.toast")
+local Toast = require("@maki/toast")
 maki.set_notify_handler(function(msg, level, opts)
   Toast.show(msg, { title = opts and opts.title, level = level })
 end)
@@ -670,7 +670,7 @@ Throws if you pass a singleton slot name.
 A function `content` is called before every run. Its first value goes in
 the system prompt, and later changes reach the model as a context update
 until the next compaction. `maki -p`, the SDK and ACP call it once, at
-startup.
+startup. One that takes longer than 10 seconds is left out of that run.
 
 **Parameters:**
 
@@ -681,6 +681,10 @@ startup.
     the session whose prompt is being built. `ctx` is
     nil with no session (startup, ACP).
   - `prompt` (`string|string[]`) Optional. Restrict to specific prompt ids (e.g. "system").
+  - `tools` (`string[]`) Optional. Tools the text is about. It is left out
+    when the agent doesn't get all of them. A plugin's
+    hints are always left out when none of its own
+    tools are sent.
 
 **Example:**
 
@@ -751,7 +755,8 @@ Identity and tone are available in system, research, and general prompts.
 Sections target the main agent when `prompt` is omitted. Only identity and
 tone accept a function, called before every run with `ctx` as in
 `register_prompt_hint`. Its first value goes in the system prompt. Later
-changes reach the main agent as a context update.
+changes reach the main agent as a context update. One that takes longer than
+10 seconds is left out of that run.
 Other replacements require static strings.
 A known section missing from the resolved template is ignored, with a warning
 for explicit prompt targets.
@@ -6589,8 +6594,11 @@ maki.text.html_to_markdown({html}, {opts?})
 
 Convert an HTML string to Markdown.
 Useful for cleaning up web content fetched with `maki.webfetch`.
+A `pre` becomes a fenced code block, with or without a `code` element in it.
 An image embedded as a `data:` URI keeps its alt text and media type, but not its data.
+Line numbers in a `pre` that link to themselves, as on docs.rs source pages, are dropped.
 Invalid UTF-8 becomes U+FFFD.
+Elements nested more than 256 levels deep are dropped.
 
 **Parameters:**
 
@@ -6622,6 +6630,7 @@ maki.text.html_to_text({html}, {opts?})
 Convert an HTML string to plain text.
 Entities are decoded and whitespace is collapsed outside `pre`. Inline elements such as
 `b` or `a` leave no trace, and every other element starts a new line.
+Line numbers in a `pre` that link to themselves, as on docs.rs source pages, are dropped.
 Invalid UTF-8 becomes U+FFFD.
 
 **Parameters:**
@@ -9864,7 +9873,7 @@ print(t.name) -- maki
 These ship inside maki; `require` them from any plugin. Small modules are
 shown as full source, larger ones as their public interface.
 
-### `require("maki.color")`
+### `require("@maki/color")`
 
 ```lua
 --!strict
@@ -9893,7 +9902,7 @@ end
 return M
 ```
 
-### `require("maki.dir_listing")`
+### `require("@maki/dir_listing")`
 
 ```lua
 -- Shared directory listing for index and list plugins, so every caller
@@ -9903,7 +9912,7 @@ function M.list(path, ctx)
 function M.view(text, ctx)
 ```
 
-### `require("maki.fuzzy_replace")`
+### `require("@maki/fuzzy_replace")`
 
 ```lua
 M.NO_MATCH = "old_string not found in file"
@@ -9920,7 +9929,7 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 function M.replace(content, old_string, new_string, replace_all)
 ```
 
-### `require("maki.list_nav")`
+### `require("@maki/list_nav")`
 
 ```lua
 --!strict
@@ -9971,7 +9980,7 @@ ListNav.VIM_KEYS = table.freeze({
 function ListNav.handle_key(key: string, cursor: number, opts: Opts, move_to: (row: number) -> ()): boolean
 ```
 
-### `require("maki.list_picker")`
+### `require("@maki/list_picker")`
 
 ```lua
 -- Draws the filter query and its blank spacer into {lines}, pins that height on
@@ -10021,7 +10030,22 @@ ListPicker.range_spans = range_spans
 ListPicker.clamp_parts = clamp_parts
 ```
 
-### `require("maki.output_limits")`
+### `require("@maki/model_path")`
+
+```lua
+local shorten_path = require("./shorten_path")
+
+-- For paths the model reuses. Like `shorten_path`, but never starts with `~`:
+-- Python and a quoted shell argument take that literally.
+local function model_path(path: string): string
+  local short = shorten_path(path)
+  return short:sub(1, 1) == "~" and path or short
+end
+
+return model_path
+```
+
+### `require("@maki/output_limits")`
 
 ```lua
 -- Shared per-tool output limit options, so the tools that support them
@@ -10044,7 +10068,7 @@ function M.extend(spec)
 
 --- Returns max_lines, max_bytes: tool override when set, agent-wide otherwise.
 --- Both nil in full mode.
-function M.resolve(opts, ctx)
+function M.resolve(opts, ctx): (number?, number?)
 
 --- opts.max_line_bytes, or 0 (no limit) in full mode.
 function M.line_bytes(opts, ctx)
@@ -10081,7 +10105,7 @@ function Collector:result()
 function M.cut_middle(text, max_lines, max_bytes)
 ```
 
-### `require("maki.partial")`
+### `require("@maki/partial")`
 
 ```lua
 --!strict
@@ -10096,7 +10120,7 @@ function M.cut_middle(text, max_lines, max_bytes)
 function M.cut(view, out: string, reason: string, timeout_secs: number, started_at: number)
 ```
 
-### `require("maki.provider_parse")`
+### `require("@maki/provider_parse")`
 
 ```lua
 --!strict
@@ -10129,7 +10153,7 @@ function M.pricing(input: number?, output: number?, cache_write: number?, cache_
 function M.models(body: unknown, parse_row: (unknown) -> Row?): { Row }
 ```
 
-### `require("maki.scroll")`
+### `require("@maki/scroll")`
 
 ```lua
 --!strict
@@ -10146,7 +10170,7 @@ end
 return scroll
 ```
 
-### `require("maki.shorten_path")`
+### `require("@maki/shorten_path")`
 
 ```lua
 --!strict
@@ -10178,7 +10202,7 @@ end
 return shorten_path
 ```
 
-### `require("maki.test_helpers")`
+### `require("@maki/test_helpers")`
 
 ```lua
 --!strict
@@ -10195,7 +10219,7 @@ function M.rmtree(dir: string)
 function M.report()
 ```
 
-### `require("maki.text_input")`
+### `require("@maki/text_input")`
 
 ```lua
 --!strict
@@ -10258,7 +10282,7 @@ function TextInput.handle_key(self: TextInput, key: string): Result
 function TextInput.render(self: TextInput, prefix: string, prefix_width: number?, width: number?)
 ```
 
-### `require("maki.toast")`
+### `require("@maki/toast")`
 
 ```lua
 --!strict
@@ -10272,7 +10296,7 @@ function TextInput.render(self: TextInput, prefix: string, prefix_width: number?
 function Toast.show(text: unknown, opts: Opts?)
 ```
 
-### `require("maki.tool_view")`
+### `require("@maki/tool_view")`
 
 ```lua
 --!strict
@@ -10352,11 +10376,11 @@ function ToolView.restore(output: string, opts: Opts?): Buf
 function ToolView.restore_markdown(output: string, is_error: boolean?, opts: Opts): Buf
 ```
 
-### `require("maki.truncate")`
+### `require("@maki/truncate")`
 
 ```lua
 --!strict
---- require("maki.truncate")(text, max_lines, max_bytes)
+--- require("@maki/truncate")(text, max_lines, max_bytes)
 --- Cuts {text} to the limits and notes how many bytes it dropped. A nil limit
 --- is unlimited.
 ```

@@ -15,7 +15,7 @@ use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, TrustMode};
 use maki_config::{Config, install_model_settings, load_env_files, load_permissions};
 use maki_lua::{DiscoveredPackage, InitFiles, Interaction, PluginHost};
-use maki_storage::StateDir;
+use maki_storage::{StateDir, eprintln, println};
 
 use crate::cli::{AuthAction, Cli, Command, McpAction, MigrateAction, SessionAction, TrustAction};
 use crate::project_trust;
@@ -193,6 +193,7 @@ async fn cli_stack(
                 .into_config(&names(host)?)
                 .context("invalid config")?;
             config.permissions = load_permissions(&trust.project_config);
+            warnings.extend(config.permissions.faults.iter().cloned());
             config.validate()?;
             install_model_settings(
                 config.context_window,

@@ -28,8 +28,8 @@ use maki_agent::tools::{
     ToolSource,
 };
 use maki_agent::{
-    AgentSeed, BufferSnapshot, CallScope, Cutter, SessionEndReason, SessionMailbox, SharedBuf,
-    SnapshotLine, SnapshotSpan, SpanStyle, TaskHome, UiWaker, receipt_tag,
+    AgentEvent, AgentSeed, BufferSnapshot, CallScope, Cutter, SessionEndReason, SessionMailbox,
+    SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, TaskHome, UiWaker, receipt_tag,
 };
 use mlua::chunk::{Chunk, ChunkMode, Compiler};
 use mlua::{Function, Lua, MaybeSend, MultiValue, RegistryKey, Table, Value as LuaValue, ffi};
@@ -102,7 +102,11 @@ use crate::plugin_permissions::{
     Ceiling, Permission, PluginPermissions, PluginReach, denied_error, grant_hint,
     load_plugin_permissions,
 };
+use crate::string_require::{DISK_MODULE_DIR, ModuleLayout};
 
+const LUA_FRAME: &str = "Lua";
+/// The chunk mlua wraps every async host function in.
+const MLUA_ASYNC_POLL_CHUNK: &str = "=__mlua_async_poll";
 const INTERRUPT_SHUTDOWN_MSG: &str = "plugin interrupted: host shutting down";
 const INTERRUPT_CANCELLED_MSG: &str = "plugin interrupted: task cancelled";
 const INTERRUPT_DEADLINE_MSG: &str = "plugin interrupted: deadline exceeded";
@@ -213,6 +217,10 @@ pub(crate) const MAX_BACKGROUND_TASKS: usize = 16;
 /// How long a Ctrl+B or a background deadline waits for a call's
 /// `ctx:on_background` hook to answer before the call stays put.
 const BACKGROUND_HOOK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Wall clock each callback of `register_prompt_hint` gets. The run of the user waits for
+/// it, and Esc does not end that wait. Generous, since the model goes without the words of
+/// one that is only slow.
+const PROMPT_HINT_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 const ALREADY_MOVED_MSG: &str = "already moved";
 const NO_LIVE_CHAT_MSG: &str = "no live chat";
 const BACKGROUND_OFF_MSG: &str = "background tasks are turned off here (--background-timeout 0)";
@@ -255,6 +263,7 @@ pub(crate) enum PromptTarget {
 
 pub(crate) struct PromptHintRegistration {
     pub(crate) prompts: Vec<PromptId>,
+    pub(crate) tools: Vec<String>,
     pub(crate) explicit: bool,
     pub(crate) target: PromptTarget,
     pub(crate) content: HintContent,
@@ -617,6 +626,7 @@ pub enum Request {
     /// Answered once every hook fired before it has been dispatched.
     FlushHostHooks(oneshot::Sender<()>),
     ClickTool {
+        chat: MakiId,
         tool_use_id: String,
         /// 1-based line in the tool's live buffer; 0 means the click landed
         /// outside the buffer (e.g. on the header line).
@@ -1019,11 +1029,13 @@ impl TaskCell {
 
 pub(crate) type TaskHandle = Arc<Mutex<TaskCell>>;
 
-type LiveTasks = Rc<RefCell<HashMap<String, Rc<LiveTask>>>>;
+/// Oldest first, and a list because one runtime serves every chat: two of them
+/// can run a call of the same id at once.
+type LiveTasks = Rc<RefCell<Vec<Rc<LiveTask>>>>;
 type WarmTools = Rc<RefCell<VecDeque<WarmTool>>>;
 
 /// What put a call in the background, worded into its receipt.
-enum MoveTrigger {
+pub(crate) enum MoveTrigger {
     User,
     Timeout(u64),
     /// The call moved itself with `ctx:background()`.
@@ -1063,13 +1075,20 @@ struct CallAnswer {
     /// The call's [`MAX_INFLIGHT_TOOLS`] slot. A move gives it back, so long
     /// background work never starves foreground calls.
     slot: Cell<Option<GateGuard>>,
+    /// The row the call draws on, `None` for a call without one.
+    row: Option<LiveCtx>,
 }
 
 impl CallAnswer {
-    fn new(reply: oneshot::Sender<ToolCallReply>, slot: Option<GateGuard>) -> Self {
+    fn new(
+        reply: oneshot::Sender<ToolCallReply>,
+        slot: Option<GateGuard>,
+        row: Option<LiveCtx>,
+    ) -> Self {
         Self {
             reply: RefCell::new(Some(reply)),
             slot: Cell::new(slot),
+            row,
         }
     }
 
@@ -1080,17 +1099,48 @@ impl CallAnswer {
             .is_some_and(|tx| !tx.is_closed())
     }
 
+    /// Draws what {reply} brought on the call's row. A `maki.async.run` task may
+    /// repaint the body at any time and sends it from this thread too, so the
+    /// body is read right as it is sent. Read or sent anywhere else, an old one
+    /// could land last and stay. The buf goes after its copy: the UI reads it when
+    /// it gets there, and a copy behind it would undo what it read.
+    fn show(&self, reply: &mut ToolCallReply) {
+        let Some(LiveCtx {
+            event_tx,
+            tool_use_id,
+        }) = self.row.as_ref().filter(|_| self.open())
+        else {
+            return;
+        };
+        let live_buf = reply.live_buf.take();
+        RestoreReply {
+            body: live_buf.as_ref().map(|buf| buf.take()),
+            header: reply.header.take(),
+        }
+        .emit(tool_use_id, None, event_tx);
+        if let Some(body) = live_buf {
+            let live = AgentEvent::LiveToolBuf {
+                id: tool_use_id.clone(),
+                body,
+            };
+            send_render_event(event_tx, tool_use_id, "live_buf", live);
+        }
+    }
+
     /// The final reply goes to the dispatcher, or once the call moved, to
     /// the tail dispatch runs it through before it reaches the chat. A tail
     /// that went away took the call's [`MovedEnd`] with it, which abandoned
-    /// the call.
-    fn finish(&self, lua: &Lua, id: Option<&str>, reply: ToolCallReply) {
+    /// the call. {home} is where the call moved, if it did.
+    fn finish(&self, lua: &Lua, home: Option<&TaskHome>, mut reply: ToolCallReply) {
         drop(self.slot.take());
+        if home.is_none() {
+            self.show(&mut reply);
+        }
         if let Some(tx) = self.reply.take()
             && tx.send(reply).is_ok()
-            && let Some(id) = id
+            && let Some(home) = home
         {
-            BackgroundTasks::of(lua).final_ready(id);
+            BackgroundTasks::of(lua).final_ready(home.chat, &home.id);
         }
     }
 }
@@ -1322,10 +1372,11 @@ impl LiveTask {
                 Some(reply.into_exec_result())
             }),
             land: {
-                let end = MovedEnd::new(registry.clone(), self.id.clone(), ui.clone());
+                let end = MovedEnd::new(registry.clone(), chat, self.id.clone(), ui.clone());
                 Box::new(move |done| end.land(done))
             },
         });
+        self.answer.show(&mut receipt);
         let delivered = self
             .answer
             .reply
@@ -1363,19 +1414,21 @@ impl LiveTask {
 
 /// A press of `Ctrl+B` on a call, or the call's own `ctx:background()`.
 pub(crate) struct MoveRequest {
-    tool_use_id: String,
+    pub(crate) chat: MakiId,
+    pub(crate) tool_use_id: String,
     trigger: MoveTrigger,
     reply: oneshot::Sender<MoveOutcome>,
 }
 
 impl MoveRequest {
-    pub(crate) fn by_user(tool_use_id: String) -> (Self, oneshot::Receiver<MoveOutcome>) {
-        Self::new(tool_use_id, MoveTrigger::User)
-    }
-
-    fn new(tool_use_id: String, trigger: MoveTrigger) -> (Self, oneshot::Receiver<MoveOutcome>) {
+    pub(crate) fn new(
+        chat: MakiId,
+        tool_use_id: String,
+        trigger: MoveTrigger,
+    ) -> (Self, oneshot::Receiver<MoveOutcome>) {
         let (reply, rx) = oneshot::channel();
         let request = Self {
+            chat,
             tool_use_id,
             trigger,
             reply,
@@ -1405,13 +1458,23 @@ async fn serve_moves(
     }
 }
 
+fn live_task(live_tasks: &LiveTasks, chat: MakiId, id: &str) -> Option<Rc<LiveTask>> {
+    live_tasks
+        .borrow()
+        .iter()
+        .rev()
+        .find(|task| task.chat == Some(chat) && task.id == id)
+        .map(Rc::clone)
+}
+
 async fn serve_move(lua: Lua, live_tasks: LiveTasks, plugins: PluginMap, request: MoveRequest) {
     let MoveRequest {
+        chat,
         tool_use_id,
         trigger,
         reply,
     } = request;
-    let task = live_tasks.borrow().get(&tool_use_id).map(Rc::clone);
+    let task = live_task(&live_tasks, chat, &tool_use_id);
     let outcome = match (task, trigger) {
         (None, MoveTrigger::User) => MoveOutcome::NoHook,
         (None, _) => not_movable(NOT_LIVE_CALL_MSG),
@@ -1422,11 +1485,14 @@ async fn serve_move(lua: Lua, live_tasks: LiveTasks, plugins: PluginMap, request
 
 /// `ctx:background()`, waiting on the call's own task while
 /// [`serve_moves`] runs the hook.
-pub(crate) async fn move_self(lua: &Lua, tool_use_id: &str) -> MoveOutcome {
+pub(crate) async fn move_self(lua: &Lua, chat: Option<MakiId>, tool_use_id: String) -> MoveOutcome {
+    let Some(chat) = chat else {
+        return not_movable(NO_LIVE_CHAT_MSG);
+    };
     let Some(tx) = lua.app_data_ref::<Moves>().map(|own| own.0.clone()) else {
         return not_movable(NOT_LIVE_CALL_MSG);
     };
-    let (request, rx) = MoveRequest::new(tool_use_id.to_owned(), MoveTrigger::Model);
+    let (request, rx) = MoveRequest::new(chat, tool_use_id, MoveTrigger::Model);
     if tx.send(request).is_err() {
         return not_movable(NOT_LIVE_CALL_MSG);
     }
@@ -1471,6 +1537,7 @@ async fn expire_to_background(
 /// holding only the root buf; `_claim` keeps the buf handler slots alive
 /// (they normally clear at scope drop) until this entry is evicted.
 struct WarmTool {
+    chat: Option<MakiId>,
     id: String,
     handle: TaskHandle,
     _claim: Arc<BufsClaim>,
@@ -1552,7 +1619,7 @@ pub(crate) fn register_cancel_hook(lua: &Lua, callback: Function) -> Result<(), 
 }
 
 /// Hooks word their partial-output marker from this string. A call nested in
-/// a moved one shares its scope, so both find the stop under the scope's id.
+/// a moved one shares its scope, so both find the stop under the scope's home.
 /// Read without creating the registry: a hook may fire under an app data
 /// borrow.
 fn cut_reason(lua: &Lua, handle: &TaskHandle, reason: KillReason) -> &'static str {
@@ -1560,9 +1627,12 @@ fn cut_reason(lua: &Lua, handle: &TaskHandle, reason: KillReason) -> &'static st
         return HANDLER_TIMEOUT_MSG;
     }
     let call = lock_cell(handle).call.clone();
-    let by_model = call.is_some_and(|call| {
+    let home = call.as_ref().and_then(|call| call.home());
+    let by_model = home.is_some_and(|home| {
         lua.app_data_ref::<BackgroundTasks>()
-            .is_some_and(|registry| registry.stopped_by(call.id()) == Some(Cutter::Parent))
+            .is_some_and(|registry| {
+                registry.stopped_by(home.chat, &home.id) == Some(Cutter::Parent)
+            })
     });
     if by_model { STOPPED_MSG } else { CANCELLED_MSG }
 }
@@ -1706,7 +1776,7 @@ impl RequireRoot {
     /// resolved root must still be inside the resolved package directory. A
     /// package with no `lua/` simply has no module root, which is not an error.
     fn sandboxed(plugin_dir: &Path) -> Option<Self> {
-        let dir = plugin_dir.join("lua").canonicalize().ok()?;
+        let dir = plugin_dir.join(DISK_MODULE_DIR).canonicalize().ok()?;
         let root = plugin_dir
             .canonicalize()
             .unwrap_or_else(|_| plugin_dir.to_path_buf());
@@ -1862,11 +1932,34 @@ impl Drop for Waiting {
     }
 }
 
+/// The name of the chunk whose Lua code made the running host call. C frames
+/// and mlua's own poll wrapper are skipped, so `pcall(require, ...)` still
+/// finds the file that wrote it.
+fn calling_chunk(lua: &Lua) -> Option<String> {
+    (0..)
+        .map_while(|level| {
+            lua.inspect_stack(level, |frame| {
+                let source = frame.source();
+                (source.what == LUA_FRAME)
+                    .then_some(source.source)
+                    .flatten()
+                    .filter(|chunk| chunk != MLUA_ASYNC_POLL_CHUNK)
+                    .map(Cow::into_owned)
+            })
+        })
+        .flatten()
+        .next()
+}
+
 struct ModuleLoader {
     bundled: BundledModules,
     /// Searched in order after the plugin's own files.
     bundled_dirs: Arc<[&'static BundledPlugin]>,
     require_root: Option<RequireRoot>,
+    layout: ModuleLayout,
+    /// Every name a chunk of this plugin was loaded under. A module whose
+    /// body failed is in here too, since a closure it made can outlive it.
+    module_chunks: Mutex<HashSet<Arc<str>>>,
     env: Table,
     codegen: CodegenQueue,
     loaded: Table,
@@ -1971,8 +2064,31 @@ impl ModuleLoader {
             )));
         };
 
+        self.module_chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(Arc::from(modname));
         queue_codegen(&self.codegen, &func);
         Ok(func)
+    }
+
+    /// The dot name a require asks for. A string require (`./sibling`,
+    /// `@self/inner`) resolves from the file that wrote it, which is the chunk
+    /// on the Lua stack that called `require`. Only a module's chunk is named
+    /// after a module, so any other chunk is an entry file.
+    ///
+    /// Call it before the first await: later polls run off the caller's stack.
+    fn module_name(&self, lua: &Lua, path: &str) -> Result<String, mlua::Error> {
+        self.layout
+            .module_name(path, || {
+                calling_chunk(lua).filter(|chunk| {
+                    self.module_chunks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(chunk.as_str())
+                })
+            })
+            .map_err(mlua::Error::runtime)
     }
 
     /// A module body runs as its own call and may yield, so its top level can
@@ -4009,7 +4125,7 @@ impl LuaRuntime {
             });
         }
 
-        let live_tasks: LiveTasks = Rc::new(RefCell::new(HashMap::new()));
+        let live_tasks: LiveTasks = Rc::default();
         Ok(Self {
             _watchdog: watchdog,
             lua,
@@ -4114,21 +4230,24 @@ impl LuaRuntime {
     /// `maki.session.current()` names the focused tab, and background
     /// sessions build prompts too.
     async fn run_hint_callback(
-        &self,
+        lua: &Lua,
         plugin: &str,
         func: Function,
         session: Option<&str>,
     ) -> Option<String> {
         let ctx = match session {
             Some(id) => {
-                let table = self.lua.create_table().ok()?;
+                let table = lua.create_table().ok()?;
                 table.set("session_id", id).ok()?;
                 LuaValue::Table(table)
             }
             None => LuaValue::Nil,
         };
-        let result: mlua::Result<LuaValue> =
-            run_detached(&self.lua, func.call_async::<LuaValue>(ctx)).await;
+        let deadline = Some(Instant::now() + PROMPT_HINT_LIMIT);
+        let call = func.call_async::<LuaValue>(ctx);
+        let result = run_abandonable(lua, CancelToken::none(), deadline, call)
+            .await
+            .unwrap_or_else(|msg| Err(mlua::Error::runtime(msg)));
         match result {
             Ok(LuaValue::String(s)) => Some(s.to_string_lossy()),
             Ok(LuaValue::Nil) => None,
@@ -4143,10 +4262,11 @@ impl LuaRuntime {
         }
     }
 
-    async fn collect_prompt_slots(&self, session: Option<&str>) -> ResolvedPrompts {
+    async fn collect_prompt_slots(lua: &Lua, session: Option<&str>) -> ResolvedPrompts {
         struct Pending {
             plugin: Arc<str>,
             prompts: Vec<PromptId>,
+            tools: Vec<String>,
             explicit: bool,
             target: PromptTarget,
             content: PendingContent,
@@ -4157,7 +4277,7 @@ impl LuaRuntime {
         }
 
         let pending: Vec<Pending> = {
-            let Some(map) = self.lua.app_data_ref::<PromptHintCallbacks>() else {
+            let Some(map) = lua.app_data_ref::<PromptHintCallbacks>() else {
                 return ResolvedPrompts::default();
             };
             map.iter()
@@ -4165,7 +4285,7 @@ impl LuaRuntime {
                     regs.iter().filter_map(move |r| {
                         let content = match &r.content {
                             HintContent::Static(s) => PendingContent::Static(s.clone()),
-                            HintContent::Callback(key) => match self.lua.registry_value(key) {
+                            HintContent::Callback(key) => match lua.registry_value(key) {
                                 Ok(func) => PendingContent::Callback(func),
                                 Err(e) => {
                                     tracing::warn!(plugin = %plugin, error = %e, "failed to read prompt hint callback");
@@ -4176,6 +4296,7 @@ impl LuaRuntime {
                         Some(Pending {
                             plugin: Arc::clone(plugin),
                             prompts: r.prompts.clone(),
+                            tools: r.tools.clone(),
                             explicit: r.explicit,
                             target: r.target,
                             content,
@@ -4203,7 +4324,7 @@ impl LuaRuntime {
             let content = match item.content {
                 PendingContent::Static(s) => Some(s),
                 PendingContent::Callback(func) => {
-                    self.run_hint_callback(&item.plugin, func, session).await
+                    Self::run_hint_callback(lua, &item.plugin, func, session).await
                 }
             };
             let Some(content) = content else { continue };
@@ -4227,6 +4348,7 @@ impl LuaRuntime {
                         slot,
                         SlotEntry {
                             plugin: Arc::clone(&item.plugin),
+                            tools: item.tools.clone(),
                             content: content.clone(),
                         },
                     );
@@ -4257,13 +4379,14 @@ impl LuaRuntime {
         maki: mlua::Table,
         require_root: Option<RequireRoot>,
         bundled_dirs: Arc<[&'static BundledPlugin]>,
+        layout: ModuleLayout,
     ) -> Result<mlua::Table, mlua::Error> {
         let env = self.lua.create_table()?;
         env.set("maki", maki)?;
 
         env.set(
             "require",
-            self.create_require_fn(&env, require_root, bundled_dirs)?,
+            self.create_require_fn(&env, require_root, bundled_dirs, layout)?,
         )?;
 
         let meta = self.lua.create_table()?;
@@ -4280,20 +4403,26 @@ impl LuaRuntime {
         env: &mlua::Table,
         require_root: Option<RequireRoot>,
         bundled_dirs: Arc<[&'static BundledPlugin]>,
+        layout: ModuleLayout,
     ) -> Result<Function, mlua::Error> {
         let loader = Arc::new(ModuleLoader {
             bundled: self.bundled.clone(),
             bundled_dirs,
             require_root,
+            layout,
+            module_chunks: Mutex::default(),
             env: env.clone(),
             codegen: self.codegen_queue.clone(),
             loaded: self.lua.create_table()?,
             loads: Arc::default(),
         });
 
-        self.lua.create_async_function(move |lua, modname: String| {
+        self.lua.create_async_function(move |lua, path: String| {
             let loader = Arc::clone(&loader);
-            async move { loader.require(&lua, &modname).await }
+            async move {
+                let modname = loader.module_name(&lua, &path)?;
+                loader.require(&lua, &modname).await
+            }
         })
     }
 
@@ -4351,7 +4480,7 @@ impl LuaRuntime {
         let pack_ops_checkpoint = with_packs(&self.lua, |packs| packs.pending.len());
 
         let require_root = plugin_dir.as_ref().and_then(|dir| match config {
-            Some(_) => Some(RequireRoot::trusted(dir.join("lua"))),
+            Some(_) => Some(RequireRoot::trusted(dir.join(DISK_MODULE_DIR))),
             None => RequireRoot::sandboxed(dir),
         });
         let own_bundled = bundled_plugin(&name).filter(|_| authority == DeclAuthority::Bundled);
@@ -4360,6 +4489,12 @@ impl LuaRuntime {
             .chain(also_requires)
             .chain([lib_plugin()])
             .collect();
+        let layout = match (&plugin_dir, authority) {
+            (Some(_), _) if package => ModuleLayout::Package,
+            (Some(_), _) => ModuleLayout::Config,
+            (None, DeclAuthority::Bundled) => ModuleLayout::Bundled(Arc::clone(&name)),
+            (None, _) => ModuleLayout::Flat,
+        };
         let maki = create_maki_global(
             &self.lua,
             Arc::clone(&self.pending),
@@ -4389,7 +4524,7 @@ impl LuaRuntime {
             maki.set("pack", pack).map_err(map_err)?;
         }
         let env = self
-            .build_env(maki, require_root, bundled_dirs)
+            .build_env(maki, require_root, bundled_dirs, layout)
             .map_err(map_err)?;
         if let Some(mut envs) = self.lua.app_data_mut::<PluginEnvs>() {
             envs.0.insert(Arc::clone(&name), env.to_pointer() as usize);
@@ -4610,8 +4745,10 @@ impl LuaRuntime {
         drop(revision_guard);
     }
 
-    fn evict_warm(&self, tool_use_id: &str) {
-        self.warm_tools.borrow_mut().retain(|w| w.id != tool_use_id);
+    fn evict_warm(&self, chat: Option<MakiId>, tool_use_id: &str) {
+        self.warm_tools
+            .borrow_mut()
+            .retain(|w| w.chat != chat || w.id != tool_use_id);
     }
 
     async fn compute_permission_scopes(
@@ -4785,20 +4922,18 @@ impl LuaRuntime {
         &self,
         gate: &Rc<InflightGate>,
         restores: &TaskTracker,
+        chat: MakiId,
         tool_use_id: String,
         row: usize,
         fallback: Option<Box<ClickFallback>>,
     ) {
-        let handle = self
-            .live_tasks
-            .borrow()
-            .get(&tool_use_id)
+        let handle = live_task(&self.live_tasks, chat, &tool_use_id)
             .map(|task| Arc::clone(&task.handle))
             .or_else(|| {
                 self.warm_tools
                     .borrow()
                     .iter()
-                    .find(|w| w.id == tool_use_id)
+                    .find(|w| w.chat == Some(chat) && w.id == tool_use_id)
                     .map(|w| Arc::clone(&w.handle))
             });
         let func = handle
@@ -5039,7 +5174,8 @@ fn spawn_restore(
     item: RestoreItem,
     event_tx: maki_agent::EventSender,
 ) {
-    rt.evict_warm(&item.tool_use_id);
+    let chat = item.session_id.as_ref().map(SessionRef::id);
+    rt.evict_warm(chat, &item.tool_use_id);
     let lua = rt.lua.clone();
     let plugins = Rc::clone(&rt.plugins);
     let g = Rc::clone(gate);
@@ -5775,7 +5911,7 @@ async fn run_tool_call(
     let handle = Arc::clone(scope.handle());
 
     let async_thread = handler.call_async::<LuaValue>((input_lua, ctx_ud));
-    let task = live_id.clone().map(|id| {
+    let task = live_id.map(|id| {
         Rc::new(LiveTask {
             id,
             handle: Arc::clone(&handle),
@@ -5790,9 +5926,7 @@ async fn run_tool_call(
         })
     });
     if let Some(task) = &task {
-        live_tasks
-            .borrow_mut()
-            .insert(task.id.clone(), Rc::clone(task));
+        live_tasks.borrow_mut().push(Rc::clone(task));
     }
 
     let call_future = scope.scope_future(async {
@@ -5859,8 +5993,10 @@ async fn run_tool_call(
         reply = call_future => reply,
         reply = expired => reply,
     };
-    if let Some(id) = &live_id {
-        live_tasks.borrow_mut().remove(id);
+    if let Some(task) = &task {
+        live_tasks
+            .borrow_mut()
+            .retain(|live| !Rc::ptr_eq(live, task));
         // Best-effort cache: any tool with a root buf can serve clicks.
         // Warming a tool the UI never watches is harmless because its
         // clicks arrive as restore requests, which evict the entry.
@@ -5872,7 +6008,8 @@ async fn run_tool_call(
             cell.root_buf = Some(root);
             let mut warm = warm_tools.borrow_mut();
             warm.push_back(WarmTool {
-                id: id.clone(),
+                chat: task.chat,
+                id: task.id.clone(),
                 handle: Arc::new(Mutex::new(cell)),
                 _claim: scope.bufs_claim(),
             });
@@ -6154,7 +6291,7 @@ pub fn spawn(
                             let cancel = ctx.cancel.clone();
                             let call = ctx.agent().and_then(|agent| agent.call.clone());
                             spawn_local(async move {
-                                let _hold = nested.then(|| DrainHold::under(&g, call));
+                                let _hold = nested.then(|| DrainHold::under(&g, call.clone()));
                                 let slot = if nested {
                                     None
                                 } else {
@@ -6167,7 +6304,7 @@ pub fn spawn(
                                     }
                                 };
                                 let live_id = live.as_ref().map(|l| l.tool_use_id.clone());
-                                let answer = Rc::new(CallAnswer::new(reply, slot));
+                                let answer = Rc::new(CallAnswer::new(reply, slot, live.clone()));
                                 let res = covered(
                                     None,
                                     run_tool_call(
@@ -6186,7 +6323,13 @@ pub fn spawn(
                                     ),
                                 )
                                 .await;
-                                answer.finish(&lua, live_id.as_deref(), res);
+                                // A nested call shares the scope, and with it the home, of
+                                // the call it runs in.
+                                let home = call
+                                    .as_ref()
+                                    .and_then(|call| call.home())
+                                    .filter(|home| live_id.as_ref() == Some(&home.id));
+                                answer.finish(&lua, home, res);
                             });
                         }
                         Request::TakePackOps { reply } => {
@@ -6351,8 +6494,17 @@ pub fn spawn(
                             let _ = reply.send(res);
                         }
                         Request::CollectPromptSlots { session, reply } => {
-                            let slots = rt.collect_prompt_slots(session.as_deref()).await;
-                            let _ = reply.send(slots);
+                            // Spawned rather than awaited: a callback may park, or
+                            // wait for a task or a timer that only this loop starts.
+                            // A reload still waits for it.
+                            let hold = GateGuard::hold_only(&gate);
+                            let lua = rt.lua.clone();
+                            spawn_local(async move {
+                                let _hold = hold;
+                                let session = session.as_deref();
+                                let slots = LuaRuntime::collect_prompt_slots(&lua, session).await;
+                                let _ = reply.send(slots);
+                            });
                         }
                         Request::CollectPluginOptions { reply } => {
                             let _ = reply.send(collect_plugin_options(&rt.lua));
@@ -6383,10 +6535,11 @@ pub fn spawn(
                             release_once_restored(&restores, flag);
                         }
                         Request::ClickTool {
+                            chat,
                             tool_use_id,
                             row,
                             fallback,
-                        } => rt.click_tool(&gate, &restores, tool_use_id, row, fallback),
+                        } => rt.click_tool(&gate, &restores, chat, tool_use_id, row, fallback),
                         Request::FireAutocmd {
                             event,
                             data,
@@ -6533,6 +6686,7 @@ mod tests {
     use crate::api::tool::ToolCallReply;
     use crate::api::ui::buf::{click_fn, default_click};
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
+    use crate::background::tests::{entry, live};
     use crate::jobs::JobSpec;
     use crate::loader::HOST_RUNTIME;
     use maki_agent::agent::{CompactJob, CompactLink, CompactReason};
@@ -6580,7 +6734,7 @@ mod tests {
         let val = LuaValue::String(lua.create_string("ok").unwrap());
         let reply = ToolCallReply::from_lua_value(&lua, &val);
         assert_eq!(reply.result, Ok("ok".to_string()));
-        assert!(reply.snapshot.is_none());
+        assert!(reply.live_buf.is_none());
         assert!(reply.header.is_none());
     }
 
@@ -6595,7 +6749,10 @@ mod tests {
         t.set("header", hdr_handle).unwrap();
         let reply = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(t));
         assert_eq!(reply.result, Ok("text".to_string()));
-        assert_eq!(reply.snapshot.unwrap().first_line_text(), "body line");
+        assert_eq!(
+            reply.live_buf.unwrap().take().first_line_text(),
+            "body line"
+        );
         assert_eq!(reply.header.unwrap().first_line_text(), "hdr line");
     }
 
@@ -6607,7 +6764,7 @@ mod tests {
             .unwrap();
         let reply = ToolCallReply::from_lua_value(&lua, &LuaValue::Table(t));
         assert!(reply.result.is_err());
-        assert!(reply.snapshot.is_some());
+        assert!(reply.live_buf.is_some());
     }
 
     #[test]
@@ -8080,6 +8237,25 @@ mod tests {
     fn poll_cancelled_scope_once(scope: &TaskScope) {
         let mut fut = scope.scope_future(std::future::pending::<()>());
         assert!((&mut fut).now_or_never().is_none());
+    }
+
+    /// A call of another chat can have the id of one its model stopped.
+    #[test]
+    fn a_call_is_not_cut_by_the_stop_of_its_namesake() {
+        let lua = Lua::new();
+        let chat = MakiId::generate();
+        let _live = live(chat);
+        let (mut namesake, _token) = entry(chat, None);
+        namesake.info.id = MOVED_CALL_ID.to_owned();
+        namesake.stopped = Some(Cutter::Parent);
+        BackgroundTasks::of(&lua).register(namesake).unwrap();
+        let (call, _run, _) = call_scope(false);
+        let mut cell = TaskCell::new(call.cancel().clone(), None, None);
+        cell.call = Some(call);
+
+        let reason = cut_reason(&lua, &cell.into_handle(), KillReason::Cancelled);
+
+        assert_eq!(reason, CANCELLED_MSG);
     }
 
     /// A hook armed after the token tripped has no transition left to ride, so

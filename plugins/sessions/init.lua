@@ -3,9 +3,9 @@
 -- while the picker is open so rows never jump around under the cursor
 -- while background agents keep working.
 
-local TextInput = require("maki.text_input")
-local ListPicker = require("maki.list_picker")
-local ListNav = require("maki.list_nav")
+local TextInput = require("@maki/text_input")
+local ListPicker = require("@maki/list_picker")
+local ListNav = require("@maki/list_nav")
 
 local FILTER_PREFIX = "❯ "
 local RENAME_PREFIX = "Rename: "

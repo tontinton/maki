@@ -13,8 +13,8 @@ use std::str::FromStr;
 use toml_edit::{DocumentMut, Item, Table};
 use tracing::debug;
 
-use maki_storage::paths;
 use maki_storage::sessions::Effort;
+use maki_storage::{eprintln, paths};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 const PROVIDERS_FILE: &str = "providers.toml";
@@ -778,17 +778,6 @@ pub fn resolve_protocol(slug: &str, def: Option<&ProviderDef>) -> Option<Protoco
         return Some(*p);
     }
     builtin_provider(slug).map(|b| b.protocol)
-}
-
-pub fn resolve_display_name(slug: &str, def: Option<&ProviderDef>) -> String {
-    if let Some(d) = def
-        && let Some(name) = &d.display_name
-    {
-        return name.clone();
-    }
-    builtin_provider(slug)
-        .map(|b| b.display_name.to_string())
-        .unwrap_or_else(|| slug.to_string())
 }
 
 pub fn resolve_default_model(slug: &str, def: Option<&ProviderDef>) -> Option<String> {

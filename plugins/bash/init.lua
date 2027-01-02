@@ -1,6 +1,6 @@
-local ToolView = require("maki.tool_view")
-local output_limits = require("maki.output_limits")
-local partial = require("maki.partial")
+local ToolView = require("@maki/tool_view")
+local output_limits = require("@maki/output_limits")
+local partial = require("@maki/partial")
 local bash_log = require("bash_log")
 
 local RTK_REWRITE_TIMEOUT_MS = 2000
@@ -734,7 +734,7 @@ Commands run in the session's working directory (see Environment) by default.
 - Read, list, search, and edit files with dedicated tools, not cat/ls/find/grep/sed. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).
 - Use `workdir` param instead of `cd <dir> && <cmd>` patterns.
 - Do NOT use to communicate text to the user.
-- Chain dependent commands with `&&`. Use batch for independent ones.
+- Chain dependent commands with `&&`. Run independent ones as parallel calls.
 - Provide a short `description` (3-5 words).
 - Output sent to the model is cut beyond 2000 lines or 50KB; the reply then names a log with the full output.
 - Interactive commands (sudo, ssh prompts) fail immediately.]]

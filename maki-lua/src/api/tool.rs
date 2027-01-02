@@ -20,8 +20,7 @@ use maki_agent::tools::{
     ToolReach, is_tool_enabled, timeout_annotation,
 };
 use maki_agent::{
-    AgentEvent, BufferSnapshot, CallScope, ImageMediaType, ImageSource, SharedBuf, TextOutput,
-    ToolOutput,
+    BufferSnapshot, CallScope, ImageMediaType, ImageSource, SharedBuf, TextOutput, ToolOutput,
 };
 use maki_config::{Effect, PermissionRule, ToolKey, ToolOutputLines};
 use maki_lua_macro::{lua_fn, lua_table};
@@ -596,27 +595,7 @@ impl ToolInvocation for LuaToolInvocation {
                 ))
                 .into(),
                 Some(Err(_)) => Err("lua thread disconnected".to_string()).into(),
-                Some(Ok(mut reply)) => {
-                    if let Some(ref id) = ctx.tool_use_id {
-                        if let Some(live_buf) = reply.live_buf.take() {
-                            crate::runtime::send_render_event(
-                                &ctx.event_tx,
-                                id,
-                                "live_buf",
-                                AgentEvent::LiveToolBuf {
-                                    id: id.clone(),
-                                    body: live_buf,
-                                },
-                            );
-                        }
-                        crate::runtime::RestoreReply {
-                            body: reply.snapshot.take(),
-                            header: reply.header.take(),
-                        }
-                        .emit(id, None, &ctx.event_tx);
-                    }
-                    reply.into_exec_result()
-                }
+                Some(Ok(reply)) => reply.into_exec_result(),
             }
         })
     }
@@ -730,6 +709,7 @@ fn register_prompt(
     lua: &Lua,
     plugin: Arc<str>,
     prompts: Option<Vec<PromptId>>,
+    tools: Vec<String>,
     target: PromptTarget,
     content: HintContent,
 ) -> LuaResult<()> {
@@ -764,6 +744,7 @@ fn register_prompt(
     };
     registrations.push(PromptHintRegistration {
         prompts,
+        tools,
         explicit,
         target,
         content,
@@ -1296,7 +1277,7 @@ async fn run_command(
 /// A function `content` is called before every run. Its first value goes in
 /// the system prompt, and later changes reach the model as a context update
 /// until the next compaction. `maki -p`, the SDK and ACP call it once, at
-/// startup.
+/// startup. One that takes longer than 10 seconds is left out of that run.
 ///
 /// @param spec table Hint specification:
 ///   slot    (string)         Required. Aggregate slot name (e.g. "tool_usage", "conventions").
@@ -1305,6 +1286,10 @@ async fn run_command(
 ///                            the session whose prompt is being built. `ctx` is
 ///                            nil with no session (startup, ACP).
 ///   prompt  (string|string[]) Optional. Restrict to specific prompt ids (e.g. "system").
+///   tools   (string[])       Optional. Tools the text is about. It is left out
+///                            when the agent doesn't get all of them. A plugin's
+///                            hints are always left out when none of its own
+///                            tools are sent.
 /// @return
 /// @example
 /// maki.api.register_prompt_hint({
@@ -1323,9 +1308,10 @@ fn register_prompt_hint(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaR
         )));
     }
     let prompts = parse_prompt_field(&spec)?;
+    let tools = spec.opt::<Vec<String>>("tools")?.unwrap_or_default();
     let target = PromptTarget::Slot(slot);
     let content = parse_hint_content(lua, &spec, target)?;
-    register_prompt(lua, plugin, prompts, target, content)
+    register_prompt(lua, plugin, prompts, tools, target, content)
 }
 
 /// Replace a complete prompt or one named section. Section replacements
@@ -1345,7 +1331,8 @@ fn register_prompt_hint(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaR
 /// Sections target the main agent when `prompt` is omitted. Only identity and
 /// tone accept a function, called before every run with `ctx` as in
 /// `register_prompt_hint`. Its first value goes in the system prompt. Later
-/// changes reach the main agent as a context update.
+/// changes reach the main agent as a context update. One that takes longer than
+/// 10 seconds is left out of that run.
 /// Other replacements require static strings.
 /// A known section missing from the resolved template is ignored, with a warning
 /// for explicit prompt targets.
@@ -1383,7 +1370,7 @@ fn set_prompt(lua: &Lua, #[ctx] plugin: Arc<str>, spec: Table) -> LuaResult<()> 
         }
     };
     let content = parse_hint_content(lua, &spec, target)?;
-    register_prompt(lua, plugin, prompts, target, content)
+    register_prompt(lua, plugin, prompts, Vec::new(), target, content)
 }
 
 /// Return a list of all registered tools. Useful for building UI that shows
@@ -1939,7 +1926,6 @@ pub(crate) struct DiffPayload {
 
 pub(crate) struct ToolCallReply {
     pub result: ToolCallResult,
-    pub snapshot: Option<BufferSnapshot>,
     pub header: Option<BufferSnapshot>,
     pub live_buf: Option<Arc<SharedBuf>>,
     pub format: LuaOutputFormat,
@@ -2003,11 +1989,8 @@ impl ToolCallReply {
         let LuaValue::Table(t) = val else {
             return Self::plain(result);
         };
-        let (snapshot, live_buf) = Self::extract_body_handle(t);
-        let header = t
-            .get::<LuaValue>("header")
-            .ok()
-            .and_then(|v| Self::extract_snapshot(&v));
+        let live_buf = Self::extract_buf(t, "body");
+        let header = Self::extract_buf(t, "header").map(|buf| buf.take());
         let format = extract_format(t);
         let annotation = t.get::<String>("annotation").ok();
         let written_path = t.get::<String>("written_path").ok();
@@ -2033,7 +2016,6 @@ impl ToolCallReply {
         };
         Self {
             result,
-            snapshot,
             header,
             live_buf,
             format,
@@ -2046,27 +2028,15 @@ impl ToolCallReply {
         }
     }
 
-    fn extract_body_handle(t: &mlua::Table) -> (Option<BufferSnapshot>, Option<Arc<SharedBuf>>) {
-        t.get::<LuaValue>("body")
-            .ok()
-            .and_then(|v| {
-                let ud = v.as_userdata()?;
-                let h = ud.borrow::<BufHandle>().ok()?;
-                Some((Some(h.buf.take()), Some(Arc::clone(&h.buf))))
-            })
-            .unwrap_or((None, None))
-    }
-
-    fn extract_snapshot(val: &LuaValue) -> Option<BufferSnapshot> {
-        let ud = val.as_userdata()?;
-        let h = ud.borrow::<BufHandle>().ok()?;
-        Some(h.buf.take())
+    fn extract_buf(t: &mlua::Table, field: &str) -> Option<Arc<SharedBuf>> {
+        let value = t.get::<LuaValue>(field).ok()?;
+        let handle = value.as_userdata()?.borrow::<BufHandle>().ok()?;
+        Some(Arc::clone(&handle.buf))
     }
 
     pub fn plain(result: ToolCallResult) -> Self {
         Self {
             result,
-            snapshot: None,
             header: None,
             live_buf: None,
             format: LuaOutputFormat::default(),

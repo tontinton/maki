@@ -1,7 +1,7 @@
-local ToolView = require("maki.tool_view")
+local ToolView = require("@maki/tool_view")
 local helpers = require("memory_helpers")
-local ListPicker = require("maki.list_picker")
-local Toast = require("maki.toast")
+local ListPicker = require("@maki/list_picker")
+local Toast = require("@maki/toast")
 
 local WRITE_TOOLS = { "write", "edit", "multiedit", "edit_lines", "insert_lines" }
 local VIEW_PREF_FILE = "picker_view"
@@ -207,7 +207,7 @@ maki.api.register_tool({
     .. "- Save important context before compaction or to build up project knowledge.\n"
     .. "- Keep entries concise and current. Delete outdated information.\n"
     .. "- Notes are plain files, and `list` and `read` report the dir.\n"
-    .. "- To update a note, use `append` to add to the end without reading it first, or the `edit` tool on `<dir>/<name>` for targeted changes. `write` replaces the whole note and discards everything not in `content`; an existing note needs `force = true` to be replaced, so reserve it for new notes and deliberate rewrites.",
+    .. "- To update a note, use `append` to add to the end without reading it first, or edit the file `<dir>/<name>` for targeted changes. `write` replaces the whole note and discards everything not in `content`; an existing note needs `force = true` to be replaced, so reserve it for new notes and deliberate rewrites.",
 
   schema = {
     type = "object",
@@ -216,7 +216,7 @@ maki.api.register_tool({
         name = "command",
         type = "string",
         enum = { "list", "read", "write", "append", "delete" },
-        hint = "memory has no search. Use list or read with tags to find an entry. To update it, use `append` or the `edit` tool on its file. `write` replaces the whole body and needs `force = true` on an existing memory.",
+        hint = "memory has no search. Use list or read with tags to find an entry. To update it, use `append` or edit its file. `write` replaces the whole body and needs `force = true` on an existing memory.",
         description = "- `list`: tag-grouped index, no bodies; optional `tags`.\n"
           .. "- `read`: one body by `path`, or collated bodies by `tags`.\n"
           .. "- `write`: create `path` with `content`, or replace its whole body and discard what was there. An existing note needs `force = true` to be replaced. Optional `tags`.\n"
