@@ -34,6 +34,7 @@ local EDIT_DESCRIPTION = [[Replace an exact string match in a file.
 - Read the file first to get exact content.
 - When copying text from numbered output, do NOT include the line number prefix (e.g. `42: `) - only the content after it.
 - Prefer this over a full file write for targeted changes - it uses far fewer tokens.
+- Use this instead of sed or Python for targeted replacements.
 - Use replace_all for renaming across a file.
 ]]
 
@@ -47,6 +48,13 @@ Prefer this over separate edits when making multiple changes to the same file.
 - If any edit fails, none are written.
 - Ensure earlier edits don't affect text that later edits need to find.
 ]]
+
+maki.api.register_prompt_hint({
+  prompt = { "system", "general" },
+  slot = "tool_usage",
+  tools = { "edit", "multiedit" },
+  content = "- Use **edit** or **multiedit** instead of sed or Python for targeted replacements.",
+})
 
 local function edit_header(input)
   local buf = maki.ui.buf()

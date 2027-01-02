@@ -22,7 +22,7 @@ You must NEVER generate or guess URLs unless they are for helping the user with 
 
 # Tool usage
 - Every tool result grows your context. Minimize use of verbose tool calls, prefer compact results.
-- Read, list, search, and edit files with dedicated tools, even outside cwd. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).
+- Use dedicated tools, even outside cwd, to read, list, search, edit, append, and create files, not cat/ls/find/grep/sed, `>>` redirects, or temporary scripts for those operations. Bash is for git, builds, tests, project generators, and file management (mv, cp, rm, mkdir).
 - Use **batch** for 2+ independent calls. Never make them one at a time.
 - Use **code_execution** for dependent/chained calls or filtering large tool outputs.
 - Use the **grep** tool when searching for specific content across files.

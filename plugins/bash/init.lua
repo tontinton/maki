@@ -731,7 +731,7 @@ end
 local description = [[Execute a bash command.
 Commands run in the session's working directory (see Environment) by default.
 
-- Read, list, search, and edit files with dedicated tools, not cat/ls/find/grep/sed. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).
+- Use dedicated tools to read, list, search, edit, append, and create files, not cat/ls/find/grep/sed, `>>` redirects, or temporary scripts for those operations. Bash is for git, builds, tests, project generators, and file management (mv, cp, rm, mkdir).
 - Use `workdir` param instead of `cd <dir> && <cmd>` patterns.
 - Do NOT use to communicate text to the user.
 - Chain dependent commands with `&&`. Run independent ones as parallel calls.
@@ -741,7 +741,7 @@ Commands run in the session's working directory (see Environment) by default.
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = "- Read, list, search, and edit files with dedicated tools, even outside cwd. Bash is for git, builds, tests, and file management (mv, cp, rm, mkdir).",
+  content = "- Use dedicated tools, even outside cwd, to read, list, search, edit, append, and create files, not cat/ls/find/grep/sed, `>>` redirects, or temporary scripts for those operations. Bash is for git, builds, tests, project generators, and file management (mv, cp, rm, mkdir).",
 })
 
 local opts = maki.api.register_options(output_limits.extend({
