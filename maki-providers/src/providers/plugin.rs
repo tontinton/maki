@@ -1502,16 +1502,14 @@ pub fn resolved_auth(slug: &str) -> Option<ResolvedAuth> {
 /// Resolve the API key a declaration with `api_key_env` would send right now,
 /// in the same env, saved-login, `providers.toml` order the provider uses.
 pub fn declared_key(slug: &str) -> Result<String, AgentError> {
-    let spec = spec(slug).ok_or_else(|| AgentError::Config {
+    let entry = entry(slug).ok_or_else(|| AgentError::Config {
         message: format!("provider '{slug}' is not registered"),
     })?;
-    let env_var = (!spec.api_key_env.is_empty()).then(|| spec.api_key_env.to_owned());
-    match DeclaredKeys::resolve(slug, env_var) {
-        DeclaredKeys::Resolved { pool, .. } => Ok(pool.current().to_owned()),
-        DeclaredKeys::Hooked => Err(AgentError::Config {
+    match entry.auth.declared_pool(slug, entry.target.key_header())? {
+        Some(pool) => Ok(pool.current().to_owned()),
+        None => Err(AgentError::Config {
             message: format!("provider '{slug}' has no api_key_env"),
         }),
-        DeclaredKeys::Missing { message, .. } => Err(AgentError::NotConfigured { message }),
     }
 }
 
@@ -2320,6 +2318,29 @@ mod tests {
             format!("Bearer {REPLACED_KEY}"),
             "{STALE_KEY}"
         );
+    }
+
+    /// A key lookup must read the same rotating pool the provider uses, not a
+    /// fresh one that restarts at the first key.
+    #[test]
+    fn declared_key_follows_rotation() {
+        const SLUG: &str = "rotating-key-plugin";
+        const ENV_VAR: &str = "MAKI_TEST_ROTATING_KEY_PLUGIN_KEY";
+        let mut reg = registration(SLUG);
+        reg.decl.api_key_env = Some(ENV_VAR.to_string());
+        unsafe { std::env::set_var(ENV_VAR, "sk-first,sk-second") };
+        register_loaded(reg).unwrap();
+
+        let entry = entry(SLUG).unwrap();
+        let pool = entry
+            .auth
+            .declared_pool(SLUG, entry.target.key_header())
+            .unwrap()
+            .expect("declared env key must resolve");
+        assert_eq!(declared_key(SLUG).unwrap(), "sk-first");
+
+        pool.rotate();
+        assert_eq!(declared_key(SLUG).unwrap(), "sk-second");
     }
 
     /// A declared key goes in the header the target reads it from: a Bearer
