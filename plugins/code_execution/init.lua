@@ -14,7 +14,7 @@ local LIST_DIR_INPUT_SLOTS = { "tool.list_dir.input", "tool.*.input" }
 local OPEN_READ_HOOKED_ERR = "open() cannot read while a plugin hooks the read tool, call read() instead"
 local INSPECT_HOOKED_ERR =
   "os and pathlib cannot look at files while a plugin hooks the list_dir tool, call list_dir() instead"
-local MKDIR_BASH_HINT = ", create the directory with the bash tool instead"
+local MKDIR_HINT = ", create the directory with a shell command instead"
 local OPEN_APPEND_UNSUPPORTED_ERR = "open() cannot append because the write tool has no append option"
 local NO_OUTPUT = "(no output)"
 local CANCELLED_ERR = "cancelled"
@@ -36,7 +36,7 @@ local EXCEPTION_LINE = "\n(%S[^\n]*)"
 local TOOLS_MODULE_HINT = "\n\nHint: tools are globals, call them directly. There is no `tools` module."
 local ASYNCIO_HINT = "\n\nHint: asyncio here has only `gather`, `run` and `sleep`."
 local MISSING_MODULE_HINT =
-  "\n\nHint: the sandbox has only part of the stdlib, and what is there can lack arguments. For more, run Python through bash."
+  "\n\nHint: the sandbox has only part of the stdlib, and what is there can lack arguments. For more, run Python in a shell."
 -- Monty only knows a built-in method as part of a call (pydantic/monty#1107),
 -- so `key=d.get` fails as if the method were missing. A method the script does
 -- call is a real mistake, like `.get()` on a tool result, which is a string.
@@ -379,7 +379,7 @@ local function file_access(tools, schemas, ctx)
     files.mkdir = function(path, parents)
       local _, err = ctx:can_write(path)
       if err then
-        return nil, err .. MKDIR_BASH_HINT
+        return nil, err .. MKDIR_HINT
       end
       return maki.fs.mkdir(path, { parents = parents })
     end
@@ -531,6 +531,16 @@ local function restore(input, output, is_error, ctx)
   highlight()
   return buf
 end
+
+maki.api.register_prompt_hint({
+  slot = "tool_usage",
+  content = "- Use **code_execution** for dependent/chained calls or filtering large tool outputs.",
+})
+
+maki.api.register_prompt_hint({
+  slot = "efficient_tools",
+  content = "code_execution",
+})
 
 maki.api.register_tool({
   name = "code_execution",

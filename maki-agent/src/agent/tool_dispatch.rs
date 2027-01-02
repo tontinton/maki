@@ -36,7 +36,7 @@ use maki_config::ToolKey;
 use maki_storage::id::SessionRef;
 
 const DOOM_LOOP_THRESHOLD: usize = 3;
-const DOOM_LOOP_MESSAGE: &str = "You have called this tool with the same (or nearly identical) input 3 times in a row. You are stuck in a loop. Break out and try a different approach.";
+pub(super) const DOOM_LOOP_MESSAGE: &str = "You have called this tool with the same (or nearly identical) input 3 times in a row. You are stuck in a loop. Break out and try a different approach.";
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
 const INVALID_ARGUMENTS_PREFIX: &str = "invalid tool input: the arguments were not valid JSON";
 /// A frame never drops a tool, so a server that went away, or stopped
@@ -77,11 +77,17 @@ const DIFF_TIMEOUT: Duration = Duration::from_millis(100);
 /// the user gives up".
 const HOOK_CHAIN_MAX: Duration = Duration::from_secs(60);
 
-pub(super) struct RecentCalls(VecDeque<(String, u64)>);
+pub(super) struct RecentCalls {
+    entries: VecDeque<(String, u64)>,
+    blocks: u32,
+}
 
 impl RecentCalls {
     pub(super) fn new() -> Self {
-        Self(VecDeque::new())
+        Self {
+            entries: VecDeque::new(),
+            blocks: 0,
+        }
     }
 
     /// Sorts keys and trims strings first, so key reordering and whitespace
@@ -96,22 +102,39 @@ impl RecentCalls {
         h.finish()
     }
 
-    fn is_doom_loop(&self, name: &str, input: &Value) -> bool {
+    /// The call being checked counts toward the threshold, so the two before it
+    /// must be the same tool with the same input. A blocked call extends the
+    /// run of consecutive blocks; any call that is not blocked breaks it.
+    fn is_doom_loop(&mut self, name: &str, input: &Value) -> bool {
         let hash = Self::hash_input(input);
-        self.0.len() >= DOOM_LOOP_THRESHOLD - 1
+        let blocked = self.entries.len() >= DOOM_LOOP_THRESHOLD - 1
             && self
-                .0
+                .entries
                 .iter()
                 .rev()
                 .take(DOOM_LOOP_THRESHOLD - 1)
-                .all(|(n, h)| n == name && *h == hash)
+                .all(|(n, h)| n == name && *h == hash);
+        if blocked {
+            self.blocks += 1;
+        } else {
+            self.blocks = 0;
+        }
+        blocked
     }
 
     fn record(&mut self, name: String, input: &Value) {
-        self.0.push_back((name, Self::hash_input(input)));
-        if self.0.len() > DOOM_LOOP_THRESHOLD {
-            self.0.pop_front();
+        self.entries.push_back((name, Self::hash_input(input)));
+        if self.entries.len() > DOOM_LOOP_THRESHOLD {
+            self.entries.pop_front();
         }
+    }
+
+    pub(super) fn blocks(&self) -> u32 {
+        self.blocks
+    }
+
+    pub(super) fn reset_blocks(&mut self) {
+        self.blocks = 0;
     }
 }
 
@@ -1665,6 +1688,26 @@ mod tests {
             .collect();
         let input = serde_json::json!({"path": "/a"});
         assert_eq!(recent_calls(&entries).is_doom_loop(name, &input), expected);
+    }
+
+    #[test]
+    fn doom_loop_blocks_count_consecutive_blocks_only() {
+        let mut calls = RecentCalls::new();
+        let input = json!({"path": "/a"});
+        for _ in 0..DOOM_LOOP_THRESHOLD {
+            calls.record("read".into(), &input);
+        }
+        assert!(calls.is_doom_loop("read", &input));
+        assert!(calls.is_doom_loop("read", &input));
+        assert_eq!(calls.blocks(), 2);
+
+        assert!(!calls.is_doom_loop("read", &json!({"path": "/b"})));
+        assert_eq!(calls.blocks(), 0);
+
+        assert!(calls.is_doom_loop("read", &input));
+        assert_eq!(calls.blocks(), 1);
+        calls.reset_blocks();
+        assert_eq!(calls.blocks(), 0);
     }
 
     #[test_case(json!({"path": "/a "}), json!({"path": "\n/a"}), true ; "trimmed_whitespace")]

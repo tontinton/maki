@@ -18,11 +18,10 @@ local PAGE_EXT = ".md"
 local PREVIEW_LINES = 20
 local PREVIEW_BYTES = 2048
 local OUTLINE_HEADINGS = 100
-local SAVED =
-  "Page saved to %s (%d bytes, %d lines). Search it with grep, or read the part you need with offset and limit. "
+local SAVED = "Page saved to %s (%d bytes, %d lines). Search it, or read the part you need with offset and limit. "
 local SAVED_OUTLINE = SAVED .. "Headings by line:\n%s"
 local SAVED_PREVIEW = SAVED .. "It starts with:\n%s"
-local HEADINGS_LEFT_OUT = "\n[%d more headings, grep for '^#' to list them]"
+local HEADINGS_LEFT_OUT = "\n[%d more headings, search for '^#' to list them]"
 local ACCEPT_HEADERS = {
   html = "text/html,*/*;q=0.5",
   text = "text/plain,text/html;q=0.9,*/*;q=0.5",
@@ -184,7 +183,7 @@ maki.api.register_tool({
 - markdown and text keep only the page's <main> element when it has one, so navigation and footer links need html.
 - HTTP URLs are auto-upgraded to HTTPS.
 - Max response size is 5MB, max timeout is 120s.
-- Best used inside code_execution with some truncation / filter to avoid context bloat.]],
+- Truncate or filter the output when you can, to avoid context bloat.]],
 
   schema = {
     type = "object",

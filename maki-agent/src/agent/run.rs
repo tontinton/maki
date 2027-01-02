@@ -55,6 +55,10 @@ const CONTINUE_PROMPT: &str =
 /// A model that stalls once often stalls again on the retry, so it gets
 /// plenty of chances before the turn ends empty handed.
 const MAX_NUDGES: u32 = 20;
+/// A blocked call still costs a turn, and a model that ignores the warning
+/// keeps paying for them, so the run ends after this many blocks.
+const MAX_DOOM_LOOP_BLOCKS: u32 = 3;
+const DOOM_LOOP_NOTICE: &str = "Maki ended the turn because the model kept repeating blocked tool calls. Try rephrasing the request or switching models.";
 const REFUSAL_NOTICE: &str = "The model declined to answer. It will likely decline again while that message is in the conversation: rewind to before it (Esc Esc) or switch models.";
 /// Counted over non-padding messages.
 const RECENT_TOOL_WINDOW: usize = 5;
@@ -450,6 +454,7 @@ impl<'h> Agent<'h> {
         self.carry_from = self.history.len();
         self.stop_continuations = 0;
         self.moved_last_round = false;
+        self.recent_calls.reset_blocks();
         self.opts = RequestOptions {
             display: self.config.thinking_display,
             ..opts
@@ -843,6 +848,16 @@ impl<'h> Agent<'h> {
             self.moved_last_round = self.process_tool_calls(response).await?;
             self.gauge
                 .append(&self.history.as_slice()[history_len_before..]);
+            if self.recent_calls.blocks() >= MAX_DOOM_LOOP_BLOCKS {
+                warn!(
+                    blocks = self.recent_calls.blocks(),
+                    "doom loop persisted after repeated blocks, ending the turn"
+                );
+                self.event_tx.send(AgentEvent::Notice {
+                    text: DOOM_LOOP_NOTICE.into(),
+                })?;
+                return Ok(TurnOutcome::Done(DoneReason::EndTurn));
+            }
         } else {
             if refused {
                 warn!(model = %self.model.id, self.num_turns, "model refused to answer");
@@ -1381,6 +1396,11 @@ impl<'h> Agent<'h> {
     }
 
     async fn handle_queued_command(&mut self) -> Result<bool, AgentError> {
+        // What waits once a cancel fired is for the next run. This one would take it and
+        // answer nothing.
+        if self.cancel.is_cancelled() {
+            return Ok(false);
+        }
         let Some(ref source) = self.interrupt_source else {
             return Ok(false);
         };
@@ -1596,6 +1616,7 @@ mod tests {
     use crate::agent::hook::{
         CompactAnswer, CompactJob, CompactResult, SummaryInputs, SummaryMode,
     };
+    use crate::agent::tool_dispatch::DOOM_LOOP_MESSAGE;
     use crate::mcp::test_support::stub_session;
     use crate::mcp::tool_names;
     use crate::prompt::{PromptId, Slot, SlotEntry};
@@ -1958,6 +1979,7 @@ mod tests {
                     slot,
                     SlotEntry {
                         plugin: Arc::from("persona"),
+                        tools: Vec::new(),
                         content: PromptId::System.default_section(slot).into(),
                     },
                 );
@@ -2056,6 +2078,7 @@ mod tests {
                     Slot::Identity,
                     SlotEntry {
                         plugin: Arc::from(plugin),
+                        tools: Vec::new(),
                         content: content.into(),
                     },
                 );
@@ -5169,6 +5192,63 @@ mod tests {
         )));
     }
 
+    #[tokio::test]
+    async fn repeated_doom_loop_blocks_end_the_turn() {
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx) = make_agent(
+            MockProvider::new(vec![
+                tool_call_response("glob", "t1"),
+                tool_call_response("glob", "t2"),
+                tool_call_response("glob", "t3"),
+                tool_call_response("glob", "t4"),
+                tool_call_response("glob", "t5"),
+                tool_call_response("glob", "t6"),
+                text_response(StopReason::EndTurn),
+            ]),
+            &mut history,
+        );
+
+        assert_eq!(
+            agent.run(default_input()).await.unwrap(),
+            DoneReason::EndTurn
+        );
+        drop(agent);
+        let events = drain_events(&mut event_rx);
+
+        let done = events.iter().find_map(|e| match e.event {
+            AgentEvent::Done {
+                num_turns, reason, ..
+            } => Some((num_turns, reason)),
+            _ => None,
+        });
+        assert_eq!(done, Some((5, DoneReason::EndTurn)));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    &e.event,
+                    AgentEvent::ToolDone(done) if done.is_error && done.output.as_text() == DOOM_LOOP_MESSAGE
+                ))
+                .count(),
+            MAX_DOOM_LOOP_BLOCKS as usize
+        );
+
+        let notice_at = events
+            .iter()
+            .position(
+                |e| matches!(&e.event, AgentEvent::Notice { text } if text == DOOM_LOOP_NOTICE),
+            )
+            .expect("doom-loop notice");
+        let done_at = events
+            .iter()
+            .position(|e| matches!(e.event, AgentEvent::Done { .. }))
+            .expect("done event");
+        assert!(
+            notice_at < done_at,
+            "the notice must be emitted before Done"
+        );
+    }
+
     #[test_case(
         vec![
             tool_call_response("glob", "t1"),
@@ -5708,6 +5788,28 @@ mod tests {
         drop(agent);
 
         assert_eq!(reason, DoneReason::Cancelled);
+        assert!(history.is_empty());
+    }
+
+    /// As the calls of a turn wind down after an Esc, and the user sends the next prompt.
+    #[test_case(ExtractedCommand::Interrupt(vec![default_input()]) ; "a_prompt")]
+    #[test_case(ExtractedCommand::Compact(CompactTrigger::Manual(None)) ; "a_compaction")]
+    #[tokio::test]
+    async fn a_cut_run_takes_nothing_off_the_queue(queued: ExtractedCommand) {
+        const LEFT_TO_THE_NEXT: &str = "what waits after a cancel is for the next run";
+        let (trigger, cancel) = CancelToken::new();
+        trigger.cancel();
+        let source = MockInterruptSource::new(vec![queued]);
+        let mut history = History::new(Vec::new());
+        let (agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+        let mut agent = agent
+            .with_cancel(cancel)
+            .with_interrupt_source(source.clone());
+
+        assert!(!agent.handle_queued_command().await.unwrap());
+        drop(agent);
+
+        assert!(source.poll().is_some(), "{LEFT_TO_THE_NEXT}");
         assert!(history.is_empty());
     }
 

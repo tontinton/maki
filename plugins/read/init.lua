@@ -15,11 +15,11 @@ local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed
 - **offset** and **limit** are required. Use offset=1 to start at the top of the file.
 - Use limit=0 to read until the end of file (capped at 2000 lines).
 - A negative offset counts from the end: offset=-20 with limit=0 reads the last 20 lines.
-- Use the **index** tool or **grep** tool first to find the offset and limit.
+- Find the offset and limit first, from a file overview or a content search.
 - Only read the sections you actually need.
 - Use truncation hints (e.g. "truncated lines X-Y") to continue with the correct offset.
 - Do not reread the same range (same file and same offset).
-- Prefer grep to locate content instead of scanning full files.
+- Prefer searching for content over scanning full files.
 - Call in parallel when reading multiple files.
 - Avoid tiny repeated slices - read a larger window if you need more context.]]
 
@@ -251,7 +251,7 @@ maki.api.register_tool({
       {
         name = "offset",
         type = "integer",
-        description = "Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end.",
+        description = "Line number to start from (1-indexed). Use 1 for the top of the file, or a line number another call gave. Negative counts from the end: -20 starts at the 20th line from the end.",
         required = true,
         hint = "Pass offset. Use offset=1 for the top of the file.",
       },
@@ -320,7 +320,7 @@ maki.api.register_tool({
       return { llm_output = "error: path not found: " .. path, is_error = true }
     end
     if meta.is_dir then
-      return { llm_output = "error: path is a directory, use the list_dir tool instead", is_error = true }
+      return { llm_output = "error: path is a directory, list it instead", is_error = true }
     end
     return read_file(path, input.offset or 1, input.limit, ctx)
   end,
