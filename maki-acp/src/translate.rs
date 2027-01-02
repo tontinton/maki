@@ -718,10 +718,10 @@ mod tests {
 
     #[test_case("read", Some(json!({"path": "/a/b.rs", "offset": 42, "limit": 5})), Some(json!([{"path": "/a/b.rs", "line": 41}])) ; "read_absolute_with_offset")]
     #[test_case("read", Some(json!({"path": "/a/b.rs", "offset": 1, "limit": 5})), Some(json!([{"path": "/a/b.rs", "line": 0}])) ; "offset_one_reports_line_zero")]
-    #[test_case("read", Some(json!({"path": "src/lib.rs", "offset": 1, "limit": 0})), Some(json!([{"path": "/home/user/project/src/lib.rs", "line": 0}])) ; "read_relative_resolved_against_cwd")]
-    #[test_case("read", Some(json!({"path": "~/notes.md", "offset": 1, "limit": 0})), Some(json!([{"path": "/home/user/notes.md", "line": 0}])) ; "read_tilde_expanded")]
-    #[test_case("read", Some(json!({"path": "~", "offset": 1, "limit": 0})), Some(json!([{"path": "/home/user", "line": 0}])) ; "read_bare_tilde_expands_to_home")]
-    #[test_case("read", Some(json!({"path": "~other/x", "offset": 1, "limit": 0})), None ; "read_tilde_user_prefix_unresolvable")]
+    #[test_case("read", Some(json!({"path": "src/lib.rs", "offset": 1, "limit": 20})), Some(json!([{"path": "/home/user/project/src/lib.rs", "line": 0}])) ; "read_relative_resolved_against_cwd")]
+    #[test_case("read", Some(json!({"path": "~/notes.md", "offset": 1, "limit": 20})), Some(json!([{"path": "/home/user/notes.md", "line": 0}])) ; "read_tilde_expanded")]
+    #[test_case("read", Some(json!({"path": "~", "offset": 1, "limit": 20})), Some(json!([{"path": "/home/user", "line": 0}])) ; "read_bare_tilde_expands_to_home")]
+    #[test_case("read", Some(json!({"path": "~other/x", "offset": 1, "limit": 20})), None ; "read_tilde_user_prefix_unresolvable")]
     #[test_case("read", Some(json!({"file_path": "/a/b.rs", "offset": 7, "limit": 5})), Some(json!([{"path": "/a/b.rs", "line": 6}])) ; "read_file_path_alias")]
     #[test_case("read", Some(json!({"path": "/a/b.rs", "offset": "42", "limit": 5})), Some(json!([{"path": "/a/b.rs", "line": 41}])) ; "read_string_offset_coerced")]
     #[test_case("write", Some(json!({"path": "/a/b.rs", "content": "x"})), Some(json!([{"path": "/a/b.rs"}])) ; "write_no_line")]
@@ -736,8 +736,8 @@ mod tests {
     #[test_case("grep", Some(json!({"pattern": "x", "path": "src"})), None ; "grep_directory_path_ignored")]
     #[test_case("bash", Some(json!({"command": "ls", "workdir": "/tmp"})), None ; "bash_workdir_ignored")]
     #[test_case("read", None, None ; "missing_input_no_locations")]
-    #[test_case("read", Some(json!({"offset": 1, "limit": 0})), None ; "missing_path_no_locations")]
-    #[test_case("read", Some(json!({"path": "", "offset": 1, "limit": 0})), None ; "empty_path_no_locations")]
+    #[test_case("read", Some(json!({"offset": 1, "limit": 20})), None ; "missing_path_no_locations")]
+    #[test_case("read", Some(json!({"path": "", "offset": 1, "limit": 20})), None ; "empty_path_no_locations")]
     fn tool_start_locations(
         tool: &str,
         input: Option<serde_json::Value>,
@@ -837,7 +837,7 @@ mod tests {
         let msg = assistant(vec![MsgBlock::tool_use(
             "tu-1",
             "read",
-            json!({"path": "src/lib.rs", "offset": 10, "limit": 0}),
+            json!({"path": "src/lib.rs", "offset": 10, "limit": 20}),
         )]);
         let json = updates_json(&[msg]);
         assert_eq!(json.len(), 1);

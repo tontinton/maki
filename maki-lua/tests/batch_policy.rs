@@ -1711,7 +1711,7 @@ const BATCH_ID: &str = "batch_id";
 const SOLO_ID: &str = "solo_id";
 const PROBE_FILE_NAME: &str = "probe.rs";
 const PROBE_SOURCE: &str = "/* a\n b */\nfn main() {\n    println!(\"hi\");\n}\n";
-
+const PROBE_READ_LIMIT: i32 = 10;
 const HL_CHILD_SRC: &str = r#"
 local ToolView = require("maki.tool_view")
 maki.api.register_tool({
@@ -1913,7 +1913,7 @@ fn run_live_batch(child_src: &str, tool: &str) -> Vec<BufferSnapshot> {
 /// should notice is the indent: text and styles must match the standalone
 /// call. `read` opens inside a block comment on purpose: a restore that
 /// drops the lines above the window tokenizes `*/` as two operators.
-#[test_case::test_case("read", |file, _| json!({ "path": file, "offset": 2, "limit": 0 }) ; "read_inside_block_comment")]
+#[test_case::test_case("read", |file, _| json!({ "path": file, "offset": 2, "limit": PROBE_READ_LIMIT }) ; "read_inside_block_comment")]
 #[test_case::test_case("index", |file, _| json!({ "path": file }) ; "index_file")]
 #[test_case::test_case("grep", |_, dir| json!({ "pattern": "main", "path": dir }) ; "grep_dir")]
 #[test_case::test_case("list", |_, dir| json!({ "path": dir }) ; "list_dir")]

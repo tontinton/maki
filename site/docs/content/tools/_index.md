@@ -40,7 +40,7 @@ List directory contents. Returns entry names sorted alphabetically, directories 
 
 ### `read` {#read}
 
-Read a file. Returns contents with line numbers (1-indexed).
+Read a line range from a text file. Returns line-numbered contents.
 
 **Permission:** `fs_read`
 
@@ -48,7 +48,7 @@ Read a file. Returns contents with line numbers (1-indexed).
 |-----------|------|----------|-------------|
 | `path` | string | yes | Absolute path to the file |
 | `offset` | integer | yes | Line number to start from (1-indexed). Use 1 for the top of the file, or a line number another call gave. Negative counts from the end: -20 starts at the 20th line from the end. |
-| `limit` | integer | yes | Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines). |
+| `limit` | integer | yes | Positive number of lines to read from offset. Zero and negative values are invalid. |
 
 ### `write` {#write}
 

@@ -76,6 +76,7 @@ const ONE_LINE_BYTES: usize = 4 * 1024 * 1024;
 const SAVED_PREFIX: &str = "Page saved to ";
 const LAST_HEADING: &str = "## End";
 const READ_LINE_BYTES: usize = 500;
+const COMPACT_READ_LIMIT: i32 = 10_000;
 const OUTLINE_HEADINGS: usize = 100;
 const HEADING_ENTRY: &str = ": #";
 const TOP_HEADING_ENTRY: &str = ": # ";
@@ -100,6 +101,7 @@ const RTK_LOG: &str = "MAKI_TEST_RTK_LOG";
 #[cfg(unix)]
 const RTK_COMMAND: &str = "printf original";
 const RELAY: &str = r#"
+local COMPACT_READ_LIMIT = 10000
 maki.api.register_tool({
     name = "relay_read",
     description = "nested read fixture",
@@ -108,8 +110,9 @@ maki.api.register_tool({
         properties = { path = { type = "string" }, mode = { type = "string" } },
     },
     handler = function(input, ctx)
+        local limit = input.mode == "compact" and COMPACT_READ_LIMIT or 0
         local out, err = maki.agent.call_tool(ctx, "read", {
-            path = input.path, offset = 1, limit = 0,
+            path = input.path, offset = 1, limit = limit,
         }, input.mode and { output_mode = input.mode } or nil)
         return { llm_output = out or err, is_error = err ~= nil }
     end,
@@ -247,10 +250,11 @@ fn python_read_preserves_long_lines_and_requested_range(offset: usize, limit: us
         path.to_str().unwrap()
     );
     assert_eq!(python(&ctx, &code).unwrap().trim(), format!("{count} True"));
+    let model_limit = if limit == 0 { count } else { limit };
     let model_output = run(
         &ctx,
         "read",
-        json!({ "path": path, "offset": offset, "limit": limit }),
+        json!({ "path": path, "offset": offset, "limit": model_limit }),
     )
     .unwrap();
     assert!(!model_output.contains(expected_last));
@@ -489,7 +493,7 @@ fn lua_calls_default_to_full_with_isolated_compact_overrides() {
         &ctx,
         "batch",
         json!({ "tool_calls": [{ "tool": "read", "parameters": {
-            "path": path, "offset": 1, "limit": 0
+            "path": path, "offset": 1, "limit": COMPACT_READ_LIMIT
         }}] }),
     )
     .unwrap();
