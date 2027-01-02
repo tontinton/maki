@@ -204,8 +204,8 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/lib"),
     },
     BundledPlugin {
-        name: "list",
-        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/list"),
+        name: "list_dir",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/list_dir"),
     },
     // The rest register no tool. They declare a provider maki ships, on
     // the same surface a third-party plugin declares one with, which is what

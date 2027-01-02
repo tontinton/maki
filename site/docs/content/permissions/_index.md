@@ -63,7 +63,7 @@ Plan mode changes the flow for two kinds of tools:
 | `write`, `edit`, `multiedit`, `edit_lines`, `insert_lines` | Run inside the directory Maki started in (`/cd` does not move it) and in the memory notes. Any other path prompts |
 | `task` | Runs |
 | `bash`, `websearch`, `webfetch`, MCP tools | Prompt, or follow your `default` |
-| `read`, `list`, `glob`, `grep`, `index`, `memory`, `skill`, `todo_write` | Always run, on any path. **Rules for them have no effect** |
+| `read`, `list_dir`, `glob`, `grep`, `index`, `memory`, `skill`, `todo_write` | Always run, on any path. **Rules for them have no effect** |
 
 To block a tool from the last row, turn its plugin off in `init.lua` with `plugins.read = { enabled = false }`.
 

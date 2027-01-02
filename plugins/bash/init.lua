@@ -86,7 +86,7 @@ local FILE_TOOLS = {
     flags = { ["-name"] = true, ["-iname"] = true, ["-path"] = true, ["-type"] = true },
     reject = "%-type%s+[^f%s]",
   },
-  ls = { tool = "list", flags = { ["-a"] = true, ["-A"] = true, ["-1"] = true } },
+  ls = { tool = "list_dir", flags = { ["-a"] = true, ["-A"] = true, ["-1"] = true } },
 }
 -- `rg x | head -20` is a search with a limit, which these tools take
 -- themselves.

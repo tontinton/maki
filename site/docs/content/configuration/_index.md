@@ -122,7 +122,7 @@ In a terminal without 24-bit color, Maki uses the closest of the 256 classic col
 
 Lines of output a tool call shows before it collapses. Click the call to see all of it.
 
-With 0 you see only the header. The read, index and list tools default to 0, because their header already says how many lines or entries came back. Errors and MCP tools still show their first line.
+With 0 you see only the header. The read, index and list_dir tools default to 0, because their header already says how many lines or entries came back. Errors and MCP tools still show their first line.
 
 | Field | Default | Tools |
 |-------|---------|-------|
@@ -131,7 +131,7 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `task` | 3 | task |
 | `index` | 0 | index |
 | `grep` | 3 | glob, grep |
-| `read` | 0 | list, read |
+| `read` | 0 | list_dir, read |
 | `write` | 5 | edit, edit_lines, insert_lines, memory, multiedit, write |
 | `web` | 3 | webfetch, websearch |
 | `other` | 3 | Every other tool, MCP tools included |

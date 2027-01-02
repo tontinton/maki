@@ -582,17 +582,17 @@ fn index_dir_renders_identically_live_and_restored() {
 }
 
 const READ_TOOL: &str = "read";
-const LIST_TOOL: &str = "list";
+const LIST_TOOL: &str = "list_dir";
 const MISSING_PATH: &str = "/missing";
 const MISSING_PATH_ERROR: &str = "error: path not found: /missing";
 
-/// A failed read, index or list call publishes no body, so the host draws the
+/// A failed read, index or list_dir call publishes no body, so the host draws the
 /// error text. Restore has to do the same. Their own views follow a limit that
 /// is often 0, and that would hide the error. The header still comes from the
 /// tool, as it does live.
 #[test_case(READ_TOOL ; "read")]
 #[test_case(INDEX_TOOL ; "index")]
-#[test_case(LIST_TOOL ; "list")]
+#[test_case(LIST_TOOL ; "list_dir")]
 fn failed_call_restores_without_a_body(tool: &str) {
     let host = PluginHost::with_all_builtins(Arc::new(ToolRegistry::new())).unwrap();
     let mut item = restore_item(

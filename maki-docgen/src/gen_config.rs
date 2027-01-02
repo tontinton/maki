@@ -369,7 +369,7 @@ fn write_tool_output_section(out: &mut String) {
         out,
         "Lines of output a tool call shows before it collapses. Click the call \
          to see all of it.\n\n\
-         With 0 you see only the header. The read, index and list tools default \
+         With 0 you see only the header. The read, index and list_dir tools default \
          to 0, because their header already says how many lines or entries came \
          back. Errors and MCP tools still show their first line.\n"
     )

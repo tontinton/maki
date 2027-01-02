@@ -10504,7 +10504,7 @@ fn file_tool_note(reply: &str) -> Option<&str> {
 }
 
 #[test_case::test_case("cat /dev/null", Some("the read tool instead of cat") ; "cat_file")]
-#[test_case::test_case("head -n 1 /dev/null && ls /dev", Some("the read tool instead of head, the list tool instead of ls") ; "chained_commands")]
+#[test_case::test_case("head -n 1 /dev/null && ls /dev", Some("the read tool instead of head, the list_dir tool instead of ls") ; "chained_commands")]
 #[test_case::test_case("head -20 /dev/null", Some("the read tool instead of head") ; "line_count_as_a_flag")]
 #[test_case::test_case("sed -n 1p /dev/null; sed -n 2p /dev/null", Some("the read tool instead of sed") ; "same_command_named_once")]
 #[test_case::test_case("sed -n '2,4p' /dev/null", Some("the read tool instead of sed") ; "sed_line_range")]

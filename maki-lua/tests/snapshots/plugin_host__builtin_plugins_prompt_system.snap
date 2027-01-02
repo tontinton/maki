@@ -26,7 +26,7 @@ Prioritize technical accuracy over validating the user's beliefs. Provide direct
 - Use **code_execution** for dependent/chained calls or filtering large tool outputs.
 - Use the **grep** tool when searching for specific content across files.
 - Use the **index** tool first on individual files to get their skeleton, then read only the specific section you need with offset/limit.
-- Use the **list** tool to see what a directory contains.
+- Use the **list_dir** tool to see what a directory contains.
 - Proactively save non-obvious project gotchas and architecture decisions to **memory**.
 - When using the **read** tool, only read the sections you actually need.
 - Use **task** for delegation.
