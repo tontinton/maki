@@ -21,6 +21,11 @@ pub const CODE_BAR_WRAP: &str = "│";
 /// Lines longer than this get truncated with `...` to protect the parser
 /// and terminal from runaway output.
 pub const TOOL_OUTPUT_MAX_LINE_BYTES: usize = 1_500;
+/// Live streams truncate lines at this many bytes so a runaway line cannot
+/// stall a frame. Text that goes through [`StreamRenderer`] and is then kept
+/// as a finished message is only identical to its full render under this
+/// limit.
+pub const STREAM_MAX_LINE_BYTES: usize = 5_000;
 const HR_CHAR: char = '─';
 const MIN_COL_WIDTH: usize = 5;
 const LONG_LINE_SUFFIX: &str = "...";
@@ -110,6 +115,26 @@ pub fn render(text: &str, width: u16) -> Vec<Line> {
     Renderer::new().render(text, width)
 }
 
+/// Code blocks and tables a render has already used, so the pieces of a
+/// document painted one after another carry the highlighter and table-width
+/// caches on to the next piece.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Slots {
+    code: usize,
+    tables: usize,
+}
+
+/// One piece of a document, see [`Renderer::render_at`].
+struct Rendered {
+    lines: Vec<Line>,
+    slots: Slots,
+    /// The piece starts or ends with a block that draws its own blank lines
+    /// around itself, a code fence or a table, so what sits next to the piece
+    /// needs a blank line between them.
+    padded_start: bool,
+    padded_end: bool,
+}
+
 /// Reuses highlighter and table-width caches across calls so streaming
 /// (successive prefixes of a growing message) doesn't re-highlight completed
 /// code lines. Caches are flushed automatically when the syntax theme changes.
@@ -167,6 +192,18 @@ impl Renderer {
     }
 
     pub fn render(&mut self, text: &str, width: u16) -> Vec<Line> {
+        let rendered = self.render_at(text, width, &Slots::default());
+        self.highlighters.truncate(rendered.slots.code);
+        self.table_col_widths.truncate(rendered.slots.tables);
+        rendered.lines
+    }
+
+    /// [`Self::render`] for one piece of a document: the first code block and
+    /// table in {text} are numbered from `slots`, so a caller painting a
+    /// document in pieces reuses the state earlier pieces left behind instead
+    /// of highlighting everything again. Hands back the slots the piece
+    /// consumed.
+    fn render_at(&mut self, text: &str, width: u16, slots: &Slots) -> Rendered {
         let theme_gen = maki_highlight::theme_generation();
         if theme_gen != self.theme_gen {
             self.highlighters.clear();
@@ -174,10 +211,18 @@ impl Renderer {
         }
         let text = text.trim_start_matches('\n');
         let blocks = parse(text);
+        let padded_start = matches!(
+            blocks.first(),
+            Some(Block::Code { .. } | Block::Table { .. })
+        );
+        let padded_end = matches!(
+            blocks.last(),
+            Some(Block::Code { .. } | Block::Table { .. })
+        );
         let mut lines: Vec<Line> = Vec::new();
         let mut state = RenderState {
-            code_idx: 0,
-            table_idx: 0,
+            code_idx: slots.code,
+            table_idx: slots.tables,
             highlighters: &mut self.highlighters,
             table_col_widths: &mut self.table_col_widths,
             incremental: self.incremental,
@@ -191,11 +236,146 @@ impl Renderer {
             render_block(block, &mut lines, &mut state, &ctx);
         }
 
-        state.highlighters.truncate(state.code_idx);
-        state.table_col_widths.truncate(state.table_idx);
         finalize_lines(&mut lines);
-        lines
+        Rendered {
+            lines,
+            slots: Slots {
+                code: state.code_idx,
+                tables: state.table_idx,
+            },
+            padded_start,
+            padded_end,
+        }
     }
+}
+
+/// A document rendered in pieces while its text arrives. Everything before
+/// the end of what later appends cannot rewrite ([`crate::stable_prefix`]) is
+/// rendered once and kept, and each piece is joined onto the last one here so
+/// the blank-line rules live beside the blocks that draw them.
+pub struct StreamRenderer {
+    renderer: Renderer,
+    /// Source bytes whose lines are final.
+    committed: usize,
+    /// Lines of `lines` rendered from committed source.
+    stable_lines: usize,
+    slots: Slots,
+    /// The committed source ends in a block that draws its own blank rules.
+    pad_after: bool,
+    lines: Vec<Line>,
+}
+
+/// What one [`StreamRenderer::render`] left to paint: the lines that became
+/// final since the last call, then the tail a later append can still rewrite.
+pub struct Streamed<'a> {
+    pub committed: &'a [Line],
+    pub tail: &'a [Line],
+}
+
+impl Default for StreamRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamRenderer {
+    pub fn new() -> Self {
+        Self {
+            renderer: Renderer::streaming(),
+            committed: 0,
+            stable_lines: 0,
+            slots: Slots::default(),
+            pad_after: false,
+            lines: Vec::new(),
+        }
+    }
+
+    /// Drops everything rendered, for a new text or a new width.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Renders {text}, which the caller may only have grown since the last
+    /// call, and hands back the lines to paint. The committed lines were not
+    /// painted for this text before; the tail is all of what a later append
+    /// can still change.
+    pub fn render(&mut self, text: &str, width: u16) -> Streamed<'_> {
+        self.lines.truncate(self.stable_lines);
+        let previously_stable = self.stable_lines;
+
+        let newly = crate::stable_prefix(&text[self.committed..]);
+        if newly > 0 {
+            let chunk = &text[self.committed..self.committed + newly];
+            render_piece(
+                &mut self.renderer,
+                &mut self.lines,
+                chunk,
+                width,
+                &mut self.slots,
+                &mut self.pad_after,
+            );
+            self.committed += newly;
+            self.stable_lines = self.lines.len();
+        }
+
+        let tail = &text[self.committed..];
+        if !tail.is_empty() || self.lines.is_empty() {
+            // The tail can be rewritten by the next append, so the slots and
+            // padding it uses stay where the committed source left them.
+            let mut slots = self.slots.clone();
+            let mut pad_after = self.pad_after;
+            render_piece(
+                &mut self.renderer,
+                &mut self.lines,
+                tail,
+                width,
+                &mut slots,
+                &mut pad_after,
+            );
+        }
+
+        // Blank lines at the end are not content: the full render trims them,
+        // and the next piece must not come after a blank the tail left
+        // behind. The one blank of an empty document's prefix line stays.
+        let floor = self.stable_lines.max(1).min(self.lines.len());
+        let mut end = self.lines.len();
+        while end > floor && self.lines[end - 1].is_blank() {
+            end -= 1;
+        }
+        self.lines.truncate(end);
+
+        Streamed {
+            committed: &self.lines[previously_stable..self.stable_lines],
+            tail: &self.lines[self.stable_lines..],
+        }
+    }
+}
+
+/// Renders one piece of the document and joins it onto `lines`: a blank first
+/// line, or a block that draws its own blank rules, separates it from what
+/// came before.
+fn render_piece(
+    renderer: &mut Renderer,
+    lines: &mut Vec<Line>,
+    chunk: &str,
+    width: u16,
+    slots: &mut Slots,
+    pad_after: &mut bool,
+) {
+    let text = truncate_long_lines_at(chunk, STREAM_MAX_LINE_BYTES);
+    let rendered = renderer.render_at(text.as_ref(), width, slots);
+    // A code fence or a table opens with a blank rule of its own, so only a
+    // piece that starts with anything else needs one put in front of it.
+    let opens_blank = rendered.lines.first().is_some_and(Line::is_blank);
+    if !lines.is_empty()
+        && !opens_blank
+        && (chunk.starts_with('\n') || *pad_after || rendered.padded_start)
+    {
+        lines.push(Line::blank());
+    }
+    lines.extend(rendered.lines);
+    *pad_after = rendered.padded_end;
+    *slots = rendered.slots;
 }
 
 struct RenderCtx {
@@ -220,7 +400,9 @@ impl RenderState<'_> {
         if !self.incremental {
             return maki_highlight::highlight_block(lang, code).as_ref().clone();
         }
-        if self.code_idx >= self.highlighters.len() {
+        // A theme swap clears the highlighters, so a piece numbered past the
+        // start leaves empty slots for the blocks already painted from it.
+        while self.highlighters.len() <= self.code_idx {
             self.highlighters.push(CodeHighlighter::new(lang));
         }
         self.highlighters[self.code_idx].update(code).to_vec()
@@ -1452,6 +1634,50 @@ mod tests {
         assert!(
             trunc.iter().any(|l| l.kind == LineKind::TableBorder),
             "table detection survives truncation (parser is lenient about missing closing |)"
+        );
+    }
+
+    /// Text arriving in pieces must render to what one call over the same
+    /// prefix renders, at every prefix and at the end.
+    #[test_case("Hello **bold**\n```rust\nfn main() {}\n```\nAfter code\n- list item" ; "code_block")]
+    #[test_case("text\n```py\nx=1\n```\nmiddle\n```js\ny=2\n```\ntail" ; "multiple_code_blocks")]
+    #[test_case("Before table\n\n| Name | Value |\n| --- | --- |\n| foo | 42 |\n| bar | 99 |\n\nAfter table" ; "table_between_paragraphs")]
+    #[test_case("| H |\n| --- |\n| d |" ; "table_only")]
+    fn stream_renderer_matches_a_one_shot_render(full_text: &str) {
+        let mut stream = StreamRenderer::new();
+        let mut stable: Vec<Line> = Vec::new();
+        let step = 7;
+        let mut end = step;
+        while end <= full_text.len() {
+            if !full_text.is_char_boundary(end) {
+                end += 1;
+                continue;
+            }
+            let shown = &full_text[..end];
+            let streamed = stream.render(shown, TEST_WIDTH);
+            stable.extend_from_slice(streamed.committed);
+            let mut lines = stable.clone();
+            lines.extend_from_slice(streamed.tail);
+            assert_eq!(
+                lines_text(&lines),
+                lines_text(&Renderer::streaming().render(shown, TEST_WIDTH)),
+                "prefix mismatch at {shown:?}"
+            );
+            end += step;
+        }
+        let streamed = stream.render(full_text, TEST_WIDTH);
+        stable.extend_from_slice(streamed.committed);
+        let mut lines = stable;
+        lines.extend_from_slice(streamed.tail);
+        assert_eq!(
+            lines_text(&lines),
+            lines_text(&Renderer::streaming().render(full_text, TEST_WIDTH)),
+            "final stream mismatch for {full_text:?}"
+        );
+        assert_eq!(
+            lines_text(&lines),
+            lines_text(&Renderer::unwrapped().render(full_text, TEST_WIDTH)),
+            "final render mismatch for {full_text:?}"
         );
     }
 }
