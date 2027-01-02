@@ -12,7 +12,7 @@ local DESCRIPTION = [[Write content to a file, replacing existing content, or ap
 maki.api.register_prompt_hint({
   prompt = { "system", "general" },
   slot = "tool_usage",
-  content = "- Use **write** to create a file or append to it with `append=true`; read an existing file before overwriting it.",
+  content = "- Use **write** to create a file or append to it with `append: true`; read an existing file before overwriting it.",
 })
 
 -- `read` never shows the trailing newline, so the model often drops it from
