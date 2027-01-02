@@ -209,13 +209,6 @@ pub struct ProviderDecl {
     /// two limits also fill in any row that leaves its own out.
     pub family: Option<ModelFamily>,
     pub accepts_arbitrary_models: Option<bool>,
-    /// Whether this provider's models can use fast mode. Requires a `build_body`
-    /// hook to apply the wire-level change.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub supports_fast: bool,
-    /// Model id prefixes that cannot use fast mode.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fast_exclude_prefixes: Vec<String>,
     /// `Some(None)` is a provider that publishes no output cap, stated as
     /// `false`.
     #[serde(
@@ -225,6 +218,13 @@ pub struct ProviderDecl {
     )]
     pub max_output_tokens: Option<Option<u32>>,
     pub context_window: Option<u32>,
+    /// Whether this provider's models can use fast mode. Requires a `build_body`
+    /// hook to apply the wire-level change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_fast: bool,
+    /// Model id prefixes that cannot use fast mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fast_exclude_prefixes: Vec<String>,
     /// For a provider whose rates move with the clock. The model rows quote
     /// the rates outside its windows.
     pub pricing_schedule: Option<PricingSchedule>,

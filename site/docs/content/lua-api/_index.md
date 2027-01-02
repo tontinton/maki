@@ -5338,15 +5338,15 @@ A hook fails by returning `nil, err`, with `err` from `ctx.get_json` or
   results. When false, tiers come only from `models`. This and
   the next two default to the `base` provider's, or with a
   `codec` to `true`, `16384` and `128000`.
+- `max_output_tokens` (`integer|false`) Output cap for rows that leave it
+  out and models without a row. `false` sends no cap.
+- `context_window` (`integer`) Context window for rows that leave it out
+  and models without a row.
 - `supports_fast` (`boolean`) Let `/fast` select this provider's fast mode
   for its models. Requires a `build_body` hook to apply the wire
   change. Defaults to `false`.
 - `fast_exclude_prefixes` (`table`) Model id prefixes that cannot use fast
   mode even when `supports_fast` is true.
-- `max_output_tokens` (`integer|false`) Output cap for rows that leave it
-  out and models without a row. `false` sends no cap.
-- `context_window` (`integer`) Context window for rows that leave it out
-  and models without a row.
 - `pricing_schedule` (`table`) Peak-hour pricing, as
   `{ windows = { { 1, 4 }, ... }, multiplier = 2,
   weekdays_only = true }`. Windows are `{ start, end }` UTC
