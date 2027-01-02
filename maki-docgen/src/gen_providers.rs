@@ -502,6 +502,8 @@ maki.provider.auth.clear("acme")
 
 The value is any JSON object, stored in `~/.local/state/maki/auth/plugins/<slug>.json` with mode 0600. An `auth` hook can call `set` to save a refreshed token.
 
+`maki.provider.auth.key(slug)` resolves the key a provider declared with `api_key_env` sends, reading the env var, the login saved by `maki auth login`, then `providers.toml`. A tool that calls another endpoint with the same key can use it.
+
 ### Slug rules
 
 - Starts with a letter or digit, then only letters, digits, `_` and `-`

@@ -16,7 +16,7 @@ use maki_providers::provider::{BoxFuture, Provider};
 use maki_storage::auth::{
     delete_plugin_auth, load_plugin_auth_async, lock_credentials_async, save_plugin_auth,
 };
-use maki_storage::{StateDir, print, println, stdin};
+use maki_storage::{StateDir, blocking, print, println, stdin};
 use mlua::{
     Function, Lua, LuaSerdeExt, LuaString, MetaMethod, MultiValue, RegistryKey,
     Result as LuaResult, Table, UserData, UserDataMethods, Value as LuaValue,
@@ -34,7 +34,7 @@ use crate::api::Owner;
 use crate::api::net::{self, NetError, ResponseData};
 use crate::api::util::command::{UiAction, ui_json_roundtrip};
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json, lua_to_json_within};
-use crate::api::util::pair::{Pair, try_pair};
+use crate::api::util::pair::{Pair, pair, try_pair};
 use crate::plugin_permissions::{NetEgress, OwnedSlugs, Permission, PluginPermissions};
 use crate::runtime::{DeferredCallback, Request, host_senders};
 
@@ -1076,6 +1076,27 @@ async fn write_credentials(
     .flatten()
 }
 
+/// Resolve the API key for a provider this plugin declared with
+/// `api_key_env`. Reads the env var, the credentials saved by `maki auth
+/// login`, then `api_key` in `providers.toml`, the same order the provider
+/// uses. A provider whose `auth` hook mints its own key is not consulted.
+/// Use this in a tool that calls another endpoint with the same key.
+///
+/// Reading the store yields, so this fails in a callback that cannot yield,
+/// like a `table.sort` comparator or a metamethod.
+///
+/// @param slug string A provider slug this plugin registered.
+/// @return (string?, string?) The API key, or nil plus an error.
+/// @example
+/// local key, err = maki.provider.auth.key("acme")
+/// if not key then print(err) end
+#[lua_fn]
+async fn key(_lua: Lua, #[ctx] slugs: OwnedSlugs, slug: String) -> LuaResult<Pair<String>> {
+    owned(&slugs, &slug)?;
+    let result = blocking(move || plugin::declared_key(&slug)).await;
+    Ok(pair(result))
+}
+
 /// Store credentials for one of this plugin's providers, replacing what was
 /// there. Any table with string keys works, such as a token plus its expiry.
 /// An `auth` hook can call it to save a refreshed token.
@@ -1136,6 +1157,10 @@ lua_table! {
     /// writes and a lock against other Maki processes. The plugin decides what
     /// goes in it. A plugin can only reach slugs it registered itself.
     ///
+    /// `key` resolves the API key a provider declared with `api_key_env`
+    /// sends, reading the env var, saved login and `providers.toml` instead
+    /// of this store.
+    ///
     /// ```lua
     /// maki.provider.auth.set("acme", { access_token = tok, expires = when })
     /// local creds = maki.provider.auth.get("acme")
@@ -1143,6 +1168,7 @@ lua_table! {
     /// ```
     "maki.provider.auth" => pub(crate) fn create_auth_table(slugs: OwnedSlugs), AUTH_DOCS [
         get(slugs),
+        key(slugs),
         set(slugs),
         clear(slugs),
     ]
@@ -1193,9 +1219,11 @@ pub(crate) fn create_provider_namespace(
 
 #[cfg(test)]
 mod tests {
+    use maki_config::providers::Protocol;
     use maki_providers::ProviderUsage;
     use maki_providers::plugin::DeclAuthority;
     use maki_providers::test_support::isolated_home;
+    use maki_storage::auth::{ProviderCredentials, save_provider_credentials};
     use serde_json::json;
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
@@ -1230,6 +1258,9 @@ mod tests {
     const HOOK_ERROR: &str = "balance unavailable";
     const TOKEN_FIELD: &str = "token";
     const STORED_TOKEN: &str = "stored";
+    const KEY_ENV: &str = "ACME_TEST_API_KEY";
+    const ENV_KEY: &str = "env-key";
+    const SAVED_KEY: &str = "saved-key";
     const HOOK_NEVER_CALLED: &str = "the hook call never reached the host";
 
     fn keys_from(
@@ -1552,6 +1583,7 @@ mod tests {
     /// refused before anything reaches the credential store. The owned case is
     /// there so the refusal is about ownership and not about the call shape.
     #[test_case("get", OTHER_SLUG, true ; "get_refuses_a_foreign_slug")]
+    #[test_case("key", OTHER_SLUG, true ; "key_refuses_a_foreign_slug")]
     #[test_case("set", OTHER_SLUG, true ; "set_refuses_a_foreign_slug")]
     #[test_case("clear", OTHER_SLUG, true ; "clear_refuses_a_foreign_slug")]
     #[test_case("get", SLUG_NAME, false ; "an_owned_slug_gets_through")]
@@ -1601,6 +1633,63 @@ mod tests {
         assert_eq!(error, None);
         let read = stored.map(|table| table.get::<String>(TOKEN_FIELD).unwrap());
         assert_eq!(read.as_deref(), token);
+    }
+
+    #[tokio::test]
+    async fn key_resolves_the_env_then_the_saved_login() {
+        let _home = isolated_home();
+        unsafe { std::env::set_var(KEY_ENV, ENV_KEY) };
+        plugin::begin_load();
+        plugin::register_plugin(
+            Arc::from(PLUGIN),
+            Registration {
+                decl: ProviderDecl {
+                    slug: SLUG_NAME.to_owned(),
+                    display_name: "Acme".to_owned(),
+                    codec: Some(Protocol::Openai),
+                    base_url: Some("https://api.acme.example/v1".to_owned()),
+                    api_key_env: Some(KEY_ENV.to_owned()),
+                    net_hosts: vec!["api.acme.example".to_owned()],
+                    ..Default::default()
+                },
+                hooks: ProviderHooks::default(),
+            },
+            DeclAuthority::ThirdParty,
+            &[],
+        )
+        .unwrap();
+        plugin::commit_load();
+
+        let lua = Lua::new();
+        let auth = auth_table(&lua, &[SLUG_NAME]);
+        let key: Function = auth.get("key").unwrap();
+        let (read, error): (Option<String>, Option<String>) = key
+            .call_async::<(Option<String>, Option<String>)>(SLUG_NAME)
+            .await
+            .unwrap();
+        assert_eq!(error, None);
+        assert_eq!(read.as_deref(), Some(ENV_KEY));
+
+        unsafe { std::env::remove_var(KEY_ENV) };
+        let dir = StateDir::resolve().unwrap();
+        save_provider_credentials(
+            &dir,
+            SLUG_NAME,
+            &ProviderCredentials {
+                api_key: SAVED_KEY.to_owned(),
+                host: None,
+            },
+        )
+        .unwrap();
+        let (read, error): (Option<String>, Option<String>) = key
+            .call_async::<(Option<String>, Option<String>)>(SLUG_NAME)
+            .await
+            .unwrap();
+        assert_eq!(error, None);
+        assert_eq!(read.as_deref(), Some(SAVED_KEY));
+        // Drop the test declaration instead of leaving it in the process registry.
+        plugin::begin_load();
+        plugin::commit_load();
     }
 
     /// Decodes `{ slug = ..., <fields> }` the way `register` does, before any

@@ -55,6 +55,7 @@ return {
   ["maki.plan.read"] = true,
   ["maki.provider.auth.clear"] = true,
   ["maki.provider.auth.get"] = true,
+  ["maki.provider.auth.key"] = true,
   ["maki.provider.auth.set"] = true,
   ["maki.provider.usage"] = true,
   ["maki.session.current"] = true,
