@@ -405,11 +405,29 @@ fn declared_at(def: &ProviderDef, tier: ModelTier) -> Option<&ModelDef> {
     def.models.iter().find(|m| m.tier == tier)
 }
 
+/// The model to serve for a tier nothing was declared at: the strongest
+/// declared tier at or under the request, else the weakest declared. First
+/// per tier, like `declared_at`.
+fn fallback_declared(def: &ProviderDef, tier: ModelTier) -> Option<&ModelDef> {
+    let mut under: Option<&ModelDef> = None;
+    for model in &def.models {
+        if model.tier > tier {
+            continue;
+        }
+        under = match under {
+            Some(held) if held.tier >= model.tier => Some(held),
+            _ => Some(model),
+        };
+    }
+    under.or_else(|| def.models.iter().min_by_key(|m| m.tier))
+}
+
 /// Outcome of resolving a tier against `providers.toml` in a single read.
+#[derive(Debug)]
 pub enum TierLookup {
     Model(Model),
-    /// Provider exists but declares no model at this tier; carries the base
-    /// spec so the caller can inherit the base protocol's default.
+    /// Provider exists but declares no model of its own; carries the base
+    /// spec so the caller can inherit the base protocol's default lineup.
     NoModelForTier(&'static ProviderSpec),
     Unknown,
 }
@@ -428,7 +446,15 @@ pub fn resolve_tier(slug: &str, tier: ModelTier) -> TierLookup {
         return TierLookup::Unknown;
     };
     let base = protocol_spec(protocol);
-    match declared_at(def, tier) {
+    if let Some(declared) = declared_at(def, tier) {
+        return TierLookup::Model(model_from_def(def, base, slug, &declared.id));
+    }
+    // A provider that declares no model of its own is taken to mirror the
+    // base protocol's lineup, so its default is inherited. One that declares
+    // any model serves only what it declares: fall back to the strongest
+    // declared tier at or under the request, else the weakest, rather than
+    // borrowing an id of the base lineup this gateway may not serve.
+    match fallback_declared(def, tier) {
         Some(declared) => TierLookup::Model(model_from_def(def, base, slug, &declared.id)),
         None => TierLookup::NoModelForTier(base),
     }
@@ -656,6 +682,74 @@ mod tests {
             declared_tiers_from(&config),
             DeclaredTiers::from([("local".to_owned(), local)])
         );
+    }
+
+    // A tier nothing was declared at serves the provider's own model - the
+    // strongest declared at or under the request - not the base protocol's
+    // default, which a single-model gateway does not serve (the 404 this
+    // fixes). A provider that declares nothing still inherits the base
+    // default, the mirror-the-vendor case.
+    #[test]
+    fn an_undeclared_tier_serves_the_declared_model() {
+        let _home = isolated_home();
+        let mut config = ProvidersConfig::default();
+        config.upsert("gw".to_string(), openai_def("local-only"));
+        config.save().unwrap();
+
+        for tier in [ModelTier::Weak, ModelTier::Strong, ModelTier::Compaction] {
+            let model = match resolve_tier("gw", tier) {
+                TierLookup::Model(model) => model,
+                other => panic!("expected the declared model for {tier}, got {other:?}"),
+            };
+            assert_eq!(model.id, "local-only");
+        }
+    }
+
+    #[test]
+    fn an_undeclared_tier_stays_at_or_under_the_request() {
+        let _home = isolated_home();
+        let def = serde_json::from_str(
+            r#"{"protocol":"openai","models":[{"id":"small","tier":"weak"},{"id":"big","tier":"strong"}]}"#,
+        )
+        .unwrap();
+        let mut config = ProvidersConfig::default();
+        config.upsert("gw".to_string(), def);
+        config.save().unwrap();
+
+        let model = match resolve_tier("gw", ModelTier::Medium) {
+            TierLookup::Model(model) => model,
+            other => panic!("expected a declared model, got {other:?}"),
+        };
+        assert_eq!(model.id, "small");
+        assert_eq!(model.tier, ModelTier::Weak);
+    }
+
+    #[test]
+    fn a_provider_that_declares_nothing_inherits_the_base_default() {
+        let _home = isolated_home();
+        let mut config = ProvidersConfig::default();
+        config.upsert(
+            "gw".to_string(),
+            serde_json::from_str(r#"{"protocol":"openai"}"#).unwrap(),
+        );
+        config.save().unwrap();
+
+        match resolve_tier("gw", ModelTier::Medium) {
+            TierLookup::NoModelForTier(base) => assert_eq!(base.slug, openai_spec().slug),
+            other => panic!("expected the base default, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tiered_request_resolves_the_declared_model_not_the_base_default() {
+        let _home = isolated_home();
+        let mut config = ProvidersConfig::default();
+        config.upsert("gw".to_string(), openai_def("local-only"));
+        config.save().unwrap();
+
+        let model = crate::model::Model::from_tier_dynamic("gw", ModelTier::Strong).unwrap();
+        assert_eq!(model.id, "local-only");
+        assert_eq!(model.spec(), "gw/local-only");
     }
 
     const LIKE_TARGET: &str = "zai/glm-5.3";
