@@ -19,7 +19,9 @@ use maki_config::providers::{base_url_env_var, builtin_provider};
 use maki_config::{PROVIDER_BUILTINS, PluginsConfig};
 use maki_lua::PluginHost;
 use maki_lua::test_support::runtime;
+use maki_providers::model::FastSupport;
 use maki_providers::plugin;
+use maki_providers::provider::Provider;
 use maki_providers::test_support::{Canned, isolated_home, serve};
 use maki_providers::{Message, Model, RequestOptions, ResolvedAuth, ThinkingSupport, Timeouts};
 use serde_json::json;
@@ -30,6 +32,12 @@ mod golden;
 const MISTRAL: &str = "mistral";
 const OPENROUTER: &str = "openrouter";
 const DEEPSEEK: &str = "deepseek";
+const SYNTHETIC: &str = "synthetic";
+const SYNTHETIC_KEY: &str = "sk-synthetic";
+const SYNTHETIC_MODEL: &str = "syn:large:text";
+const SYNTHETIC_FAST_MODEL: &str = "fast:syn:large:text";
+const SYNTHETIC_INFINITE_MODEL: &str = "infinite:small:vision";
+const SYNTHETIC_FAST_INFINITE_MODEL: &str = "fast:infinite:small:vision";
 const PUBLISHED_PEAK_HOURS: &str = "2x during 01:00-04:00, 06:00-10:00 UTC, Mon-Fri";
 const MISTRAL_KEY_ENV: &str = "MISTRAL_API_KEY";
 const MISTRAL_KEY: &str = "sk-test";
@@ -39,6 +47,14 @@ const STREAMED_COST: f64 = 0.00042;
 const COST_SSE: &[Canned] = &[Canned::sse(
     "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":0.00042}}\n\ndata: [DONE]\n",
 )];
+const FAST_SSE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n";
+const FAST_SCRIPT: &[Canned] = &[
+    Canned::sse(FAST_SSE),
+    Canned::sse(FAST_SSE),
+    Canned::sse(FAST_SSE),
+    Canned::sse(FAST_SSE),
+    Canned::sse(FAST_SSE),
+];
 
 const HOST_FAILED: &str = "the plugin host did not start";
 const LOAD_FAILED: &str = "the bundled provider plugin did not load";
@@ -182,4 +198,81 @@ fn only_opted_in_providers_read_usage_cost(slug: &str, spec: &str, expected: Opt
         .expect(STREAM_FAILED);
 
     assert_eq!(resp.usage.cost, expected);
+}
+
+fn synthetic_model(model_id: &str) -> Model {
+    Model::from_spec(&format!("{SYNTHETIC}/{model_id}")).expect(UNKNOWN_MODEL)
+}
+
+fn stream_with_fast(provider: &dyn Provider, model: &Model, fast: bool) {
+    let (tx, _rx) = unbounded_channel();
+    runtime()
+        .block_on(provider.stream_message(
+            model,
+            &[Message::user(PROMPT.into())],
+            "",
+            &json!([]),
+            &tx,
+            RequestOptions {
+                fast,
+                ..Default::default()
+            },
+            None,
+        ))
+        .expect(STREAM_FAILED);
+}
+
+#[test]
+fn synthetic_fast_prefixes_the_request_model() {
+    let _state = isolated_home();
+    let (base_url, requests) = serve(FAST_SCRIPT);
+    unsafe { std::env::set_var(base_url_env_var(SYNTHETIC), base_url) };
+    let _host = load_bundled(SYNTHETIC);
+    let key_env = plugin::spec(SYNTHETIC).expect(NOT_BUILT).api_key_env;
+    unsafe { std::env::set_var(key_env, SYNTHETIC_KEY) };
+
+    let provider = plugin::create(SYNTHETIC, Timeouts::default()).expect(NOT_BUILT);
+    let model = synthetic_model(SYNTHETIC_MODEL);
+    assert!(plugin::spec(SYNTHETIC).expect(NOT_BUILT).supports_fast);
+    assert!(model.supports_fast());
+    assert!(!synthetic_model(SYNTHETIC_INFINITE_MODEL).supports_fast());
+    assert!(!synthetic_model(SYNTHETIC_FAST_INFINITE_MODEL).supports_fast());
+    let mut overridden = synthetic_model(SYNTHETIC_INFINITE_MODEL);
+    overridden.supports_fast_override = Some(FastSupport::Supported);
+    assert!(!overridden.supports_fast());
+
+    stream_with_fast(provider.as_ref(), &model, false);
+    stream_with_fast(provider.as_ref(), &model, true);
+    stream_with_fast(
+        provider.as_ref(),
+        &synthetic_model(SYNTHETIC_INFINITE_MODEL),
+        true,
+    );
+    stream_with_fast(
+        provider.as_ref(),
+        &synthetic_model(SYNTHETIC_FAST_MODEL),
+        true,
+    );
+    stream_with_fast(
+        provider.as_ref(),
+        &synthetic_model(SYNTHETIC_FAST_INFINITE_MODEL),
+        true,
+    );
+
+    let sent = requests.lock().unwrap();
+    let bodies: Vec<Value> = sent.iter().map(|request| request.json()).collect();
+    let models: Vec<&str> = bodies
+        .iter()
+        .map(|body| body["model"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        models,
+        [
+            SYNTHETIC_MODEL,
+            SYNTHETIC_FAST_MODEL,
+            SYNTHETIC_INFINITE_MODEL,
+            SYNTHETIC_FAST_MODEL,
+            SYNTHETIC_FAST_INFINITE_MODEL,
+        ]
+    );
 }

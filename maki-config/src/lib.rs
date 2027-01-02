@@ -438,7 +438,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         default: ConfigValue::Bool(false),
         min: None,
         env: None,
-        description: "Start every session with fast mode (Anthropic Opus or eligible Codex subscription models, ignored elsewhere)",
+        description: "Start every session with fast mode (Anthropic Opus with an API key, eligible Codex subscription models, or Synthetic on a plan that includes fast mode, ignored elsewhere)",
     },
     ConfigField {
         name: "always_workflow",

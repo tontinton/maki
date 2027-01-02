@@ -84,6 +84,13 @@ fn spec_row(decl: &ProviderDecl, target: Target, models: &'static [ModelEntry]) 
         api_key_env: decl.api_key_env.as_deref().map_or("", leak_str),
         family: decl.family.unwrap_or(native.family),
         supports_thinking: native.supports_thinking,
+        supports_fast: decl.supports_fast,
+        fast_exclude_prefixes: leak_slice(
+            decl.fast_exclude_prefixes
+                .iter()
+                .map(|prefix| leak_str(prefix))
+                .collect(),
+        ),
         supports_deferred_tools: false,
         sends_thinking: match target {
             Target::Base(spec) => spec.sends_thinking,

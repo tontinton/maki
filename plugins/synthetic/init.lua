@@ -7,6 +7,8 @@ local REASONING_FEATURE = "reasoning"
 local IMAGE_MODALITY = "image"
 local OFF_EFFORT = "none"
 local DEFAULT_TIER = "medium"
+local FAST_PREFIX = "fast:"
+local INFINITE_PREFIX = "infinite:"
 local DEFAULTS = {
   ["syn:large:vision"] = true,
   ["syn:large:text"] = true,
@@ -57,11 +59,13 @@ maki.provider.register({
   default_model = "syn:large:text",
   family = "synthetic",
   accepts_arbitrary_models = true,
+  supports_fast = true,
+  fast_exclude_prefixes = { INFINITE_PREFIX, FAST_PREFIX .. INFINITE_PREFIX },
   max_output_tokens = 32000,
   context_window = 128000,
   aperture = { path_prefix = "/v1" },
   docs = {
-    features = "Reasoning effort (minimal, low, medium, high, xhigh, max), open-weight models, live prices and limits",
+    features = "Reasoning effort (minimal, low, medium, high, xhigh, max), fast mode, open-weight models, live prices and limits",
   },
   -- Aliases Synthetic repoints when its lineup changes. `list_models` fills in
   -- their prices and limits.
@@ -85,5 +89,13 @@ maki.provider.register({
       return nil, err
     end
     return parse.models(body, model_row)
+  end,
+
+  build_body = function(_, body, _, opts)
+    local model = body.model
+    if opts.fast and type(model) == "string" and model:sub(1, #FAST_PREFIX) ~= FAST_PREFIX then
+      body.model = FAST_PREFIX .. model
+    end
+    return body
   end,
 })

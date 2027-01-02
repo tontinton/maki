@@ -59,6 +59,8 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     family: ModelFamily::Gemini,
     supports_thinking: true,
     supports_deferred_tools: false,
+    supports_fast: false,
+    fast_exclude_prefixes: &[],
     sends_thinking: sends_as_chosen,
     thinking_fields_fallback: |_| None,
     accepts_arbitrary_models: true,

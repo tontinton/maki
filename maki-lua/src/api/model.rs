@@ -238,7 +238,7 @@ async fn available(
 ///   `spec` (string) `"provider/id"`, as listed by `available()`.
 ///   `thinking` (string|number) `"off"`, `"adaptive"`, an effort level
 ///     (`"minimal"` to `"max"`), a token budget, or `""` to toggle it on and off.
-///   `fast` (boolean) Anthropic fast mode.
+///   `fast` (boolean) Provider fast mode where supported.
 ///   `context_window_override` (integer|false) caps this session's context
 ///     window in tokens, so it compacts earlier. `false` or `0` lifts the cap.
 ///     A cap can only lower the window. It is separate from the
