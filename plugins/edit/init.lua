@@ -52,6 +52,7 @@ Prefer this over separate edits when making multiple changes to the same file.
 maki.api.register_prompt_hint({
   prompt = { "system", "general" },
   slot = "tool_usage",
+  tools = { "edit", "multiedit" },
   content = "- Use **edit** or **multiedit** instead of sed or Python for targeted replacements.",
 })
 
