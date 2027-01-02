@@ -13,8 +13,8 @@ use std::str::FromStr;
 use toml_edit::{DocumentMut, Item, Table};
 use tracing::debug;
 
-use maki_storage::paths;
 use maki_storage::sessions::Effort;
+use maki_storage::{eprintln, paths};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 const PROVIDERS_FILE: &str = "providers.toml";

@@ -47,7 +47,7 @@ Read a line range from a text file. Returns line-numbered contents.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `path` | string | yes | Absolute path to the file |
-| `offset` | integer | yes | Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end. |
+| `offset` | integer | yes | Line number to start from (1-indexed). Use 1 for the top of the file, or a line number another call gave. Negative counts from the end: -20 starts at the 20th line from the end. |
 | `limit` | integer | yes | Positive number of lines to read from offset. Zero and negative values are invalid. |
 
 ### `write` {#write}
@@ -78,7 +78,7 @@ Replace an exact string match in a file.
 ### `multiedit` {#multiedit}
 
 Make multiple find-and-replace edits to a single file atomically.
-Prefer this over edit when making multiple changes to the same file.
+Prefer this over separate edits when making multiple changes to the same file.
 
 **Permission:** `fs_write`
 
@@ -89,7 +89,7 @@ Prefer this over edit when making multiple changes to the same file.
 
 ### `edit_lines` {#edit_lines}
 
-Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new_string`. Use empty `new_string` to delete a range. `expect` is the current text of line `start`: line numbers from before your last edit of the file are stale, and a mismatch refuses the edit. Do not use with the batch tool.
+Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new_string`. Use empty `new_string` to delete a range. `expect` is the current text of line `start`: line numbers from before your last edit of the file are stale, and a mismatch refuses the edit. Make these calls one at a time.
 
 **Permission:** `fs_write`
 
@@ -103,7 +103,7 @@ Edit lines by number. Replaces lines from `start` to `end` (inclusive) with `new
 
 ### `insert_lines` <span class="badge badge-optin">opt-in</span> {#insert_lines}
 
-Insert `new_string` after line `line`, or at the top with 0. Only include new lines, never lines already in the file. Do not use with the batch tool.
+Insert `new_string` after line `line`, or at the top with 0. Only include new lines, never lines already in the file. Make these calls one at a time.
 
 **Permission:** `fs_write`
 
@@ -153,7 +153,7 @@ Return a compact overview of a source file: imports, type definitions, function 
 
 ### `view_image` {#view_image}
 
-View an image file (png, jpeg, gif, webp) so you can actually see it; it is returned as vision input alongside the tool result. Use instead of `read` for images.
+View an image file (png, jpeg, gif, webp) so you can actually see it; it is returned as vision input alongside the tool result. Images can't be read as text, so use this for them.
 
 **Permission:** `fs_read`
 
@@ -202,7 +202,7 @@ Use this tool when you need to ask the user questions during execution. This all
 
 ### `task` {#task}
 
-Launch an autonomous subagent to perform tasks independently. Best combined with batch.
+Launch an autonomous subagent to perform tasks independently.
 
 **Permission:** undeclared
 
@@ -215,7 +215,7 @@ Launch an autonomous subagent to perform tasks independently. Best combined with
 | `thinking` | any | no | Thinking: off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
 | `output_schema` | object | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
 | `model_tier` | string | no | Model tier (optional, omit to use current model, capped at current tier):<br>- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.<br>- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.<br>- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits. |
-| `background` | boolean | no | Run the subagent in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the subagent and returns its result in this turn. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle. |
+| `background` | boolean | no | Run the subagent in the background: returns at once, the result arrives as a message in a later turn. Without it, the call waits for the subagent and returns its result in this turn. Set to true unless your next step needs the result. Launch them all at once. Never sleep or poll, end your turn when idle. |
 
 ### `task_stop` {#task_stop}
 
@@ -236,7 +236,7 @@ The call needs both id and message. Set interrupt only when it must act now: it 
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `id` | string | yes | Task id, the &lt;id&gt; of the '(task &lt;id&gt;)' tag shown when the task moved to the background. A batch's id reaches every subagent in it |
+| `id` | string | yes | Task id, the &lt;id&gt; of the '(task &lt;id&gt;)' tag shown when the task moved to the background. The id of a call that runs several subagents reaches all of them |
 | `message` | string | yes | What the subagent should know or do |
 | `interrupt` | boolean | no | Cut the current step short |
 

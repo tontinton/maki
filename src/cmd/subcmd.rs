@@ -7,23 +7,24 @@ use color_eyre::eyre::{Context, bail};
 use maki_agent::HostPrompt;
 use maki_agent::mcp::{config as mcp_config, oauth as mcp_oauth};
 use maki_agent::tools::ToolRegistry;
+use maki_config::ModelPolicy;
 use maki_config::project::{self, TrustMode};
 use maki_config::providers::{
     ProviderDef, ProvidersConfig, all_builtins, builtin_provider, resolve_api_key_env,
     resolve_base_url, resolve_default_model, resolve_login_url, slugify,
 };
-use maki_providers::provider::{ProviderStatus, fetch_all_models};
+use maki_providers::provider::{ProviderStatus, fetch_all_models, login_model};
 use maki_providers::spec::{Owner, ProviderRegistry};
 use maki_providers::{ProviderData, catalog_providers};
 use maki_providers::{copilot_auth, openai_auth, plugin, xai_auth};
-use maki_storage::StateDir;
 use maki_storage::auth::ProviderCredentials;
 use maki_storage::auth::{
     delete_plugin_auth, delete_provider_credentials, load_plugin_auth, load_provider_credentials,
     load_tokens, lock_credentials_async, save_provider_credentials,
 };
 use maki_storage::model::persist_model;
-use maki_storage::stdin;
+use maki_storage::{StateDir, eprintln, output, print, println, stdin};
+use tokio::sync::Notify;
 
 use crate::cli::{PromptArgs, PromptVariant};
 use crate::provider_scripts;
@@ -130,7 +131,10 @@ async fn login_provider(slug: &str, storage: &StateDir) -> Result<()> {
     let default_model = if needs_url {
         None
     } else {
-        resolve_default_model(slug, config.get(slug))
+        match resolve_default_model(slug, config.get(slug)) {
+            None if builtin.is_some() => login_model(slug, &ModelPolicy::default()).await.ok(),
+            named => named,
+        }
     };
     if let Some(model) = &default_model {
         persist_model(storage, model);
@@ -609,15 +613,23 @@ pub async fn models(
         }
     }
 
-    fetch_all_models(&config.provider.model_policy, |batch| {
+    let lost = Notify::new();
+    let listed = fetch_all_models(&config.provider.model_policy, |batch| {
         for model in batch.models {
             println!("{model}");
         }
         if let ProviderStatus::Failed(warning) = batch.status {
             eprintln!("warning: {warning}");
         }
-    })
-    .await;
+        if output::is_lost() {
+            lost.notify_one();
+        }
+    });
+    // `maki models | head -1` does not wait for the slowest provider.
+    tokio::select! {
+        () = listed => {}
+        () = lost.notified() => {}
+    }
 
     if let Some(e) = refresh_failure {
         bail!("catalog refresh failed, keeping existing cache: {e}");
@@ -715,9 +727,7 @@ pub async fn prompt(
     use maki_agent::agent::{load_instruction_text, plan_mode_update};
     use maki_agent::prompt::PromptId;
     use maki_agent::template;
-    use maki_agent::tools::{
-        DescriptionContext, RequestTools, ToolAudience, ToolFilter, ToolRegistry,
-    };
+    use maki_agent::tools::{RequestTools, ToolRegistry};
     use maki_providers::Model;
 
     if plan && !matches!(variant, PromptVariant::System) {
@@ -727,16 +737,19 @@ pub async fn prompt(
     let (host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
 
     let vars = template::env_vars();
-    let reg = ToolRegistry::global_arc();
+    let reg = ToolRegistry::global();
+    let model_spec = config
+        .provider
+        .default_model
+        .as_deref()
+        .unwrap_or("anthropic/claude-sonnet-4-20250514");
+    let model = Model::from_spec_or_warm_catalog(model_spec)
+        .await
+        .context("invalid default model")?;
+    let sent = RequestTools::build(reg, &vars, &model, &config.agent, &[], false, false).await;
 
     if tools {
-        let ctx = DescriptionContext {
-            filter: &ToolFilter::All,
-            audience: ToolAudience::MAIN,
-            workflow: false,
-            mcp: false,
-        };
-        let defs = reg.described_definitions(&vars, &ctx, true, true).await;
+        let defs = sent.definitions();
         if names {
             for name in defs
                 .as_array()
@@ -747,7 +760,7 @@ pub async fn prompt(
                 println!("{name}");
             }
         } else {
-            println!("{}", serde_json::to_string_pretty(&defs)?);
+            println!("{}", serde_json::to_string_pretty(defs)?);
         }
         return Ok(());
     }
@@ -755,25 +768,12 @@ pub async fn prompt(
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
     let instructions = load_instruction_text(&cwd.to_string_lossy(), &config.agent.instructions);
     let slots = host.event_handle().collect_prompt_slots(None).await;
+    let slots = slots.for_tools(reg, sent.filter());
 
     let output = match variant {
         PromptVariant::System => {
-            let model_spec = config
-                .provider
-                .default_model
-                .as_deref()
-                .unwrap_or("anthropic/claude-sonnet-4-20250514");
-            let model = Model::from_spec_or_warm_catalog(model_spec)
-                .await
-                .context("invalid default model")?;
             let prompt = host_prompt
-                .context(
-                    &vars,
-                    &instructions,
-                    &slots,
-                    &model,
-                    RequestTools::default(),
-                )
+                .context(&vars, &instructions, &slots, &model, sent)
                 .system;
             // Plan mode reaches the model as a context update after the
             // prompt, so this shows that message too.

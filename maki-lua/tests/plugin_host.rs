@@ -4,7 +4,7 @@ mod common;
 
 use maki_lua::test_support::wait_next;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::iter;
 use std::net::TcpListener;
@@ -181,6 +181,72 @@ fn builtin_plugins_prompt(id: PromptId, name: &str) {
     );
 }
 
+/// Names that are also plain words or shell commands (`read`, `task`, `grep`)
+/// only count when the text marks them as a tool.
+fn names_tool(text: &str, tool: &str) -> bool {
+    let only_a_tool = tool.contains('_') || TOOL_ONLY_WORDS.contains(&tool);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let marked = [
+        format!("**{tool}**"),
+        format!("`{tool}` tool"),
+        format!("{tool} tool"),
+    ];
+    let mut listed = text
+        .lines()
+        .filter_map(|line| line.strip_prefix(EFFICIENT_TOOLS_PREFIX))
+        .flat_map(|list| list.trim_end_matches('.').split(", "));
+    listed.any(|name| name == tool)
+        || (only_a_tool && text.split(|c| !is_word(c)).any(|word| word == tool))
+        || marked
+            .iter()
+            .any(|mark| text.to_lowercase().contains(mark.as_str()))
+}
+
+/// Turns each built-in tool off in turn. Neither the prompt nor the other
+/// tools may name one the model does not get.
+#[test_case::test_case(ToolAudience::MAIN, &[PromptId::System, PromptId::Plan] ; "main")]
+#[test_case::test_case(ToolAudience::RESEARCH_SUB, &[PromptId::Research] ; "research")]
+#[test_case::test_case(ToolAudience::GENERAL_SUB, &[PromptId::General] ; "general")]
+fn the_model_only_reads_about_tools_it_gets(audience: ToolAudience, prompts: &[PromptId]) {
+    let (reg, host) = builtins_host();
+    let slots = runtime().block_on(host.event_handle().collect_prompt_slots(None));
+    let registered = reg.names();
+    let mut stray = BTreeSet::new();
+    for off in &registered {
+        let filter = ToolFilter::AllExcept(vec![off.to_string()]);
+        let ctx = DescriptionContext {
+            filter: &filter,
+            audience,
+            workflow: false,
+            mcp: false,
+        };
+        let defs = runtime().block_on(reg.described_definitions(&Vars::new(), &ctx, true, true));
+        let defs = defs.as_array().unwrap();
+        let sent: Vec<String> = defs
+            .iter()
+            .map(|def| def["name"].as_str().unwrap().to_owned())
+            .collect();
+        let slots = slots.for_tools(&reg, &ToolFilter::Only(sent.clone()));
+        let mut texts: Vec<(String, String)> = prompts
+            .iter()
+            .map(|&id| (id.to_string(), slots.render(id, &Vars::new(), "")))
+            .collect();
+        for (name, def) in sent.iter().zip(defs) {
+            let text = format!("{}\n{}", def["description"], def["input_schema"]);
+            texts.push((name.clone(), text));
+        }
+        for missing in registered
+            .iter()
+            .filter(|t| !sent.iter().any(|s| **s == ***t))
+        {
+            for (source, _) in texts.iter().filter(|(_, text)| names_tool(text, missing)) {
+                stray.insert(format!("{source} names {missing}"));
+            }
+        }
+    }
+    assert!(stray.is_empty(), "{stray:#?}");
+}
+
 /// A tool can be registered and still stay invisible to the model, so this
 /// reads the array under a request's filter. No describe fn is asked here.
 fn tool_description(reg: &ToolRegistry, agent: &maki_config::AgentConfig, name: &str) -> String {
@@ -281,6 +347,8 @@ maki.api.register_tool({
 })
 "#;
 
+const EFFICIENT_TOOLS_PREFIX: &str = "Most efficient tools: ";
+const TOOL_ONLY_WORDS: &[&str] = &["bash", "batch", "multiedit", "webfetch", "websearch"];
 const MINIMAL_SCHEMA: &str =
     r#"{ type = "object", properties = {}, additionalProperties = false }"#;
 

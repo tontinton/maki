@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use maki_providers::browser::{LOGIN_PAGE_HINT, login_start_url};
 use maki_storage::auth::{McpAuthData, load_mcp_auth_async, save_mcp_auth};
-use maki_storage::{StateDir, blocking};
+use maki_storage::{StateDir, blocking, eprintln};
 use reqwest::Client;
 use rmcp::transport::auth::{AuthorizationMetadata, OAuthClientConfig};
 use rmcp::transport::{AuthError, AuthorizationManager};

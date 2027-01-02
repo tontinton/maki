@@ -255,7 +255,7 @@ maki.api.register_tool({
       {
         name = "offset",
         type = "integer",
-        description = "Line number to start from (1-indexed). Use 1 for the top of the file, or the line number that grep or index gave. Negative counts from the end: -20 starts at the 20th line from the end.",
+        description = "Line number to start from (1-indexed). Use 1 for the top of the file, or a line number another call gave. Negative counts from the end: -20 starts at the 20th line from the end.",
         required = true,
         hint = "Pass offset. Use offset=1 for the top of the file.",
       },
@@ -324,7 +324,7 @@ maki.api.register_tool({
       return { llm_output = "error: path not found: " .. path, is_error = true }
     end
     if meta.is_dir then
-      return { llm_output = "error: path is a directory, use the list tool instead", is_error = true }
+      return { llm_output = "error: path is a directory, list it instead", is_error = true }
     end
     return read_file(path, input.offset or 1, input.limit, ctx)
   end,

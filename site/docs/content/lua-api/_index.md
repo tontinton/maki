@@ -670,7 +670,7 @@ Throws if you pass a singleton slot name.
 A function `content` is called before every run. Its first value goes in
 the system prompt, and later changes reach the model as a context update
 until the next compaction. `maki -p`, the SDK and ACP call it once, at
-startup.
+startup. One that takes longer than 10 seconds is left out of that run.
 
 **Parameters:**
 
@@ -681,6 +681,10 @@ startup.
     the session whose prompt is being built. `ctx` is
     nil with no session (startup, ACP).
   - `prompt` (`string|string[]`) Optional. Restrict to specific prompt ids (e.g. "system").
+  - `tools` (`string[]`) Optional. Tools the text is about. It is left out
+    when the agent doesn't get all of them. A plugin's
+    hints are always left out when none of its own
+    tools are sent.
 
 **Example:**
 
@@ -751,7 +755,8 @@ Identity and tone are available in system, research, and general prompts.
 Sections target the main agent when `prompt` is omitted. Only identity and
 tone accept a function, called before every run with `ctx` as in
 `register_prompt_hint`. Its first value goes in the system prompt. Later
-changes reach the main agent as a context update.
+changes reach the main agent as a context update. One that takes longer than
+10 seconds is left out of that run.
 Other replacements require static strings.
 A known section missing from the resolved template is ignored, with a warning
 for explicit prompt targets.

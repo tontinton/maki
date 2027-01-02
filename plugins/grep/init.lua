@@ -11,7 +11,7 @@ local COUNT_LINE = "%s: %d"
 local LIMIT_NOTE = "[limit of %d reached, %d more %s from %d %s not shown]"
 local COUNT_LIMIT_NOTE = "[limit of %d reached, %d more %s not shown]"
 local CUT_NOTE =
-  "[%d %s cut at %d bytes, the `...` at the end is not in the file. Use read with limit=1 on a line for more of it]"
+  "[%d %s cut at %d bytes, the `...` at the end is not in the file. Read a line alone (limit=1) for more of it]"
 local MIN_PER_CALL_LIMIT = 1
 local MAX_PER_CALL_LIMIT = 1000
 local DIM_FACTOR = 0.3
@@ -238,7 +238,7 @@ maki.api.register_tool({
 
 - Respects .gitignore.
 - Results grouped by file, sorted by modification time.
-- Prefer speculative parallel searches over sequential rounds of glob+grep.
+- Prefer speculative parallel searches over sequential rounds.
 - Do NOT wrap the pattern in quotes. Do NOT double-escape (e.g. `\[` not `\\[`).
 - Multi-line matching is auto-enabled when the pattern contains `\n`, `(?s)`, or `(?m)`.]],
 
