@@ -955,7 +955,6 @@ pub struct AgentFileConfig {
     pub compaction_instructions: Option<String>,
     pub post_compaction_instructions: Option<String>,
     pub stale_read_check: Option<bool>,
-    pub rtk: Option<bool>,
     pub shell: Option<ShellPreference>,
     pub thinking_display: Option<ThinkingDisplay>,
 }
@@ -1712,12 +1711,6 @@ pub struct AgentConfig {
     pub stale_read_check: bool,
 
     #[config(
-        default = true,
-        desc = "Rewrite the model's bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed"
-    )]
-    pub rtk: bool,
-
-    #[config(
         default = ShellPreference::Auto,
         ty = "string",
         default_doc = "auto",
@@ -1773,7 +1766,6 @@ impl AgentConfig {
             compaction_instructions: file.compaction_instructions,
             post_compaction_instructions: file.post_compaction_instructions,
             stale_read_check: file.stale_read_check.unwrap_or(true),
-            rtk: file.rtk.unwrap_or(true),
             shell: file.shell.unwrap_or_default(),
             thinking_display: file.thinking_display.unwrap_or_default(),
             max_turns: None,

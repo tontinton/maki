@@ -3,21 +3,6 @@ local output_limits = require("@maki/output_limits")
 local partial = require("@maki/partial")
 local bash_log = require("bash_log")
 
-local RTK_REWRITE_TIMEOUT_MS = 2000
-local RTK_UNSUPPORTED_FLAGS = {
-  " -o ",
-  " -not ",
-  " ! ",
-  " -exec ",
-  " -execdir ",
-  " -print0",
-  " -delete",
-  " -ok ",
-  " -okdir ",
-  " -fprint",
-  " -fls ",
-  " -fprintf ",
-}
 -- Lines up to this size reach bash whole, so the log keeps long JSON or
 -- minified code intact. A line that never ends still stays out of the
 -- shared heap.
@@ -108,7 +93,6 @@ local FILE_TOOL_NOTE_HEAD = "[Use dedicated tools for files, not bash: "
 local FILE_TOOL_NOTE = FILE_TOOL_NOTE_HEAD .. "%s. The command still ran.]"
 local FILE_TOOL_ITEM = "the %s tool instead of %s"
 
-local rtk_available
 local fallback_log_seq = 0
 
 -- A leading `cd` names a workdir only when the argument is a plain word.
@@ -164,72 +148,6 @@ local function relative_path(p)
     end
   end
   return p
-end
-
-local function rtk_find_unsupported(cmd)
-  if not cmd:match("^rtk find ") then
-    return false
-  end
-  for _, flag in ipairs(RTK_UNSUPPORTED_FLAGS) do
-    if cmd:find(flag, 1, true) then
-      return true
-    end
-  end
-  return false
-end
-
-local function run_rtk(cmd)
-  local id = maki.fn.jobstart(cmd)
-  if not id then
-    return nil
-  end
-  local result = maki.fn.jobwait(id, RTK_REWRITE_TIMEOUT_MS)
-  if not result then
-    maki.fn.jobstop(id)
-  end
-  return result
-end
-
-local function rtk_rewrite(command, ctx)
-  if ctx:output_mode() == "full" then
-    return nil
-  end
-  local config = ctx:config()
-  if config and not config.rtk then
-    return nil
-  end
-
-  if rtk_available == nil then
-    local result = run_rtk({ "rtk", "--version" })
-    rtk_available = result ~= nil and result.exit_code == 0
-  end
-
-  if not rtk_available then
-    return nil
-  end
-
-  local cmd = command:match("^%s*(.-)%s*$")
-  if cmd:match("^cargo ") and cmd:find(" -- ", 1, true) then
-    return nil
-  end
-
-  local result = run_rtk({ "rtk", "rewrite", command })
-  if not result then
-    return nil
-  end
-
-  if result.exit_code ~= 0 and result.exit_code ~= 3 then
-    return nil
-  end
-
-  local rewritten = (result.stdout or ""):match("^%s*(.-)%s*$")
-  if rewritten == "" or rewritten == command:match("^%s*(.-)%s*$") then
-    return nil
-  end
-  if rtk_find_unsupported(rewritten) then
-    return nil
-  end
-  return rewritten
 end
 
 local function log_path(ctx, session)
@@ -883,11 +801,6 @@ maki.api.register_tool({
     -- Code that calls bash parses the reply, so a note would corrupt it.
     local file_note = opts.file_tool_note and ctx:output_mode() ~= "full" and file_tool_note(command, ctx) or nil
     local notes = { file_note }
-
-    local rewritten = rtk_rewrite(command, ctx)
-    if rewritten then
-      command = rewritten
-    end
 
     local buf, view = create_bash_view(command, ctx)
 
